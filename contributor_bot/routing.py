@@ -313,7 +313,7 @@ def capable_model(config) -> str:
 
 def complete_auto(config, messages: list, *, session_id: str, tier: str, agent: str = "auto_router") -> str:
     """One Autorouter completion. The classifier reads ``tier`` and does not call Jev."""
-    import asyncio
+    from .async_loop import run_coro_sync
     from .tracing import build_trace_metadata
     router = build_router(config)
     metadata = build_trace_metadata(agent, session_id=str(session_id), extra={"decision_tier": tier})
@@ -322,7 +322,7 @@ def complete_auto(config, messages: list, *, session_id: str, tier: str, agent: 
     async def call():
         return await router.acompletion(model="auto", messages=messages, metadata=metadata)
 
-    response = asyncio.run(call())
+    response = run_coro_sync(call())
     selected = getattr(response, "model", "") or tier
     log_completion_cost(response, str(selected))
     choice = response.choices[0].message
