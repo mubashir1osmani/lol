@@ -363,16 +363,49 @@ def _has_llm_credentials() -> bool:
     return any(os.environ.get(name, "").strip() for name in _LLM_API_KEY_ENVS)
 
 
+_WEEKLY_SUMMARY_TOOL_NAME = "submit_pr_summaries"
+
+_WEEKLY_SUMMARY_INSTRUCTIONS = (
+    "Rewrite each pull request title as a casual, lowercase plain-English summary "
+    "of roughly 6 to 8 words. Drop conventional-commit prefixes (like fix(...): or feat:) "
+    "and ticket/issue IDs. No trailing punctuation, no links, no mentions. "
+    "Call submit_pr_summaries with a JSON object mapping each PR number string to its summary."
+)
+
+_WEEKLY_SUMMARY_TOOLS: list[dict] = [
+    {
+        "type": "function",
+        "name": _WEEKLY_SUMMARY_TOOL_NAME,
+        "description": "Submit the structured mapping of PR number string to casual plain-English summary.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "summaries": {
+                    "type": "object",
+                    "description": "Object mapping each PR number string to its short lowercase plain-English summary.",
+                    "additionalProperties": {"type": "string"},
+                },
+            },
+            "required": ["summaries"],
+            "additionalProperties": False,
+        },
+    }
+]
+
+
 def summarize_pr_titles(
     config,
     groups: list[dict],
     *,
     summarizer=None,
     deadline: float | None = None,
+    previous_response_id: str | None = None,
+    previous_call_id: str | None = None,
 ) -> dict[int, str]:
     """Rewrite matched PR titles into short lowercase plain-English summaries (~8 words).
 
-    Uses one batched fast-tier (Haiku) call when configured, falling back to
+    Uses one batched Responses API call (``litellm.responses``) with structured tool output,
+    optionally chained via ``previous_response_id`` within the same run, falling back to
     deterministic cleanup cleanly when offline, past deadline, or on any model error.
     """
     pulls_by_num: dict[int, str] = {}
@@ -404,55 +437,99 @@ def summarize_pr_titles(
         or FAST_MODEL
     )
     items_payload = {str(num): title for num, title in pulls_by_num.items()}
+    user_json = json.dumps(items_payload)
     messages = [
-        {
-            "role": "system",
-            "content": (
-                "Rewrite each pull request title as a casual, lowercase plain-English summary "
-                "of roughly 6 to 8 words. Drop conventional-commit prefixes (like fix(...): or feat:) "
-                "and ticket/issue IDs. No trailing punctuation, no links, no mentions. "
-                "Reply with a single JSON object mapping each PR number string to its summary."
-            ),
-        },
-        {"role": "user", "content": json.dumps(items_payload)},
+        {"role": "system", "content": _WEEKLY_SUMMARY_INSTRUCTIONS},
+        {"role": "user", "content": user_json},
     ]
-    from .tracing import agent_span, build_trace_metadata
+    from contextlib import nullcontext
+    from .tracing import (
+        AGENT_ENGAGEMENT,
+        OPENINFERENCE_SPAN_KIND_CHAIN,
+        agent_span,
+        build_trace_metadata,
+        child_span,
+        current_agent_name,
+    )
 
-    session_id = f"weekly_summary:{len(pulls_by_num)}prs"
-    with agent_span(
-        "weekly_summary",
-        session_id=session_id,
-        input_value=items_payload,
-        attributes={"weekly.pr_count": len(pulls_by_num)},
-    ) as span:
-        try:
-            if summarizer is not None:
-                raw = summarizer(model, messages)
-            else:
-                from .review_llm import complete_litellm
-                metadata = build_trace_metadata(
-                    "weekly_summary",
-                    session_id=session_id,
-                )
-                raw = complete_litellm(model, messages, timeout=llm_timeout, metadata=metadata)
-            start = raw.find("{")
-            end = raw.rfind("}")
-            parsed = json.loads(raw[start: end + 1]) if isinstance(raw, str) and start >= 0 and end >= start else {}
-        except Exception as error:
-            logging.warning("PR title summarization fallback to deterministic cleanup: %s", error)
-            span.set_output({"fallback": True, "pr_count": len(fallbacks)})
-            return fallbacks
+    session_id = f"{AGENT_ENGAGEMENT}:weekly_summary:{len(pulls_by_num)}prs"
+    outer_cm = (
+        agent_span(
+            AGENT_ENGAGEMENT,
+            session_id=session_id,
+            input_value=items_payload,
+            attributes={"weekly.pr_count": len(pulls_by_num)},
+            source_type="discord",
+            source_title="Weekly contributor summary",
+        )
+        if current_agent_name() is None
+        else nullcontext()
+    )
+    with outer_cm as outer_span:
+        with child_span(
+            "weekly_summary",
+            kind=OPENINFERENCE_SPAN_KIND_CHAIN,
+            input_value=items_payload,
+            attributes={"weekly.pr_count": len(pulls_by_num)},
+        ) as span:
+            try:
+                if summarizer is not None:
+                    raw = summarizer(model, messages)
+                    start = raw.find("{") if isinstance(raw, str) else -1
+                    end = raw.rfind("}") if isinstance(raw, str) else -1
+                    parsed = json.loads(raw[start: end + 1]) if isinstance(raw, str) and start >= 0 and end >= start else {}
+                else:
+                    from .review_llm import run_responses_pipeline
 
-        if not isinstance(parsed, dict):
-            span.set_output({"fallback": True, "pr_count": len(fallbacks)})
-            return fallbacks
-        summaries = dict(fallbacks)
-        for num, fallback in fallbacks.items():
-            candidate = parsed.get(str(num))
-            if isinstance(candidate, str) and candidate.strip():
-                summaries[num] = _sanitize_summary(candidate, fallback)
-        span.set_output({str(k): v for k, v in summaries.items()})
-        return summaries
+                    metadata = build_trace_metadata(
+                        AGENT_ENGAGEMENT,
+                        session_id=session_id,
+                    )
+                    decision_dict, raw_text, resp_id, _call_id = run_responses_pipeline(
+                        model,
+                        instructions=_WEEKLY_SUMMARY_INSTRUCTIONS,
+                        user_input=user_json,
+                        tools=_WEEKLY_SUMMARY_TOOLS,
+                        decision_tool_name=_WEEKLY_SUMMARY_TOOL_NAME,
+                        previous_response_id=previous_response_id,
+                        previous_call_id=previous_call_id,
+                        timeout=llm_timeout,
+                        metadata=metadata,
+                        max_lookup_rounds=0,
+                    )
+                    if resp_id:
+                        span.set_attribute("weekly.response_id", resp_id)
+                    if isinstance(decision_dict, dict):
+                        inner = decision_dict.get("summaries")
+                        parsed = inner if isinstance(inner, dict) else decision_dict
+                    else:
+                        start = raw_text.find("{") if isinstance(raw_text, str) else -1
+                        end = raw_text.rfind("}") if isinstance(raw_text, str) else -1
+                        parsed = json.loads(raw_text[start: end + 1]) if isinstance(raw_text, str) and start >= 0 and end >= start else {}
+            except Exception as error:
+                logging.warning("PR title summarization fallback to deterministic cleanup: %s", error)
+                fallback_out = {"fallback": True, "pr_count": len(fallbacks)}
+                span.set_output(fallback_out)
+                if outer_span is not None:
+                    outer_span.set_output(fallback_out)
+                return fallbacks
+
+            if not isinstance(parsed, dict):
+                fallback_out = {"fallback": True, "pr_count": len(fallbacks)}
+                span.set_output(fallback_out)
+                if outer_span is not None:
+                    outer_span.set_output(fallback_out)
+                return fallbacks
+            summaries = dict(fallbacks)
+            for num, fallback in fallbacks.items():
+                candidate = parsed.get(str(num))
+                if isinstance(candidate, str) and candidate.strip():
+                    summaries[num] = _sanitize_summary(candidate, fallback)
+            out_map = {str(k): v for k, v in summaries.items()}
+            span.set_output(out_map)
+            if outer_span is not None:
+                outer_span.set_output(out_map)
+            return summaries
 
 
 def community_groups(
@@ -989,7 +1066,14 @@ def build_weekly_report(
         diagnostics.llm_source,
     )
     summaries = (
-        summarize_pr_titles(config, matched, summarizer=title_summarizer, deadline=deadline)
+        summarize_pr_titles(
+            config,
+            matched,
+            summarizer=title_summarizer,
+            deadline=deadline,
+            previous_response_id=diagnostics.last_response_id,
+            previous_call_id=diagnostics.last_response_call_id,
+        )
         if matched
         else {}
     )
@@ -1444,16 +1528,34 @@ def post_weekly_if_due(
             local.strftime("%Y-%m-%d %H:%M %Z"),
             channel,
         )
-        try:
-            report = build_weekly_report(
-                config,
-                store,
-                moment,
-                guild=guild,
-                loop=loop,
-                pace=False,
-                deadline_seconds=WEEKLY_BUILD_DEADLINE_SECONDS,
+        from contextlib import nullcontext
+        from .tracing import AGENT_ENGAGEMENT, agent_span, current_agent_name
+
+        eng_cm = (
+            agent_span(
+                AGENT_ENGAGEMENT,
+                session_id=f"{AGENT_ENGAGEMENT}:weekly:{repo}:{key}",
+                input_value={"task": "weekly_summary", "repository": repo, "week_key": key, "force": force},
+                attributes={"engagement.task": "weekly_summary", "engagement.repository": repo},
+                source_type="discord",
+                source_title="Weekly contributor summary",
             )
+            if current_agent_name() is None
+            else nullcontext()
+        )
+        try:
+            with eng_cm as eng_span:
+                report = build_weekly_report(
+                    config,
+                    store,
+                    moment,
+                    guild=guild,
+                    loop=loop,
+                    pace=False,
+                    deadline_seconds=WEEKLY_BUILD_DEADLINE_SECONDS,
+                )
+                if eng_span is not None:
+                    eng_span.set_output({"matched_count": report.matched_count, "skipped": report.skipped_count})
         except WeeklyFetchError as error:
             if error.rate_limited:
                 wait_note = (
