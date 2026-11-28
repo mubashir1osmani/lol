@@ -21,6 +21,7 @@ from .api import (
     fetch_channel_messages,
     fetch_latest_message_id,
     fetch_message,
+    fetch_pull_request,
     fetch_recent_messages,
     post_message,
     start_public_thread,
@@ -65,7 +66,7 @@ def _message_lock(channel_id: str, message_id: str) -> threading.Lock:
         return lock
 
 
-def _spawn(target) -> None:
+def _spawn(target) -> threading.Thread:
     import contextvars
     from .tracing import flush_tracing
 
@@ -79,17 +80,25 @@ def _spawn(target) -> None:
         finally:
             flush_tracing()
 
-    threading.Thread(target=_runner, name="pr-review", daemon=True).start()
+    thread = threading.Thread(target=_runner, name="pr-review", daemon=True)
+    thread.start()
+    return thread
 
 
-def _spawn_review(number: int, fn) -> None:
+def _spawn_review(number: int, fn, *, detached: bool = False) -> threading.Thread:
+    from .tracing import detached_trace_context
+
     def _task() -> None:
         try:
-            fn()
+            if detached:
+                with detached_trace_context():
+                    fn()
+            else:
+                fn()
         except Exception:
             logging.exception("PR review worker crashed for #%s", number)
 
-    _spawn(_task)
+    return _spawn(_task)
 
 
 def _try_lock(repository: str, number: int) -> bool:
@@ -192,6 +201,8 @@ def perform_review(
     channel_id: str | None = None,
     message_id: str | None = None,
     source: str = "message",
+    source_title: str | None = None,
+    candidate_numbers: list[int] | None = None,
 ) -> dict:
     """Run one pre-review. Returns a small status dict for the caller."""
     from contextlib import nullcontext
@@ -202,12 +213,14 @@ def perform_review(
         current_span,
         discord_source_url,
         log_decision,
+        truncate_source_title,
     )
 
     repository = config.github_repository
     existing_rec = store.review_thread(repository, number) if current_agent_name() is None else None
     src_channel = channel_id or (existing_rec.get("thread_id") if existing_rec else None) or (existing_rec.get("channel_id") if existing_rec else None)
     src_message = message_id if channel_id else (None if (existing_rec and existing_rec.get("thread_id")) else (existing_rec.get("message_id") if existing_rec else None))
+    resolved_title = truncate_source_title(source_title, fallback=f"PR #{number} review ({source})")
     outer_cm = (
         agent_span(
             AGENT_PR_REVIEW,
@@ -226,7 +239,7 @@ def perform_review(
             },
             source_type="discord",
             source_url=discord_source_url(getattr(config, "discord_guild_id", None), src_channel, src_message),
-            source_title=f"PR #{number} review ({source})",
+            source_title=resolved_title,
         )
         if current_agent_name() is None
         else nullcontext()
@@ -251,7 +264,13 @@ def perform_review(
             return outcome
         try:
             outcome = _perform_review(
-                config, store, number, channel_id=channel_id, message_id=message_id, source=source,
+                config,
+                store,
+                number,
+                channel_id=channel_id,
+                message_id=message_id,
+                source=source,
+                candidate_numbers=candidate_numbers,
             )
             if outer_span is not None:
                 outer_span.set_output(outcome)
@@ -270,7 +289,16 @@ def perform_review(
             _unlock(repository, number)
 
 
-def _perform_review(config, store, number, *, channel_id, message_id, source) -> dict:
+def _perform_review(
+    config,
+    store,
+    number,
+    *,
+    channel_id,
+    message_id,
+    source,
+    candidate_numbers: list[int] | None = None,
+) -> dict:
     from .tracing import current_span, log_decision
 
     repository = config.github_repository
@@ -363,6 +391,30 @@ def _perform_review(config, store, number, *, channel_id, message_id, source) ->
             store, repository, number, request_message_id, status="failed", error=str(error), increment_attempts=True,
         )
         return {"status": "error", "thread_id": None, "detail": str(error), "pr_number": int(number)}
+    if source == "recovery":
+        healed = reconcile_review_from_discord(
+            config,
+            store,
+            number,
+            channel_id=thread_channel or "",
+            message_id=thread_message or "",
+            thread_id=thread_id,
+            candidate_numbers=candidate_numbers,
+        )
+        if healed is not None:
+            current_span().set_attributes({
+                "pr.number": int(number),
+                "discord.thread_id": str(thread_id),
+                "review.status": "already_reviewed",
+                "review.skip_reason": "channel_self_heal",
+            })
+            return {
+                "status": "already_reviewed",
+                "pr_number": int(number),
+                "thread_id": thread_id,
+                "skip_reason": "channel_self_heal",
+                "detail": "already reviewed in discord history.",
+            }
     try:
         history = ""
         try:
@@ -486,14 +538,14 @@ def _review_command(config: Config, store: Store, payload: dict) -> dict:
         if remaining:
             minutes = max(1, (remaining + 59) // 60)
             return _ephemeral(f"checked recently. see <#{record['thread_id']}>. try again in {minutes}m.")
-        _spawn_review(number, lambda: perform_review(config, store, number, source="recheck"))
+        _spawn_review(number, lambda: perform_review(config, store, number, source="recheck"), detached=True)
         extra = ""
         if len(numbers) > 1:
             extra = " i only take one url per command."
         return _ephemeral(f"updating the review in <#{record['thread_id']}>.{extra}")
     token = payload.get("token") if isinstance(payload.get("token"), str) else ""
     application_id = str(payload.get("application_id") or "")
-    _spawn_review(number, lambda: _finish_new_command(config, store, number, channel_id, application_id, token))
+    _spawn_review(number, lambda: _finish_new_command(config, store, number, channel_id, application_id, token), detached=True)
     return _defer(ephemeral=False)
 
 
@@ -610,7 +662,7 @@ def _recheck_command(config: Config, store: Store, payload: dict) -> dict:
     application_id = str(payload.get("application_id") or "")
     # Defer first (type 5). The agent run follows up by editing this response,
     # so Discord gets an ack inside 3 seconds and the user sees the outcome.
-    _spawn_review(number, lambda: _finish_recheck(config, store, number, application_id, token))
+    _spawn_review(number, lambda: _finish_recheck(config, store, number, application_id, token), detached=True)
     return _defer(ephemeral=True)
 
 
@@ -669,7 +721,7 @@ def schedule_webhook_recheck(config: Config, store: Store, event: str, payload: 
     record = store.review_thread(config.github_repository, number)
     if not record:
         return
-    _spawn_review(number, lambda: perform_review(config, store, number, source="webhook"))
+    _spawn_review(number, lambda: perform_review(config, store, number, source="webhook"), detached=True)
 
 
 def _classify_complete(config: Config, system: str, text: str, *, session_id: str | None = None) -> str:
@@ -685,7 +737,7 @@ def _classify_complete(config: Config, system: str, text: str, *, session_id: st
     )
 
 
-def message_decision(config: Config, message: dict) -> tuple[bool, list[int]]:
+def message_decision(config: Config, message: dict, *, emit_agent_span: bool = True) -> tuple[bool, list[int]]:
     """Whether this message wants a review, and which LiteLLM PR numbers it names."""
     if not config.review_classify:
         numbers = should_review_message(message, config.github_repository, require_ask=config.review_require_ask)
@@ -716,7 +768,7 @@ def message_decision(config: Config, message: dict) -> tuple[bool, list[int]]:
             source_url=discord_source_url(guild_id, message.get("channel_id"), msg_id),
             source_title=truncate_source_title(text, fallback="PR review request"),
         )
-        if current_agent_name() is None
+        if emit_agent_span and current_agent_name() is None
         else nullcontext()
     )
     with outer_cm as outer_span:
@@ -782,15 +834,25 @@ def _mentions_bot(config: Config, message: dict) -> bool:
     return _ARIA_MENTION_RE.search(text) is not None
 
 
+_DISCORD_MENTION_TOKEN_RE = re.compile(r"<@[!&]?[0-9]+>")
+_REVIEW_SHA_RE = re.compile(r"(?i)\b(?:sha|commit)\s*[:=#]?\s*([0-9a-f]{7,40})\b")
+
+
+def _is_pure_tag_message(content: str) -> bool:
+    """True when a bot message contains only Discord user/role mentions."""
+    stripped = _DISCORD_MENTION_TOKEN_RE.sub("", content or "").strip()
+    return not stripped
+
+
 def _bot_review_messages(messages: list[dict]) -> list[dict]:
-    """Return non-status bot messages in a thread that represent actual PR reviews."""
+    """Return non-status, non-tag bot messages in a thread that represent actual PR reviews."""
     found: list[dict] = []
     for msg in messages:
         author = msg.get("author") or {}
         if not author.get("bot"):
             continue
         content = (msg.get("content") or "").strip()
-        if not content:
+        if not content or _is_pure_tag_message(content):
             continue
         lowered = content.lower()
         if any(lowered.startswith(prefix) for prefix in _NON_REVIEW_BOT_PREFIXES):
@@ -828,7 +890,12 @@ def _rehydrate_review_thread_rows(
 
     multi_pr = len(numbers) > 1
     for number in numbers:
-        bot_msg = _match_bot_review_message(thread_messages, number, multi_pr=multi_pr)
+        bot_msg = _match_bot_review_message(
+            thread_messages,
+            number,
+            multi_pr=multi_pr,
+            expected_pr_count=len(numbers),
+        )
         reviewed_dt = _message_created_at(bot_msg) if bot_msg else None
         reviewed_iso = iso(reviewed_dt) if reviewed_dt is not None else fallback_reviewed_at_iso
         store.save_review_thread(
@@ -1021,9 +1088,21 @@ def handle_thread_message(config: Config, store: Store, message: dict) -> None:
         if len(targets) == 1:
             perform_review(config, store, int(targets[0]["number"]), source="recheck")
         else:
+            from .tracing import current_agent_name
+            in_agent = current_agent_name() is not None
+            workers: list[threading.Thread] = []
             for rec in targets:
                 num = int(rec["number"])
-                _spawn_review(num, lambda num=num: perform_review(config, store, num, source="recheck"))
+                worker = _spawn_review(
+                    num,
+                    lambda num=num: perform_review(config, store, num, source="recheck"),
+                    detached=not in_agent,
+                )
+                if isinstance(worker, threading.Thread):
+                    workers.append(worker)
+            if in_agent:
+                for worker in workers:
+                    worker.join()
         return
     record = matched[0] if matched else records[0]
     number = int(record["number"])
@@ -1129,21 +1208,34 @@ def handle_review_channel_message(config: Config, store: Store, channel_id: str,
             except Exception:
                 logging.warning("Could not persist review request for #%s (msg %s)", number, message_id)
     _ack(config, channel_id, message_id, message)
+    from .tracing import current_agent_name
+    in_agent = current_agent_name() is not None
+    msg_title = str(message.get("content") or "") or None
+    workers: list[threading.Thread] = []
     for number, record in planned:
         if record:
-            _spawn_review(
+            worker = _spawn_review(
                 number,
-                lambda number=number, message_id=message_id: perform_review(
-                    config, store, number, message_id=message_id or None, source="recheck",
+                lambda number=number, message_id=message_id, msg_title=msg_title: perform_review(
+                    config, store, number, message_id=message_id or None, source="recheck", source_title=msg_title,
                 ),
+                detached=not in_agent,
             )
+            if isinstance(worker, threading.Thread):
+                workers.append(worker)
             continue
-        _spawn_review(
+        worker = _spawn_review(
             number,
-            lambda number=number, message_id=message_id: perform_review(
-                config, store, number, channel_id=channel_id, message_id=message_id, source="new",
+            lambda number=number, message_id=message_id, msg_title=msg_title: perform_review(
+                config, store, number, channel_id=channel_id, message_id=message_id, source="new", source_title=msg_title,
             ),
+            detached=not in_agent,
         )
+        if isinstance(worker, threading.Thread):
+            workers.append(worker)
+    if in_agent:
+        for worker in workers:
+            worker.join()
     planned_nums = [int(n) for n, _ in planned]
     current_span().set_attributes({
         "review.request_detected": bool(asked),
@@ -1188,7 +1280,7 @@ def _message_created_at(message: dict) -> datetime | None:
         except ValueError:
             pass
     mid = str(message.get("id") or "")
-    if is_discord_id(mid):
+    if is_discord_id(mid) and int(mid) >= (1 << 22):
         ts_ms = (int(mid) >> 22) + _DISCORD_EPOCH_MS
         return datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC)
     return None
@@ -1203,17 +1295,46 @@ _NON_REVIEW_BOT_PREFIXES = (
 )
 
 
-def _match_bot_review_message(messages: list[dict], number: int, *, multi_pr: bool) -> dict | None:
+def _match_bot_review_message(
+    messages: list[dict],
+    number: int,
+    *,
+    multi_pr: bool,
+    expected_pr_count: int = 1,
+) -> dict | None:
     """Return the newest bot review message for ``number`` in ``messages``, or None."""
+    bot_msgs = _bot_review_messages(messages)
+    if not bot_msgs:
+        return None
     pr_tag = f"#{number}"
     pr_path = f"/pull/{number}"
-    for msg in _bot_review_messages(messages):
+    pr_word = re.compile(rf"(?i)\bpr\s+#?{number}\b")
+    for msg in bot_msgs:
         content = (msg.get("content") or "").strip()
-        if not multi_pr:
+        if pr_tag in content or pr_path in content.lower() or pr_word.search(content):
             return msg
-        if pr_tag in content or pr_path in content.lower():
-            return msg
+    if not multi_pr:
+        return bot_msgs[0]
+    if len(bot_msgs) >= max(2, int(expected_pr_count)):
+        return bot_msgs[0]
     return None
+
+
+def _thread_messages_cached(
+    config: Config,
+    thread_id: str,
+    cache: dict[str, list[dict]],
+) -> list[dict]:
+    if not is_discord_id(thread_id) or not config.discord_token:
+        return []
+    messages = cache.get(thread_id)
+    if messages is None:
+        try:
+            messages = fetch_recent_messages(thread_id, config.discord_token, limit=50)
+        except Exception:
+            messages = []
+        cache[thread_id] = messages
+    return messages
 
 
 def _bot_review_message_in_thread(
@@ -1223,18 +1344,16 @@ def _bot_review_message_in_thread(
     *,
     multi_pr: bool,
     cache: dict[str, list[dict]],
+    expected_pr_count: int = 1,
 ) -> dict | None:
     """Fetch (cached) Discord thread history and return a bot review message for ``number``, if any."""
-    if not is_discord_id(thread_id):
-        return None
-    messages = cache.get(thread_id)
-    if messages is None:
-        try:
-            messages = fetch_recent_messages(thread_id, config.discord_token, limit=20)
-        except Exception:
-            messages = []
-        cache[thread_id] = messages
-    return _match_bot_review_message(messages, number, multi_pr=multi_pr)
+    messages = _thread_messages_cached(config, thread_id, cache)
+    return _match_bot_review_message(
+        messages,
+        number,
+        multi_pr=multi_pr,
+        expected_pr_count=expected_pr_count,
+    )
 
 
 def _thread_already_has_bot_review(
@@ -1244,11 +1363,223 @@ def _thread_already_has_bot_review(
     *,
     multi_pr: bool,
     cache: dict[str, list[dict]],
+    expected_pr_count: int = 1,
 ) -> bool:
     """Check Discord thread history so boot recovery never duplicates a review after a DB reset."""
     return _bot_review_message_in_thread(
-        config, thread_id, number, multi_pr=multi_pr, cache=cache,
+        config,
+        thread_id,
+        number,
+        multi_pr=multi_pr,
+        cache=cache,
+        expected_pr_count=expected_pr_count,
     ) is not None
+
+
+def _bot_review_message_in_channel(
+    channel_messages: list[dict] | None,
+    number: int,
+    *,
+    message_id: str,
+    multi_pr: bool,
+) -> dict | None:
+    """Fallback scan of parent-channel messages for a bot review referencing ``number`` or replying to ``message_id``."""
+    if not channel_messages:
+        return None
+    pr_tag = f"#{number}"
+    pr_path = f"/pull/{number}"
+    pr_word = re.compile(rf"(?i)\bpr\s+#?{number}\b")
+    for msg in _bot_review_messages(channel_messages):
+        content = (msg.get("content") or "").strip()
+        if pr_tag in content or pr_path in content.lower() or pr_word.search(content):
+            return msg
+        ref = msg.get("message_reference") or {}
+        if not multi_pr and is_discord_id(message_id) and str(ref.get("message_id") or "") == message_id:
+            return msg
+    return None
+
+
+def _extract_review_sha(content: str) -> str:
+    match = _REVIEW_SHA_RE.search(content or "")
+    return match.group(1).lower() if match else ""
+
+
+def _fetch_pr_head_sha(
+    config: Config,
+    number: int,
+    *,
+    pull_fetcher=None,
+    cache: dict[int, str] | None = None,
+) -> str:
+    if cache is not None and number in cache:
+        return cache[number]
+    head_sha = ""
+    try:
+        if pull_fetcher is not None:
+            pr = pull_fetcher(config.github_repository, number)
+        elif config.effective_github_token:
+            pr = fetch_pull_request(config.github_repository, number, config.effective_github_token)
+        else:
+            pr = None
+        if isinstance(pr, dict):
+            head = pr.get("head")
+            if isinstance(head, dict) and isinstance(head.get("sha"), str):
+                head_sha = head["sha"].strip()
+            elif isinstance(pr.get("head_sha"), str):
+                head_sha = pr["head_sha"].strip()
+    except Exception:
+        head_sha = ""
+    if cache is not None:
+        cache[number] = head_sha
+    return head_sha
+
+
+def reconcile_review_from_discord(
+    config: Config,
+    store: Store,
+    number: int,
+    *,
+    channel_id: str,
+    message_id: str,
+    thread_id: str | None = None,
+    candidate_numbers: list[int] | None = None,
+    channel_messages: list[dict] | None = None,
+    thread_msg_cache: dict[str, list[dict]] | None = None,
+    head_sha_cache: dict[int, str] | None = None,
+    pull_fetcher=None,
+    created_at: datetime | None = None,
+    now: datetime | None = None,
+) -> dict | None:
+    """Self-heal review state from Discord thread/channel history (``channel_self_heal``).
+
+    When the SQLite DB is wiped on deploy, Discord still holds the review thread
+    (whose ID equals the starter ``message_id`` even when ``GET /channels/{id}/messages``
+    omits the ``thread`` object) and Aria's prior review message(s). Scanning the
+    thread and channel history before re-reviewing ensures boot recovery never
+    posts a duplicate review.
+    """
+    repo = config.github_repository
+    moment = now or datetime.now(UTC)
+    now_iso = iso(moment)
+    cache = thread_msg_cache if thread_msg_cache is not None else {}
+
+    existing_thread = store.review_thread(repo, number)
+    resolved_thread_id = ""
+    for candidate in (
+        thread_id,
+        existing_thread.get("thread_id") if existing_thread else None,
+        message_id,
+    ):
+        if is_discord_id(candidate):
+            resolved_thread_id = str(candidate)
+            break
+
+    nums = list(candidate_numbers) if candidate_numbers else [int(number)]
+    multi_pr = len(nums) > 1
+    expected_count = max(1, len(nums))
+
+    bot_msg = None
+    matched_in_thread = False
+    if resolved_thread_id:
+        bot_msg = _bot_review_message_in_thread(
+            config,
+            resolved_thread_id,
+            number,
+            multi_pr=multi_pr,
+            cache=cache,
+            expected_pr_count=expected_count,
+        )
+        matched_in_thread = bot_msg is not None
+
+    if bot_msg is None and channel_messages:
+        bot_msg = _bot_review_message_in_channel(
+            channel_messages,
+            number,
+            message_id=message_id,
+            multi_pr=multi_pr,
+        )
+
+    if bot_msg is None:
+        return None
+
+    bot_ts = _message_created_at(bot_msg)
+    if (
+        not matched_in_thread
+        and created_at is not None
+        and bot_ts is not None
+        and bot_ts < created_at - timedelta(seconds=5)
+    ):
+        return None
+
+    current_head_sha = _fetch_pr_head_sha(
+        config,
+        number,
+        pull_fetcher=pull_fetcher,
+        cache=head_sha_cache,
+    )
+    embedded_sha = _extract_review_sha(str(bot_msg.get("content") or ""))
+    if embedded_sha and current_head_sha and not current_head_sha.lower().startswith(embedded_sha):
+        return None
+
+    created_iso = iso(created_at) if created_at is not None else (
+        existing_thread["created_at"] if existing_thread and existing_thread.get("created_at") else now_iso
+    )
+    reviewed_iso = iso(bot_ts) if bot_ts is not None else now_iso
+    save_channel = channel_id if is_discord_id(channel_id) else (
+        existing_thread["channel_id"] if existing_thread and is_discord_id(existing_thread.get("channel_id")) else resolved_thread_id
+    )
+    save_message = message_id if is_discord_id(message_id) else (
+        existing_thread["message_id"] if existing_thread and is_discord_id(existing_thread.get("message_id")) else resolved_thread_id
+    )
+    save_thread = resolved_thread_id if matched_in_thread and is_discord_id(resolved_thread_id) else (
+        existing_thread["thread_id"] if existing_thread and is_discord_id(existing_thread.get("thread_id")) else save_channel
+    )
+
+    try:
+        if is_discord_id(save_channel) and is_discord_id(save_message) and is_discord_id(save_thread):
+            store.save_review_thread(
+                repository=repo,
+                number=number,
+                channel_id=save_channel,
+                message_id=save_message,
+                thread_id=save_thread,
+                created_at=created_iso,
+            )
+            store.mark_review_done(repo, number, reviewed_iso, current_head_sha)
+            store.upsert_review_request(
+                repository=repo,
+                number=number,
+                channel_id=save_channel,
+                message_id=save_message,
+                status="done",
+                source="channel_self_heal",
+                now_iso=now_iso,
+            )
+        else:
+            _record_request_outcome(store, repo, number, save_message, status="done")
+        logging.info(
+            "Self-healed review_threads for #%s from existing bot review in %s %s "
+            "(channel=%s, starter=%s, reviewed_at=%s, head_sha=%s, via=channel_self_heal); "
+            "skipping duplicate recovery",
+            number,
+            "thread" if matched_in_thread else "channel",
+            save_thread,
+            save_channel,
+            save_message,
+            reviewed_iso,
+            current_head_sha[:7] if current_head_sha else "unknown",
+        )
+    except Exception:
+        logging.warning("Could not persist self-healed review state for #%s in %s", number, save_thread)
+
+    return {
+        "number": int(number),
+        "thread_id": save_thread,
+        "reviewed_at": reviewed_iso,
+        "head_sha": current_head_sha,
+        "bot_message_id": str(bot_msg.get("id") or ""),
+        "via": "channel_self_heal",
+    }
 
 
 def recover_pending_reviews(
@@ -1259,11 +1590,15 @@ def recover_pending_reviews(
     lookback_hours: int = _RECOVERY_LOOKBACK_HOURS,
     max_attempts: int = _RECOVERY_MAX_ATTEMPTS,
     scan_channels: bool = True,
+    pull_fetcher=None,
 ) -> list[int]:
     """Retry pending/failed review requests from roughly the last 24h without duplicating completed reviews.
 
     Also recovers interrupted pre-migration review threads (``last_reviewed_at IS NULL``)
     and unreviewed PR review requests posted in watched channels within the lookback window.
+    Before re-reviewing, scans thread and channel history (``channel_self_heal``) for an
+    existing Aria review message for each PR (and head SHA) and marks it done instead of
+    reposting.
     """
     if not config.pr_review_enabled:
         return []
@@ -1272,6 +1607,11 @@ def recover_pending_reviews(
     cutoff_iso = iso(cutoff)
     now_iso = iso(moment)
     repo = config.github_repository
+    thread_msg_cache: dict[str, list[dict]] = {}
+    head_sha_cache: dict[int, str] = {}
+    channel_msg_cache: dict[str, list[dict]] = {}
+    msg_titles: dict[str, str] = {}
+    msg_candidates: dict[str, list[int]] = {}
 
     # 1. Any review_threads created in the last 24h that never finished (e.g. mid-review restart).
     for row in store.incomplete_review_threads(repo, since_iso=cutoff_iso):
@@ -1291,7 +1631,6 @@ def recover_pending_reviews(
 
     # 2. Recent channel messages in the last 24h that were never reviewed (e.g. crashed before DB save).
     if scan_channels and config.discord_token:
-        thread_msg_cache: dict[str, list[dict]] = {}
         for channel_id in config.review_channel_ids:
             try:
                 recent = fetch_recent_messages(channel_id, config.discord_token, limit=50)
@@ -1302,6 +1641,7 @@ def recover_pending_reviews(
                 )
                 continue
             recent.sort(key=lambda item: int(item["id"]) if is_discord_id(item.get("id")) else 0)
+            channel_msg_cache[channel_id] = recent
             for message in recent:
                 author = message.get("author") or {}
                 if author.get("bot") or message.get("webhook_id"):
@@ -1318,9 +1658,10 @@ def recover_pending_reviews(
                 candidate_numbers = should_review_message(message, repo, require_ask=False)
                 if not candidate_numbers:
                     continue
+                msg_titles[msg_id] = text
+                msg_candidates[msg_id] = list(candidate_numbers)
                 msg_thread = message.get("thread") or {}
-                msg_thread_id = str(msg_thread.get("id") or "")
-                multi_pr = len(candidate_numbers) > 1
+                msg_thread_id = str(msg_thread.get("id") or "") or msg_id
                 unreviewed: list[int] = []
                 for number in candidate_numbers:
                     existing_thread = store.review_thread(repo, number)
@@ -1329,45 +1670,28 @@ def recover_pending_reviews(
                     existing_req = store.get_review_request(repo, number, msg_id)
                     if existing_req and existing_req.get("status") == "done":
                         continue
-                    if (
-                        not existing_thread
-                        and is_discord_id(msg_thread_id)
-                        and _thread_already_has_bot_review(
-                            config, msg_thread_id, number, multi_pr=multi_pr, cache=thread_msg_cache,
-                        )
-                    ):
-                        bot_msg = _bot_review_message_in_thread(
-                            config, msg_thread_id, number, multi_pr=multi_pr, cache=thread_msg_cache,
-                        )
-                        created_iso = iso(created_at) if created_at is not None else now_iso
-                        bot_ts = _message_created_at(bot_msg) if bot_msg is not None else None
-                        reviewed_iso = iso(bot_ts) if bot_ts is not None else now_iso
-                        try:
-                            store.save_review_thread(
-                                repository=repo,
-                                number=number,
-                                channel_id=channel_id,
-                                message_id=msg_id,
-                                thread_id=msg_thread_id,
-                                created_at=created_iso,
-                            )
-                            store.mark_review_done(repo, number, reviewed_iso, "")
-                            logging.info(
-                                "Rehydrated review_threads during boot recovery for #%s "
-                                "(thread=%s, channel=%s, starter=%s, last_reviewed_at=%s)",
-                                number, msg_thread_id, channel_id, msg_id, reviewed_iso,
-                            )
-                        except Exception:
-                            logging.warning(
-                                "Could not rehydrate review_threads for #%s in thread %s",
-                                number, msg_thread_id,
-                            )
+                    healed = reconcile_review_from_discord(
+                        config,
+                        store,
+                        number,
+                        channel_id=channel_id,
+                        message_id=msg_id,
+                        thread_id=msg_thread_id,
+                        candidate_numbers=candidate_numbers,
+                        channel_messages=recent,
+                        thread_msg_cache=thread_msg_cache,
+                        head_sha_cache=head_sha_cache,
+                        pull_fetcher=pull_fetcher,
+                        created_at=created_at,
+                        now=moment,
+                    )
+                    if healed is not None:
                         continue
                     unreviewed.append(number)
                 if not unreviewed:
                     continue
                 try:
-                    asked, _ = message_decision(config, message)
+                    asked, _ = message_decision(config, message, emit_agent_span=False)
                 except Exception:
                     logging.warning("Boot recovery classification failed for msg %s", msg_id)
                     asked = False
@@ -1400,15 +1724,49 @@ def recover_pending_reviews(
             if req.get("source") in {"new", "recovery"} or existing_thread["last_reviewed_at"] >= req["created_at"]:
                 _record_request_outcome(store, repo, number, msg_id, status="done")
                 continue
+        req_created_dt = None
+        if isinstance(req.get("created_at"), str) and req["created_at"]:
+            try:
+                req_created_dt = parse_time(req["created_at"])
+            except ValueError:
+                req_created_dt = None
+        if config.discord_token and req.get("source") in {"new", "recovery"}:
+            healed = reconcile_review_from_discord(
+                config,
+                store,
+                number,
+                channel_id=ch_id,
+                message_id=msg_id,
+                thread_id=(existing_thread.get("thread_id") if existing_thread else None) or msg_id,
+                candidate_numbers=msg_candidates.get(msg_id),
+                channel_messages=channel_msg_cache.get(ch_id),
+                thread_msg_cache=thread_msg_cache,
+                head_sha_cache=head_sha_cache,
+                pull_fetcher=pull_fetcher,
+                created_at=req_created_dt,
+                now=moment,
+            )
+            if healed is not None:
+                continue
         if number in seen_numbers:
             continue
         seen_numbers.add(number)
         queued.append(number)
+        req_title = msg_titles.get(msg_id)
+        req_candidates = msg_candidates.get(msg_id)
         _spawn_review(
             number,
-            lambda number=number, ch_id=ch_id, msg_id=msg_id: perform_review(
-                config, store, number, channel_id=ch_id, message_id=msg_id, source="recovery",
+            lambda number=number, ch_id=ch_id, msg_id=msg_id, req_title=req_title, req_candidates=req_candidates: perform_review(
+                config,
+                store,
+                number,
+                channel_id=ch_id,
+                message_id=msg_id,
+                source="recovery",
+                source_title=req_title,
+                candidate_numbers=req_candidates,
             ),
+            detached=True,
         )
     if queued:
         logging.info(

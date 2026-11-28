@@ -28,6 +28,7 @@ import contextvars
 import json
 import logging
 import os
+import sys
 import threading
 import uuid
 from collections.abc import Iterator, Mapping
@@ -728,6 +729,66 @@ def submit_with_context(pool, fn, *args, **kwargs):
     """Submit ``fn`` to a ThreadPoolExecutor while preserving OTel contextvars."""
     ctx = contextvars.copy_context()
     return pool.submit(ctx.run, fn, *args, **kwargs)
+
+
+def capture_otel_context():
+    """Capture the current OpenTelemetry context if opentelemetry is active, else None."""
+    otel_ctx = sys.modules.get("opentelemetry.context")
+    if otel_ctx is None:
+        return None
+    get_current = getattr(otel_ctx, "get_current", None)
+    return get_current() if callable(get_current) else None
+
+
+@contextmanager
+def ensure_otel_context(captured_context) -> Iterator[None]:
+    """Attach ``captured_context`` if the current thread/task lost its active OTel span."""
+    if captured_context is None:
+        yield
+        return
+    otel_ctx = sys.modules.get("opentelemetry.context")
+    otel_trace = sys.modules.get("opentelemetry.trace")
+    if otel_ctx is None:
+        yield
+        return
+    already_active = False
+    if otel_trace is not None:
+        try:
+            cur_span = otel_trace.get_current_span()
+            span_ctx = cur_span.get_span_context() if cur_span is not None else None
+            already_active = bool(span_ctx is not None and getattr(span_ctx, "is_valid", False))
+        except Exception:
+            already_active = False
+    if already_active:
+        yield
+        return
+    token = otel_ctx.attach(captured_context)
+    try:
+        yield
+    finally:
+        otel_ctx.detach(token)
+
+
+@contextmanager
+def detached_trace_context() -> Iterator[None]:
+    """Run inside a clean trace context detached from any parent/ended AGENT span."""
+    agent_tok = _ACTIVE_AGENT.set(None)
+    agent_handle_tok = _ACTIVE_AGENT_SPAN_HANDLE.set(None)
+    span_handle_tok = _ACTIVE_SPAN_HANDLE.set(None)
+    otel_ctx = sys.modules.get("opentelemetry.context")
+    otel_tok = None
+    if otel_ctx is not None:
+        context_cls = getattr(otel_ctx, "Context", None)
+        if callable(context_cls):
+            otel_tok = otel_ctx.attach(context_cls())
+    try:
+        yield
+    finally:
+        if otel_ctx is not None and otel_tok is not None:
+            otel_ctx.detach(otel_tok)
+        _ACTIVE_SPAN_HANDLE.reset(span_handle_tok)
+        _ACTIVE_AGENT_SPAN_HANDLE.reset(agent_handle_tok)
+        _ACTIVE_AGENT.reset(agent_tok)
 
 
 def build_trace_metadata(

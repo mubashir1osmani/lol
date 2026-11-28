@@ -345,6 +345,7 @@ class ReviewContext:
     output_tokens: int = 0
     tool_calls: int = 0
     step_seconds: list = field(default_factory=list)
+    otel_context: object = None
 
 
 def _safe_path(path: object) -> str:
@@ -855,29 +856,36 @@ _HANDLERS = {
 
 
 def execute_tool(ctx: ReviewContext, name: str, arguments: dict) -> str:
-    from .tracing import tool_span
+    from .tracing import ensure_otel_context, tool_span
 
     handler = _HANDLERS.get(name)
     if handler is None:
         return _json({"error": "unknown tool"})
-    with tool_span(
-        name,
-        input_value=arguments or {},
-        attributes={"pr.number": int(ctx.number)},
-    ) as span:
-        try:
-            out = handler(ctx, arguments or {})
-            span.set_output(out[:1000] if isinstance(out, str) else out)
-            return out
-        except ValueError as error:
-            out = _json({"error": str(error)})
-            span.set_output(out)
-            return out
-        except Exception as error:
-            logging.warning("Review tool %s failed for #%s: %s", name, ctx.number, error)
-            out = _json({"error": "that tool failed. try another one or submit what you have."})
-            span.set_output(out)
-            return out
+    tool_input: dict[str, object] = {
+        "pr_number": int(ctx.number),
+        "repository": str(getattr(ctx.config, "github_repository", "") or ""),
+    }
+    if arguments:
+        tool_input.update(arguments)
+    with ensure_otel_context(ctx.otel_context):
+        with tool_span(
+            name,
+            input_value=tool_input,
+            attributes={"pr.number": int(ctx.number)},
+        ) as span:
+            try:
+                out = handler(ctx, arguments or {})
+                span.set_output(out[:1000] if isinstance(out, str) else out)
+                return out
+            except ValueError as error:
+                out = _json({"error": str(error)})
+                span.set_output(out)
+                return out
+            except Exception as error:
+                logging.warning("Review tool %s failed for #%s: %s", name, ctx.number, error)
+                out = _json({"error": "that tool failed. try another one or submit what you have."})
+                span.set_output(out)
+                return out
 
 
 def _is_context_error(error: BaseException) -> bool:
@@ -1207,10 +1215,19 @@ def _capable_model(config) -> str:
 
 def _run_sdk_session(ctx: ReviewContext, prompt: str, config) -> AgentResult:
     """One Agents SDK run. The model is the Autorouter's capable tier."""
-    from .tracing import AGENT_PR_REVIEW, build_sdk_trace_metadata, configure_litellm_tracing
+    from .async_loop import run_coro_sync
+    from .tracing import (
+        AGENT_PR_REVIEW,
+        build_sdk_trace_metadata,
+        capture_otel_context,
+        configure_litellm_tracing,
+        ensure_otel_context,
+    )
     configure_litellm_tracing()
     sdk = _load_sdk()
     _configure_tracing(sdk, config)
+    otel_ctx = ctx.otel_context if ctx.otel_context is not None else capture_otel_context()
+    ctx.otel_context = otel_ctx
     repo = getattr(config, "github_repository", "") or "BerriAI/litellm"
     trace_metadata = build_sdk_trace_metadata(
         AGENT_PR_REVIEW,
@@ -1235,19 +1252,20 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config) -> AgentResult:
     async def once(limit: int):
         _TOOL_LIMIT.set(limit)
         hooks = _usage_hooks(sdk, ctx, cap)
-        run = sdk.Runner.run(agent, prompt, context=ctx, max_turns=turns, hooks=hooks)
-        if timeout > 0:
-            return await asyncio.wait_for(run, timeout)
-        return await run
+        with ensure_otel_context(otel_ctx):
+            run = sdk.Runner.run(agent, prompt, context=ctx, max_turns=turns, hooks=hooks)
+            if timeout > 0:
+                return await asyncio.wait_for(run, timeout)
+            return await run
 
     try:
         try:
-            result = asyncio.run(once(TOOL_RESULT_CHARS))
+            result = run_coro_sync(once(TOOL_RESULT_CHARS))
         except Exception as error:
             if not _is_context_error(error):
                 raise
             logging.warning("Review context was too large; truncated tool output and retrying")
-            result = asyncio.run(once(2000))
+            result = run_coro_sync(once(2000))
     except TokenBudgetExceeded:
         return _stamp(AgentResult(
             "ran out of budget (tokens) before i finished. try /recheck in a bit.", exhausted="tokens",
@@ -1358,6 +1376,8 @@ def run_review_session(config, store, number: int, thread_id: str, *, mode: str,
             input_value=input_payload,
             attributes=span_attrs,
         ) as span:
+            from .tracing import capture_otel_context
+            ctx.otel_context = capture_otel_context()
             try:
                 result = _run_sdk_session(ctx, task, config)
             except RuntimeError as error:

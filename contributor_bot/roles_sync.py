@@ -807,6 +807,38 @@ def _search_merged_numbers_per_day(
     return {int(row["number"]) for row in _search_merged_rows_per_day(repository, start, end, token)}
 
 
+def _emit_engagement_start_span(
+    *,
+    task: str,
+    session_id: str,
+    repository: str,
+    source_title: str,
+    input_value: dict[str, Any],
+    attributes: dict[str, Any],
+) -> None:
+    """Emit and immediately flush a start-checkpoint ``engagement_agent`` root span.
+
+    OpenTelemetry exports spans only on ``end()``; emitting this brief root span
+    at run start makes long-running daily/backfill runs visible in Lens right
+    away instead of waiting minutes for the full job to finish.
+    """
+    from .tracing import AGENT_ENGAGEMENT, agent_span, current_agent_name
+
+    if current_agent_name() is not None:
+        return
+    start_attrs = dict(attributes)
+    start_attrs["engagement.phase"] = "started"
+    with agent_span(
+        AGENT_ENGAGEMENT,
+        session_id=session_id,
+        input_value={**input_value, "phase": "started"},
+        attributes=start_attrs,
+        source_type="discord",
+        source_title=f"{source_title} (started)",
+    ) as start_span:
+        start_span.set_output({"status": "started", "task": task, "repository": repository})
+
+
 def poll_merged_prs_for_roles(
     config: Config,
     store: Store,
@@ -849,7 +881,17 @@ def poll_merged_prs_for_roles(
         return None
 
     from contextlib import ExitStack
-    from .tracing import AGENT_ENGAGEMENT, agent_span, current_agent_name
+    from .tracing import (
+        AGENT_ENGAGEMENT,
+        OPENINFERENCE_SPAN_KIND_CHAIN,
+        agent_span,
+        child_span,
+        current_agent_name,
+        current_agent_span,
+        current_span,
+        flush_tracing,
+        log_decision,
+    )
 
     t_start = time.monotonic()
     deadline = (t_start + deadline_seconds) if deadline_seconds is not None else None
@@ -917,117 +959,152 @@ def poll_merged_prs_for_roles(
                 present_member_ids=present_ids,
             )
 
-        try:
-            raw_discovered = search_fn(repo, window_start, moment, token)
-        except TransientAPIError as error:
-            if stored_roles_granted:
-                try:
-                    announce_pending_role_grants(
-                        config,
-                        store,
-                        now=moment,
-                        limit=announcement_chunk_limit,
-                    )
-                except TransientAPIError:
-                    pass
-                if not config.roles_announce_enabled:
-                    logging.info(
-                        "Role announcements disabled (ROLES_ANNOUNCE_ENABLED=false); granted %d roles silently",
-                        stored_roles_granted,
-                    )
-            logging.warning(
-                "Contributor roles poll deferred due to GitHub rate limit (%s); checkpoint unchanged",
-                error,
-            )
-            return RolesPollResult(
-                discovered=0,
-                stored=0,
-                skipped_existing=0,
-                skipped_excluded=0,
-                authors_evaluated=0,
-                authors_matched=0,
-                roles_granted=stored_roles_granted,
-                rate_limited=True,
-            )
-
-        rows_by_number: dict[int, dict[str, Any]] = {}
-        numbers: set[int] = set()
-        for entry in raw_discovered or ():
-            if isinstance(entry, dict) and isinstance(entry.get("number"), int):
-                num = int(entry["number"])
-                numbers.add(num)
-                rows_by_number[num] = entry
-            elif isinstance(entry, int):
-                numbers.add(entry)
-
-        stored = 0
-        skipped_existing = 0
-        skipped_excluded = 0
-        files_skipped = 0
-        rate_limited = stored_rate_limited
-        timed_out = False
-        affected_authors: dict[int, dict[str, Any]] = {}
-        if deadline is not None:
-            match_reserve = min(60.0, max(20.0, float(deadline_seconds or POLL_DEADLINE_SECONDS) * 0.35))
-            fetch_deadline = deadline - match_reserve
-        else:
-            fetch_deadline = None
-
-        for number in sorted(numbers, reverse=True):
-            if store.get_pull(repo, number) is not None:
-                skipped_existing += 1
-                continue
-            search_row = rows_by_number.get(number)
-            if search_row is not None:
-                search_login = str(search_row.get("login") or "").strip()
-                if search_login and _is_excluded_author(
-                    search_login,
-                    str(search_row.get("type") or ""),
-                    str(search_row.get("author_association") or ""),
-                    config.maintainer_logins,
-                    org_members=org_members,
-                    org=org,
-                ):
-                    skipped_excluded += 1
-                    continue
-            if stored >= max_pulls or (fetch_deadline is not None and time.monotonic() >= fetch_deadline):
-                timed_out = True
-                break
+        with child_span(
+            "ingest_merged_prs",
+            kind=OPENINFERENCE_SPAN_KIND_CHAIN,
+            input_value={
+                "repository": repo,
+                "window_start": window_start_iso,
+                "max_pulls": int(max_pulls),
+            },
+            attributes={
+                "engagement.repository": repo,
+                "engagement.max_pulls": int(max_pulls),
+            },
+        ) as ingest_span:
             try:
-                info, excluded = _ingest_community_pull(
-                    config,
-                    store,
-                    number,
-                    org=org,
-                    org_members=org_members,
-                    pull_fetcher=pull_fetcher,
-                    files_fetcher=files_fetcher,
-                )
+                raw_discovered = search_fn(repo, window_start, moment, token)
             except TransientAPIError as error:
+                ingest_span.set_attributes({"engagement.rate_limited": True, "engagement.prs_discovered": 0})
+                ingest_span.set_output({"rate_limited": True, "prs_discovered": 0})
+                if stored_roles_granted:
+                    try:
+                        announce_pending_role_grants(
+                            config,
+                            store,
+                            now=moment,
+                            limit=announcement_chunk_limit,
+                        )
+                    except TransientAPIError:
+                        pass
+                    if not config.roles_announce_enabled:
+                        logging.info(
+                            "Role announcements disabled (ROLES_ANNOUNCE_ENABLED=false); granted %d roles silently",
+                            stored_roles_granted,
+                        )
                 logging.warning(
-                    "Contributor roles poll hit rate limit on PR #%d (%s); will resume next cycle",
-                    number,
+                    "Contributor roles poll deferred due to GitHub rate limit (%s); checkpoint unchanged",
                     error,
                 )
-                rate_limited = True
-                break
-            except RuntimeError as error:
-                logging.warning("Contributor roles poll could not ingest PR #%d: %s", number, error)
-                continue
-            if excluded or info is None:
-                skipped_excluded += 1
-                continue
-            stored += 1
-            if not info.get("files_fetched", True):
-                files_skipped += 1
-            if info["merged_at"] >= window_start_iso:
-                uid = info["user_id"]
-                entry = affected_authors.setdefault(
-                    uid,
-                    {"user_id": uid, "login": info["login"], "pulls": []},
+                return RolesPollResult(
+                    discovered=0,
+                    stored=0,
+                    skipped_existing=0,
+                    skipped_excluded=0,
+                    authors_evaluated=0,
+                    authors_matched=0,
+                    roles_granted=stored_roles_granted,
+                    rate_limited=True,
                 )
-                entry["login"] = info["login"]
-                entry["pulls"].append({"number": info["number"], "merged_at": info["merged_at"]})
+
+            rows_by_number: dict[int, dict[str, Any]] = {}
+            numbers: set[int] = set()
+            for entry in raw_discovered or ():
+                if isinstance(entry, dict) and isinstance(entry.get("number"), int):
+                    num = int(entry["number"])
+                    numbers.add(num)
+                    rows_by_number[num] = entry
+                elif isinstance(entry, int):
+                    numbers.add(entry)
+
+            stored = 0
+            skipped_existing = 0
+            skipped_excluded = 0
+            files_skipped = 0
+            rate_limited = stored_rate_limited
+            timed_out = False
+            affected_authors: dict[int, dict[str, Any]] = {}
+            if deadline is not None:
+                match_reserve = min(60.0, max(20.0, float(deadline_seconds or POLL_DEADLINE_SECONDS) * 0.35))
+                fetch_deadline = deadline - match_reserve
+            else:
+                fetch_deadline = None
+
+            for number in sorted(numbers, reverse=True):
+                if store.get_pull(repo, number) is not None:
+                    skipped_existing += 1
+                    continue
+                search_row = rows_by_number.get(number)
+                if search_row is not None:
+                    search_login = str(search_row.get("login") or "").strip()
+                    if search_login and _is_excluded_author(
+                        search_login,
+                        str(search_row.get("type") or ""),
+                        str(search_row.get("author_association") or ""),
+                        config.maintainer_logins,
+                        org_members=org_members,
+                        org=org,
+                    ):
+                        skipped_excluded += 1
+                        continue
+                if stored >= max_pulls or (fetch_deadline is not None and time.monotonic() >= fetch_deadline):
+                    timed_out = True
+                    break
+                try:
+                    info, excluded = _ingest_community_pull(
+                        config,
+                        store,
+                        number,
+                        org=org,
+                        org_members=org_members,
+                        pull_fetcher=pull_fetcher,
+                        files_fetcher=files_fetcher,
+                    )
+                except TransientAPIError as error:
+                    logging.warning(
+                        "Contributor roles poll hit rate limit on PR #%d (%s); will resume next cycle",
+                        number,
+                        error,
+                    )
+                    rate_limited = True
+                    break
+                except RuntimeError as error:
+                    logging.warning("Contributor roles poll could not ingest PR #%d: %s", number, error)
+                    continue
+                if excluded or info is None:
+                    skipped_excluded += 1
+                    continue
+                stored += 1
+                if not info.get("files_fetched", True):
+                    files_skipped += 1
+                if info["merged_at"] >= window_start_iso:
+                    uid = info["user_id"]
+                    entry = affected_authors.setdefault(
+                        uid,
+                        {"user_id": uid, "login": info["login"], "pulls": []},
+                    )
+                    entry["login"] = info["login"]
+                    entry["pulls"].append({"number": info["number"], "merged_at": info["merged_at"]})
+
+            ingest_span.set_attributes({
+                "engagement.prs_discovered": len(numbers),
+                "engagement.prs_stored": stored,
+                "engagement.prs_existing": skipped_existing,
+                "engagement.prs_excluded": skipped_excluded,
+                "engagement.files_skipped": files_skipped,
+                "engagement.rate_limited": bool(rate_limited),
+                "engagement.timed_out": bool(timed_out),
+            })
+            ingest_span.set_output({
+                "prs_discovered": len(numbers),
+                "prs_stored": stored,
+                "prs_existing": skipped_existing,
+                "prs_excluded": skipped_excluded,
+                "files_skipped": files_skipped,
+                "rate_limited": bool(rate_limited),
+                "timed_out": bool(timed_out),
+            })
+        flush_tracing()
 
         # Also evaluate already-stored PR authors from the rolling 7-day window (never older history)
         # so contributors who joined Discord within a few days of merging still get matched & graded.
@@ -1076,14 +1153,7 @@ def poll_merged_prs_for_roles(
             org_members=org_members,
             sleep_fn=sleep_fn,
         )
-
-        from .tracing import (
-            OPENINFERENCE_SPAN_KIND_CHAIN,
-            child_span,
-            current_agent_span,
-            current_span,
-            log_decision,
-        )
+        flush_tracing()
 
         roles_granted = stored_roles_granted
         with child_span(
@@ -1136,6 +1206,7 @@ def poll_merged_prs_for_roles(
                 "roles_granted": roles_granted,
                 "rate_limited": bool(rate_limited),
             })
+        flush_tracing()
 
         pending_before_announce = len(store.all_unannounced_grants())
         with child_span(
@@ -1199,6 +1270,7 @@ def poll_merged_prs_for_roles(
                 "announced_chunks": announced_chunks,
                 "roles_granted": roles_granted,
             })
+        flush_tracing()
 
         duration_s = round(time.monotonic() - t_start, 3)
         poll_attrs = {
@@ -1457,16 +1529,27 @@ def run_daily_roles_if_due(
         from .tracing import AGENT_ENGAGEMENT, agent_span, current_agent_name
 
         runner = poll_fn or poll_merged_prs_for_roles
+        daily_session_id = f"{AGENT_ENGAGEMENT}:daily_roles:{repo}:{run_date}"
+        daily_input = {"task": "daily_roles", "repository": repo, "run_date": run_date, "force": force}
+        daily_attrs = {
+            "engagement.task": "daily_roles",
+            "engagement.repository": repo,
+            "roles.announce_enabled": bool(config.roles_announce_enabled),
+        }
+        _emit_engagement_start_span(
+            task="daily_roles",
+            session_id=daily_session_id,
+            repository=repo,
+            source_title="Daily contributor role match",
+            input_value=daily_input,
+            attributes=daily_attrs,
+        )
         eng_cm = (
             agent_span(
                 AGENT_ENGAGEMENT,
-                session_id=f"{AGENT_ENGAGEMENT}:daily_roles:{repo}:{run_date}",
-                input_value={"task": "daily_roles", "repository": repo, "run_date": run_date, "force": force},
-                attributes={
-                    "engagement.task": "daily_roles",
-                    "engagement.repository": repo,
-                    "roles.announce_enabled": bool(config.roles_announce_enabled),
-                },
+                session_id=daily_session_id,
+                input_value=daily_input,
+                attributes={**daily_attrs, "engagement.phase": "running"},
                 source_type="discord",
                 source_title="Daily contributor role match",
             )
@@ -1483,7 +1566,9 @@ def run_daily_roles_if_due(
                 **poll_kwargs,
             )
             if eng_span is not None and result is not None:
+                phase = "incomplete" if (result.rate_limited or result.timed_out) else "completed"
                 run_summary = {
+                    "phase": phase,
                     "prs_discovered": result.discovered,
                     "prs_stored": result.stored,
                     "prs_existing": result.skipped_existing,
@@ -1497,6 +1582,7 @@ def run_daily_roles_if_due(
                     "timed_out": bool(result.timed_out),
                 }
                 eng_span.set_attributes({
+                    "engagement.phase": phase,
                     "engagement.prs_discovered": result.discovered,
                     "engagement.prs_stored": result.stored,
                     "engagement.prs_existing": result.skipped_existing,
@@ -1613,7 +1699,38 @@ def run_roles_backfill(
     token = config.effective_github_token
     search_fn = search_merged_fn or fetch_merged_numbers
 
+    from contextlib import ExitStack
+    from .tracing import AGENT_ENGAGEMENT, agent_span, current_agent_name
+
+    backfill_session_id = f"{AGENT_ENGAGEMENT}:roles_backfill:{repo}:{moment.date().isoformat()}"
+    backfill_input = {"task": "roles_backfill", "repository": repo, "announce_summary": bool(announce_summary)}
+    backfill_attrs = {
+        "engagement.task": "roles_backfill",
+        "engagement.repository": repo,
+        "engagement.announce_enabled": bool(config.roles_announce_enabled),
+    }
+    span_stack = ExitStack()
+    outer_backfill_span = None
     try:
+        if current_agent_name() is None:
+            _emit_engagement_start_span(
+                task="roles_backfill",
+                session_id=backfill_session_id,
+                repository=repo,
+                source_title="Contributor roles backfill",
+                input_value=backfill_input,
+                attributes=backfill_attrs,
+            )
+            outer_backfill_span = span_stack.enter_context(
+                agent_span(
+                    AGENT_ENGAGEMENT,
+                    session_id=backfill_session_id,
+                    input_value=backfill_input,
+                    attributes={**backfill_attrs, "engagement.phase": "running"},
+                    source_type="discord",
+                    source_title="Contributor roles backfill",
+                )
+            )
         if org_members_fetcher is not None:
             org_members = frozenset(m.lower() for m in org_members_fetcher(org, token))
         else:
@@ -1882,7 +1999,7 @@ def run_roles_backfill(
             timed_out,
             time.monotonic() - t_start,
         )
-        return BackfillResult(
+        result = BackfillResult(
             windows_completed=windows_completed,
             windows_remaining=windows_remaining,
             pulls_stored=pulls_stored,
@@ -1898,7 +2015,32 @@ def run_roles_backfill(
             windows_done_total=windows_done_total,
             enrichment_deferred=enrichment_deferred,
         )
+        if outer_backfill_span is not None:
+            phase = "completed" if completed else "incomplete"
+            outer_backfill_span.set_attributes({
+                "engagement.phase": phase,
+                "engagement.prs_stored": pulls_stored,
+                "engagement.authors_evaluated": len(eligible_authors),
+                "engagement.authors_matched": matched_count,
+                "engagement.roles_granted": roles_granted,
+                "engagement.rate_limited": bool(rate_limited),
+                "engagement.timed_out": bool(timed_out),
+            })
+            outer_backfill_span.set_output({
+                "phase": phase,
+                "windows_completed": windows_completed,
+                "windows_remaining": windows_remaining,
+                "pulls_stored": pulls_stored,
+                "authors_evaluated": len(eligible_authors),
+                "authors_matched": matched_count,
+                "roles_granted": roles_granted,
+                "completed": completed,
+                "rate_limited": rate_limited,
+                "timed_out": timed_out,
+            })
+        return result
     finally:
+        span_stack.close()
         _try_release_lease(store, lease_key, lease_owner)
         _roles_backfill_lock.release()
 
