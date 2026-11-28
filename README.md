@@ -568,11 +568,14 @@ span exporter, calls `LiteLLMInstrumentor().instrument(tracer_provider=provider)
 (without adding `"otel"` to `litellm.callbacks`, which Lens v0.6.0 hides as
 gateway-internal), and emits exactly three top-level OpenInference `AGENT`
 spans: `pr_review_agent` (multi-turn tool loop on the OpenAI Agents SDK with
-`LitellmModel`), `engagement_agent` (pipeline of `litellm.completion()` calls
-wrapped in per-step child `CHAIN` spans: `role_matcher` / `match_contributor`,
-`grant_roles`, `announcement_decision`, `run_summary`, and `weekly_summary`),
-and `support_agent` (KB retrieval + `support_answer` `CHAIN` span wrapping
-`litellm.completion()`). Each root `AGENT` span carries `agent.source.*`
+`LitellmModel`), `engagement_agent` (code-orchestrated pipeline of
+`litellm.responses()` calls with structured decision/lookup tools and
+`previous_response_id` chaining, wrapped in per-step child `CHAIN` spans:
+`role_matcher` / `match_contributor`, `grant_roles`, `announcement_decision`,
+`run_summary`, and `weekly_summary`), and `support_agent` (KB retrieval +
+`support_answer` `CHAIN` span running `litellm.responses()` with structured
+decision output and optional `fetch_doc_page` lookup via
+`previous_response_id`). Each root `AGENT` span carries `agent.source.*`
 attributes linking runs back to Discord.
 
 ### Bot environment variables

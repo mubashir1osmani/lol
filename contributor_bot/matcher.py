@@ -298,6 +298,8 @@ class LLMSelectionResult:
     reason: str
     evidence: tuple[str, ...] = ()
     model: str = ""
+    response_id: str | None = None
+    response_call_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -332,6 +334,8 @@ class MatchDiagnostics:
     skip_reasons: tuple[tuple[str, int], ...] = ()
     method_counts: tuple[tuple[str, int], ...] = ()
     enrichment_deferred: int = 0
+    last_response_id: str | None = None
+    last_response_call_id: str | None = None
 
     def summary_line(self) -> str:
         parts = [f"checked {self.contributor_count} contributors against {self.member_count} members"]
@@ -2467,12 +2471,78 @@ def _resolve_match_model(config) -> str:
     return DEFAULT_MATCH_MODEL
 
 
+_MATCH_DECISION_TOOL_NAME = "submit_match_decision"
+_LOOKUP_GITHUB_TOOL_NAME = "lookup_github_profile"
+
+_MATCH_INSTRUCTIONS = (
+    "You match a GitHub contributor to the correct Discord member from a shortlist of up to 5 candidates, "
+    "or choose 'none of these' (discord_id: null) if none is clearly the same person. "
+    "You MUST require at least 2 independent corroborating signals AND confidence >= 0.85 to select a candidate. "
+    "Never accept on a single signal, common first name, or weak coincidence — return discord_id: null instead. "
+    "If the GitHub profile is sparse and you need fresh profile fields before deciding, you may call lookup_github_profile once; "
+    "otherwise call submit_match_decision directly with discord_id (string matching one candidate's discord_id, or null), "
+    "confidence (float 0.0 to 1.0), reason (short plain-English explanation), and evidence "
+    "(array of >= 2 distinct concrete corroborating signals used, e.g. ['name matches global_name', 'twitter matches username', 'posted PR link'])."
+)
+
+_MATCH_RESPONSES_TOOLS: list[dict] = [
+    {
+        "type": "function",
+        "name": _LOOKUP_GITHUB_TOOL_NAME,
+        "description": "Look up a GitHub user's public profile fields (name, bio, company, blog, twitter, location) when existing signals are incomplete.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "login": {
+                    "type": "string",
+                    "description": "GitHub username to look up.",
+                },
+            },
+            "required": ["login"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": _MATCH_DECISION_TOOL_NAME,
+        "description": "Submit the structured contributor-to-Discord match decision.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "discord_id": {
+                    "type": ["string", "null"],
+                    "description": "Matching candidate's discord_id, or null for 'none of these'.",
+                },
+                "confidence": {
+                    "type": "number",
+                    "description": "Confidence score between 0.0 and 1.0.",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Short plain-English explanation of the decision.",
+                },
+                "evidence": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Distinct concrete corroborating signals used (>= 2 required to accept a match).",
+                },
+            },
+            "required": ["discord_id", "confidence", "reason", "evidence"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
 def _select_with_llm(
     config,
     profile: GitHubAuthorProfile,
     candidates: list[CandidatePair],
     *,
     llm_complete=None,
+    github_getter=None,
+    previous_response_id: str | None = None,
+    previous_call_id: str | None = None,
     timeout: float = 20.0,
 ) -> LLMSelectionResult:
     """List-wise LLM selection across up to 5 Discord candidates with explicit 'none of these'."""
@@ -2516,50 +2586,77 @@ def _select_with_llm(
         "options": [pair.member.discord_id for pair in bounded] + ["none of these"],
     }
 
+    user_json = json.dumps(payload)
     messages = [
-        {
-            "role": "system",
-            "content": (
-                "You match a GitHub contributor to the correct Discord member from a shortlist of up to 5 candidates, "
-                "or choose 'none of these' (discord_id: null) if none is clearly the same person. "
-                "You MUST require at least 2 independent corroborating signals AND confidence >= 0.85 to select a candidate. "
-                "Never accept on a single signal, common first name, or weak coincidence — return discord_id: null instead. "
-                "Return ONLY one JSON object with keys: "
-                "discord_id (string matching one candidate's discord_id, or null for none of these), "
-                "confidence (float 0.0 to 1.0), "
-                "reason (short plain-English explanation), "
-                "evidence (array of >= 2 distinct concrete corroborating signals used, e.g. ['name matches global_name', 'twitter matches username', 'posted PR link']). "
-                "No markdown fences."
-            ),
-        },
-        {"role": "user", "content": json.dumps(payload)},
+        {"role": "system", "content": _MATCH_INSTRUCTIONS},
+        {"role": "user", "content": user_json},
     ]
 
+    parsed: dict = {}
+    response_id: str | None = None
+    response_call_id: str | None = None
     if llm_complete is not None:
         raw = llm_complete(model, messages)
+        if isinstance(raw, dict):
+            parsed = raw
+        elif isinstance(raw, str):
+            start = raw.find("{")
+            end = raw.rfind("}")
+            if start >= 0 and end >= start:
+                try:
+                    loaded = json.loads(raw[start: end + 1])
+                    if isinstance(loaded, dict):
+                        parsed = loaded
+                except ValueError:
+                    parsed = {}
     else:
-        from .review_llm import complete_litellm
+        from .review_llm import run_responses_pipeline
         from .tracing import AGENT_ENGAGEMENT, build_trace_metadata
+
         metadata = build_trace_metadata(
             AGENT_ENGAGEMENT,
             session_id=f"{AGENT_ENGAGEMENT}:role_matcher:{profile.login}",
             extra={"github_login": profile.login},
         )
-        raw = complete_litellm(model, messages, timeout=timeout, metadata=metadata)
+        token = getattr(config, "effective_github_token", None) if config is not None else None
+        getter = github_getter or (github_get_json if token else None)
+        lookup_handlers: dict = {}
+        tools = _MATCH_RESPONSES_TOOLS if getter is not None else [_MATCH_RESPONSES_TOOLS[-1]]
+        if getter is not None:
+            def _lookup_github_profile(args: dict) -> dict:
+                target = str(args.get("login") or profile.login or "").strip()
+                if not target or not re.fullmatch(r"[A-Za-z0-9-]+", target):
+                    return {"error": "invalid github login"}
+                data = getter(f"{GITHUB_API}/users/{target}", token)
+                if not isinstance(data, dict):
+                    return {"error": "profile unavailable"}
+                return {
+                    "login": str(data.get("login") or target),
+                    "name": str(data.get("name") or "")[:120],
+                    "bio": str(data.get("bio") or "")[:300],
+                    "company": str(data.get("company") or "")[:120],
+                    "blog": str(data.get("blog") or "")[:200],
+                    "twitter_username": str(data.get("twitter_username") or "")[:80],
+                    "email": str(data.get("email") or "")[:120],
+                    "location": str(data.get("location") or "")[:120],
+                }
+            lookup_handlers[_LOOKUP_GITHUB_TOOL_NAME] = _lookup_github_profile
 
-    parsed: dict = {}
-    if isinstance(raw, dict):
-        parsed = raw
-    elif isinstance(raw, str):
-        start = raw.find("{")
-        end = raw.rfind("}")
-        if start >= 0 and end >= start:
-            try:
-                loaded = json.loads(raw[start: end + 1])
-                if isinstance(loaded, dict):
-                    parsed = loaded
-            except ValueError:
-                parsed = {}
+        decision_dict, _raw_text, response_id, response_call_id = run_responses_pipeline(
+            model,
+            instructions=_MATCH_INSTRUCTIONS,
+            user_input=user_json,
+            tools=tools,
+            decision_tool_name=_MATCH_DECISION_TOOL_NAME,
+            lookup_handlers=lookup_handlers,
+            previous_response_id=previous_response_id,
+            previous_call_id=previous_call_id,
+            timeout=timeout,
+            metadata=metadata,
+            max_lookup_rounds=1,
+        )
+        if isinstance(decision_dict, dict):
+            parsed = decision_dict
 
     raw_id = parsed.get("discord_id")
     if isinstance(raw_id, str):
@@ -2590,6 +2687,8 @@ def _select_with_llm(
         reason=reason,
         evidence=tuple(evidence),
         model=model,
+        response_id=response_id,
+        response_call_id=response_call_id,
     )
 
 
@@ -2608,10 +2707,12 @@ def _disambiguate_with_reasons(
     candidates: list[CandidatePair],
     *,
     llm_complete=None,
+    github_getter=None,
     jev_transport=None,  # deprecated legacy kwarg kept for signature compatibility
     haiku_complete=None,  # deprecated alias for llm_complete
     deadline: float | None = None,
     traced_logins: set[str] | None = None,
+    response_state: dict | None = None,
 ) -> tuple[
     dict[str, tuple[DiscordMemberInfo, str, float]],
     str,
@@ -2691,6 +2792,7 @@ def _disambiguate_with_reasons(
                     profile,
                     pairs,
                     llm_complete=complete_fn,
+                    github_getter=github_getter,
                     timeout=req_timeout,
                 )
             except Exception as error:
@@ -2793,6 +2895,9 @@ def _disambiguate_with_reasons(
         any_llm_succeeded = True
         if res.model:
             model_used = res.model
+        if response_state is not None and res.response_id:
+            response_state["last_response_id"] = res.response_id
+            response_state["last_response_call_id"] = res.response_call_id
         if _llm_selection_accepted(res) and res.discord_id in member_map:
             winners[login_key] = (member_map[res.discord_id], "llm", res.confidence)
             ev_items = list(res.evidence)
@@ -3723,6 +3828,8 @@ def _match_community_contributors_with_diagnostics_impl(
 
     ambiguous_candidates: list[CandidatePair] = []
     llm_source = "none"
+    last_response_id: str | None = None
+    last_response_call_id: str | None = None
     attempt_signatures: dict[str, str] = {}
 
     cache_incomplete = guild is not None and not _cache_is_complete(guild, guild_members)
@@ -4273,14 +4380,20 @@ def _match_community_contributors_with_diagnostics_impl(
                     (deadline - min(5.0, max(0.0, (deadline - time.monotonic()) * 0.2)))
                     if deadline is not None else None
                 )
+                response_state: dict = {}
                 recent_winners, recent_llm_source, _recent_skips, _recent_meta, recent_ev = _disambiguate_with_reasons(
                     config,
                     recent_candidates,
                     llm_complete=complete_fn,
+                    github_getter=github_getter,
                     jev_transport=jev_transport,
                     deadline=llm_deadline,
                     traced_logins=llm_traced_logins,
+                    response_state=response_state,
                 )
+                if response_state.get("last_response_id"):
+                    last_response_id = response_state["last_response_id"]
+                    last_response_call_id = response_state.get("last_response_call_id")
                 if recent_llm_source != "none":
                     llm_source = recent_llm_source
                 for login_key, (member, method, confidence) in recent_winners.items():
@@ -4314,14 +4427,20 @@ def _match_community_contributors_with_diagnostics_impl(
                 (deadline - min(5.0, max(0.0, (deadline - time.monotonic()) * 0.2)))
                 if deadline is not None else None
             )
+            full_response_state: dict = {}
             llm_winners, full_llm_source, llm_skip_reasons, llm_skip_meta, full_ev = _disambiguate_with_reasons(
                 config,
                 full_candidates,
                 llm_complete=complete_fn,
+                github_getter=github_getter,
                 jev_transport=jev_transport,
                 deadline=llm_deadline,
                 traced_logins=llm_traced_logins,
+                response_state=full_response_state,
             )
+            if full_response_state.get("last_response_id"):
+                last_response_id = full_response_state["last_response_id"]
+                last_response_call_id = full_response_state.get("last_response_call_id")
             if full_llm_source != "none":
                 llm_source = full_llm_source
             for login_key, (member, method, confidence) in llm_winners.items():
@@ -4579,6 +4698,8 @@ def _match_community_contributors_with_diagnostics_impl(
         skip_reasons=tuple(sorted(skip_counter.items())),
         method_counts=tuple(sorted(method_counter.items())),
         enrichment_deferred=enrichment_deferred,
+        last_response_id=last_response_id,
+        last_response_call_id=last_response_call_id,
     )
     logging.info("Match summary by method: %s", dict(diagnostics.method_counts))
     log_decision(

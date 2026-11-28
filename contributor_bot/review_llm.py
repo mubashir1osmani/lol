@@ -6,6 +6,7 @@ roles keep working when the package is not installed.
 
 import json
 import re
+from dataclasses import dataclass
 
 from .reviews import (
     VERDICT_BELOW_STANDARDS,
@@ -15,7 +16,13 @@ from .reviews import (
     load_review_standards,
     normalize_verdict,
 )
-from .tracing import AGENT_PR_REVIEW, build_trace_metadata, configure_litellm_tracing, current_agent_name
+from .tracing import (
+    AGENT_PR_REVIEW,
+    build_trace_metadata,
+    configure_litellm_tracing,
+    current_agent_name,
+    tool_span,
+)
 
 DIFF_CHUNK_CHARS = 20_000
 DIFF_MAX_CHUNKS = 3
@@ -195,6 +202,318 @@ def complete_litellm(
     if not isinstance(content, str) or not content.strip():
         raise RuntimeError("litellm returned an empty review")
     return content
+
+
+@dataclass(frozen=True)
+class ResponseToolCall:
+    call_id: str
+    name: str
+    arguments: str
+    parsed_arguments: dict | None = None
+
+
+@dataclass(frozen=True)
+class ResponsesResult:
+    id: str | None
+    text: str
+    tool_calls: tuple[ResponseToolCall, ...] = ()
+    raw: object = None
+
+
+def _field(obj: object, key: str, default=None):
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _extract_json_dict(raw: str) -> dict | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        loaded = json.loads(raw[start : end + 1])
+    except ValueError:
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def parse_responses_output(response: object) -> ResponsesResult:
+    """Normalize a ``litellm.responses`` response into text, tool calls, and response ID."""
+    raw_id = _field(response, "id")
+    resp_id = str(raw_id).strip() if isinstance(raw_id, str) and raw_id.strip() else None
+    output_items = _field(response, "output") or ()
+    text_parts: list[str] = []
+    tool_calls: list[ResponseToolCall] = []
+
+    for item in output_items:
+        item_type = str(_field(item, "type") or "").strip().lower()
+        if item_type == "function_call":
+            name = str(_field(item, "name") or "").strip()
+            call_id = str(_field(item, "call_id") or _field(item, "id") or "").strip()
+            raw_args = _field(item, "arguments")
+            if isinstance(raw_args, dict):
+                args_str = json.dumps(raw_args)
+                parsed_args: dict | None = raw_args
+            else:
+                args_str = str(raw_args or "")
+                parsed_args = _extract_json_dict(args_str)
+            if name:
+                tool_calls.append(
+                    ResponseToolCall(
+                        call_id=call_id or f"call_{len(tool_calls) + 1}",
+                        name=name,
+                        arguments=args_str,
+                        parsed_arguments=parsed_args,
+                    )
+                )
+        elif item_type == "message":
+            content_list = _field(item, "content") or ()
+            if isinstance(content_list, str):
+                text_parts.append(content_list)
+            else:
+                for part in content_list:
+                    part_type = str(_field(part, "type") or "").strip().lower()
+                    if part_type in ("", "output_text", "text"):
+                        part_text = _field(part, "text")
+                        if isinstance(part_text, str) and part_text:
+                            text_parts.append(part_text)
+        elif item_type in ("output_text", "text"):
+            item_text = _field(item, "text")
+            if isinstance(item_text, str) and item_text:
+                text_parts.append(item_text)
+
+    combined_text = "".join(text_parts).strip()
+    if not combined_text:
+        output_text = _field(response, "output_text")
+        if isinstance(output_text, str) and output_text.strip():
+            combined_text = output_text.strip()
+    return ResponsesResult(
+        id=resp_id,
+        text=combined_text,
+        tool_calls=tuple(tool_calls),
+        raw=response,
+    )
+
+
+def _is_previous_response_id_error(error: BaseException) -> bool:
+    text = str(error).lower()
+    return any(
+        hint in text
+        for hint in (
+            "previous_response_id",
+            "previous response",
+            "no tool output found",
+            "tool_result",
+            "tool_use",
+            "unexpected tool",
+        )
+    )
+
+
+def responses_litellm(
+    model: str,
+    input_data: str | list[dict],
+    *,
+    instructions: str | None = None,
+    tools: list[dict] | None = None,
+    tool_choice: str | dict | None = None,
+    previous_response_id: str | None = None,
+    temperature: float = 0.2,
+    max_output_tokens: int = 700,
+    timeout: float = 60.0,
+    metadata: dict | None = None,
+) -> ResponsesResult:
+    """One ``litellm.responses`` call instrumented natively by ``LiteLLMInstrumentor``."""
+    try:
+        import litellm
+    except ImportError as error:
+        raise RuntimeError("litellm is not installed") from error
+    configure_litellm_tracing()
+    kwargs: dict = {
+        "model": model,
+        "input": input_data,
+        "temperature": temperature,
+        "max_output_tokens": max_output_tokens,
+        "timeout": timeout,
+    }
+    if instructions:
+        kwargs["instructions"] = instructions
+    if tools:
+        kwargs["tools"] = tools
+    if tool_choice is not None:
+        kwargs["tool_choice"] = tool_choice
+    if previous_response_id:
+        kwargs["previous_response_id"] = previous_response_id
+    if metadata:
+        kwargs["metadata"] = metadata
+    response = litellm.responses(**kwargs)
+    return parse_responses_output(response)
+
+
+def run_responses_pipeline(
+    model: str,
+    *,
+    instructions: str,
+    user_input: str,
+    tools: list[dict],
+    decision_tool_name: str,
+    lookup_handlers: dict | None = None,
+    previous_response_id: str | None = None,
+    previous_call_id: str | None = None,
+    temperature: float = 0.2,
+    max_output_tokens: int = 700,
+    timeout: float = 60.0,
+    metadata: dict | None = None,
+    max_lookup_rounds: int = 1,
+    responses_fn=None,
+) -> tuple[dict | None, str, str | None, str | None]:
+    """Run a deterministic Responses API decision step with optional lookup tools and ``previous_response_id``.
+
+    Code controls step order:
+    1. Call ``litellm.responses`` with structured decision tool + optional lookup tools.
+    2. If the model calls a lookup tool, execute it inside an OpenInference ``TOOL`` span
+       and feed the ``function_call_output`` back with ``previous_response_id`` to obtain
+       the final structured decision via ``decision_tool_name``.
+    3. Return ``(parsed_decision_dict, raw_text, response_id, decision_call_id)``.
+    """
+    caller = responses_fn or responses_litellm
+    handlers = lookup_handlers or {}
+    initial_tool_choice: str | dict = (
+        "required" if handlers else {"type": "function", "name": decision_tool_name}
+    )
+
+    if previous_response_id:
+        if previous_call_id:
+            chained_input: str | list[dict] = [
+                {
+                    "type": "function_call_output",
+                    "call_id": previous_call_id,
+                    "output": json.dumps({"recorded": True}),
+                },
+                {"role": "user", "content": user_input},
+            ]
+        else:
+            chained_input = user_input
+        try:
+            result = caller(
+                model,
+                chained_input,
+                instructions=instructions,
+                tools=tools,
+                tool_choice=initial_tool_choice,
+                previous_response_id=previous_response_id,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                timeout=timeout,
+                metadata=metadata,
+            )
+        except Exception as error:
+            if not _is_previous_response_id_error(error):
+                raise
+            result = caller(
+                model,
+                user_input,
+                instructions=instructions,
+                tools=tools,
+                tool_choice=initial_tool_choice,
+                previous_response_id=None,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                timeout=timeout,
+                metadata=metadata,
+            )
+    else:
+        result = caller(
+            model,
+            user_input,
+            instructions=instructions,
+            tools=tools,
+            tool_choice=initial_tool_choice,
+            previous_response_id=None,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            timeout=timeout,
+            metadata=metadata,
+        )
+
+    stateless_history: list[dict] = [{"role": "user", "content": user_input}]
+    rounds = 0
+    while True:
+        for tc in result.tool_calls:
+            if tc.name == decision_tool_name:
+                return tc.parsed_arguments, tc.arguments, result.id, tc.call_id
+
+        requested_lookups = [tc for tc in result.tool_calls if tc.name in handlers]
+        if not requested_lookups or rounds >= max(0, int(max_lookup_rounds)):
+            return _extract_json_dict(result.text), result.text, result.id, None
+
+        rounds += 1
+        call_outputs: list[dict] = []
+        for tc in requested_lookups:
+            stateless_history.append({
+                "type": "function_call",
+                "call_id": tc.call_id,
+                "name": tc.name,
+                "arguments": tc.arguments or "{}",
+            })
+            args = tc.parsed_arguments if isinstance(tc.parsed_arguments, dict) else {}
+            with tool_span(
+                tc.name,
+                input_value=args,
+                attributes={"tool.name": tc.name},
+            ) as tspan:
+                try:
+                    raw_out = handlers[tc.name](args)
+                    out_str = raw_out if isinstance(raw_out, str) else json.dumps(raw_out, ensure_ascii=False)
+                except Exception as error:
+                    out_str = json.dumps({"error": str(error)[:240]}, ensure_ascii=False)
+                tspan.set_output(out_str[:2000])
+            output_item = {
+                "type": "function_call_output",
+                "call_id": tc.call_id,
+                "output": out_str,
+            }
+            call_outputs.append(output_item)
+            stateless_history.append(output_item)
+
+        next_choice: str | dict = (
+            {"type": "function", "name": decision_tool_name}
+            if rounds >= max_lookup_rounds
+            else "required"
+        )
+        if result.id:
+            try:
+                result = caller(
+                    model,
+                    call_outputs,
+                    instructions=instructions,
+                    tools=tools,
+                    tool_choice=next_choice,
+                    previous_response_id=result.id,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                    timeout=timeout,
+                    metadata=metadata,
+                )
+                continue
+            except Exception as error:
+                if not _is_previous_response_id_error(error):
+                    raise
+        result = caller(
+            model,
+            list(stateless_history),
+            instructions=instructions,
+            tools=tools,
+            tool_choice=next_choice,
+            previous_response_id=None,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            timeout=timeout,
+            metadata=metadata,
+        )
 
 
 def _chunk_messages(chunk: str, index: int, total: int) -> list[dict]:

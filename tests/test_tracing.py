@@ -230,6 +230,7 @@ def _fake_litellm_module(callbacks=None, *, recorded_spans: list[_FakeSpan] | No
     mod = types.ModuleType("litellm")
     mod.callbacks = [] if callbacks is None else list(callbacks)
     mod.calls = []
+    mod.responses_calls = []
 
     def completion(**kwargs):
         active_parent = _ACTIVE_SPAN.get()
@@ -241,7 +242,43 @@ def _fake_litellm_module(callbacks=None, *, recorded_spans: list[_FakeSpan] | No
         mod.calls.append((list(mod.callbacks), kwargs, active_parent))
         return {"choices": [{"message": {"content": '{"ok": true}'}}]}
 
+    def responses(**kwargs):
+        active_parent = _ACTIVE_SPAN.get()
+        if recorded_spans is not None:
+            child = _FakeSpan("responses", parent=active_parent)
+            child.set_attribute("openinference.span.kind", "LLM")
+            child.set_attribute("session.id", _ACTIVE_OI_SESSION.get())
+            recorded_spans.append(child)
+        mod.calls.append((list(mod.callbacks), kwargs, active_parent))
+        mod.responses_calls.append((list(mod.callbacks), kwargs, active_parent))
+        resp_id = f"resp_{len(mod.responses_calls)}"
+        tool_choice = kwargs.get("tool_choice")
+        if isinstance(tool_choice, dict) and tool_choice.get("name") == "submit_pr_summaries":
+            return {
+                "id": resp_id,
+                "output": [
+                    {
+                        "type": "function_call",
+                        "call_id": f"call_{len(mod.responses_calls)}",
+                        "name": "submit_pr_summaries",
+                        "arguments": '{"summaries": {"10": "add lens tracing"}}',
+                    }
+                ],
+            }
+        return {
+            "id": resp_id,
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": f"call_{len(mod.responses_calls)}",
+                    "name": "submit_match_decision",
+                    "arguments": '{"discord_id": null, "confidence": 0.2, "reason": "test", "evidence": []}',
+                }
+            ],
+        }
+
     mod.completion = completion
+    mod.responses = responses
     return mod
 
 
@@ -697,11 +734,12 @@ class AgentSpanWrappingTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"litellm": fake}):
             with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}, clear=True):
                 _select_with_llm(config, profile, [candidate])
-        self.assertEqual(len(fake.calls), 1)
-        _, kwargs, _ = fake.calls[0]
+        self.assertEqual(len(fake.responses_calls), 1)
+        _, kwargs, _ = fake.responses_calls[0]
         self.assertEqual(kwargs["metadata"]["agent_name"], AGENT_ENGAGEMENT)
         self.assertEqual(kwargs["metadata"]["generation_name"], AGENT_ENGAGEMENT)
         self.assertEqual(kwargs["metadata"]["session_id"], "engagement_agent:role_matcher:octocat")
+        self.assertTrue(any(t["name"] == "submit_match_decision" for t in kwargs["tools"]))
 
     def test_sdk_metadata_values_are_all_strings(self):
         meta = build_sdk_trace_metadata("pr_review", session_id="s1", extra={"pr_number": 99, "empty": ""})

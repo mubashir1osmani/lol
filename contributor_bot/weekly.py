@@ -363,16 +363,49 @@ def _has_llm_credentials() -> bool:
     return any(os.environ.get(name, "").strip() for name in _LLM_API_KEY_ENVS)
 
 
+_WEEKLY_SUMMARY_TOOL_NAME = "submit_pr_summaries"
+
+_WEEKLY_SUMMARY_INSTRUCTIONS = (
+    "Rewrite each pull request title as a casual, lowercase plain-English summary "
+    "of roughly 6 to 8 words. Drop conventional-commit prefixes (like fix(...): or feat:) "
+    "and ticket/issue IDs. No trailing punctuation, no links, no mentions. "
+    "Call submit_pr_summaries with a JSON object mapping each PR number string to its summary."
+)
+
+_WEEKLY_SUMMARY_TOOLS: list[dict] = [
+    {
+        "type": "function",
+        "name": _WEEKLY_SUMMARY_TOOL_NAME,
+        "description": "Submit the structured mapping of PR number string to casual plain-English summary.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "summaries": {
+                    "type": "object",
+                    "description": "Object mapping each PR number string to its short lowercase plain-English summary.",
+                    "additionalProperties": {"type": "string"},
+                },
+            },
+            "required": ["summaries"],
+            "additionalProperties": False,
+        },
+    }
+]
+
+
 def summarize_pr_titles(
     config,
     groups: list[dict],
     *,
     summarizer=None,
     deadline: float | None = None,
+    previous_response_id: str | None = None,
+    previous_call_id: str | None = None,
 ) -> dict[int, str]:
     """Rewrite matched PR titles into short lowercase plain-English summaries (~8 words).
 
-    Uses one batched fast-tier (Haiku) call when configured, falling back to
+    Uses one batched Responses API call (``litellm.responses``) with structured tool output,
+    optionally chained via ``previous_response_id`` within the same run, falling back to
     deterministic cleanup cleanly when offline, past deadline, or on any model error.
     """
     pulls_by_num: dict[int, str] = {}
@@ -404,17 +437,10 @@ def summarize_pr_titles(
         or FAST_MODEL
     )
     items_payload = {str(num): title for num, title in pulls_by_num.items()}
+    user_json = json.dumps(items_payload)
     messages = [
-        {
-            "role": "system",
-            "content": (
-                "Rewrite each pull request title as a casual, lowercase plain-English summary "
-                "of roughly 6 to 8 words. Drop conventional-commit prefixes (like fix(...): or feat:) "
-                "and ticket/issue IDs. No trailing punctuation, no links, no mentions. "
-                "Reply with a single JSON object mapping each PR number string to its summary."
-            ),
-        },
-        {"role": "user", "content": json.dumps(items_payload)},
+        {"role": "system", "content": _WEEKLY_SUMMARY_INSTRUCTIONS},
+        {"role": "user", "content": user_json},
     ]
     from contextlib import nullcontext
     from .tracing import (
@@ -449,16 +475,37 @@ def summarize_pr_titles(
             try:
                 if summarizer is not None:
                     raw = summarizer(model, messages)
+                    start = raw.find("{") if isinstance(raw, str) else -1
+                    end = raw.rfind("}") if isinstance(raw, str) else -1
+                    parsed = json.loads(raw[start: end + 1]) if isinstance(raw, str) and start >= 0 and end >= start else {}
                 else:
-                    from .review_llm import complete_litellm
+                    from .review_llm import run_responses_pipeline
+
                     metadata = build_trace_metadata(
                         AGENT_ENGAGEMENT,
                         session_id=session_id,
                     )
-                    raw = complete_litellm(model, messages, timeout=llm_timeout, metadata=metadata)
-                start = raw.find("{")
-                end = raw.rfind("}")
-                parsed = json.loads(raw[start: end + 1]) if isinstance(raw, str) and start >= 0 and end >= start else {}
+                    decision_dict, raw_text, resp_id, _call_id = run_responses_pipeline(
+                        model,
+                        instructions=_WEEKLY_SUMMARY_INSTRUCTIONS,
+                        user_input=user_json,
+                        tools=_WEEKLY_SUMMARY_TOOLS,
+                        decision_tool_name=_WEEKLY_SUMMARY_TOOL_NAME,
+                        previous_response_id=previous_response_id,
+                        previous_call_id=previous_call_id,
+                        timeout=llm_timeout,
+                        metadata=metadata,
+                        max_lookup_rounds=0,
+                    )
+                    if resp_id:
+                        span.set_attribute("weekly.response_id", resp_id)
+                    if isinstance(decision_dict, dict):
+                        inner = decision_dict.get("summaries")
+                        parsed = inner if isinstance(inner, dict) else decision_dict
+                    else:
+                        start = raw_text.find("{") if isinstance(raw_text, str) else -1
+                        end = raw_text.rfind("}") if isinstance(raw_text, str) else -1
+                        parsed = json.loads(raw_text[start: end + 1]) if isinstance(raw_text, str) and start >= 0 and end >= start else {}
             except Exception as error:
                 logging.warning("PR title summarization fallback to deterministic cleanup: %s", error)
                 fallback_out = {"fallback": True, "pr_count": len(fallbacks)}
@@ -1019,7 +1066,14 @@ def build_weekly_report(
         diagnostics.llm_source,
     )
     summaries = (
-        summarize_pr_titles(config, matched, summarizer=title_summarizer, deadline=deadline)
+        summarize_pr_titles(
+            config,
+            matched,
+            summarizer=title_summarizer,
+            deadline=deadline,
+            previous_response_id=diagnostics.last_response_id,
+            previous_call_id=diagnostics.last_response_call_id,
+        )
         if matched
         else {}
     )

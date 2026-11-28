@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import contextvars
 import json
+import os
+import sys
 import tempfile
 import types
 import unittest
@@ -943,35 +945,81 @@ class LensObservabilityParityTests(unittest.TestCase):
                     return {"login": login, "name": node["name"], "bio": node["bio"]}
             return []
 
-        def fake_llm_complete(model, messages):
-            user_prompt = str(messages[-1]["content"]) if messages else ""
-            # Simulate LiteLLMInstrumentor creating an LLM completion span inside _select_with_llm.
+        responses_calls: list[dict] = []
+
+        def fake_litellm_responses(**kwargs):
+            responses_calls.append(kwargs)
+            model = kwargs["model"]
+            prev_id = kwargs.get("previous_response_id")
+            raw_input = kwargs.get("input")
+            input_text = json.dumps(raw_input) if not isinstance(raw_input, str) else raw_input
+            # Simulate LiteLLMInstrumentor creating a responses LLM span inside _select_with_llm.
             with child_span(
-                "litellm.completion",
+                "responses",
                 kind="LLM",
-                input_value={"model": model},
+                input_value={"model": model, "previous_response_id": prev_id},
                 attributes={"llm.model_name": model},
             ) as llm_span:
-                if "alex-builds" in user_prompt:
-                    reply = json.dumps({
-                        "discord_id": "100000000000000001",
-                        "confidence": 0.94,
-                        "reason": "Full name Alex Rivera matches alex_rivera_dev and bio confirms LiteLLM work.",
-                        "evidence": ["full_name:Alex Rivera", "handle_token:alex"],
-                    })
+                if "alex-builds" in input_text and not prev_id:
+                    # First step for alex-builds: request GitHub profile lookup tool!
+                    resp = {
+                        "id": "resp_alex_1",
+                        "output": [
+                            {
+                                "type": "function_call",
+                                "call_id": "call_gh_alex",
+                                "name": "lookup_github_profile",
+                                "arguments": json.dumps({"login": "alex-builds"}),
+                            }
+                        ],
+                    }
+                elif prev_id == "resp_alex_1":
+                    # Second step chained via previous_response_id: structured decision tool!
+                    resp = {
+                        "id": "resp_alex_2",
+                        "output": [
+                            {
+                                "type": "function_call",
+                                "call_id": "call_dec_alex",
+                                "name": "submit_match_decision",
+                                "arguments": json.dumps({
+                                    "discord_id": "100000000000000001",
+                                    "confidence": 0.94,
+                                    "reason": "Full name Alex Rivera matches alex_rivera_dev and bio confirms LiteLLM work.",
+                                    "evidence": ["full_name:Alex Rivera", "handle_token:alex"],
+                                }),
+                            }
+                        ],
+                    }
                 else:
-                    reply = json.dumps({
-                        "discord_id": None,
-                        "confidence": 0.15,
-                        "reason": "Common name Jordan Lin with no corroborating handle or bio signal.",
-                        "evidence": [],
-                    })
-                llm_span.set_output(reply)
-                return reply
+                    resp = {
+                        "id": "resp_jordan_1",
+                        "output": [
+                            {
+                                "type": "function_call",
+                                "call_id": "call_dec_jordan",
+                                "name": "submit_match_decision",
+                                "arguments": json.dumps({
+                                    "discord_id": None,
+                                    "confidence": 0.15,
+                                    "reason": "Common name Jordan Lin with no corroborating handle or bio signal.",
+                                    "evidence": [],
+                                }),
+                            }
+                        ],
+                    }
+                llm_span.set_output(resp)
+                return resp
 
+        fake_litellm = types.ModuleType("litellm")
+        fake_litellm.responses = fake_litellm_responses
         role_api_calls: list[tuple[str, str]] = []
 
-        with mock.patch("contributor_bot.rewards.add_member_role", side_effect=lambda _g, uid, rid, _t, **_kw: role_api_calls.append((uid, rid))):
+        with (
+            mock.patch.dict(sys.modules, {"litellm": fake_litellm}),
+            mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}),
+            mock.patch("contributor_bot.rewards.add_member_role", side_effect=lambda _g, uid, rid, _t, **_kw: role_api_calls.append((uid, rid))),
+        ):
             summary = poll_merged_prs_for_roles(
                 config,
                 self.store,
@@ -983,12 +1031,16 @@ class LensObservabilityParityTests(unittest.TestCase):
                 members=members,
                 github_getter=fake_rest_github,
                 graphql_caller=fake_graphql,
-                haiku_complete=fake_llm_complete,
                 sleep_fn=lambda _s: None,
             )
 
         self.assertIsNotNone(summary)
         self.assertEqual(summary.roles_granted, 1)
+        # Verify Responses API calls: alex-builds did lookup_github_profile -> previous_response_id -> submit_match_decision, jordan-other did submit_match_decision.
+        self.assertEqual(len(responses_calls), 3)
+        chained_calls = [c for c in responses_calls if c.get("previous_response_id") == "resp_alex_1"]
+        self.assertEqual(len(chained_calls), 1)
+        self.assertEqual(chained_calls[0]["tool_choice"], {"type": "function", "name": "submit_match_decision"})
         spans = self.exporter.get_finished_spans()
         agent_spans = [s for s in spans if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == OPENINFERENCE_SPAN_KIND_AGENT]
         self.assertEqual(len(agent_spans), 1)
@@ -1058,11 +1110,15 @@ class LensObservabilityParityTests(unittest.TestCase):
         self.assertEqual(_span_attrs(contrib_spans["zzz-unmatched"])["contributor.skip_reason"], "no_signal_match")
         self.assertEqual(_span_attrs(contrib_spans["broken-enrich"])["contributor.skip_reason"], "enrichment_failed")
 
-        # LLM completions MUST nest directly under their own contributor's match_contributor span (no orphans!).
+        # LLM responses spans + lookup_github_profile TOOL span MUST nest directly under their own contributor's match_contributor span (no orphans!).
         llm_spans = [s for s in spans if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == "LLM"]
-        self.assertEqual(len(llm_spans), 2)
+        self.assertEqual(len(llm_spans), 3)
         llm_parents = {_span_attrs(_span_parent_obj(ls, spans))["contributor.github_login"] for ls in llm_spans}
         self.assertEqual(llm_parents, {"alex-builds", "jordan-other"})
+        lookup_tool_spans = [s for s in spans if s.name == "lookup_github_profile"]
+        self.assertEqual(len(lookup_tool_spans), 1)
+        self.assertIs(_span_parent_obj(lookup_tool_spans[0], spans), contrib_spans["alex-builds"])
+        self.assertEqual(_span_attrs(lookup_tool_spans[0])[OPENINFERENCE_SPAN_KIND_ATTR], OPENINFERENCE_SPAN_KIND_TOOL)
 
         # Role grant step (grant_roles CHAIN -> grant_role TOOL) + role_granted event with full metadata & evidence list.
         grant_step_spans = [s for s in spans if s.name == "grant_roles"]
@@ -1276,19 +1332,48 @@ class LensObservabilityParityTests(unittest.TestCase):
         kb = _make_mock_kb(store=self.store)
         kb.refresh()
 
-        # 1. Answered question with KB retrieval, support_answer CHAIN + nested LLM completion, and returned Discord message ID.
+        # 1. Answered question with KB retrieval, support_answer CHAIN + multi-step litellm.responses (fetch_doc_page -> previous_response_id -> submit_support_decision).
         from contributor_bot.tracing import child_span as _child_span
 
-        def fake_complete_litellm(_model, _messages, **_kwargs):
-            with _child_span("completion", kind="LLM"):
-                return json.dumps({
-                    "action": "reply",
-                    "confidence": 0.92,
-                    "reply": "set `num_retries` and `fallbacks` under `router_settings` in config.yaml.",
-                    "citations": ["https://docs.litellm.ai/docs/proxy/reliability"],
-                })
+        support_responses_calls: list[dict] = []
 
-        with mock.patch("contributor_bot.review_llm.complete_litellm", side_effect=fake_complete_litellm):
+        def fake_support_responses(**kwargs):
+            support_responses_calls.append(kwargs)
+            prev_id = kwargs.get("previous_response_id")
+            with _child_span("responses", kind="LLM", attributes={"llm.model_name": kwargs["model"]}):
+                if not prev_id:
+                    return {
+                        "id": "resp_sup_1",
+                        "output": [
+                            {
+                                "type": "function_call",
+                                "call_id": "call_doc_1",
+                                "name": "fetch_doc_page",
+                                "arguments": json.dumps({"url": "https://docs.litellm.ai/docs/proxy/reliability"}),
+                            }
+                        ],
+                    }
+                return {
+                    "id": "resp_sup_2",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call_sup_dec",
+                            "name": "submit_support_decision",
+                            "arguments": json.dumps({
+                                "action": "reply",
+                                "confidence": 0.92,
+                                "reply": "set `num_retries` and `fallbacks` under `router_settings` in config.yaml.",
+                                "citations": ["https://docs.litellm.ai/docs/proxy/reliability"],
+                            }),
+                        }
+                    ],
+                }
+
+        fake_litellm = types.ModuleType("litellm")
+        fake_litellm.responses = fake_support_responses
+
+        with mock.patch.dict(sys.modules, {"litellm": fake_litellm}):
             ans = answer_support_question(
                 config,
                 "444444444444444444",
@@ -1300,6 +1385,12 @@ class LensObservabilityParityTests(unittest.TestCase):
             )
         self.assertEqual(ans.action, "reply")
         self.assertEqual(ans.posted_message_id, "8880001")
+        self.assertEqual(len(support_responses_calls), 2)
+        self.assertEqual(support_responses_calls[1].get("previous_response_id"), "resp_sup_1")
+        self.assertEqual(
+            support_responses_calls[1].get("tool_choice"),
+            {"type": "function", "name": "submit_support_decision"},
+        )
 
         # 2. Second message in same channel hits channel_cooldown (still recorded on a span!).
         cooled = answer_support_question(
@@ -1354,9 +1445,25 @@ class LensObservabilityParityTests(unittest.TestCase):
         self.assertEqual(len(answer_spans), 2)
         self.assertIs(_span_parent_obj(answer_spans[0], spans), agent_spans[0])
         self.assertEqual(_span_attrs(answer_spans[0])[OPENINFERENCE_SPAN_KIND_ATTR], OPENINFERENCE_SPAN_KIND_CHAIN)
+        self.assertEqual(_span_attrs(answer_spans[0])["support.response_id"], "resp_sup_2")
         llm_spans = [s for s in spans if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == "LLM"]
-        self.assertEqual(len(llm_spans), 1)
-        self.assertIs(_span_parent_obj(llm_spans[0], spans), answer_spans[0])
+        self.assertEqual(len(llm_spans), 2)
+        for lspan in llm_spans:
+            self.assertIs(_span_parent_obj(lspan, spans), answer_spans[0])
+        answer_fetch_tool_spans = [
+            s for s in spans
+            if s.name == "fetch_doc_page"
+            and _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == OPENINFERENCE_SPAN_KIND_TOOL
+            and _span_parent_obj(s, spans) is answer_spans[0]
+        ]
+        self.assertEqual(len(answer_fetch_tool_spans), 1)
+        # Ensure no duplicate nested fetch_doc_page TOOL span inside the tool span itself.
+        nested_duplicate_fetch = [
+            s for s in spans
+            if s.name == "fetch_doc_page"
+            and _span_parent_obj(s, spans) is answer_fetch_tool_spans[0]
+        ]
+        self.assertEqual(nested_duplicate_fetch, [])
 
         # Run 2 assertions: channel_cooldown skip.
         a2 = _span_attrs(agent_spans[1])
@@ -1524,6 +1631,71 @@ class LensObservabilityParityTests(unittest.TestCase):
             self.assertNotIn(AGENT_SOURCE_TYPE_ATTR, cattrs)
             self.assertNotIn(AGENT_SOURCE_URL_ATTR, cattrs)
             self.assertNotIn(AGENT_SOURCE_TITLE_ATTR, cattrs)
+
+    def test_responses_pipeline_chains_previous_response_id_and_falls_back_when_stateless(self) -> None:
+        from contributor_bot.tracing import child_span
+        from contributor_bot.weekly import summarize_pr_titles
+
+        config = _base_config(self.db_path)
+        calls: list[dict] = []
+
+        def fake_responses(**kwargs):
+            calls.append(kwargs)
+            with child_span("responses", kind="LLM", attributes={"llm.model_name": kwargs["model"]}):
+                # First attempt with previous_response_id fails with a stateless-provider error;
+                # verify run_responses_pipeline falls back cleanly without previous_response_id.
+                if kwargs.get("previous_response_id") == "resp_stateless_fail":
+                    raise RuntimeError("400 Bad Request: previous_response_id is not supported by this provider")
+                return {
+                    "id": f"resp_weekly_{len(calls)}",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": f"call_weekly_{len(calls)}",
+                            "name": "submit_pr_summaries",
+                            "arguments": json.dumps({"summaries": {"42": "fix proxy timeout retry handling"}}),
+                        }
+                    ],
+                }
+
+        fake_litellm = types.ModuleType("litellm")
+        fake_litellm.responses = fake_responses
+
+        groups = [{"pulls": [{"number": 42, "title": "fix(proxy): handle timeout retries"}]}]
+        with (
+            mock.patch.dict(sys.modules, {"litellm": fake_litellm}),
+            mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}),
+        ):
+            # 1. Normal cross-step previous_response_id chaining (closing prior decision call_id).
+            out1 = summarize_pr_titles(
+                config,
+                groups,
+                previous_response_id="resp_match_99",
+                previous_call_id="call_dec_99",
+            )
+            self.assertEqual(out1[42], "fix proxy timeout retry handling")
+            self.assertEqual(calls[0]["previous_response_id"], "resp_match_99")
+            self.assertIsInstance(calls[0]["input"], list)
+            self.assertEqual(calls[0]["input"][0]["type"], "function_call_output")
+            self.assertEqual(calls[0]["input"][0]["call_id"], "call_dec_99")
+
+            # 2. Stateless provider rejects previous_response_id -> automatic clean retry without it.
+            out2 = summarize_pr_titles(
+                config,
+                groups,
+                previous_response_id="resp_stateless_fail",
+                previous_call_id="call_dec_old",
+            )
+            self.assertEqual(out2[42], "fix proxy timeout retry handling")
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[1]["previous_response_id"], "resp_stateless_fail")
+            self.assertNotIn("previous_response_id", calls[2])
+
+        spans = self.exporter.get_finished_spans()
+        weekly_spans = [s for s in spans if s.name == "weekly_summary"]
+        self.assertEqual(len(weekly_spans), 2)
+        self.assertEqual(_span_attrs(weekly_spans[0])["weekly.response_id"], "resp_weekly_1")
+        self.assertEqual(_span_attrs(weekly_spans[1])["weekly.response_id"], "resp_weekly_3")
 
 
 class PRReviewThreadRehydrationAndRecheckTests(unittest.TestCase):

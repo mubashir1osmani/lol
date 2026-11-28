@@ -522,7 +522,13 @@ class LiteLLMKnowledgeBase:
             )
         return len(fetched)
 
-    def fetch_doc_markdown(self, doc_url: str, *, now: datetime | None = None) -> str:
+    def fetch_doc_markdown(
+        self,
+        doc_url: str,
+        *,
+        now: datetime | None = None,
+        emit_span: bool = True,
+    ) -> str:
         """Fetch and cache the full markdown for a docs.litellm.ai page."""
         md_url = _doc_markdown_url(doc_url)
         if not md_url:
@@ -538,13 +544,9 @@ class LiteLLMKnowledgeBase:
                         return str(cached["content"])
                 except ValueError:
                     return str(cached["content"])
-        with tool_span("fetch_doc_page", input_value={"url": md_url}) as span:
-            try:
-                content = self._fetch_doc_page(md_url) or ""
-            except Exception as error:
-                logging.debug("Could not fetch doc markdown %s: %s", md_url, error)
-                span.set_output({"fetched": False, "error": str(error)[:200]})
-                return ""
+
+        def _fetch_and_cache() -> str:
+            content = self._fetch_doc_page(md_url) or ""
             clipped = content[:8000]
             if clipped and self.store is not None:
                 self.store.upsert_kb_document(
@@ -557,6 +559,22 @@ class LiteLLMKnowledgeBase:
                         "fetched_at": iso(now or datetime.now(UTC)),
                     }
                 )
+            return clipped
+
+        if not emit_span:
+            try:
+                return _fetch_and_cache()
+            except Exception as error:
+                logging.debug("Could not fetch doc markdown %s: %s", md_url, error)
+                return ""
+
+        with tool_span("fetch_doc_page", input_value={"url": md_url}) as span:
+            try:
+                clipped = _fetch_and_cache()
+            except Exception as error:
+                logging.debug("Could not fetch doc markdown %s: %s", md_url, error)
+                span.set_output({"fetched": False, "error": str(error)[:200]})
+                return ""
             span.set_output({"fetched": bool(clipped), "chars": len(clipped)})
             return clipped
 
@@ -854,26 +872,66 @@ def answer_support_question(
             f"LiteLLM Knowledge Base excerpts:\n{kb_context}"
         )
 
-        if complete is None:
-            from .review_llm import complete_litellm
-
-            model = _support_model(config)
-            metadata = build_trace_metadata(
-                AGENT_NAME,
-                session_id=session_id,
-                extra={"channel_id": str(channel_id)},
+        _SUPPORT_DECISION_TOOL_NAME = "submit_support_decision"
+        _SUPPORT_FETCH_DOC_TOOL_NAME = "fetch_doc_page"
+        support_tools: list[dict] = [
+            {
+                "type": "function",
+                "name": _SUPPORT_DECISION_TOOL_NAME,
+                "description": "Submit the structured LiteLLM support answer decision.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["reply", "flag_maintainer", "silent"],
+                        },
+                        "confidence": {"type": "number"},
+                        "reply": {"type": "string"},
+                        "citations": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                    },
+                    "required": ["action", "confidence", "reply", "citations"],
+                    "additionalProperties": False,
+                },
+            }
+        ]
+        support_lookup_handlers: dict = {}
+        if fetch_pages:
+            support_tools.insert(
+                0,
+                {
+                    "type": "function",
+                    "name": _SUPPORT_FETCH_DOC_TOOL_NAME,
+                    "description": "Fetch the full markdown of a docs.litellm.ai page before deciding when initial KB excerpts lack exact config details.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "url": {
+                                "type": "string",
+                                "description": "An allowlisted https://docs.litellm.ai/... URL from the KB excerpts.",
+                            },
+                        },
+                        "required": ["url"],
+                        "additionalProperties": False,
+                    },
+                },
             )
-            complete_fn = lambda system, body: complete_litellm(
-                model,
-                [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": body},
-                ],
-                metadata=metadata,
-            )
-        else:
-            complete_fn = complete
 
+            def _fetch_doc_page_tool(args: dict) -> dict:
+                target_url = str(args.get("url") or "").strip()
+                md = active_kb.fetch_doc_markdown(target_url, emit_span=False)
+                if not md:
+                    return {"error": "could not fetch that docs.litellm.ai page"}
+                allowed_urls.add(target_url)
+                return {"url": target_url, "content": md[:3500]}
+
+            support_lookup_handlers[_SUPPORT_FETCH_DOC_TOOL_NAME] = _fetch_doc_page_tool
+
+        parsed = None
+        raw = ""
         with child_span(
             "support_answer",
             kind=OPENINFERENCE_SPAN_KIND_CHAIN,
@@ -889,7 +947,35 @@ def answer_support_question(
             },
         ) as answer_span:
             try:
-                raw = complete_fn(PROMPT, user_prompt)
+                if complete is None:
+                    from .review_llm import run_responses_pipeline
+
+                    model = _support_model(config)
+                    metadata = build_trace_metadata(
+                        AGENT_NAME,
+                        session_id=session_id,
+                        extra={"channel_id": str(channel_id)},
+                    )
+                    decision_dict, raw_text, resp_id, _call_id = run_responses_pipeline(
+                        model,
+                        instructions=PROMPT,
+                        user_input=user_prompt,
+                        tools=support_tools,
+                        decision_tool_name=_SUPPORT_DECISION_TOOL_NAME,
+                        lookup_handlers=support_lookup_handlers,
+                        timeout=30.0,
+                        metadata=metadata,
+                        max_lookup_rounds=1 if fetch_pages else 0,
+                    )
+                    if resp_id:
+                        answer_span.set_attribute("support.response_id", resp_id)
+                    if isinstance(decision_dict, dict) and "action" in decision_dict:
+                        parsed = decision_dict
+                        raw = json.dumps(decision_dict, ensure_ascii=False)
+                    else:
+                        raw = raw_text or ""
+                else:
+                    raw = complete(PROMPT, user_prompt)
             except Exception as error:
                 logging.warning("Support agent LLM call failed: %s", error)
                 outcome = SupportOutcome(action="silent", reason="llm_error")
@@ -915,7 +1001,8 @@ def answer_support_question(
                 return outcome
             answer_span.set_output({"raw_response": (raw or "")[:1500]})
 
-        parsed = _parse_model_response(raw or "")
+        if parsed is None:
+            parsed = _parse_model_response(raw or "")
         if parsed is not None:
             action = str(parsed.get("action") or "silent").strip().lower()
             try:
