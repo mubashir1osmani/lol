@@ -252,6 +252,11 @@ class Gateway:
             in_support_channel = is_support_channel_allowed(config, channel_id)
             if not in_review_channel and not in_support_channel:
                 return
+            if in_review_channel and payload.get("id"):
+                try:
+                    store.advance_review_cursor(channel_id, str(payload["id"]))
+                except Exception:
+                    logging.debug("Could not advance review cursor for channel %s", channel_id, exc_info=True)
             _start_worker(route_and_dispatch_message, (config, store, channel_id, payload), "message-router")
 
         @client.event

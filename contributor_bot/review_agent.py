@@ -892,7 +892,7 @@ def execute_tool(ctx: ReviewContext, name: str, arguments: dict) -> str:
         ) as span:
             try:
                 out = handler(ctx, arguments or {})
-                span.set_output(out[:1000] if isinstance(out, str) else out)
+                span.set_output(out[:4000] if isinstance(out, str) else out)
                 return out
             except ValueError as error:
                 out = _json({"error": str(error)})

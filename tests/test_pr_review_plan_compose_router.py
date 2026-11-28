@@ -686,6 +686,397 @@ class EndToEndMultiPrPlanExecuteComposeTests(unittest.TestCase):
         self.assertEqual(re_plan.pr_numbers, (54805, 54852))
         self.assertTrue(re_plan.should_act)
 
+    def test_durable_sqlite_dedupe_prevents_reposting_same_message_across_restarts_while_allowing_new_request(self) -> None:
+        """Even if in-process dedupe state is cleared (restart) and cooldown expires,
+        re-delivering the exact same Discord message never re-runs or re-posts;
+        a new user message (different message_id) still runs normally."""
+        posted_messages: list[str] = []
+        reviewed_calls: list[int] = []
+        cfg = replace(self.config, review_classify=False, review_cooldown_seconds=0)
+        msg_1 = {
+            "id": "1576292666428109099",
+            "channel_id": "1391835163780186154",
+            "author": {"id": "222000000000000009", "bot": False},
+            "content": (
+                "please review https://github.com/BerriAI/litellm/pull/54805 "
+                "and https://github.com/BerriAI/litellm/pull/54852"
+            ),
+        }
+
+        def fake_perform(_cfg, _store, number, **_kw):
+            reviewed_calls.append(int(number))
+            return {
+                "status": "reviewed",
+                "pr_number": int(number),
+                "verdict": VERDICT_LOOKS_GOOD,
+                "verdict_posted": True,
+                "ready": True,
+                "bullets": [],
+                "findings": [],
+                "head_sha": "e" * 40,
+            }
+
+        with (
+            mock.patch.object(review_job, "acknowledge_message"),
+            mock.patch.object(review_job, "start_public_thread", return_value={"id": "1576292666428109099"}),
+            mock.patch.object(review_job, "perform_review", side_effect=fake_perform),
+            mock.patch.object(
+                review_job,
+                "post_message",
+                side_effect=lambda _c, _t, payload, **_kw: (
+                    posted_messages.append(str(payload.get("content") or "")),
+                    {"id": f"88800000000000009{len(posted_messages)}"},
+                )[1],
+            ),
+        ):
+            import threading
+
+            # 1) First live delivery: reviews both PRs and posts once.
+            review_job.handle_review_channel_message(cfg, self.store, "1391835163780186154", msg_1)
+            for t in list(threading.enumerate()):
+                if t.name == "pr-review":
+                    t.join(timeout=5.0)
+            self.assertEqual(reviewed_calls, [54805, 54852])
+            self.assertEqual(len(posted_messages), 1)
+
+            # 2) Simulate restart by clearing in-process dedupe cache and re-delivering the SAME message_id!
+            review_job.reset_plan_dedupe_for_tests()
+            second = review_job.handle_review_channel_message(cfg, self.store, "1391835163780186154", msg_1)
+            for t in list(threading.enumerate()):
+                if t.name == "pr-review":
+                    t.join(timeout=5.0)
+            self.assertEqual(second["planned"], [])
+            self.assertEqual(second["skip_reason"], "already_completed_message")
+            self.assertEqual(reviewed_calls, [54805, 54852])
+            self.assertEqual(len(posted_messages), 1)
+
+            # 3) A NEW explicit user request (different message_id) DOES run!
+            msg_2 = dict(msg_1, id="1576292666428109100")
+            third = review_job.handle_review_channel_message(cfg, self.store, "1391835163780186154", msg_2)
+            for t in list(threading.enumerate()):
+                if t.name == "pr-review":
+                    t.join(timeout=5.0)
+            self.assertEqual(third["planned"], [54805, 54852])
+            self.assertEqual(reviewed_calls, [54805, 54852, 54805, 54852])
+            self.assertEqual(len(posted_messages), 2)
+
+    def test_main_run_loop_does_not_retrigger_reviews_on_boot_or_gateway_disconnect(self) -> None:
+        """Default config must NOT run boot recovery or REST polling when the gateway is configured
+        (even while gateway.connected is False during boot or transient disconnects)."""
+        import threading
+        from contributor_bot import main as bot_main
+
+        cfg = replace(self.config, pr_review_enabled=True, review_boot_recovery=False, announcements_enabled=False)
+        fake_gateway = SimpleNamespace(connected=threading.Event())  # NOT connected!
+        stop_event = threading.Event()
+        ticks = {"n": 0}
+
+        def stop_after_one(_seconds: float) -> bool:
+            ticks["n"] += 1
+            stop_event.set()
+            return True
+
+        with (
+            mock.patch.object(bot_main, "recover_pending_reviews") as mock_recover,
+            mock.patch.object(bot_main, "poll_review_channels") as mock_poll,
+            mock.patch("contributor_bot.pr_review_agent.poll_review_thread_lifecycle"),
+            mock.patch.object(stop_event, "wait", side_effect=stop_after_one),
+        ):
+            bot_main._run_loop(cfg, stop_event, store=self.store, gateway=fake_gateway)
+
+        self.assertGreaterEqual(ticks["n"], 1)
+        mock_recover.assert_not_called()
+        mock_poll.assert_not_called()
+
+        # REST-only mode (gateway=None) polls channels, and opt-in review_boot_recovery=True runs boot recovery.
+        stop_event_2 = threading.Event()
+        with (
+            mock.patch.object(bot_main, "recover_pending_reviews") as mock_recover_2,
+            mock.patch.object(bot_main, "poll_review_channels") as mock_poll_2,
+            mock.patch("contributor_bot.pr_review_agent.poll_review_thread_lifecycle"),
+            mock.patch.object(stop_event_2, "wait", side_effect=lambda _s: (stop_event_2.set(), True)[1]),
+        ):
+            bot_main._run_loop(
+                replace(cfg, review_boot_recovery=True),
+                stop_event_2,
+                store=self.store,
+                gateway=None,
+            )
+        mock_recover_2.assert_called_once()
+        mock_poll_2.assert_called_once()
+
+
+class FullRealOtelLensTraceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "lens.db")
+        self.store = Store(self.db_path)
+        self.config = _config(self.db_path)
+        review_job.reset_plan_dedupe_for_tests()
+
+    def tearDown(self) -> None:
+        from contributor_bot import async_loop
+
+        async_loop.shutdown_shared_loop()
+        tracing._reset_tracing_state()
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_two_pr_full_review_with_real_sdk_and_litellm_instrumentor_is_single_trace_with_real_review_bundle_io(self) -> None:
+        """End-to-end with real openai-agents Runner + real OpenInference LiteLLMInstrumentor:
+        plan, per-PR review_pr -> pr_review_session -> (review_bundle, submit_verdict, acompletion),
+        and pr_review_compose -> completion MUST all share ONE trace_id rooted at pr_review_agent
+        (ZERO orphan root traces, ZERO agent_names=[], and real non-empty review_bundle input/output)."""
+        try:
+            import agents  # noqa: F401
+            import litellm
+            from litellm.types.utils import Choices, Message, ModelResponse, Usage
+            from openinference.instrumentation.litellm import LiteLLMInstrumentor
+        except ImportError:
+            self.skipTest("litellm / openai-agents / openinference not installed")
+        if not HAS_OTEL_SDK:
+            self.skipTest("opentelemetry-sdk not installed")
+
+        from contributor_bot.review_github import Snapshot
+        from contributor_bot.tracing import (
+            OPENINFERENCE_AGENT_NAME_ATTR,
+            OPENINFERENCE_INPUT_VALUE_ATTR,
+            OPENINFERENCE_OUTPUT_VALUE_ATTR,
+            OPENINFERENCE_SPAN_KIND_AGENT,
+            OPENINFERENCE_SPAN_KIND_ATTR,
+            OPENINFERENCE_SPAN_KIND_TOOL,
+            OPENINFERENCE_TOOL_NAME_ATTR,
+        )
+
+        exporter = InMemorySpanExporter()
+        provider = SdkTracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        tracing.install_tracer_provider(provider)
+
+        instrumentor = LiteLLMInstrumentor()
+        if instrumentor.is_instrumented_by_opentelemetry:
+            instrumentor.uninstrument()
+
+        snapshots = {
+            54805: Snapshot(
+                number=54805,
+                title="Add Gnani client",
+                head_sha="a" * 40,
+                draft=False,
+                merged=False,
+                state="open",
+                mergeable=True,
+                mergeable_state="clean",
+                author_login="alice",
+                author_id=101,
+                base_sha="0" * 40,
+                reviews=[],
+                comments=[],
+                threads=[],
+                check_runs=[{"name": "pytest", "status": "completed", "conclusion": "success"}],
+                combined_state="success",
+            ),
+            54852: Snapshot(
+                number=54852,
+                title="Fix router timeout",
+                head_sha="b" * 40,
+                draft=False,
+                merged=False,
+                state="open",
+                mergeable=True,
+                mergeable_state="clean",
+                author_login="alice",
+                author_id=101,
+                base_sha="0" * 40,
+                reviews=[],
+                comments=[],
+                threads=[],
+                check_runs=[{"name": "pytest", "status": "completed", "conclusion": "success"}],
+                combined_state="success",
+            ),
+        }
+
+        per_pr_turns: dict[int, int] = {}
+
+        async def fake_acompletion(*args, **kwargs):
+            # Determine which PR is currently being reviewed from the prompt messages.
+            msgs = kwargs.get("messages") or []
+            joined = " ".join(str(m.get("content") or "") for m in msgs if isinstance(m, dict))
+            pr_num = 54852 if "#54852" in joined else 54805
+            per_pr_turns[pr_num] = per_pr_turns.get(pr_num, 0) + 1
+            step = per_pr_turns[pr_num]
+            if step == 1:
+                msg = Message(
+                    role="assistant",
+                    content=None,
+                    tool_calls=[{
+                        "id": f"call_rb_{pr_num}",
+                        "type": "function",
+                        "function": {"name": "review_bundle", "arguments": "{}"},
+                    }],
+                )
+                finish = "tool_calls"
+            elif step == 2:
+                msg = Message(
+                    role="assistant",
+                    content=None,
+                    tool_calls=[{
+                        "id": f"call_verdict_{pr_num}",
+                        "type": "function",
+                        "function": {
+                            "name": "submit_verdict",
+                            "arguments": json.dumps({"verdict": "looks good", "findings_json": "[]"}),
+                        },
+                    }],
+                )
+                finish = "tool_calls"
+            else:
+                msg = Message(role="assistant", content=f"done #{pr_num}")
+                finish = "stop"
+            return ModelResponse(
+                id=f"chatcmpl-{pr_num}-{step}",
+                model=str(kwargs.get("model") or STRONG_REVIEW_MODEL),
+                choices=[Choices(index=0, message=msg, finish_reason=finish)],
+                usage=Usage(prompt_tokens=20, completion_tokens=10, total_tokens=30),
+            )
+
+        def fake_completion(*args, **kwargs):
+            model = str(kwargs.get("model") or "")
+            if "haiku" in model:
+                content = json.dumps({
+                    "intent": "review",
+                    "pr_numbers": [54805, 54852],
+                    "specific_asks": ["verify error handling"],
+                    "reason": "two PR review request",
+                })
+            else:
+                content = (
+                    "<@222000000000000001>\n\n"
+                    "PR #54805: looks good\n\n"
+                    "PR #54852: looks good"
+                )
+            return ModelResponse(
+                id=f"chatcmpl-sync-{model}",
+                model=model,
+                choices=[Choices(index=0, message=Message(role="assistant", content=content), finish_reason="stop")],
+                usage=Usage(prompt_tokens=15, completion_tokens=10, total_tokens=25),
+            )
+
+        posted_messages: list[str] = []
+        message = {
+            "id": "1576292666428199001",
+            "channel_id": "1391835163780186154",
+            "guild_id": "123456789012345678",
+            "author": {"id": "222000000000000001", "bot": False},
+            "content": (
+                "please review https://github.com/BerriAI/litellm/pull/54805?overview=false "
+                "and https://github.com/BerriAI/litellm/pull/54852"
+            ),
+        }
+
+        try:
+            with (
+                mock.patch.object(litellm, "acompletion", side_effect=fake_acompletion),
+                mock.patch.object(litellm, "completion", side_effect=fake_completion),
+                mock.patch.object(review_job, "acknowledge_message"),
+                mock.patch.object(review_job, "start_public_thread", return_value={"id": "1576292666428199001"}),
+                mock.patch.object(review_job, "fetch_recent_messages", return_value=[]),
+                mock.patch.object(
+                    review_job,
+                    "post_message",
+                    side_effect=lambda _c, _t, payload, **_kw: (
+                        posted_messages.append(str(payload.get("content") or "")),
+                        {"id": "888000000000000901"},
+                    )[1],
+                ),
+                mock.patch.object(review_agent, "_snapshot", side_effect=lambda ctx: snapshots[ctx.number]),
+                mock.patch.object(review_agent, "_files", return_value=[]),
+                mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}),
+            ):
+                instrumentor.instrument(tracer_provider=provider)
+                try:
+                    pr_review_agent.handle_routed_message(
+                        self.config,
+                        self.store,
+                        "1391835163780186154",
+                        message,
+                        route_info={"target": "pr_review_agent", "reason": "pr_review_request", "pr_numbers": [54805, 54852]},
+                    )
+                finally:
+                    if instrumentor.is_instrumented_by_opentelemetry:
+                        instrumentor.uninstrument()
+
+            spans = exporter.get_finished_spans()
+            by_id = {_span_id(s): s for s in spans}
+
+            # 1) EXACTLY ONE trace_id and EXACTLY ONE root span (pr_review_agent AGENT span) — ZERO orphan roots!
+            self.assertEqual(
+                len({_trace_id(s) for s in spans}),
+                1,
+                f"Expected 1 trace_id; got {[(s.name, _trace_id(s), _parent_span_id(s)) for s in spans]}",
+            )
+            roots = [s for s in spans if _parent_span_id(s) is None]
+            self.assertEqual([r.name for r in roots], ["pr_review_agent"])
+            root = roots[0]
+            self.assertEqual(_span_attrs(root)[OPENINFERENCE_SPAN_KIND_ATTR], OPENINFERENCE_SPAN_KIND_AGENT)
+            self.assertEqual(_span_attrs(root)[OPENINFERENCE_AGENT_NAME_ATTR], "pr_review_agent")
+
+            # 2) All pipeline spans present and properly nested under pr_review_agent.
+            plan_spans = [s for s in spans if s.name == "pr_review_plan"]
+            review_pr_spans = [s for s in spans if s.name == "review_pr"]
+            session_spans = [s for s in spans if s.name == "pr_review_session"]
+            bundle_spans = [s for s in spans if s.name == "review_bundle"]
+            compose_spans = [s for s in spans if s.name == "pr_review_compose"]
+            llm_spans = [s for s in spans if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == "LLM"]
+
+            self.assertEqual(len(plan_spans), 1)
+            self.assertEqual(_parent_span_id(plan_spans[0]), _span_id(root))
+
+            self.assertEqual(len(review_pr_spans), 2)
+            self.assertEqual([_span_attrs(s)["pr.number"] for s in review_pr_spans], [54805, 54852])
+            for rspan in review_pr_spans:
+                self.assertEqual(_parent_span_id(rspan), _span_id(root))
+
+            self.assertEqual(len(session_spans), 2)
+            for sspan in session_spans:
+                self.assertIn(_parent_span_id(sspan), {_span_id(r) for r in review_pr_spans})
+
+            # 3) Every review_bundle TOOL span nests under its PR's pr_review_session with real JSON input/output!
+            self.assertEqual(len(bundle_spans), 2)
+            bundle_pr_nums: list[int] = []
+            for bspan in bundle_spans:
+                battrs = _span_attrs(bspan)
+                self.assertEqual(battrs[OPENINFERENCE_SPAN_KIND_ATTR], OPENINFERENCE_SPAN_KIND_TOOL)
+                self.assertEqual(battrs[OPENINFERENCE_TOOL_NAME_ATTR], "review_bundle")
+                self.assertIn(_parent_span_id(bspan), {_span_id(ss) for ss in session_spans})
+                raw_in = battrs[OPENINFERENCE_INPUT_VALUE_ATTR]
+                self.assertNotEqual(raw_in, "{}")
+                parsed_in = json.loads(raw_in)
+                self.assertEqual(parsed_in["repository"], "BerriAI/litellm")
+                bundle_pr_nums.append(parsed_in["pr_number"])
+                parsed_out = json.loads(battrs[OPENINFERENCE_OUTPUT_VALUE_ATTR])
+                self.assertEqual(parsed_out["number"], parsed_in["pr_number"])
+                self.assertIn("ci", parsed_out)
+                self.assertIn("bots", parsed_out)
+            self.assertEqual(bundle_pr_nums, [54805, 54852])
+
+            # 4) Compose span nests under pr_review_agent, and EVERY LLM span nests under plan/session/compose!
+            self.assertEqual(len(compose_spans), 1)
+            self.assertEqual(_parent_span_id(compose_spans[0]), _span_id(root))
+            self.assertGreaterEqual(len(llm_spans), 6)  # 1 plan + 2x2+ SDK turns + 1 compose
+            allowed_llm_parents = {"pr_review_plan", "pr_review_session", "pr_review_compose"}
+            for lspan in llm_spans:
+                parent_span = by_id.get(_parent_span_id(lspan))
+                self.assertIsNotNone(parent_span, f"LLM span {lspan.name} has no parent in trace!")
+                self.assertIn(parent_span.name, allowed_llm_parents)
+
+            # 5) Single consolidated reply covering both PRs!
+            self.assertEqual(len(posted_messages), 1)
+            self.assertIn("#54805", posted_messages[0])
+            self.assertIn("#54852", posted_messages[0])
+        finally:
+            provider.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

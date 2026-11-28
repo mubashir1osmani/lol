@@ -95,6 +95,7 @@ class Config:
     review_maintainer_role_id: str | None = None
     review_cooldown_seconds: int = 600
     review_webhook_recheck: bool = False
+    review_boot_recovery: bool = False
     review_require_ask: bool = False
     review_classify: bool = False
     review_watch_all_channels: bool = False
@@ -292,6 +293,7 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         review_maintainer_role_id=None if review_settings is None else review_settings["review_maintainer_role_id"],
         review_cooldown_seconds=600 if review_settings is None else review_settings["review_cooldown_seconds"],
         review_webhook_recheck=False if review_settings is None else review_settings["review_webhook_recheck"],
+        review_boot_recovery=_flag(values, "REVIEW_BOOT_RECOVERY", False),
         review_require_ask=False if review_settings is None else review_settings["review_require_ask"],
         review_classify=False if review_settings is None else review_settings["review_classify"],
         review_watch_all_channels=False if review_settings is None else review_settings["review_watch_all_channels"],

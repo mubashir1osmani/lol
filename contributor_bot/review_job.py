@@ -1221,6 +1221,19 @@ def _append_tag_line_to_chunks(chunks: list[str], tag: str) -> list[str]:
     return updated
 
 
+def _message_pr_already_done(store: Store, repository: str, number: int, message_id: str) -> bool:
+    """True when this exact Discord message already completed a review for ``number``."""
+    if not is_discord_id(message_id):
+        return False
+    req = store.get_review_request(repository, int(number), str(message_id))
+    if req and str(req.get("status") or "") == "done":
+        return True
+    rec = store.review_thread(repository, int(number))
+    if rec and str(rec.get("message_id") or "") == str(message_id) and rec.get("last_reviewed_at"):
+        return True
+    return False
+
+
 def execute_review_plan(
     config: Config,
     store: Store,
@@ -1239,18 +1252,44 @@ def execute_review_plan(
     - ``review_pr`` (one child span per PR in ``plan.pr_numbers``, wrapping ``pr_review_session``)
     - ``pr_review_compose`` (one child span for drafting, self-check/edit, and chunking)
     """
-    from .reviews import tag_line
+    from contextlib import nullcontext
     from .tracing import (
-        OPENINFERENCE_SPAN_KIND_CHAIN,
-        child_span,
-        current_span,
+        AGENT_PR_REVIEW,
+        agent_span,
+        current_agent_name,
+        discord_source_url,
         log_decision,
+        truncate_source_title,
     )
 
     repository = config.github_repository
     ordered_prs = list(plan.pr_numbers)
     if not ordered_prs:
         return {"status": "empty", "outcomes": [], "posted_message_ids": []}
+
+    # Durable SQLite dedupe: never re-run or re-post a Discord request already completed.
+    if is_discord_id(message_id) and all(
+        _message_pr_already_done(store, repository, n, message_id) for n in ordered_prs
+    ):
+        log_decision(
+            "review_plan_duplicate_skipped",
+            "Skipping already-completed review request for message %s in channel %s (%s)",
+            message_id,
+            channel_id or "unknown",
+            ", ".join(f"#{n}" for n in ordered_prs),
+            attributes={
+                "discord.channel_id": str(channel_id),
+                "discord.message_id": str(message_id),
+                "review.pr_numbers": ordered_prs,
+                "review.skip_reason": "already_completed_message",
+            },
+        )
+        return {
+            "status": "duplicate_skipped",
+            "pr_numbers": ordered_prs,
+            "outcomes": [],
+            "posted_message_ids": [],
+        }
 
     # Prevent duplicate posting for the same Discord message delivery.
     if not _claim_plan_post_key(store, channel_id, message_id):
@@ -1274,237 +1313,310 @@ def execute_review_plan(
             "posted_message_ids": [],
         }
 
-    try:
-        resolved_thread_id = str(thread_id or "").strip()
-        if not resolved_thread_id:
-            resolved_thread_id = _ensure_plan_thread(config, store, ordered_prs, channel_id, message_id)
-
-        sources = source_map or {}
-        cooldowns = cooldown_map or {}
-        outcomes: list[PRReviewOutcome] = []
-        author_id: str | None = plan.user_id or None
-
-        for idx, number in enumerate(ordered_prs):
-            pr_source = sources.get(number, "recheck" if plan.intent == "re_review" else "new")
-            with child_span(
-                "review_pr",
-                kind=OPENINFERENCE_SPAN_KIND_CHAIN,
-                input_value={
-                    "pr_number": number,
-                    "order_index": idx,
-                    "total_prs": len(ordered_prs),
-                    "source": pr_source,
-                    "specific_asks": list(plan.specific_asks),
-                },
-                attributes={
-                    "pr.number": int(number),
-                    "review.order_index": idx,
-                    "review.total_prs": len(ordered_prs),
-                    "review.source": pr_source,
-                    "discord.thread_id": resolved_thread_id,
-                },
-            ) as pr_span:
-                if number in cooldowns:
-                    rem = int(cooldowns[number])
-                    outcome = PRReviewOutcome(
-                        number=number,
-                        status="cooldown",
-                        cooldown_seconds=rem,
-                        thread_id=resolved_thread_id,
-                    )
-                    outcomes.append(outcome)
-                    pr_span.set_attributes({"review.status": "cooldown", "review.cooldown_remaining_seconds": rem})
-                    pr_span.set_output({"pr_number": number, "status": "cooldown", "cooldown_seconds": rem})
-                    continue
-
-                try:
-                    res = perform_review(
-                        config,
-                        store,
-                        number,
-                        channel_id=channel_id,
-                        message_id=message_id or None,
-                        source=pr_source,
-                        source_title=plan.raw_text or None,
-                        post_to_discord=False,
-                        specific_asks=plan.specific_asks,
-                        total_prs_in_plan=len(ordered_prs),
-                        thread_id_override=resolved_thread_id,
-                    )
-                except Exception as error:
-                    logging.exception("Review execution failed for #%s (continuing remaining PRs)", number)
-                    _record_request_outcome(
-                        store, repository, number, message_id or None,
-                        status="failed", error=str(error), increment_attempts=True,
-                    )
-                    outcome = PRReviewOutcome(
-                        number=number,
-                        status="error",
-                        error_detail=str(error) or "reviewer hit an unexpected error",
-                        thread_id=resolved_thread_id,
-                    )
-                    outcomes.append(outcome)
-                    pr_span.set_attributes({"review.status": "error", "review.error": outcome.error_detail[:300]})
-                    pr_span.set_output({"pr_number": number, "status": "error", "error": outcome.error_detail[:300]})
-                    continue
-
-                res = res if isinstance(res, dict) else {}
-                res_status = str(res.get("status") or "")
-                if res.get("author_id") and not author_id:
-                    author_id = str(res["author_id"])
-
-                if res_status in {"reviewed", "posted"}:
-                    verdict_posted = res.get("verdict_posted")
-                    if verdict_posted is False and res.get("exhausted"):
-                        err_detail = str(res.get("detail") or f"review exhausted ({res.get('exhausted')})")
-                        outcome = PRReviewOutcome(
-                            number=number,
-                            status="error",
-                            title=str(res.get("pr_title") or ""),
-                            error_detail=err_detail,
-                            head_sha=str(res.get("head_sha") or ""),
-                            model_used=str(res.get("model_used") or ""),
-                            fallback_used=bool(res.get("fallback_used", False)),
-                            escalated=bool(res.get("escalated", False)),
-                            thread_id=resolved_thread_id,
-                        )
-                    else:
-                        outcome = PRReviewOutcome(
-                            number=number,
-                            status="reviewed",
-                            title=str(res.get("pr_title") or ""),
-                            verdict=str(res.get("verdict") or ""),
-                            ready=bool(res.get("ready", False)),
-                            bullets=tuple(res.get("bullets") or ()),
-                            findings=list(res.get("findings") or ()),
-                            head_sha=str(res.get("head_sha") or ""),
-                            author_id=res.get("author_id"),
-                            model_used=str(res.get("model_used") or ""),
-                            fallback_used=bool(res.get("fallback_used", False)),
-                            escalated=bool(res.get("escalated", False)),
-                            thread_id=resolved_thread_id,
-                        )
-                elif res_status == "cooldown":
-                    outcome = PRReviewOutcome(
-                        number=number,
-                        status="cooldown",
-                        cooldown_seconds=int(res.get("cooldown_seconds") or 0),
-                        error_detail=str(res.get("detail") or ""),
-                        thread_id=resolved_thread_id,
-                    )
-                elif res_status == "budget":
-                    outcome = PRReviewOutcome(
-                        number=number,
-                        status="budget",
-                        error_detail=str(res.get("detail") or "daily review budget exhausted"),
-                        thread_id=resolved_thread_id,
-                    )
-                elif res_status == "busy":
-                    outcome = PRReviewOutcome(
-                        number=number,
-                        status="error",
-                        error_detail=str(res.get("detail") or "already being reviewed"),
-                        thread_id=resolved_thread_id,
-                    )
-                else:
-                    outcome = PRReviewOutcome(
-                        number=number,
-                        status="error",
-                        error_detail=str(res.get("detail") or "reviewer hit an error"),
-                        thread_id=resolved_thread_id,
-                    )
-                outcomes.append(outcome)
-                pr_span.set_attributes({
-                    "review.status": outcome.status,
-                    "review.verdict": outcome.verdict,
-                    "review.findings_count": len(outcome.findings or outcome.bullets),
-                    "review.model_used": outcome.model_used,
-                    "review.fallback_used": outcome.fallback_used,
-                    "review.escalated": outcome.escalated,
-                })
-                pr_span.set_output({
-                    "pr_number": number,
-                    "status": outcome.status,
-                    "verdict": outcome.verdict,
-                    "findings_count": len(outcome.findings or outcome.bullets),
-                    "error": outcome.error_detail[:200] if outcome.error_detail else "",
-                })
-
-        composed = compose_consolidated_review(
-            config,
-            plan,
-            outcomes,
-            complete_fn=compose_complete_fn,
-        )
-        any_ready = any(o.status == "reviewed" and o.ready for o in outcomes)
-        role_id = config.review_maintainer_role_id if any_ready else None
-        # Only append tag line if not already addressed at the top or when pinging maintainers for a ready PR.
-        tag = tag_line(
-            None if (plan.user_id and composed.text.startswith(f"<@{plan.user_id}>")) else author_id,
-            role_id,
-            ready=any_ready,
-        )
-        chunks_to_post = _append_tag_line_to_chunks(list(composed.chunks), tag)
-
-        posted_ids: list[str] = []
-        if not config.review_dry_run:
-            for chunk in chunks_to_post:
-                msg = _post(resolved_thread_id, config.discord_token, chunk)
-                if isinstance(msg, dict) and msg.get("id"):
-                    posted_ids.append(str(msg["id"]))
-
-        now_iso = iso(datetime.now(UTC))
-        for outcome in outcomes:
-            if outcome.status == "reviewed":
-                store.mark_review_done(repository, outcome.number, now_iso, outcome.head_sha or "")
-                _record_request_outcome(
-                    store, repository, outcome.number, message_id or None,
-                    status="done", increment_attempts=True,
-                )
-            elif outcome.status in {"error", "budget"}:
-                _record_request_outcome(
-                    store, repository, outcome.number, message_id or None,
-                    status="failed", error=outcome.error_detail or outcome.status, increment_attempts=True,
-                )
-
-        log_decision(
-            "review_plan_posted",
-            "Posted consolidated review for %s in thread %s (%s chunk(s))",
-            ", ".join(f"#{n}" for n in ordered_prs),
-            resolved_thread_id,
-            len(chunks_to_post),
-            attributes={
-                "discord.thread_id": resolved_thread_id,
-                "review.pr_numbers": ordered_prs,
-                "review.chunks_posted": len(chunks_to_post),
-                "review.posted_message_ids": posted_ids,
-                "review.compose_model": composed.model_used,
-                "review.compose_fallback_used": composed.fallback_used,
+    outer_cm = (
+        agent_span(
+            AGENT_PR_REVIEW,
+            session_id=f"{AGENT_PR_REVIEW}:{channel_id or 'plan'}:{message_id or ordered_prs[0]}",
+            input_value={
+                "repository": repository,
+                "channel_id": str(channel_id),
+                "message_id": str(message_id),
+                "pr_numbers": ordered_prs,
+                "intent": plan.intent,
             },
+            attributes={
+                "pr.repository": repository,
+                "discord.channel_id": str(channel_id),
+                "discord.message_id": str(message_id),
+                "review.pr_numbers": ordered_prs,
+            },
+            source_type="discord",
+            source_url=discord_source_url(getattr(config, "discord_guild_id", None), channel_id, message_id),
+            source_title=truncate_source_title(
+                plan.raw_text,
+                fallback=f"PR {', '.join(f'#{n}' for n in ordered_prs)} review",
+            ),
         )
-        current_span().set_attributes({
-            "discord.thread_id": resolved_thread_id,
-            "review.pr_numbers": ordered_prs,
-            "review.posted_message_ids": posted_ids,
-            "review.chunks_posted": len(chunks_to_post),
-        })
-        return {
-            "status": "posted",
-            "thread_id": resolved_thread_id,
-            "pr_numbers": ordered_prs,
-            "outcomes": outcomes,
-            "composed": composed,
-            "posted_chunks": chunks_to_post,
-            "posted_message_ids": posted_ids,
-        }
+        if current_agent_name() is None
+        else nullcontext()
+    )
+
+    try:
+        with outer_cm as outer_span:
+            outcome = _execute_review_plan_body(
+                config,
+                store,
+                plan,
+                ordered_prs=ordered_prs,
+                channel_id=channel_id,
+                message_id=message_id,
+                source_map=source_map,
+                cooldown_map=cooldown_map,
+                thread_id=thread_id,
+                compose_complete_fn=compose_complete_fn,
+            )
+            if outer_span is not None:
+                outer_span.set_output({
+                    "status": outcome.get("status"),
+                    "thread_id": outcome.get("thread_id"),
+                    "pr_numbers": outcome.get("pr_numbers"),
+                    "posted_message_ids": outcome.get("posted_message_ids"),
+                })
+            return outcome
     except Exception:
         _unclaim_plan_post_key(store, channel_id, message_id)
         raise
 
 
+def _execute_review_plan_body(
+    config: Config,
+    store: Store,
+    plan: ReviewPlan,
+    *,
+    ordered_prs: list[int],
+    channel_id: str,
+    message_id: str,
+    source_map: dict[int, str] | None = None,
+    cooldown_map: dict[int, int] | None = None,
+    thread_id: str | None = None,
+    compose_complete_fn=None,
+) -> dict:
+    from .reviews import tag_line
+    from .tracing import (
+        OPENINFERENCE_SPAN_KIND_CHAIN,
+        child_span,
+        current_span,
+        log_decision,
+    )
+
+    repository = config.github_repository
+    resolved_thread_id = str(thread_id or "").strip()
+    if not resolved_thread_id:
+        resolved_thread_id = _ensure_plan_thread(config, store, ordered_prs, channel_id, message_id)
+
+    sources = source_map or {}
+    cooldowns = cooldown_map or {}
+    outcomes: list[PRReviewOutcome] = []
+    author_id: str | None = plan.user_id or None
+
+    for idx, number in enumerate(ordered_prs):
+        pr_source = sources.get(number, "recheck" if plan.intent == "re_review" else "new")
+        with child_span(
+            "review_pr",
+            kind=OPENINFERENCE_SPAN_KIND_CHAIN,
+            input_value={
+                "pr_number": number,
+                "order_index": idx,
+                "total_prs": len(ordered_prs),
+                "source": pr_source,
+                "specific_asks": list(plan.specific_asks),
+            },
+            attributes={
+                "pr.number": int(number),
+                "review.order_index": idx,
+                "review.total_prs": len(ordered_prs),
+                "review.source": pr_source,
+                "discord.thread_id": resolved_thread_id,
+            },
+        ) as pr_span:
+            if number in cooldowns:
+                rem = int(cooldowns[number])
+                outcome = PRReviewOutcome(
+                    number=number,
+                    status="cooldown",
+                    cooldown_seconds=rem,
+                    thread_id=resolved_thread_id,
+                )
+                outcomes.append(outcome)
+                pr_span.set_attributes({"review.status": "cooldown", "review.cooldown_remaining_seconds": rem})
+                pr_span.set_output({"pr_number": number, "status": "cooldown", "cooldown_seconds": rem})
+                continue
+
+            try:
+                res = perform_review(
+                    config,
+                    store,
+                    number,
+                    channel_id=channel_id,
+                    message_id=message_id or None,
+                    source=pr_source,
+                    source_title=plan.raw_text or None,
+                    post_to_discord=False,
+                    specific_asks=plan.specific_asks,
+                    total_prs_in_plan=len(ordered_prs),
+                    thread_id_override=resolved_thread_id,
+                )
+            except Exception as error:
+                logging.exception("Review execution failed for #%s (continuing remaining PRs)", number)
+                _record_request_outcome(
+                    store, repository, number, message_id or None,
+                    status="failed", error=str(error), increment_attempts=True,
+                )
+                outcome = PRReviewOutcome(
+                    number=number,
+                    status="error",
+                    error_detail=str(error) or "reviewer hit an unexpected error",
+                    thread_id=resolved_thread_id,
+                )
+                outcomes.append(outcome)
+                pr_span.set_attributes({"review.status": "error", "review.error": outcome.error_detail[:300]})
+                pr_span.set_output({"pr_number": number, "status": "error", "error": outcome.error_detail[:300]})
+                continue
+
+            res = res if isinstance(res, dict) else {}
+            res_status = str(res.get("status") or "")
+            if res.get("author_id") and not author_id:
+                author_id = str(res["author_id"])
+
+            if res_status in {"reviewed", "posted"}:
+                verdict_posted = res.get("verdict_posted")
+                if verdict_posted is False and res.get("exhausted"):
+                    err_detail = str(res.get("detail") or f"review exhausted ({res.get('exhausted')})")
+                    outcome = PRReviewOutcome(
+                        number=number,
+                        status="error",
+                        title=str(res.get("pr_title") or ""),
+                        error_detail=err_detail,
+                        head_sha=str(res.get("head_sha") or ""),
+                        model_used=str(res.get("model_used") or ""),
+                        fallback_used=bool(res.get("fallback_used", False)),
+                        escalated=bool(res.get("escalated", False)),
+                        thread_id=resolved_thread_id,
+                    )
+                else:
+                    outcome = PRReviewOutcome(
+                        number=number,
+                        status="reviewed",
+                        title=str(res.get("pr_title") or ""),
+                        verdict=str(res.get("verdict") or ""),
+                        ready=bool(res.get("ready", False)),
+                        bullets=tuple(res.get("bullets") or ()),
+                        findings=list(res.get("findings") or ()),
+                        head_sha=str(res.get("head_sha") or ""),
+                        author_id=res.get("author_id"),
+                        model_used=str(res.get("model_used") or ""),
+                        fallback_used=bool(res.get("fallback_used", False)),
+                        escalated=bool(res.get("escalated", False)),
+                        thread_id=resolved_thread_id,
+                    )
+            elif res_status == "cooldown":
+                outcome = PRReviewOutcome(
+                    number=number,
+                    status="cooldown",
+                    cooldown_seconds=int(res.get("cooldown_seconds") or 0),
+                    error_detail=str(res.get("detail") or ""),
+                    thread_id=resolved_thread_id,
+                )
+            elif res_status == "budget":
+                outcome = PRReviewOutcome(
+                    number=number,
+                    status="budget",
+                    error_detail=str(res.get("detail") or "daily review budget exhausted"),
+                    thread_id=resolved_thread_id,
+                )
+            elif res_status == "busy":
+                outcome = PRReviewOutcome(
+                    number=number,
+                    status="error",
+                    error_detail=str(res.get("detail") or "already being reviewed"),
+                    thread_id=resolved_thread_id,
+                )
+            else:
+                outcome = PRReviewOutcome(
+                    number=number,
+                    status="error",
+                    error_detail=str(res.get("detail") or "reviewer hit an error"),
+                    thread_id=resolved_thread_id,
+                )
+            outcomes.append(outcome)
+            pr_span.set_attributes({
+                "review.status": outcome.status,
+                "review.verdict": outcome.verdict,
+                "review.findings_count": len(outcome.findings or outcome.bullets),
+                "review.model_used": outcome.model_used,
+                "review.fallback_used": outcome.fallback_used,
+                "review.escalated": outcome.escalated,
+            })
+            pr_span.set_output({
+                "pr_number": number,
+                "status": outcome.status,
+                "verdict": outcome.verdict,
+                "findings_count": len(outcome.findings or outcome.bullets),
+                "error": outcome.error_detail[:200] if outcome.error_detail else "",
+            })
+
+    composed = compose_consolidated_review(
+        config,
+        plan,
+        outcomes,
+        complete_fn=compose_complete_fn,
+    )
+    any_ready = any(o.status == "reviewed" and o.ready for o in outcomes)
+    role_id = config.review_maintainer_role_id if any_ready else None
+    # Only append tag line if not already addressed at the top or when pinging maintainers for a ready PR.
+    tag = tag_line(
+        None if (plan.user_id and composed.text.startswith(f"<@{plan.user_id}>")) else author_id,
+        role_id,
+        ready=any_ready,
+    )
+    chunks_to_post = _append_tag_line_to_chunks(list(composed.chunks), tag)
+
+    posted_ids: list[str] = []
+    if not config.review_dry_run:
+        for chunk in chunks_to_post:
+            msg = _post(resolved_thread_id, config.discord_token, chunk)
+            if isinstance(msg, dict) and msg.get("id"):
+                posted_ids.append(str(msg["id"]))
+
+    now_iso = iso(datetime.now(UTC))
+    for outcome in outcomes:
+        if outcome.status == "reviewed":
+            store.mark_review_done(repository, outcome.number, now_iso, outcome.head_sha or "")
+            _record_request_outcome(
+                store, repository, outcome.number, message_id or None,
+                status="done", increment_attempts=True,
+            )
+        elif outcome.status in {"error", "budget"}:
+            _record_request_outcome(
+                store, repository, outcome.number, message_id or None,
+                status="failed", error=outcome.error_detail or outcome.status, increment_attempts=True,
+            )
+
+    log_decision(
+        "review_plan_posted",
+        "Posted consolidated review for %s in thread %s (%s chunk(s))",
+        ", ".join(f"#{n}" for n in ordered_prs),
+        resolved_thread_id,
+        len(chunks_to_post),
+        attributes={
+            "discord.thread_id": resolved_thread_id,
+            "review.pr_numbers": ordered_prs,
+            "review.chunks_posted": len(chunks_to_post),
+            "review.posted_message_ids": posted_ids,
+            "review.compose_model": composed.model_used,
+            "review.compose_fallback_used": composed.fallback_used,
+        },
+    )
+    current_span().set_attributes({
+        "discord.thread_id": resolved_thread_id,
+        "review.pr_numbers": ordered_prs,
+        "review.posted_message_ids": posted_ids,
+        "review.chunks_posted": len(chunks_to_post),
+    })
+    return {
+        "status": "posted",
+        "thread_id": resolved_thread_id,
+        "pr_numbers": ordered_prs,
+        "outcomes": outcomes,
+        "composed": composed,
+        "posted_chunks": chunks_to_post,
+        "posted_message_ids": posted_ids,
+    }
+
+
 def handle_thread_message(config: Config, store: Store, message: dict) -> None:
     """Answer a follow-up inside a review thread, or re-review when they say they fixed it."""
-    from .tracing import current_span, log_decision
+    from .tracing import log_decision
 
     if not config.pr_review_enabled:
         return
@@ -1537,6 +1649,56 @@ def handle_thread_message(config: Config, store: Store, message: dict) -> None:
     text = message.get("content") or ""
     message_id = str(message.get("id") or "")
     known_nums = [int(rec["number"]) for rec in records]
+    from contextlib import nullcontext
+    from .tracing import (
+        AGENT_PR_REVIEW,
+        agent_span,
+        current_agent_name,
+        discord_source_url,
+        truncate_source_title,
+    )
+
+    guild_id = str(message.get("guild_id") or getattr(config, "discord_guild_id", None) or "")
+    primary = known_nums[0]
+    outer_cm = (
+        agent_span(
+            AGENT_PR_REVIEW,
+            session_id=f"{AGENT_PR_REVIEW}:{config.github_repository}#{primary}",
+            input_value={
+                "repository": config.github_repository,
+                "pr_numbers": known_nums,
+                "thread_id": channel_id,
+                "content": text[:800],
+            },
+            attributes={
+                "pr.repository": config.github_repository,
+                "pr.number": primary,
+                "discord.thread_id": channel_id,
+                "review.mode": "followup",
+            },
+            source_type="discord",
+            source_url=discord_source_url(guild_id, channel_id, message_id),
+            source_title=truncate_source_title(text, fallback=f"PR #{primary} review thread"),
+        )
+        if current_agent_name() is None
+        else nullcontext()
+    )
+    with outer_cm:
+        _handle_thread_message_body(config, store, message, channel_id, records, known_nums)
+
+
+def _handle_thread_message_body(
+    config: Config,
+    store: Store,
+    message: dict,
+    channel_id: str,
+    records: list[dict],
+    known_nums: list[int],
+) -> None:
+    from .tracing import current_span, log_decision
+
+    text = message.get("content") or ""
+    message_id = str(message.get("id") or "")
     thread_history = ""
     if config.review_classify and config.discord_token and is_discord_id(channel_id):
         try:
@@ -1670,6 +1832,58 @@ def handle_review_channel_message(
     2. ``review_pr`` (x N in order) — review each PR sequentially with fault isolation.
     3. ``pr_review_compose`` — draft, self-check/edit, verify coverage, and post ONE reply.
     """
+    from contextlib import nullcontext
+    from .tracing import (
+        AGENT_PR_REVIEW,
+        agent_span,
+        current_agent_name,
+        discord_source_url,
+        truncate_source_title,
+    )
+
+    message_id = str(message.get("id") or "")
+    text = str(message.get("content") or "")
+    guild_id = str(message.get("guild_id") or getattr(config, "discord_guild_id", None) or "")
+    outer_cm = (
+        agent_span(
+            AGENT_PR_REVIEW,
+            session_id=f"{AGENT_PR_REVIEW}:{channel_id}:{message_id or 'msg'}",
+            input_value={"channel_id": str(channel_id), "message_id": message_id, "content": text[:800]},
+            attributes={
+                "discord.channel_id": str(channel_id),
+                "discord.message_id": message_id,
+                "pr.repository": config.github_repository,
+            },
+            source_type="discord",
+            source_url=discord_source_url(guild_id, channel_id, message_id),
+            source_title=truncate_source_title(text, fallback=f"PR review request in #{channel_id}"),
+        )
+        if current_agent_name() is None
+        else nullcontext()
+    )
+    with outer_cm as outer_span:
+        outcome = _handle_review_channel_message_body(
+            config,
+            store,
+            channel_id,
+            message,
+            plan_complete_fn=plan_complete_fn,
+            compose_complete_fn=compose_complete_fn,
+        )
+        if outer_span is not None:
+            outer_span.set_output(outcome)
+        return outcome
+
+
+def _handle_review_channel_message_body(
+    config: Config,
+    store: Store,
+    channel_id: str,
+    message: dict,
+    *,
+    plan_complete_fn=None,
+    compose_complete_fn=None,
+) -> dict:
     from .tracing import current_agent_name, current_span, log_decision
 
     message_id = str(message.get("id") or "")
@@ -1702,6 +1916,22 @@ def handle_review_channel_message(
     skipped: list[dict] = []
     cooldown_map: dict[int, int] = {}
     for number in numbers:
+        if _message_pr_already_done(store, config.github_repository, number, message_id):
+            log_decision(
+                "review_skipped",
+                "Skipping #%s in channel %s; message %s was already reviewed",
+                number,
+                channel_id,
+                message_id,
+                attributes={
+                    "pr.number": int(number),
+                    "discord.channel_id": str(channel_id),
+                    "discord.message_id": str(message_id),
+                    "review.skip_reason": "already_completed_message",
+                },
+            )
+            skipped.append({"pr_number": int(number), "reason": "already_completed_message"})
+            continue
         record = store.review_thread(config.github_repository, number)
         if record:
             remaining = cooldown_remaining(record, config.review_cooldown_seconds, datetime.now(UTC))
