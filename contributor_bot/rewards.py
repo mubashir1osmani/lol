@@ -17,6 +17,7 @@ from .present import announcement_text, invite_comment
 from .roles import ROLE_KEYS, DEFAULT_ROLE_NAMES, MergedPull, earned_role_keys
 from .schedule import UTC, iso, parse_time
 from .store import Store
+from .tracing import log_decision, record_span_event, tool_span
 
 _LOGIN = re.compile(r"[A-Za-z0-9-]+(?:\[bot\])?")
 _ROLE_ORDER = {key: index for index, key in enumerate(ROLE_KEYS)}
@@ -200,13 +201,12 @@ def apply_roles(
     match_confidence: float | None = None,
     match_evidence: str | None = None,
     present_member_ids: frozenset[str] | set[str] | None = None,
+    member_role_ids: frozenset[str] | set[str] | tuple[str, ...] | None = None,
 ) -> list[str]:
     """Grant any newly earned roles and optionally post one announcement when something is new.
 
     Returns the list of role keys newly granted during this call.
     """
-    from .tracing import log_decision, record_span_event, tool_span
-
     if not config.contributor_roles_enabled:
         return []
     if present_member_ids is not None and discord_id not in present_member_ids:
@@ -231,6 +231,7 @@ def apply_roles(
             effective_count = int(cached["total_count"])
     earned = earned_role_keys(_models(rows), lifetime_merged_count=effective_count)
     already = store.grant_keys(discord_id)
+    live_roles = frozenset(str(r) for r in member_role_ids if r) if member_role_ids is not None else None
     now = iso(datetime.now(UTC))
     log_login, log_method, log_confidence, log_evidence = _resolve_grant_log_meta(
         config,
@@ -276,6 +277,42 @@ def apply_roles(
                 "grant.announce_enabled": bool(config.roles_announce_enabled),
             },
         ) as gspan:
+            if live_roles is not None and role_id and role_id in live_roles:
+                store.record_grant(discord_id, key, name, now, announced_at=now)
+                already.add(key)
+                held_attrs = {
+                    "grant.discord_id": str(discord_id),
+                    "grant.github_login": str(log_login or "unknown"),
+                    "grant.role_key": key,
+                    "grant.role_name": name,
+                    "grant.role_id": role_id,
+                    "grant.outcome": "already_held",
+                }
+                gspan.set_attribute("grant.outcome", "already_held")
+                gspan.set_output({
+                    "granted": False,
+                    "already_held": True,
+                    "outcome": "already_held",
+                    "discord_id": str(discord_id),
+                    "github_login": str(log_login or "unknown"),
+                    "role_key": key,
+                    "role_name": name,
+                    "role_id": role_id,
+                    "method": str(log_method or "unknown"),
+                    "confidence": round(float(log_confidence), 4) if isinstance(log_confidence, (int, float)) else None,
+                    "evidence": evidence_list,
+                    "announce_enabled": bool(config.roles_announce_enabled),
+                })
+                log_decision(
+                    "role_already_held",
+                    "Discord role %s (%s) already held by discord_id=%s github_login=%s; backfilled DB without API call",
+                    name,
+                    role_id,
+                    discord_id,
+                    log_login or "unknown",
+                    attributes=held_attrs,
+                )
+                continue
             if not assign_role(
                 config,
                 discord_id,

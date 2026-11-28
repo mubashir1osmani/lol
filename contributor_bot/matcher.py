@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 import difflib
 import hashlib
 import inspect
@@ -33,6 +34,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 import unicodedata
@@ -51,7 +53,24 @@ from .api import (
     search_guild_messages,
 )
 from .config import is_discord_id
+from .review_llm import responses_litellm, run_responses_pipeline
 from .schedule import UTC, iso, parse_time
+from .tracing import (
+    AGENT_ENGAGEMENT,
+    OPENINFERENCE_SPAN_KIND_CHAIN,
+    agent_span,
+    build_trace_metadata,
+    capture_otel_context,
+    child_span,
+    configure_litellm_tracing,
+    current_agent_name,
+    ensure_otel_context,
+    get_tracer,
+    litellm_responses_is_instrumented,
+    llm_span,
+    log_decision,
+    submit_with_context,
+)
 
 DEFAULT_MATCH_MODEL = "anthropic/claude-sonnet-4-5"
 LLM_CONFIDENCE_THRESHOLD = 0.85
@@ -1230,7 +1249,7 @@ def _enrich_profiles_batch(
                 failed_logins.add(login_key)
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_worker, group) for group in uncached_groups]
+            futures = [submit_with_context(pool, _worker, group) for group in uncached_groups]
             for fut in as_completed(futures):
                 login_key, prof, was_failed = fut.result()
                 profiles[login_key] = prof
@@ -2474,15 +2493,33 @@ def _resolve_match_model(config) -> str:
 _MATCH_DECISION_TOOL_NAME = "submit_match_decision"
 _LOOKUP_GITHUB_TOOL_NAME = "lookup_github_profile"
 
+_DISCORD_MESSAGE_SIGNAL_PREFIXES = (
+    "message_evidence:",
+    "pr_link_poster:",
+    "pr_link_ownership_text",
+    "pr_link_msg:",
+)
+
+
+def _candidate_has_discord_message_evidence(pair: CandidatePair | None) -> bool:
+    if pair is None:
+        return False
+    return any(
+        str(sig or "").startswith(_DISCORD_MESSAGE_SIGNAL_PREFIXES)
+        for sig in (pair.signals or ())
+    )
+
+
 _MATCH_INSTRUCTIONS = (
     "You match a GitHub contributor to the correct Discord member from a shortlist of up to 5 candidates, "
     "or choose 'none of these' (discord_id: null) if none is clearly the same person. "
-    "You MUST require at least 2 independent corroborating signals AND confidence >= 0.85 to select a candidate. "
-    "Never accept on a single signal, common first name, or weak coincidence — return discord_id: null instead. "
+    "You MUST require at least 2 independent corroborating signals, confidence >= 0.85, AND concrete evidence from the candidate's own Discord messages "
+    "(such as message_evidence:*, pr_link_poster:*, pr_link_ownership_text, or pr_link_msg:*) to select a candidate. "
+    "Never accept on name, username, handle, or Twitter similarity alone without evidence from the person's own Discord messages — return discord_id: null instead. "
     "If the GitHub profile is sparse and you need fresh profile fields before deciding, you may call lookup_github_profile once; "
     "otherwise call submit_match_decision directly with discord_id (string matching one candidate's discord_id, or null), "
     "confidence (float 0.0 to 1.0), reason (short plain-English explanation), and evidence "
-    "(array of >= 2 distinct concrete corroborating signals used, e.g. ['name matches global_name', 'twitter matches username', 'posted PR link'])."
+    "(array of >= 2 distinct concrete corroborating signals used, including Discord message evidence)."
 )
 
 _MATCH_RESPONSES_TOOLS: list[dict] = [
@@ -2544,6 +2581,7 @@ def _select_with_llm(
     previous_response_id: str | None = None,
     previous_call_id: str | None = None,
     timeout: float = 20.0,
+    parent_otel_context=None,
 ) -> LLMSelectionResult:
     """List-wise LLM selection across up to 5 Discord candidates with explicit 'none of these'."""
     if not candidates:
@@ -2610,9 +2648,7 @@ def _select_with_llm(
                 except ValueError:
                     parsed = {}
     else:
-        from .review_llm import run_responses_pipeline
-        from .tracing import AGENT_ENGAGEMENT, build_trace_metadata
-
+        otel_ctx = parent_otel_context if parent_otel_context is not None else capture_otel_context()
         metadata = build_trace_metadata(
             AGENT_ENGAGEMENT,
             session_id=f"{AGENT_ENGAGEMENT}:role_matcher:{profile.login}",
@@ -2642,19 +2678,42 @@ def _select_with_llm(
                 }
             lookup_handlers[_LOOKUP_GITHUB_TOOL_NAME] = _lookup_github_profile
 
-        decision_dict, _raw_text, response_id, response_call_id = run_responses_pipeline(
-            model,
-            instructions=_MATCH_INSTRUCTIONS,
-            user_input=user_json,
-            tools=tools,
-            decision_tool_name=_MATCH_DECISION_TOOL_NAME,
-            lookup_handlers=lookup_handlers,
-            previous_response_id=previous_response_id,
-            previous_call_id=previous_call_id,
-            timeout=timeout,
-            metadata=metadata,
-            max_lookup_rounds=1,
-        )
+        def _traced_responses(call_model, call_input, **call_kwargs):
+            with ensure_otel_context(otel_ctx, force=True):
+                configure_litellm_tracing()
+                litellm_mod = sys.modules.get("litellm")
+                need_fallback_span = (
+                    get_tracer() is not None
+                    and not litellm_responses_is_instrumented()
+                    and bool(getattr(litellm_mod, "__file__", None))
+                )
+                if need_fallback_span:
+                    with llm_span(
+                        "responses",
+                        model=call_model,
+                        input_value=call_input,
+                        attributes={"contributor.github_login": profile.login},
+                    ) as fallback_llm:
+                        res = responses_litellm(call_model, call_input, **call_kwargs)
+                        fallback_llm.set_output({"id": res.id, "tool_calls": [tc.name for tc in res.tool_calls]})
+                        return res
+                return responses_litellm(call_model, call_input, **call_kwargs)
+
+        with ensure_otel_context(otel_ctx, force=True):
+            decision_dict, _raw_text, response_id, response_call_id = run_responses_pipeline(
+                model,
+                instructions=_MATCH_INSTRUCTIONS,
+                user_input=user_json,
+                tools=tools,
+                decision_tool_name=_MATCH_DECISION_TOOL_NAME,
+                lookup_handlers=lookup_handlers,
+                previous_response_id=previous_response_id,
+                previous_call_id=previous_call_id,
+                timeout=timeout,
+                metadata=metadata,
+                max_lookup_rounds=1,
+                responses_fn=_traced_responses,
+            )
         if isinstance(decision_dict, dict):
             parsed = decision_dict
 
@@ -2692,14 +2751,41 @@ def _select_with_llm(
     )
 
 
-def _llm_selection_accepted(result: LLMSelectionResult) -> bool:
-    """Require >= 2 independent corroborating signals AND confidence >= 0.85; no single-signal accepts."""
+def _llm_selection_accepted(
+    result: LLMSelectionResult,
+    *,
+    selected_pair: CandidatePair | None = None,
+) -> bool:
+    """Require >= 2 independent signals, confidence >= 0.85, and Discord message evidence when a candidate pair is given."""
     if not result.discord_id:
         return False
-    return (
+    if result.confidence < LLM_CONFIDENCE_THRESHOLD or len(result.evidence) < LLM_MIN_SIGNALS:
+        return False
+    if selected_pair is not None and not _candidate_has_discord_message_evidence(selected_pair):
+        return False
+    return True
+
+
+def _llm_rejection_reason(
+    result: LLMSelectionResult,
+    selected_pair: CandidatePair | None,
+) -> tuple[str, str]:
+    if not result.discord_id:
+        return "llm_none_of_these", result.reason or "none of these"
+    if (
         result.confidence >= LLM_CONFIDENCE_THRESHOLD
         and len(result.evidence) >= LLM_MIN_SIGNALS
-    )
+        and selected_pair is not None
+        and not _candidate_has_discord_message_evidence(selected_pair)
+    ):
+        detail = (
+            f"pending: no evidence from member's own Discord messages "
+            f"(candidate={result.discord_id}, conf={result.confidence:.2f}; "
+            f"name/profile similarity alone is insufficient)"
+        )
+        return "llm_no_message_evidence", detail
+    detail = result.reason or f"confidence={result.confidence:.2f}, evidence={len(result.evidence)}"
+    return "llm_below_threshold", detail
 
 
 def _disambiguate_with_reasons(
@@ -2721,8 +2807,6 @@ def _disambiguate_with_reasons(
     dict[str, tuple[str, ...]],
 ]:
     """Run list-wise _select_with_llm per author in a thread pool (never falls back to guessing)."""
-    from .tracing import OPENINFERENCE_SPAN_KIND_CHAIN, child_span
-
     del jev_transport
     if not candidates:
         return {}, "none", {}, {}, {}
@@ -2754,7 +2838,7 @@ def _disambiguate_with_reasons(
     def _run_one(login_key: str, pairs: list[CandidatePair]):
         profile = pairs[0].profile
         top_heur = pairs[0].heuristic_score if pairs else 0.0
-        member_map = {pair.member.discord_id: pair.member for pair in pairs}
+        pair_map = {pair.member.discord_id: pair for pair in pairs}
         cand_preview = [
             {
                 "discord_id": p.member.discord_id,
@@ -2786,6 +2870,7 @@ def _disambiguate_with_reasons(
                 "contributor.top_score": round(top_heur, 4),
             },
         ) as cspan:
+            match_otel_ctx = capture_otel_context()
             try:
                 res = _select_with_llm(
                     config,
@@ -2794,6 +2879,7 @@ def _disambiguate_with_reasons(
                     llm_complete=complete_fn,
                     github_getter=github_getter,
                     timeout=req_timeout,
+                    parent_otel_context=match_otel_ctx,
                 )
             except Exception as error:
                 cspan.set_attributes({
@@ -2810,7 +2896,8 @@ def _disambiguate_with_reasons(
                 })
                 return login_key, None, error
 
-            if _llm_selection_accepted(res) and res.discord_id in member_map:
+            selected_pair = pair_map.get(res.discord_id or "")
+            if selected_pair is not None and _llm_selection_accepted(res, selected_pair=selected_pair):
                 cspan.set_attributes({
                     "contributor.method": "llm",
                     "contributor.outcome": "matched",
@@ -2828,44 +2915,30 @@ def _disambiguate_with_reasons(
                     "reasoning": res.reason or "",
                     "model": res.model or model_used,
                 })
-            elif not res.discord_id:
-                cspan.set_attributes({
-                    "contributor.method": "llm",
-                    "contributor.outcome": "skipped",
-                    "contributor.skip_reason": "llm_none_of_these",
-                    "contributor.confidence": round(float(res.confidence), 4),
-                    "contributor.llm_model": str(res.model or model_used),
-                })
-                cspan.set_output({
-                    "github_login": profile.login,
-                    "outcome": "skipped",
-                    "method": "llm",
-                    "skip_reason": "llm_none_of_these",
-                    "confidence": round(float(res.confidence), 4),
-                    "evidence": list(res.evidence),
-                    "reasoning": res.reason or "none of these",
-                    "model": res.model or model_used,
-                })
             else:
-                detail = res.reason or f"confidence={res.confidence:.2f}, evidence={len(res.evidence)}"
-                cspan.set_attributes({
+                rej_reason, rej_detail = _llm_rejection_reason(res, selected_pair)
+                skip_attrs: dict[str, object] = {
                     "contributor.method": "llm",
                     "contributor.outcome": "skipped",
-                    "contributor.skip_reason": "llm_below_threshold",
+                    "contributor.skip_reason": rej_reason,
                     "contributor.confidence": round(float(res.confidence), 4),
                     "contributor.llm_model": str(res.model or model_used),
-                })
-                cspan.set_output({
+                }
+                skip_out: dict[str, object] = {
                     "github_login": profile.login,
                     "outcome": "skipped",
                     "method": "llm",
-                    "skip_reason": "llm_below_threshold",
-                    "candidate_discord_id": res.discord_id,
+                    "skip_reason": rej_reason,
                     "confidence": round(float(res.confidence), 4),
                     "evidence": list(res.evidence),
-                    "reasoning": detail,
+                    "reasoning": rej_detail,
                     "model": res.model or model_used,
-                })
+                }
+                if res.discord_id:
+                    skip_attrs["contributor.candidate_discord_id"] = str(res.discord_id)
+                    skip_out["candidate_discord_id"] = res.discord_id
+                cspan.set_attributes(skip_attrs)
+                cspan.set_output(skip_out)
             return login_key, res, None
 
     items = list(by_login.items())
@@ -2875,7 +2948,6 @@ def _disambiguate_with_reasons(
         for login_key, pairs in items:
             results_list.append(_run_one(login_key, pairs))
     else:
-        from .tracing import submit_with_context
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [submit_with_context(pool, _run_one, login_key, pairs) for login_key, pairs in items]
             for fut in as_completed(futures):
@@ -2885,7 +2957,7 @@ def _disambiguate_with_reasons(
         if traced_logins is not None:
             traced_logins.add(login_key)
         pairs = by_login[login_key]
-        member_map = {pair.member.discord_id: pair.member for pair in pairs}
+        pair_map = {pair.member.discord_id: pair for pair in pairs}
         top_heur = pairs[0].heuristic_score if pairs else 0.0
         if error is not None or res is None:
             logging.warning("List-wise LLM selection failed for %s: %s", login_key, error)
@@ -2898,19 +2970,18 @@ def _disambiguate_with_reasons(
         if response_state is not None and res.response_id:
             response_state["last_response_id"] = res.response_id
             response_state["last_response_call_id"] = res.response_call_id
-        if _llm_selection_accepted(res) and res.discord_id in member_map:
-            winners[login_key] = (member_map[res.discord_id], "llm", res.confidence)
+        selected_pair = pair_map.get(res.discord_id or "")
+        if selected_pair is not None and _llm_selection_accepted(res, selected_pair=selected_pair):
+            winners[login_key] = (selected_pair.member, "llm", res.confidence)
             ev_items = list(res.evidence)
             if res.reason and res.reason not in ev_items:
                 ev_items.append(f"reason: {res.reason}")
             evidence_by_login[login_key] = tuple(ev_items)
-        elif not res.discord_id:
-            skip_reasons[login_key] = "llm_none_of_these"
-            skip_meta[login_key] = (max(res.confidence, top_heur), res.reason or "none of these")
         else:
-            skip_reasons[login_key] = "llm_below_threshold"
-            detail = res.reason or f"confidence={res.confidence:.2f}, evidence={len(res.evidence)}"
-            skip_meta[login_key] = (res.confidence, detail)
+            rej_reason, rej_detail = _llm_rejection_reason(res, selected_pair)
+            skip_reasons[login_key] = rej_reason
+            score_val = max(res.confidence, top_heur) if rej_reason == "llm_none_of_these" else res.confidence
+            skip_meta[login_key] = (score_val, rej_detail)
 
     return winners, (f"llm:{model_used}" if any_llm_succeeded else "unavailable"), skip_reasons, skip_meta, evidence_by_login
 
@@ -3603,15 +3674,6 @@ def match_community_contributors_with_diagnostics(
     sleep_fn=time.sleep,
 ) -> tuple[list[dict], int, list[MatchDetail], MatchDiagnostics]:
     """Resolve community PR authors to LiteLLM Discord guild members with diagnostics."""
-    from contextlib import nullcontext
-    from .tracing import (
-        AGENT_ENGAGEMENT,
-        OPENINFERENCE_SPAN_KIND_CHAIN,
-        agent_span,
-        child_span,
-        current_agent_name,
-    )
-
     moment = now or datetime.now(UTC)
     repo = getattr(config, "github_repository", "") or "repo"
     logins_preview = [str(g.get("login") or "") for g in groups[:50] if g.get("login")]
@@ -4334,7 +4396,7 @@ def _match_community_contributors_with_diagnostics_impl(
                             cand_by_uid[uid] = CandidatePair(
                                 profile=old_c.profile,
                                 member=old_c.member,
-                                heuristic_score=round(min(0.95, max(old_c.heuristic_score, note_conf) + 0.10), 4),
+                                heuristic_score=round(min(1.0, max(old_c.heuristic_score, note_conf) + 0.10), 4),
                                 signals=old_c.signals + (msg_signal,),
                             )
                             updated = True
@@ -4349,13 +4411,18 @@ def _match_community_contributors_with_diagnostics_impl(
                 if updated:
                     merged_cands = sorted(
                         cand_by_uid.values(),
-                        key=lambda c: (-c.heuristic_score, c.member.discord_id),
+                        key=lambda c: (
+                            0 if _candidate_has_discord_message_evidence(c) else 1,
+                            -c.heuristic_score,
+                            c.member.discord_id,
+                        ),
                     )[:MAX_CANDIDATES_PER_AUTHOR]
                     full_scores_cache[login_key] = (full_strong, merged_cands)
 
         # Tier (d): List-wise LLM selection over remaining unmatched enriched authors.
         # Pass 1: priority pool candidates.
         if use_priority_pool and recent_index is not None:
+            recent_member_ids = {m.discord_id for m in recent_members}
             recent_candidates: list[CandidatePair] = []
             for group in eligible_pending:
                 login_key = group["login"].strip().casefold()
@@ -4371,8 +4438,32 @@ def _match_community_contributors_with_diagnostics_impl(
                     multi_author_ids=multi_author_ids,
                     rejected_discord_ids=rejected_by_login.get(login_key, set()),
                 )
-                if candidates and _llm_allowed(login_key):
-                    recent_candidates.extend(candidates)
+                _full_strong, cached_full_cands = full_scores_cache.get(login_key, (None, []))
+                cand_by_uid = {c.member.discord_id: c for c in candidates}
+                for full_c in cached_full_cands:
+                    uid = full_c.member.discord_id
+                    if uid not in recent_member_ids:
+                        continue
+                    msg_sigs = tuple(s for s in full_c.signals if s.startswith(_DISCORD_MESSAGE_SIGNAL_PREFIXES))
+                    if not msg_sigs:
+                        continue
+                    if uid in cand_by_uid:
+                        old_c = cand_by_uid[uid]
+                        merged_sigs = tuple(dict.fromkeys(old_c.signals + msg_sigs))
+                        cand_by_uid[uid] = CandidatePair(
+                            profile=old_c.profile,
+                            member=old_c.member,
+                            heuristic_score=max(old_c.heuristic_score, full_c.heuristic_score),
+                            signals=merged_sigs,
+                        )
+                    else:
+                        cand_by_uid[uid] = full_c
+                merged_recent = sorted(
+                    cand_by_uid.values(),
+                    key=lambda c: (-c.heuristic_score, c.member.discord_id),
+                )[:MAX_CANDIDATES_PER_AUTHOR]
+                if merged_recent and _llm_allowed(login_key):
+                    recent_candidates.extend(merged_recent)
 
             if recent_candidates:
                 ambiguous_candidates.extend(recent_candidates)
@@ -4530,8 +4621,6 @@ def _match_community_contributors_with_diagnostics_impl(
             )
             continue
         winning_logins.add(login_key)
-
-    from .tracing import OPENINFERENCE_SPAN_KIND_CHAIN, child_span, log_decision
 
     matched_groups: list[dict] = []
     details: list[MatchDetail] = []

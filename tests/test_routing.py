@@ -224,6 +224,18 @@ class WeeklyTests(unittest.TestCase):
         self.addCleanup(store.close)
         # No /link-github entries needed at all; optional link_store still works if present.
         store.link_account("100000000000000001", "linkedDev", 101, "2026-11-20T00:00:00+00:00")
+        for uid, gh_login, excerpt in (
+            ("200000000000000004", "gh-twit-user", "hey I'm @cooltwitter working on my litellm PR"),
+            ("200000000000000005", "gh-name-user", "hi I'm Elena Rostova, just opened a PR"),
+            ("200000000000000006", "gh-fuzzy-win", "hey I'm Marcus Vance, working on proxies"),
+        ):
+            store.save_member_identity_note(
+                uid,
+                inferred_github_login=gh_login,
+                evidence=[excerpt],
+                confidence=0.60,
+                updated_at="2026-11-25T00:00:00+00:00",
+            )
 
         gh_items = [
             {"number": 1, "title": "a", "html_url": "https://github.com/BerriAI/litellm/pull/1", "user": {"login": "linkedDev", "type": "User", "id": 101}, "author_association": "CONTRIBUTOR"},
@@ -391,6 +403,13 @@ class WeeklyTests(unittest.TestCase):
         # Fallback to review_model when MATCH_MODEL is unset.
         store2 = Store(str(Path(directory.name) / "fallback.db"))
         self.addCleanup(store2.close)
+        store2.save_member_identity_note(
+            "200000000000000006",
+            inferred_github_login="gh-fuzzy-win",
+            evidence=["hey I'm Marcus Vance, working on proxies"],
+            confidence=0.60,
+            updated_at="2026-11-25T00:00:00+00:00",
+        )
         cfg_fallback = Config(
             "token", "123", "456",
             discord_guild_id="333",

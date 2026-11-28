@@ -15,6 +15,7 @@ import logging
 import threading
 
 from .config import Config
+from .engagement_agent import run_daily_roles, run_weekly_summary
 from .interactions import (
     LINKS_BACKFILL_SLASH_COMMANDS,
     MERGED_SLASH_COMMANDS,
@@ -27,8 +28,10 @@ from .links_backfill import record_pr_links_from_message
 from .matcher import record_recent_poster
 from .message_router import is_review_channel_allowed, route_and_dispatch_message
 from .pr_review_agent import handle_thread_followup
+from .roles_sync import log_roles_daily_boot_status, rehydrate_grants_from_discord
 from .store import Store
 from .support_agent import is_support_channel_allowed
+from .weekly import log_weekly_boot_status
 
 
 DEFAULT_BOT_STATUS_TEXT = "skedaddling 🏃‍♂️"
@@ -333,9 +336,6 @@ def _start_weekly_task(discord, client, config, store):
     if store is None or (not config.merged_weekly_enabled and not roles_daily):
         return None
     from discord.ext import tasks
-    from .engagement_agent import run_daily_roles, run_weekly_summary
-    from .roles_sync import log_roles_daily_boot_status
-    from .weekly import log_weekly_boot_status
 
     @tasks.loop(seconds=60)
     async def merged_weekly_post():
@@ -366,10 +366,15 @@ def _start_weekly_task(discord, client, config, store):
                 guild = client.get_guild(int(config.discord_guild_id))
             except (TypeError, ValueError):
                 guild = None
+        loop = asyncio.get_running_loop()
         if config.merged_weekly_enabled:
             await asyncio.to_thread(log_weekly_boot_status, config, store, guild=guild)
         if roles_daily:
             await asyncio.to_thread(log_roles_daily_boot_status, config, store)
+            try:
+                await asyncio.to_thread(rehydrate_grants_from_discord, config, store, guild=guild, loop=loop)
+            except Exception:
+                logging.exception("Boot contributor role grant rehydration failed")
 
     @merged_weekly_post.error
     async def on_weekly_error(error):

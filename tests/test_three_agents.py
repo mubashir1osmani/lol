@@ -919,6 +919,13 @@ class LensObservabilityParityTests(unittest.TestCase):
             "cached-neg-user": {"login": "cached-neg-user", "name": "Sam K", "bio": "rust dev", "company": "", "twitterUsername": None, "websiteUrl": None, "location": None, "email": None, "socialAccounts": {"nodes": []}, "readme": None},
             "zzz-unmatched": {"login": "zzz-unmatched", "name": "Qux Bar", "bio": "something else", "company": "", "twitterUsername": None, "websiteUrl": None, "location": None, "email": None, "socialAccounts": {"nodes": []}, "readme": None},
         }
+        self.store.save_member_identity_note(
+            "100000000000000001",
+            inferred_github_login="alex-builds",
+            evidence=["Mentioned building litellm adapters in #contributing"],
+            confidence=0.60,
+            updated_at="2026-11-28T00:00:00+00:00",
+        )
 
         def fake_graphql(_token, query, variables):
             if "BatchProfiles" not in query:
