@@ -27,6 +27,7 @@ from .pr_board import sync_pr_board
 from .review_job import poll_review_channels, recover_pending_reviews
 from .roles_sync import (
     log_roles_daily_boot_status,
+    rehydrate_grants_from_discord_on_boot,
     revalidate_all_grants_on_boot,
     run_daily_roles_if_due,
     run_roles_backfill,
@@ -173,6 +174,10 @@ def main(argv: list[str] | None = None) -> None:
                 if config.pr_board_enabled:
                     sync_pr_board(config, store)
                 if config.contributor_roles_enabled:
+                    try:
+                        rehydrate_grants_from_discord_on_boot(config, store)
+                    except Exception:
+                        logging.exception("Boot grant rehydration from live Discord roles failed")
                     run_daily_roles_if_due(config, store)
             finally:
                 store.close()
@@ -367,6 +372,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
     next_board_sync = 0.0
     next_lifecycle_poll = 0.0
     next_kb_refresh = 0.0
+    boot_grants_rehydrated = False
     boot_backfill_started = False
     while not stop_event.is_set():
         gateway_live = gateway is not None and gateway.connected.is_set()
@@ -407,6 +413,15 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
                         revalidate_all_grants_on_boot(config, store, guild=guild, loop=loop)
                     except Exception:
                         logging.exception("Boot all-grants re-validation failed")
+                if not boot_grants_rehydrated:
+                    try:
+                        rehydrated = rehydrate_grants_from_discord_on_boot(
+                            config, store, guild=guild, loop=loop
+                        )
+                        if rehydrated is not None:
+                            boot_grants_rehydrated = True
+                    except Exception:
+                        logging.exception("Boot grant rehydration from live Discord roles failed")
                 if not boot_backfill_started and should_run_boot_backfill(config, store):
                     boot_backfill_started = True
                     logging.info("Starting one-time contributor roles backfill on boot (ROLES_BACKFILL_ON_BOOT=true)")

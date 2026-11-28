@@ -59,6 +59,8 @@ from .rewards import (
     revoke_contributor_roles,
 )
 from .roles import (
+    DEFAULT_ROLE_NAMES,
+    ROLE_KEYS,
     _agent_label,
     qualifies_agent_builder,
     qualifies_provider_wizard,
@@ -152,6 +154,15 @@ def _try_release_lease(store: Store | None, lock_name: str, owner_id: str) -> No
 
 
 @dataclass(frozen=True)
+class GrantRehydrationResult:
+    members_scanned: int
+    members_with_roles: int
+    roles_recorded: int
+    roles_already_in_db: int
+    members_source: str = ""
+
+
+@dataclass(frozen=True)
 class GrantsRevalidationResult:
     checked: int
     kept: int
@@ -172,6 +183,7 @@ class RolesPollResult:
     files_skipped: int = 0
     rate_limited: bool = False
     timed_out: bool = False
+    roles_already_held: int = 0
 
 
 @dataclass(frozen=True)
@@ -190,6 +202,7 @@ class BackfillResult:
     total_windows: int = 0
     windows_done_total: int = 0
     enrichment_deferred: int = 0
+    roles_already_held: int = 0
 
 
 def _checkpoint_key(repository: str) -> str:
@@ -692,6 +705,37 @@ def _resolve_stored_discord_id(
     return candidate
 
 
+def _load_present_members_with_source(
+    config: Config,
+    *,
+    guild=None,
+    loop=None,
+    members=None,
+    rest_fetcher=None,
+) -> tuple[list, frozenset[str], str]:
+    """Return ``(guild_members, present_member_ids, source)`` for live guild inspection."""
+    if members is not None:
+        member_list = list(members)
+        return (
+            member_list,
+            frozenset(m.discord_id for m in member_list if getattr(m, "discord_id", None)),
+            "injected",
+        )
+    guild_id = config.discord_guild_id or (str(getattr(guild, "id", "")) if guild is not None else None)
+    member_list, source = load_guild_members_with_source(
+        guild,
+        loop=loop,
+        guild_id=guild_id,
+        discord_token=config.discord_token,
+        rest_fetcher=rest_fetcher,
+    )
+    return (
+        member_list,
+        frozenset(m.discord_id for m in member_list if getattr(m, "discord_id", None)),
+        source,
+    )
+
+
 def _load_present_members(
     config: Config,
     *,
@@ -701,18 +745,28 @@ def _load_present_members(
     rest_fetcher=None,
 ) -> tuple[list, frozenset[str]]:
     """Return ``(guild_members, present_member_ids)`` for verifying current guild membership."""
-    if members is not None:
-        member_list = list(members)
-        return member_list, frozenset(m.discord_id for m in member_list if getattr(m, "discord_id", None))
-    guild_id = config.discord_guild_id or (str(getattr(guild, "id", "")) if guild is not None else None)
-    member_list, _source = load_guild_members_with_source(
-        guild,
+    member_list, present_ids, _source = _load_present_members_with_source(
+        config,
+        guild=guild,
         loop=loop,
-        guild_id=guild_id,
-        discord_token=config.discord_token,
+        members=members,
         rest_fetcher=rest_fetcher,
     )
-    return member_list, frozenset(m.discord_id for m in member_list if getattr(m, "discord_id", None))
+    return member_list, present_ids
+
+
+def _member_roles_map(members: list | tuple | None) -> dict[str, frozenset[str]]:
+    """Map ``discord_id -> frozenset(live_role_ids)`` from loaded guild member objects."""
+    if not members:
+        return {}
+    mapping: dict[str, frozenset[str]] = {}
+    for member in members:
+        discord_id = getattr(member, "discord_id", None)
+        if not discord_id:
+            continue
+        raw_roles = getattr(member, "role_ids", ()) or ()
+        mapping[str(discord_id)] = frozenset(str(rid) for rid in raw_roles if rid)
+    return mapping
 
 
 def _match_authors(
@@ -873,6 +927,8 @@ def _grant_roles_for_stored_matches(
     count_fetcher=None,
     deadline: float | None = None,
     present_member_ids: frozenset[str] | set[str] | None = None,
+    member_roles_by_id: dict[str, frozenset[str]] | None = None,
+    already_held_out: list[str] | None = None,
     guild=None,
     loop=None,
     members=None,
@@ -885,13 +941,15 @@ def _grant_roles_for_stored_matches(
         return 0, False
 
     if present_member_ids is None:
-        _loaded, present_member_ids = _load_present_members(
+        loaded_members, present_member_ids = _load_present_members(
             config,
             guild=guild,
             loop=loop,
             members=members,
             rest_fetcher=rest_fetcher,
         )
+        if member_roles_by_id is None:
+            member_roles_by_id = _member_roles_map(loaded_members)
     if not present_member_ids:
         logging.warning("Skipping stored-match role grants for %s: guild member list unavailable", repo)
         return 0, False
@@ -978,6 +1036,12 @@ def _grant_roles_for_stored_matches(
                 match_confidence=float(match["confidence"]) if match.get("confidence") is not None else None,
                 match_evidence=str(match.get("evidence") or ""),
                 present_member_ids=present_member_ids,
+                member_role_ids=(
+                    member_roles_by_id.get(discord_id)
+                    if member_roles_by_id is not None
+                    else None
+                ),
+                already_held_out=already_held_out,
             )
             roles_granted += len(granted)
         except TransientAPIError as error:
@@ -1163,6 +1227,7 @@ def poll_merged_prs_for_roles(
         # Grant roles for recent confirmed matches first (verifying current guild presence + GitHub PRs).
         stored_roles_granted = 0
         stored_rate_limited = False
+        already_held_roles: list[str] = []
         if store.all_confirmed_matches(matched_since=window_start_iso):
             _gm, present_ids = _ensure_guild_members()
             stored_roles_granted, stored_rate_limited = _grant_roles_for_stored_matches(
@@ -1175,6 +1240,8 @@ def poll_merged_prs_for_roles(
                 count_fetcher=count_fetcher,
                 deadline=(deadline - 30.0) if deadline is not None else None,
                 present_member_ids=present_ids,
+                member_roles_by_id=_member_roles_map(_gm),
+                already_held_out=already_held_roles,
             )
 
         numbers: set[int] = set()
@@ -1435,6 +1502,7 @@ def poll_merged_prs_for_roles(
         flush_tracing()
 
         roles_granted = stored_roles_granted
+        member_roles_by_id = _member_roles_map(gm)
         with child_span(
             "grant_roles",
             kind=OPENINFERENCE_SPAN_KIND_CHAIN,
@@ -1469,6 +1537,8 @@ def poll_merged_prs_for_roles(
                         lifetime_merged_count=lifetime_count,
                         github_login=login,
                         present_member_ids=present_ids,
+                        member_role_ids=member_roles_by_id.get(discord_id),
+                        already_held_out=already_held_roles,
                     )
                     roles_granted += len(granted)
                 except TransientAPIError as error:
@@ -1477,12 +1547,14 @@ def poll_merged_prs_for_roles(
                     break
             grant_step_span.set_attributes({
                 "engagement.roles_granted": roles_granted,
+                "engagement.roles_already_held": len(already_held_roles),
                 "engagement.rate_limited": bool(rate_limited),
             })
             grant_step_span.set_output({
                 "authors_to_grant": len(resolved_map),
                 "stored_roles_granted": stored_roles_granted,
                 "roles_granted": roles_granted,
+                "roles_already_held": len(already_held_roles),
                 "rate_limited": bool(rate_limited),
             })
         flush_tracing()
@@ -1552,6 +1624,7 @@ def poll_merged_prs_for_roles(
         flush_tracing()
 
         duration_s = round(time.monotonic() - t_start, 3)
+        roles_already_held = len(already_held_roles)
         poll_attrs = {
             "engagement.prs_discovered": len(numbers),
             "engagement.prs_stored": stored,
@@ -1561,6 +1634,7 @@ def poll_merged_prs_for_roles(
             "engagement.authors_evaluated": len(author_list),
             "engagement.authors_matched": matched_count,
             "engagement.roles_granted": roles_granted,
+            "engagement.roles_already_held": roles_already_held,
             "engagement.duration_seconds": duration_s,
             "engagement.announce_enabled": bool(config.roles_announce_enabled),
             "engagement.rate_limited": bool(rate_limited),
@@ -1575,6 +1649,7 @@ def poll_merged_prs_for_roles(
             "authors_evaluated": len(author_list),
             "authors_matched": matched_count,
             "roles_granted": roles_granted,
+            "roles_already_held": roles_already_held,
             "duration_seconds": duration_s,
             "announce_enabled": bool(config.roles_announce_enabled),
             "rate_limited": bool(rate_limited),
@@ -1590,7 +1665,7 @@ def poll_merged_prs_for_roles(
             log_decision(
                 "roles_poll_complete",
                 "Contributor roles poll for %s complete: discovered=%d stored=%d existing=%d "
-                "excluded=%d files_skipped=%d matched=%d/%d roles_granted=%d in %.2fs",
+                "excluded=%d files_skipped=%d matched=%d/%d roles_granted=%d roles_already_held=%d in %.2fs",
                 repo,
                 len(numbers),
                 stored,
@@ -1600,6 +1675,7 @@ def poll_merged_prs_for_roles(
                 matched_count,
                 len(author_list),
                 roles_granted,
+                roles_already_held,
                 duration_s,
                 attributes=poll_attrs,
             )
@@ -1627,6 +1703,7 @@ def poll_merged_prs_for_roles(
             files_skipped=files_skipped,
             rate_limited=rate_limited,
             timed_out=timed_out,
+            roles_already_held=roles_already_held,
         )
 
 
@@ -2209,6 +2286,8 @@ def run_roles_backfill(
             timed_out = True
 
         login_by_uid = {a["user_id"]: a["login"] for a in eligible_authors}
+        bf_member_roles = _member_roles_map(bf_members)
+        bf_already_held: list[str] = []
         contributors_granted = 0
         roles_granted = 0
         for uid, discord_id in resolved_map.items():
@@ -2234,6 +2313,8 @@ def run_roles_backfill(
                     lifetime_merged_count=lifetime_count,
                     github_login=login_by_uid[uid],
                     present_member_ids=bf_present_ids,
+                    member_role_ids=bf_member_roles.get(discord_id),
+                    already_held_out=bf_already_held,
                 )
             except TransientAPIError as error:
                 logging.warning("Backfill role assignment hit rate limit for %s: %s", discord_id, error)
@@ -2314,6 +2395,7 @@ def run_roles_backfill(
             total_windows=total_windows,
             windows_done_total=windows_done_total,
             enrichment_deferred=enrichment_deferred,
+            roles_already_held=len(bf_already_held),
         )
         if outer_backfill_span is not None:
             phase = "completed" if completed else "incomplete"
@@ -2323,6 +2405,7 @@ def run_roles_backfill(
                 "engagement.authors_evaluated": len(eligible_authors),
                 "engagement.authors_matched": matched_count,
                 "engagement.roles_granted": roles_granted,
+                "engagement.roles_already_held": len(bf_already_held),
                 "engagement.rate_limited": bool(rate_limited),
                 "engagement.timed_out": bool(timed_out),
             })
@@ -2334,6 +2417,7 @@ def run_roles_backfill(
                 "authors_evaluated": len(eligible_authors),
                 "authors_matched": matched_count,
                 "roles_granted": roles_granted,
+                "roles_already_held": len(bf_already_held),
                 "completed": completed,
                 "rate_limited": rate_limited,
                 "timed_out": timed_out,
@@ -2375,6 +2459,112 @@ def format_backfill_result(result: BackfillResult | None) -> str:
 
 def _grants_revalidation_key(repository: str) -> str:
     return f"grants_revalidated_v2:{repository.lower()}"
+
+
+_grants_rehydration_lock = threading.Lock()
+
+
+def rehydrate_grants_from_discord_on_boot(
+    config: Config,
+    store: Store | None,
+    *,
+    guild=None,
+    loop=None,
+    members=None,
+    now: datetime | None = None,
+    rest_fetcher=None,
+) -> GrantRehydrationResult | None:
+    """Rehydrate ``role_grants`` from live Discord member roles on boot.
+
+    Because the SQLite DB may be wiped on deploy, live Discord member roles are
+    the source of truth for roles contributors already hold. Backfills matching
+    rows with ``source='already_held'`` and ``announced_at=<now>`` (idempotent
+    ``INSERT OR IGNORE``, no Discord mutation API calls, zero announcement
+    eligibility, and never subject to boot revalidation revocations).
+
+    Returns ``None`` when contributor roles are disabled or guild members are
+    unavailable (allowing the caller to retry once the guild is ready).
+    """
+    if not config.contributor_roles_enabled or store is None:
+        return None
+    role_id_to_key: dict[str, tuple[str, str]] = {}
+    for key in ROLE_KEYS:
+        rid = (config.role_ids.get(key) or "").strip()
+        if rid:
+            name = config.role_names.get(key) or DEFAULT_ROLE_NAMES[key]
+            role_id_to_key[rid] = (key, name)
+    if not role_id_to_key:
+        return GrantRehydrationResult(0, 0, 0, 0, "no_configured_roles")
+
+    if not _grants_rehydration_lock.acquire(blocking=False):
+        return None
+    try:
+        moment = now or datetime.now(UTC)
+        moment_iso = iso(moment)
+        guild_members, _present_ids, members_source = _load_present_members_with_source(
+            config,
+            guild=guild,
+            loop=loop,
+            members=members,
+            rest_fetcher=rest_fetcher,
+        )
+        if not guild_members:
+            logging.warning(
+                "Boot grant rehydration deferred for %s: guild members unavailable (source=%s)",
+                config.github_repository,
+                members_source or "unknown",
+            )
+            return None
+
+        members_with_roles = 0
+        roles_recorded = 0
+        roles_already_in_db = 0
+        for member in guild_members:
+            discord_id = getattr(member, "discord_id", None)
+            if not discord_id:
+                continue
+            member_roles = getattr(member, "role_ids", ()) or ()
+            matched_any = False
+            for rid in member_roles:
+                entry = role_id_to_key.get(str(rid))
+                if entry is None:
+                    continue
+                matched_any = True
+                role_key, role_name = entry
+                inserted = store.record_grant(
+                    str(discord_id),
+                    role_key,
+                    role_name,
+                    moment_iso,
+                    announced_at=moment_iso,
+                    source="already_held",
+                )
+                if inserted:
+                    roles_recorded += 1
+                else:
+                    roles_already_in_db += 1
+            if matched_any:
+                members_with_roles += 1
+
+        logging.info(
+            "Boot grant rehydration for %s complete: members_scanned=%d members_with_roles=%d "
+            "roles_recorded=%d roles_already_in_db=%d source=%s",
+            config.github_repository,
+            len(guild_members),
+            members_with_roles,
+            roles_recorded,
+            roles_already_in_db,
+            members_source or "unknown",
+        )
+        return GrantRehydrationResult(
+            members_scanned=len(guild_members),
+            members_with_roles=members_with_roles,
+            roles_recorded=roles_recorded,
+            roles_already_in_db=roles_already_in_db,
+            members_source=members_source or "unknown",
+        )
+    finally:
+        _grants_rehydration_lock.release()
 
 
 def should_run_grants_revalidation(config: Config, store: Store | None) -> bool:
@@ -2445,7 +2635,11 @@ def revalidate_all_grants_on_boot(
             return None
 
         all_confirmed = store.all_confirmed_matches()
-        granted_ids = set(store.all_granted_discord_ids()) if hasattr(store, "all_granted_discord_ids") else set()
+        granted_ids = (
+            set(store.all_granted_discord_ids(include_already_held=False))
+            if hasattr(store, "all_granted_discord_ids")
+            else set()
+        )
         confirmed_by_discord: dict[str, list[dict]] = {}
         for row in all_confirmed:
             uid_s = str(row.get("discord_id") or "").strip()

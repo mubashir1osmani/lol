@@ -592,6 +592,7 @@ class AutoRolesBackfillTests(unittest.TestCase):
         ))
         with mock.patch("contributor_bot.main.log_weekly_boot_status"), \
              mock.patch("contributor_bot.main.post_weekly_if_due", side_effect=failing_weekly), \
+             mock.patch("contributor_bot.main.rehydrate_grants_from_discord_on_boot", return_value=None), \
              mock.patch("contributor_bot.main.run_daily_roles_if_due", side_effect=fake_daily_roles), \
              mock.patch("contributor_bot.main._run_boot_backfill", side_effect=fake_boot), \
              mock.patch("contributor_bot.main.threading.Thread", inline_thread):

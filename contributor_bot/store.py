@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS role_grants (
     role_name TEXT NOT NULL,
     granted_at TEXT NOT NULL,
     announced_at TEXT,
+    source TEXT NOT NULL DEFAULT 'granted',
     PRIMARY KEY (discord_id, role_key)
 );
 
@@ -337,6 +338,9 @@ class Store:
             gdm_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(github_discord_matches)")}
             if gdm_columns and "evidence" not in gdm_columns:
                 self._conn.execute("ALTER TABLE github_discord_matches ADD COLUMN evidence TEXT NOT NULL DEFAULT ''")
+            rg_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(role_grants)")}
+            if rg_columns and "source" not in rg_columns:
+                self._conn.execute("ALTER TABLE role_grants ADD COLUMN source TEXT NOT NULL DEFAULT 'granted'")
             # One-time migration for the bogus 2026-W48 mark created by an ephemeral /merged-this-week preview.
             # Guarded by schema_migrations so it runs at most once and never touches legitimate public posts.
             migration_name = "clear_bogus_2026_w48_preview_v1"
@@ -649,7 +653,7 @@ class Store:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT discord_id, role_key, role_name, granted_at, announced_at
+                SELECT discord_id, role_key, role_name, granted_at, announced_at, source
                 FROM role_grants
                 WHERE discord_id = ?
                 ORDER BY granted_at ASC, role_key ASC
@@ -673,15 +677,29 @@ class Store:
                 self._conn.commit()
         return keys
 
-    def record_grant(self, discord_id: str, role_key: str, role_name: str, granted_at: str) -> bool:
-        """Insert a grant. Return False when this Discord user already has the role key."""
+    def record_grant(
+        self,
+        discord_id: str,
+        role_key: str,
+        role_name: str,
+        granted_at: str,
+        *,
+        announced_at: str | None = None,
+        source: str = "granted",
+    ) -> bool:
+        """Insert a grant. Return False when this Discord user already has the role key.
+
+        Pass ``announced_at`` (e.g. ``granted_at``) and ``source="already_held"`` when
+        backfilling a role the member already holds on Discord so the row is never
+        eligible for re-announcement.
+        """
         with self._lock:
             cursor = self._conn.execute(
                 """
-                INSERT OR IGNORE INTO role_grants (discord_id, role_key, role_name, granted_at, announced_at)
-                VALUES (?, ?, ?, ?, NULL)
+                INSERT OR IGNORE INTO role_grants (discord_id, role_key, role_name, granted_at, announced_at, source)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (discord_id, role_key, role_name, granted_at),
+                (discord_id, role_key, role_name, granted_at, announced_at, source or "granted"),
             )
             self._conn.commit()
             return cursor.rowcount == 1
@@ -709,11 +727,16 @@ class Store:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def all_granted_discord_ids(self) -> list[str]:
+    def all_granted_discord_ids(self, *, include_already_held: bool = True) -> list[str]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT DISTINCT discord_id FROM role_grants ORDER BY discord_id"
-            ).fetchall()
+            if include_already_held:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT discord_id FROM role_grants ORDER BY discord_id"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT discord_id FROM role_grants WHERE source != 'already_held' ORDER BY discord_id"
+                ).fetchall()
         return [str(row["discord_id"]) for row in rows]
 
     def delete_grant(self, discord_id: str, role_key: str) -> bool:

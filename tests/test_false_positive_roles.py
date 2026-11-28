@@ -623,6 +623,7 @@ class OneToOneGuildPresenceAndGitHubTruthTests(unittest.TestCase):
                 match_confidence=0.96,
                 match_evidence="exact_identity:present-dev->present_dev",
                 present_member_ids=frozenset({"500000000000000003"}),
+                member_role_ids=frozenset(),
             )
         self.assertEqual(granted_ok, ["contributor"])
         add_role_ok.assert_called_once()

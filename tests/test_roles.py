@@ -264,14 +264,14 @@ class GrantTests(unittest.TestCase):
                 repository="BerriAI/litellm", number=7, github_user_id=5, github_login="octocat",
                 merged_at="2026-11-02T03:04:05+00:00", title="docs", labels=[], files=["docs/readme.md"],
             )
-            with mock.patch("contributor_bot.rewards.add_member_role", side_effect=RuntimeError("discord.com returned HTTP 403")) as add, mock.patch("contributor_bot.rewards.post_message") as post, self.assertLogs(level="ERROR") as logs:
+            with mock.patch("contributor_bot.rewards.fetch_guild_member", return_value={"roles": []}), mock.patch("contributor_bot.rewards.add_member_role", side_effect=RuntimeError("discord.com returned HTTP 403")) as add, mock.patch("contributor_bot.rewards.post_message") as post, self.assertLogs(level="ERROR") as logs:
                 apply_roles(config, store, "111", 5, pr_number=7, shoutout=True)
             add.assert_called_once()
             post.assert_not_called()
             self.assertEqual(store.grant_keys("111"), set())
             self.assertIn("Manage Roles", "\n".join(logs.output))
             self.assertIn("above", "\n".join(logs.output))
-            with mock.patch("contributor_bot.rewards.add_member_role") as add, mock.patch("contributor_bot.rewards.post_message", return_value={"id": "1", "channel_id": "789"}) as post:
+            with mock.patch("contributor_bot.rewards.fetch_guild_member", return_value={"roles": []}), mock.patch("contributor_bot.rewards.add_member_role") as add, mock.patch("contributor_bot.rewards.post_message", return_value={"id": "1", "channel_id": "789"}) as post:
                 apply_roles(config, store, "111", 5, pr_number=7, shoutout=True)
             self.assertEqual(add.call_args.args[2], "1001")
             self.assertIn("just shipped #7 and became a contributor", post.call_args.args[2]["content"])
@@ -309,7 +309,7 @@ class BackfillTests(unittest.TestCase):
                         "title": "docs", "user": {"login": "octocat", "id": 5, "type": "User"},
                         "labels": [{"name": "docs"}]}
 
-            with mock.patch.object(backfill, "datetime", Frozen), mock.patch.object(backfill, "fetch_merged_numbers", return_value={1, 2}) as search, mock.patch.object(backfill, "fetch_pull_request", side_effect=pull_response), mock.patch.object(backfill, "fetch_pull_files", return_value=["docs/readme.md"]), mock.patch.object(backfill.time, "sleep"), mock.patch("contributor_bot.rewards.add_member_role") as add, mock.patch("contributor_bot.rewards.post_message", return_value={"id": "1", "channel_id": "789"}) as post:
+            with mock.patch.object(backfill, "datetime", Frozen), mock.patch.object(backfill, "fetch_merged_numbers", return_value={1, 2}) as search, mock.patch.object(backfill, "fetch_pull_request", side_effect=pull_response), mock.patch.object(backfill, "fetch_pull_files", return_value=["docs/readme.md"]), mock.patch.object(backfill.time, "sleep"), mock.patch("contributor_bot.rewards.fetch_guild_member", return_value={"roles": []}), mock.patch("contributor_bot.rewards.add_member_role") as add, mock.patch("contributor_bot.rewards.post_message", return_value={"id": "1", "channel_id": "789"}) as post:
                 backfill.backfill_merged_pulls(config)
                 self.assertEqual(search.call_count, 1)
                 backfill.backfill_merged_pulls(config)

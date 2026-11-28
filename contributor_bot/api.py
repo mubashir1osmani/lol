@@ -213,6 +213,7 @@ def _discord_request_allowed(method: str, path: str) -> bool:
     if method == "GET" and (
         re.fullmatch(rf"/api/v10/guilds/{_SNOWFLAKE}/channels", path)
         or re.fullmatch(rf"/api/v10/guilds/{_SNOWFLAKE}/members", path)
+        or re.fullmatch(rf"/api/v10/guilds/{_SNOWFLAKE}/members/{_SNOWFLAKE}", path)
         or re.fullmatch(rf"/api/v10/guilds/{_SNOWFLAKE}/members/search", path)
         or re.fullmatch(rf"/api/v10/guilds/{_SNOWFLAKE}/messages/search", path)
     ):
@@ -1203,6 +1204,31 @@ def fetch_guild_members(
             break
         after = last_id
     return collected
+
+
+def fetch_guild_member(
+    guild_id: str,
+    user_id: str,
+    token: str,
+) -> dict[str, Any] | None:
+    """Fetch a single guild member (including live ``roles``) over Discord REST.
+
+    Returns ``None`` when Discord returns HTTP 404 (member not in guild).
+    """
+    if not is_discord_id(guild_id):
+        raise ValueError("Unexpected Discord guild ID")
+    if not is_discord_id(user_id):
+        raise ValueError("Unexpected Discord user ID")
+    try:
+        payload = _request_json(Request(
+            f"{DISCORD_API}/guilds/{guild_id}/members/{user_id}",
+            headers=_discord_headers(token),
+        ))
+    except RuntimeError as error:
+        if "HTTP 404" in str(error):
+            return None
+        raise
+    return payload if isinstance(payload, dict) else None
 
 
 def search_guild_members(

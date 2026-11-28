@@ -334,7 +334,7 @@ def _start_weekly_task(discord, client, config, store):
         return None
     from discord.ext import tasks
     from .engagement_agent import run_daily_roles, run_weekly_summary
-    from .roles_sync import log_roles_daily_boot_status
+    from .roles_sync import log_roles_daily_boot_status, rehydrate_grants_from_discord_on_boot
     from .weekly import log_weekly_boot_status
 
     @tasks.loop(seconds=60)
@@ -370,6 +370,13 @@ def _start_weekly_task(discord, client, config, store):
             await asyncio.to_thread(log_weekly_boot_status, config, store, guild=guild)
         if roles_daily:
             await asyncio.to_thread(log_roles_daily_boot_status, config, store)
+            try:
+                loop = asyncio.get_running_loop()
+                await asyncio.to_thread(
+                    rehydrate_grants_from_discord_on_boot, config, store, guild=guild, loop=loop
+                )
+            except Exception:
+                logging.exception("Gateway boot grant rehydration from live Discord roles failed")
 
     @merged_weekly_post.error
     async def on_weekly_error(error):

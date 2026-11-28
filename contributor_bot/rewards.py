@@ -7,6 +7,7 @@ from datetime import datetime
 from .api import (
     TransientAPIError,
     add_member_role,
+    fetch_guild_member,
     fetch_pull_files,
     post_issue_comment,
     post_message,
@@ -200,8 +201,16 @@ def apply_roles(
     match_confidence: float | None = None,
     match_evidence: str | None = None,
     present_member_ids: frozenset[str] | set[str] | None = None,
+    member_role_ids: frozenset[str] | set[str] | tuple[str, ...] | None = None,
+    member_fetcher=None,
+    already_held_out: list[str] | None = None,
 ) -> list[str]:
     """Grant any newly earned roles and optionally post one announcement when something is new.
+
+    Checks the member's live Discord roles before granting: if the member already
+    holds a role on Discord (for example after a DB wipe on deploy), records it as
+    ``already_held`` with ``announced_at`` set (no Discord API call, no ``grant_role``
+    span, not counted in returned ``newly_granted``, and no announcement eligibility).
 
     Returns the list of role keys newly granted during this call.
     """
@@ -243,6 +252,48 @@ def apply_roles(
         match_evidence=match_evidence,
     )
     evidence_list = [part.strip() for part in (log_evidence or "").split(";") if part.strip()]
+
+    missing_in_db = [key for key in earned if key not in already]
+    live_role_ids: frozenset[str] | None = None
+    if missing_in_db:
+        if member_role_ids is not None:
+            live_role_ids = frozenset(str(rid) for rid in member_role_ids if rid)
+        elif config.discord_guild_id and config.discord_token:
+            fetcher = member_fetcher or fetch_guild_member
+            try:
+                live_member = fetcher(config.discord_guild_id, discord_id, config.discord_token)
+            except TransientAPIError:
+                if member_fetcher is not None:
+                    raise
+                logging.warning(
+                    "Transient error fetching live Discord roles for discord_id=%s; proceeding without live role cache",
+                    discord_id,
+                )
+            except RuntimeError as error:
+                logging.warning(
+                    "Could not fetch live Discord roles for discord_id=%s (%s); proceeding without live role cache",
+                    discord_id,
+                    error,
+                )
+            else:
+                if live_member is None:
+                    log_decision(
+                        "role_grant_skipped",
+                        "Skipping role grant for discord_id=%s github_login=%s: member not found in guild (HTTP 404)",
+                        discord_id,
+                        log_login or "unknown",
+                        attributes={
+                            "grant.discord_id": str(discord_id),
+                            "grant.github_login": str(log_login or "unknown"),
+                            "grant.skip_reason": "member_not_in_guild",
+                        },
+                        level=logging.WARNING,
+                    )
+                    return []
+                raw_roles = live_member.get("roles") if isinstance(live_member, dict) else None
+                if isinstance(raw_roles, (list, tuple, set, frozenset)):
+                    live_role_ids = frozenset(str(rid) for rid in raw_roles if rid)
+
     # A role Discord refused to add is left unannounced. Skipping the merge
     # shoutout too lets the next attempt post one combined message.
     assignment_blocked = False
@@ -252,6 +303,35 @@ def apply_roles(
             continue
         name = config.role_names.get(key) or DEFAULT_ROLE_NAMES[key]
         role_id = config.role_ids.get(key, "")
+        if live_role_ids is not None and role_id and role_id in live_role_ids:
+            store.record_grant(
+                discord_id,
+                key,
+                name,
+                now,
+                announced_at=now,
+                source="already_held",
+            )
+            if already_held_out is not None:
+                already_held_out.append(key)
+            log_decision(
+                "role_already_held",
+                "Role already_held on Discord; backfilled DB row without API call: "
+                "discord_id=%s role=%s role_id=%s github_login=%s",
+                discord_id,
+                key,
+                role_id,
+                log_login or "unknown",
+                attributes={
+                    "grant.discord_id": str(discord_id),
+                    "grant.github_login": str(log_login or "unknown"),
+                    "grant.role_key": key,
+                    "grant.role_name": name,
+                    "grant.role_id": role_id,
+                    "grant.outcome": "already_held",
+                },
+            )
+            continue
         with tool_span(
             "grant_role",
             input_value={

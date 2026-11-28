@@ -97,14 +97,17 @@ class WebhookBehaviorTests(unittest.TestCase):
         self.store = Store(self.config.roles_db_path)
         self.addCleanup(self.store.close)
         self.files = mock.patch("contributor_bot.rewards.fetch_pull_files", return_value=["litellm/proxy/mcp_server.py"])
+        self.member = mock.patch("contributor_bot.rewards.fetch_guild_member", return_value={"roles": []})
         self.add = mock.patch("contributor_bot.rewards.add_member_role")
         self.post = mock.patch("contributor_bot.rewards.post_message", return_value={"id": "50", "channel_id": "789"})
         self.comment = mock.patch("contributor_bot.rewards.post_issue_comment", return_value={"id": 9})
         self.fetch_files = self.files.start()
+        self.fetch_member = self.member.start()
         self.add_role = self.add.start()
         self.post_message = self.post.start()
         self.comment_on = self.comment.start()
         self.addCleanup(self.files.stop)
+        self.addCleanup(self.member.stop)
         self.addCleanup(self.add.stop)
         self.addCleanup(self.post.stop)
         self.addCleanup(self.comment.stop)
@@ -271,7 +274,7 @@ class HttpSignatureTests(unittest.TestCase):
             store = Store(config.roles_db_path)
             body = json.dumps(merged_event()).encode()
             signature = "sha256=" + hmac.new(b"webhook-secret-value", body, hashlib.sha256).hexdigest()
-            with running(config, store) as port, mock.patch("contributor_bot.rewards.fetch_pull_files", return_value=["README.md"]), mock.patch("contributor_bot.rewards.add_member_role"), mock.patch("contributor_bot.rewards.post_message"):
+            with running(config, store) as port, mock.patch("contributor_bot.rewards.fetch_pull_files", return_value=["README.md"]), mock.patch("contributor_bot.rewards.fetch_guild_member", return_value={"roles": []}), mock.patch("contributor_bot.rewards.add_member_role"), mock.patch("contributor_bot.rewards.post_message"):
                 health, health_body = request(port, "GET", "/health")
                 rejected, _ = request(port, "POST", "/github/webhook", body, {
                     "Content-Type": "application/json",

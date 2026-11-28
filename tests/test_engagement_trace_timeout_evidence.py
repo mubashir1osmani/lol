@@ -89,11 +89,18 @@ def _roles_config(tmp_dir: str, **extra: str) -> Config:
     return get_config(env)
 
 
-def _member(uid: str, username: str, global_name: str = "") -> DiscordMemberInfo:
+def _member(
+    uid: str,
+    username: str,
+    global_name: str = "",
+    *,
+    role_ids: tuple[str, ...] = (),
+) -> DiscordMemberInfo:
     return DiscordMemberInfo(
         discord_id=uid,
         username=username,
         global_name=global_name or username,
+        role_ids=role_ids,
     )
 
 
@@ -856,6 +863,435 @@ class LLMMessageEvidenceRuleTests(unittest.TestCase):
         remove_role.assert_not_called()
         self.assertIsNotNone(self.store.get_confirmed_match("legacy-llm-user"))
         self.assertIn("contributor", self.store.grant_keys("700000000000000099"))
+
+
+class LiveDiscordRoleCheckAndBootRehydrationTests(unittest.TestCase):
+    """Issue 5: check live Discord roles before granting (already_held backfill, no API call,
+    no grant_role span counted in roles_granted, no announcement eligibility) and rehydrate
+    grant state from live Discord roles on boot.
+    """
+
+    def setUp(self):
+        reset_roles_daily_scheduler_state()
+        _reset_tracing_state()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(_reset_tracing_state)
+        self.config = _roles_config(
+            self.tmp.name,
+            ROLES_ANNOUNCE_ENABLED="true",
+            ROLE_ANNOUNCEMENTS_CHANNEL_ID="300000000000000009",
+        )
+        self.store = Store(self.config.roles_db_path)
+        self.addCleanup(self.store.close)
+        self.now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+
+    def _install_exporter(self):
+        if not _HAS_OTEL_SDK:
+            return None
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        install_tracer_provider(provider)
+        return exporter
+
+    def test_daily_run_records_already_held_without_api_grant_span_or_announcement(self):
+        """After a DB wipe on deploy, a member who already holds Contributor + OSS Champion
+        on Discord (e.g. Bytechoreographer) must NOT be re-granted, counted in roles_granted,
+        emitted as a grant_role span, or announced.
+        """
+        exporter = self._install_exporter()
+        byte_id = "800000000000000001"
+        pr_num = 12001
+        pr_merged = (self.now - timedelta(hours=2)).isoformat()
+
+        members = [
+            _member(
+                byte_id,
+                "bytechoreographer",
+                "Bytechoreographer",
+                role_ids=(
+                    self.config.role_ids["contributor"],
+                    self.config.role_ids["oss_champion"],
+                ),
+            ),
+        ]
+
+        def fake_pull(_repo, number, _tok):
+            return {
+                "number": number,
+                "merged": True,
+                "merged_at": pr_merged,
+                "title": "feat: add provider helper",
+                "user": {"login": "bytechoreographer", "id": 8001, "type": "User"},
+                "author_association": "CONTRIBUTOR",
+                "labels": [],
+            }
+
+        with (
+            mock.patch("contributor_bot.rewards.add_member_role") as add_role,
+            mock.patch("contributor_bot.rewards.post_message") as post_msg,
+        ):
+            res = poll_merged_prs_for_roles(
+                self.config,
+                self.store,
+                now=self.now,
+                search_merged_fn=lambda _r, _s, _e, _t: {pr_num},
+                pull_fetcher=fake_pull,
+                files_fetcher=lambda _r, _n, _t: ["README.md"],
+                count_fetcher=lambda _r, _login, _t: 10,
+                org_members_fetcher=lambda _org, _t: frozenset(),
+                github_getter=lambda _path, _tok, **_kw: {
+                    "login": "bytechoreographer",
+                    "name": "Bytechoreographer",
+                    "bio": "",
+                    "blog": "",
+                    "company": "",
+                    "twitter_username": "",
+                    "html_url": "https://github.com/bytechoreographer",
+                },
+                members=members,
+            )
+
+        self.assertIsNotNone(res)
+        self.assertEqual(res.roles_granted, 0)
+        self.assertEqual(res.roles_already_held, 2)
+        add_role.assert_not_called()
+        post_msg.assert_not_called()
+
+        # DB rows were backfilled as already_held with announced_at set (zero announcement eligibility).
+        self.assertEqual(self.store.grant_keys(byte_id), {"contributor", "oss_champion"})
+        grants = {g["role_key"]: g for g in self.store.grants_for_discord(byte_id)}
+        for key in ("contributor", "oss_champion"):
+            self.assertEqual(grants[key]["source"], "already_held")
+            self.assertIsNotNone(grants[key]["announced_at"])
+        self.assertEqual(self.store.unannounced_grants(byte_id), [])
+        self.assertEqual(self.store.all_unannounced_grants(), [])
+
+        if exporter is not None:
+            spans = exporter.get_finished_spans()
+            grant_spans = [s for s in spans if s.name == "grant_role"]
+            self.assertEqual(grant_spans, [])
+            agent_spans = [s for s in spans if s.name == AGENT_ENGAGEMENT]
+            self.assertEqual(len(agent_spans), 1)
+            attrs = dict(agent_spans[0].attributes or {})
+            self.assertEqual(attrs.get("engagement.roles_granted"), 0)
+            self.assertEqual(attrs.get("engagement.roles_already_held"), 2)
+
+    def test_partial_already_held_grants_and_announces_only_newly_earned_role(self):
+        """Member already holds Contributor on Discord but newly qualifies for OSS Champion:
+        Contributor is recorded as already_held (no API/span/announcement), while ONLY
+        OSS Champion is granted via API, counted in roles_granted, traced, and announced.
+        """
+        exporter = self._install_exporter()
+        member_id = "800000000000000002"
+        pr_num = 12002
+        pr_merged = (self.now - timedelta(hours=1)).isoformat()
+
+        members = [
+            _member(
+                member_id,
+                "risingstar",
+                "Rising Star",
+                role_ids=(self.config.role_ids["contributor"],),
+            ),
+        ]
+
+        def fake_pull(_repo, number, _tok):
+            return {
+                "number": number,
+                "merged": True,
+                "merged_at": pr_merged,
+                "title": "feat: fifth merged PR",
+                "user": {"login": "risingstar", "id": 8002, "type": "User"},
+                "author_association": "CONTRIBUTOR",
+                "labels": [],
+            }
+
+        with (
+            mock.patch("contributor_bot.rewards.add_member_role") as add_role,
+            mock.patch(
+                "contributor_bot.rewards.post_message",
+                return_value={"id": "901", "channel_id": "300000000000000009"},
+            ) as post_msg,
+        ):
+            res = poll_merged_prs_for_roles(
+                self.config,
+                self.store,
+                now=self.now,
+                search_merged_fn=lambda _r, _s, _e, _t: {pr_num},
+                pull_fetcher=fake_pull,
+                files_fetcher=lambda _r, _n, _t: ["README.md"],
+                count_fetcher=lambda _r, _login, _t: 10,
+                org_members_fetcher=lambda _org, _t: frozenset(),
+                github_getter=lambda _path, _tok, **_kw: {
+                    "login": "risingstar",
+                    "name": "Rising Star",
+                    "bio": "",
+                    "blog": "",
+                    "company": "",
+                    "twitter_username": "",
+                    "html_url": "https://github.com/risingstar",
+                },
+                members=members,
+            )
+
+        self.assertIsNotNone(res)
+        self.assertEqual(res.roles_granted, 1)
+        self.assertEqual(res.roles_already_held, 1)
+        add_role.assert_called_once()
+        self.assertEqual(add_role.call_args.args[2], self.config.role_ids["oss_champion"])
+
+        post_msg.assert_called_once()
+        announced_text = post_msg.call_args.args[2]["content"]
+        self.assertIn("oss champion", announced_text.lower())
+        self.assertNotIn("contributor", announced_text.lower())
+
+        grants = {g["role_key"]: g for g in self.store.grants_for_discord(member_id)}
+        self.assertEqual(grants["contributor"]["source"], "already_held")
+        self.assertIsNotNone(grants["contributor"]["announced_at"])
+        self.assertEqual(grants["oss_champion"]["source"], "granted")
+        self.assertIsNotNone(grants["oss_champion"]["announced_at"])
+
+        if exporter is not None:
+            spans = exporter.get_finished_spans()
+            grant_spans = [s for s in spans if s.name == "grant_role"]
+            self.assertEqual(len(grant_spans), 1)
+            self.assertEqual(dict(grant_spans[0].attributes or {}).get("grant.role_key"), "oss_champion")
+
+    def test_apply_roles_falls_back_to_live_fetch_guild_member_when_role_ids_omitted(self):
+        """Direct apply_roles callers (e.g. webhook/OAuth paths) that do not pass preloaded
+        member_role_ids still check the member's live Discord roles via fetch_guild_member.
+        """
+        from contributor_bot.rewards import apply_roles
+
+        member_id = "800000000000000003"
+        self.store.upsert_pull(
+            repository="BerriAI/litellm",
+            number=12003,
+            github_user_id=8003,
+            github_login="webhook-holder",
+            merged_at=self.now.isoformat(),
+            title="fix",
+            labels=[],
+            files=["README.md"],
+        )
+
+        held_out: list[str] = []
+        with (
+            mock.patch("contributor_bot.rewards.add_member_role") as add_role,
+            mock.patch("contributor_bot.rewards.post_message") as post_msg,
+        ):
+            granted = apply_roles(
+                self.config,
+                self.store,
+                member_id,
+                8003,
+                lifetime_merged_count=10,
+                github_login="webhook-holder",
+                member_fetcher=lambda _g, _u, _t: {
+                    "roles": [
+                        self.config.role_ids["contributor"],
+                        self.config.role_ids["oss_champion"],
+                    ],
+                },
+                already_held_out=held_out,
+            )
+
+        self.assertEqual(granted, [])
+        self.assertEqual(held_out, ["contributor", "oss_champion"])
+        add_role.assert_not_called()
+        post_msg.assert_not_called()
+        self.assertEqual(self.store.grant_keys(member_id), {"contributor", "oss_champion"})
+        self.assertEqual(self.store.unannounced_grants(member_id), [])
+
+        # If live fetch returns None (HTTP 404: member left guild), apply_roles grants nothing.
+        departed_id = "800000000000000004"
+        self.store.upsert_pull(
+            repository="BerriAI/litellm",
+            number=12004,
+            github_user_id=8004,
+            github_login="left-guild-user",
+            merged_at=self.now.isoformat(),
+            title="fix",
+            labels=[],
+            files=["README.md"],
+        )
+        with mock.patch("contributor_bot.rewards.add_member_role") as add_role_404:
+            granted_404 = apply_roles(
+                self.config,
+                self.store,
+                departed_id,
+                8004,
+                lifetime_merged_count=1,
+                github_login="left-guild-user",
+                member_fetcher=lambda _g, _u, _t: None,
+            )
+        self.assertEqual(granted_404, [])
+        add_role_404.assert_not_called()
+
+    def test_boot_rehydration_populates_db_idempotently_and_never_triggers_announcements_or_revocations(self):
+        """On boot after a DB wipe, rehydrate_grants_from_discord_on_boot populates role_grants
+        from live Discord roles with source='already_held' and announced_at set, is idempotent,
+        and never causes revalidate_all_grants_on_boot to revoke rehydrated roles.
+        """
+        from contributor_bot.roles_sync import (
+            rehydrate_grants_from_discord_on_boot,
+            revalidate_all_grants_on_boot,
+        )
+
+        byte_id = "800000000000000010"
+        alice_id = "800000000000000011"
+        bob_id = "800000000000000012"
+        unrelated_role = "999000000000000001"
+
+        live_members = [
+            _member(
+                byte_id,
+                "bytechoreographer",
+                "Bytechoreographer",
+                role_ids=(
+                    self.config.role_ids["contributor"],
+                    self.config.role_ids["oss_champion"],
+                    unrelated_role,
+                ),
+            ),
+            _member(
+                alice_id,
+                "alice_agent",
+                "Alice",
+                role_ids=(self.config.role_ids["agent_builder"],),
+            ),
+            _member(
+                bob_id,
+                "bob_plain",
+                "Bob",
+                role_ids=(unrelated_role,),
+            ),
+        ]
+
+        res1 = rehydrate_grants_from_discord_on_boot(
+            self.config,
+            self.store,
+            members=live_members,
+            now=self.now,
+        )
+        self.assertIsNotNone(res1)
+        self.assertEqual(res1.members_scanned, 3)
+        self.assertEqual(res1.members_with_roles, 2)
+        self.assertEqual(res1.roles_recorded, 3)
+        self.assertEqual(res1.roles_already_in_db, 0)
+
+        self.assertEqual(self.store.grant_keys(byte_id), {"contributor", "oss_champion"})
+        self.assertEqual(self.store.grant_keys(alice_id), {"agent_builder"})
+        self.assertEqual(self.store.grant_keys(bob_id), set())
+        self.assertEqual(self.store.all_unannounced_grants(), [])
+
+        for uid in (byte_id, alice_id):
+            for row in self.store.grants_for_discord(uid):
+                self.assertEqual(row["source"], "already_held")
+                self.assertIsNotNone(row["announced_at"])
+
+        # Idempotent on repeat run.
+        res2 = rehydrate_grants_from_discord_on_boot(
+            self.config,
+            self.store,
+            members=live_members,
+            now=self.now,
+        )
+        self.assertIsNotNone(res2)
+        self.assertEqual(res2.roles_recorded, 0)
+        self.assertEqual(res2.roles_already_in_db, 3)
+
+        # Boot revalidation must NEVER revoke rehydrated already_held grants (even if run after rehydration).
+        with mock.patch("contributor_bot.rewards.remove_member_role") as remove_role:
+            reval = revalidate_all_grants_on_boot(
+                self.config,
+                self.store,
+                members=live_members,
+                now=self.now,
+                org_members_fetcher=lambda _org, _t: frozenset(),
+            )
+        self.assertIsNotNone(reval)
+        self.assertEqual(reval.revoked, 0)
+        self.assertEqual(reval.roles_removed, 0)
+        remove_role.assert_not_called()
+        self.assertEqual(self.store.grant_keys(byte_id), {"contributor", "oss_champion"})
+        self.assertEqual(self.store.grant_keys(alice_id), {"agent_builder"})
+
+    def test_main_run_loop_rehydrates_on_boot_before_daily_roles_and_retries_until_ready(self):
+        """_run_loop runs rehydrate_grants_from_discord_on_boot before daily roles, retries if
+        guild members were initially unavailable (None), and stops once rehydration succeeds.
+        """
+        from contributor_bot.main import _run_loop
+        from contributor_bot.roles_sync import GrantRehydrationResult
+
+        stop_event = threading.Event()
+        events: list[str] = []
+        rehydrate_attempts = {"n": 0}
+        daily_ticks = {"n": 0}
+
+        def fake_rehydrate(cfg, st, **kwargs):
+            rehydrate_attempts["n"] += 1
+            events.append(f"rehydrate_{rehydrate_attempts['n']}")
+            if rehydrate_attempts["n"] == 1:
+                return None  # guild not ready yet -> retry on next tick
+            return GrantRehydrationResult(10, 2, 3, 0, "gateway")
+
+        def fake_daily(cfg, st, **kwargs):
+            daily_ticks["n"] += 1
+            events.append(f"daily_{daily_ticks['n']}")
+            if daily_ticks["n"] >= 3:
+                stop_event.set()
+
+        cfg = _roles_config(
+            self.tmp.name,
+            ANNOUNCEMENTS_ENABLED="false",
+            MERGED_WEEKLY_ENABLED="false",
+            POLL_INTERVAL_SECONDS="0",
+        )
+        with (
+            mock.patch("contributor_bot.main.should_run_grants_revalidation", return_value=False),
+            mock.patch("contributor_bot.main.rehydrate_grants_from_discord_on_boot", side_effect=fake_rehydrate),
+            mock.patch("contributor_bot.main.run_daily_roles_if_due", side_effect=fake_daily),
+            mock.patch.object(stop_event, "wait", side_effect=lambda _t=None: False),
+        ):
+            _run_loop(cfg, stop_event, store=self.store, gateway=None)
+
+        # Tick 1: rehydrate returns None, daily runs.
+        # Tick 2: rehydrate succeeds, daily runs.
+        # Tick 3: rehydrate is NOT called again, daily runs and stops loop.
+        self.assertEqual(events, ["rehydrate_1", "daily_1", "rehydrate_2", "daily_2", "daily_3"])
+
+    def test_api_allowlist_and_fetch_guild_member_404(self):
+        """GET /guilds/{id}/members/{id} is permitted by the Discord egress allowlist,
+        mutations remain blocked, and fetch_guild_member maps HTTP 404 to None.
+        """
+        from urllib.request import Request
+
+        from contributor_bot.api import _validate_request, fetch_guild_member
+
+        _validate_request(Request("https://discord.com/api/v10/guilds/300000000000000001/members/800000000000000001"))
+        with self.assertRaises(ValueError):
+            _validate_request(
+                Request(
+                    "https://discord.com/api/v10/guilds/300000000000000001/members/800000000000000001",
+                    method="PATCH",
+                )
+            )
+        with mock.patch(
+            "contributor_bot.api._request_json",
+            return_value={"roles": ["400000000000000001"]},
+        ):
+            member = fetch_guild_member("300000000000000001", "800000000000000001", "bot-tok")
+        self.assertEqual(member, {"roles": ["400000000000000001"]})
+
+        with mock.patch(
+            "contributor_bot.api._request_json",
+            side_effect=RuntimeError("discord.com returned HTTP 404"),
+        ):
+            missing = fetch_guild_member("300000000000000001", "800000000000000001", "bot-tok")
+        self.assertIsNone(missing)
 
 
 if __name__ == "__main__":

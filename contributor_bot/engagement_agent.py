@@ -128,6 +128,13 @@ def run_grants_revalidation(config: Config, store: Store, **kwargs):
     return revalidate_all_grants_on_boot(config, store, **kwargs)
 
 
+def run_grants_rehydration(config: Config, store: Store, **kwargs):
+    """Rehydrate ``role_grants`` from live Discord member roles on boot."""
+    from .roles_sync import rehydrate_grants_from_discord_on_boot
+
+    return rehydrate_grants_from_discord_on_boot(config, store, **kwargs)
+
+
 def run_roles_backfill(config: Config, store: Store, **kwargs):
     """Run contributor roles backfill inside ``engagement_agent``."""
     from .roles_sync import run_roles_backfill as _run_roles_backfill
