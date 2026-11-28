@@ -529,6 +529,17 @@ class Store:
             ).fetchone()
         return _pull_dict(row) if row else None
 
+    def latest_pull_merged_at(self, repository: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(merged_at) AS latest FROM merged_pull_requests WHERE repository = ?",
+                (repository,),
+            ).fetchone()
+        if not row:
+            return None
+        val = row["latest"]
+        return str(val).strip() if isinstance(val, str) and val.strip() else None
+
     def pulls_for_author(self, repository: str, github_user_id: int) -> list[dict]:
         with self._lock:
             rows = self._conn.execute(

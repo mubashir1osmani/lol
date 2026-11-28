@@ -2473,16 +2473,29 @@ def _resolve_match_model(config) -> str:
 
 _MATCH_DECISION_TOOL_NAME = "submit_match_decision"
 _LOOKUP_GITHUB_TOOL_NAME = "lookup_github_profile"
+_MESSAGE_EVIDENCE_SIGNAL_PREFIXES = ("message_evidence:", "pr_link_poster:")
+
+
+def _candidate_has_message_evidence(pair: CandidatePair) -> bool:
+    """True when the candidate pair has Discord message-based evidence (not profile/social similarity alone)."""
+    return any(
+        isinstance(sig, str) and sig.startswith(_MESSAGE_EVIDENCE_SIGNAL_PREFIXES)
+        for sig in (pair.signals or ())
+    )
+
 
 _MATCH_INSTRUCTIONS = (
     "You match a GitHub contributor to the correct Discord member from a shortlist of up to 5 candidates, "
     "or choose 'none of these' (discord_id: null) if none is clearly the same person. "
-    "You MUST require at least 2 independent corroborating signals AND confidence >= 0.85 to select a candidate. "
-    "Never accept on a single signal, common first name, or weak coincidence — return discord_id: null instead. "
+    "You MUST require Discord message-based evidence for the selected candidate "
+    "(a 'message_evidence:...' or 'pr_link_poster:...' signal in their signals), "
+    "at least 2 independent corroborating signals, AND confidence >= 0.85 to select a candidate. "
+    "Never accept on profile, name, username, bio, or Twitter/social handle similarity alone without Discord message evidence — "
+    "return discord_id: null instead. "
     "If the GitHub profile is sparse and you need fresh profile fields before deciding, you may call lookup_github_profile once; "
     "otherwise call submit_match_decision directly with discord_id (string matching one candidate's discord_id, or null), "
     "confidence (float 0.0 to 1.0), reason (short plain-English explanation), and evidence "
-    "(array of >= 2 distinct concrete corroborating signals used, e.g. ['name matches global_name', 'twitter matches username', 'posted PR link'])."
+    "(array of >= 2 distinct concrete corroborating signals used, including the Discord message evidence)."
 )
 
 _MATCH_RESPONSES_TOOLS: list[dict] = [
@@ -2754,7 +2767,7 @@ def _disambiguate_with_reasons(
     def _run_one(login_key: str, pairs: list[CandidatePair]):
         profile = pairs[0].profile
         top_heur = pairs[0].heuristic_score if pairs else 0.0
-        member_map = {pair.member.discord_id: pair.member for pair in pairs}
+        pair_by_id = {pair.member.discord_id: pair for pair in pairs}
         cand_preview = [
             {
                 "discord_id": p.member.discord_id,
@@ -2810,24 +2823,51 @@ def _disambiguate_with_reasons(
                 })
                 return login_key, None, error
 
-            if _llm_selection_accepted(res) and res.discord_id in member_map:
-                cspan.set_attributes({
-                    "contributor.method": "llm",
-                    "contributor.outcome": "matched",
-                    "contributor.discord_id": str(res.discord_id),
-                    "contributor.confidence": round(float(res.confidence), 4),
-                    "contributor.llm_model": str(res.model or model_used),
-                })
-                cspan.set_output({
-                    "github_login": profile.login,
-                    "outcome": "matched",
-                    "method": "llm",
-                    "discord_id": res.discord_id,
-                    "confidence": round(float(res.confidence), 4),
-                    "evidence": list(res.evidence),
-                    "reasoning": res.reason or "",
-                    "model": res.model or model_used,
-                })
+            selected_pair = pair_by_id.get(res.discord_id) if res.discord_id else None
+            if _llm_selection_accepted(res) and selected_pair is not None:
+                if not _candidate_has_message_evidence(selected_pair):
+                    cspan.set_attributes({
+                        "contributor.method": "llm",
+                        "contributor.outcome": "skipped",
+                        "contributor.skip_reason": "llm_no_message_evidence",
+                        "contributor.pending_evidence": True,
+                        "contributor.candidate_discord_id": str(res.discord_id),
+                        "contributor.confidence": round(float(res.confidence), 4),
+                        "contributor.llm_model": str(res.model or model_used),
+                    })
+                    cspan.set_output({
+                        "github_login": profile.login,
+                        "outcome": "skipped",
+                        "method": "llm",
+                        "skip_reason": "llm_no_message_evidence",
+                        "pending_evidence": True,
+                        "candidate_discord_id": res.discord_id,
+                        "confidence": round(float(res.confidence), 4),
+                        "evidence": list(res.evidence),
+                        "reasoning": (
+                            f"pending Discord message evidence (no message_evidence/pr_link_poster signal): "
+                            f"{res.reason or 'profile-only match'}"
+                        ),
+                        "model": res.model or model_used,
+                    })
+                else:
+                    cspan.set_attributes({
+                        "contributor.method": "llm",
+                        "contributor.outcome": "matched",
+                        "contributor.discord_id": str(res.discord_id),
+                        "contributor.confidence": round(float(res.confidence), 4),
+                        "contributor.llm_model": str(res.model or model_used),
+                    })
+                    cspan.set_output({
+                        "github_login": profile.login,
+                        "outcome": "matched",
+                        "method": "llm",
+                        "discord_id": res.discord_id,
+                        "confidence": round(float(res.confidence), 4),
+                        "evidence": list(res.evidence),
+                        "reasoning": res.reason or "",
+                        "model": res.model or model_used,
+                    })
             elif not res.discord_id:
                 cspan.set_attributes({
                     "contributor.method": "llm",
@@ -2885,7 +2925,7 @@ def _disambiguate_with_reasons(
         if traced_logins is not None:
             traced_logins.add(login_key)
         pairs = by_login[login_key]
-        member_map = {pair.member.discord_id: pair.member for pair in pairs}
+        pair_by_id = {pair.member.discord_id: pair for pair in pairs}
         top_heur = pairs[0].heuristic_score if pairs else 0.0
         if error is not None or res is None:
             logging.warning("List-wise LLM selection failed for %s: %s", login_key, error)
@@ -2898,12 +2938,21 @@ def _disambiguate_with_reasons(
         if response_state is not None and res.response_id:
             response_state["last_response_id"] = res.response_id
             response_state["last_response_call_id"] = res.response_call_id
-        if _llm_selection_accepted(res) and res.discord_id in member_map:
-            winners[login_key] = (member_map[res.discord_id], "llm", res.confidence)
-            ev_items = list(res.evidence)
-            if res.reason and res.reason not in ev_items:
-                ev_items.append(f"reason: {res.reason}")
-            evidence_by_login[login_key] = tuple(ev_items)
+        selected_pair = pair_by_id.get(res.discord_id) if res.discord_id else None
+        if _llm_selection_accepted(res) and selected_pair is not None:
+            if not _candidate_has_message_evidence(selected_pair):
+                skip_reasons[login_key] = "llm_no_message_evidence"
+                skip_meta[login_key] = (
+                    res.confidence,
+                    f"pending Discord message evidence for candidate {res.discord_id}: "
+                    f"{res.reason or 'profile-only match'}",
+                )
+            else:
+                winners[login_key] = (selected_pair.member, "llm", res.confidence)
+                ev_items = list(res.evidence)
+                if res.reason and res.reason not in ev_items:
+                    ev_items.append(f"reason: {res.reason}")
+                evidence_by_login[login_key] = tuple(ev_items)
         elif not res.discord_id:
             skip_reasons[login_key] = "llm_none_of_these"
             skip_meta[login_key] = (max(res.confidence, top_heur), res.reason or "none of these")
@@ -4114,8 +4163,10 @@ def _match_community_contributors_with_diagnostics_impl(
                 return (f"direct_link:{method}:{member.username or member.global_name or member.discord_id}",)
             return (f"{method}:{member.username or member.global_name or member.discord_id}",)
 
-        def _llm_allowed(login_key: str) -> bool:
+        def _llm_allowed(login_key: str, pairs: list[CandidatePair] | None = None) -> bool:
             if skip_github_enrichment:
+                return True
+            if pairs and any(_candidate_has_message_evidence(p) for p in pairs):
                 return True
             return _profile_has_enrichment_data(profiles_by_login.get(login_key))
 
@@ -4334,7 +4385,10 @@ def _match_community_contributors_with_diagnostics_impl(
                             cand_by_uid[uid] = CandidatePair(
                                 profile=old_c.profile,
                                 member=old_c.member,
-                                heuristic_score=round(min(0.95, max(old_c.heuristic_score, note_conf) + 0.10), 4),
+                                heuristic_score=round(
+                                    max(old_c.heuristic_score, min(0.99, max(old_c.heuristic_score, note_conf) + 0.10)),
+                                    4,
+                                ),
                                 signals=old_c.signals + (msg_signal,),
                             )
                             updated = True
@@ -4356,6 +4410,7 @@ def _match_community_contributors_with_diagnostics_impl(
         # Tier (d): List-wise LLM selection over remaining unmatched enriched authors.
         # Pass 1: priority pool candidates.
         if use_priority_pool and recent_index is not None:
+            recent_by_id = {m.discord_id: m for m in recent_members}
             recent_candidates: list[CandidatePair] = []
             for group in eligible_pending:
                 login_key = group["login"].strip().casefold()
@@ -4371,7 +4426,45 @@ def _match_community_contributors_with_diagnostics_impl(
                     multi_author_ids=multi_author_ids,
                     rejected_discord_ids=rejected_by_login.get(login_key, set()),
                 )
-                if candidates and _llm_allowed(login_key):
+                notes_for_login = [
+                    n for n in identity_notes_by_login.get(login_key, ())
+                    if (login_key, str(n["discord_id"])) not in rejected_pairs
+                    and str(n["discord_id"]) not in multi_author_ids
+                    and str(n["discord_id"]) in recent_by_id
+                ]
+                if notes_for_login:
+                    cand_by_uid = {c.member.discord_id: c for c in candidates}
+                    for note in notes_for_login:
+                        uid = str(note["discord_id"])
+                        note_conf = float(note.get("confidence") or 0.0)
+                        ev_list = list(note.get("evidence") or ())
+                        if note_conf <= 0.0 or not ev_list:
+                            continue
+                        msg_signal = f"message_evidence:{ev_list[0][:100]}"
+                        if uid in cand_by_uid:
+                            old_c = cand_by_uid[uid]
+                            if msg_signal not in old_c.signals:
+                                cand_by_uid[uid] = CandidatePair(
+                                    profile=old_c.profile,
+                                    member=old_c.member,
+                                    heuristic_score=round(
+                                        max(old_c.heuristic_score, min(0.99, max(old_c.heuristic_score, note_conf) + 0.10)),
+                                        4,
+                                    ),
+                                    signals=old_c.signals + (msg_signal,),
+                                )
+                        else:
+                            cand_by_uid[uid] = CandidatePair(
+                                profile=profile,
+                                member=recent_by_id[uid],
+                                heuristic_score=round(note_conf, 4),
+                                signals=(msg_signal,),
+                            )
+                    candidates = sorted(
+                        cand_by_uid.values(),
+                        key=lambda c: (-c.heuristic_score, c.member.discord_id),
+                    )[:MAX_CANDIDATES_PER_AUTHOR]
+                if candidates and _llm_allowed(login_key, candidates):
                     recent_candidates.extend(candidates)
 
             if recent_candidates:
@@ -4411,7 +4504,7 @@ def _match_community_contributors_with_diagnostics_impl(
             if login_key in resolved or login_key in cached_negative_keys or skip_reason_by_login.get(login_key) == "discord_id_conflict":
                 continue
             _strong, candidates = full_scores_cache[login_key]
-            if candidates and _llm_allowed(login_key):
+            if candidates and _llm_allowed(login_key, candidates):
                 full_candidates.extend(candidates)
             elif candidates:
                 top_h = candidates[0].heuristic_score

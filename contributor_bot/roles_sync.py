@@ -16,6 +16,7 @@ import socket
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -77,9 +78,12 @@ DAILY_LOOKBACK_DAYS = 7
 POLL_INITIAL_LOOKBACK_HOURS = 24
 POLL_OVERLAP_MINUTES = 5
 POLL_MAX_LOOKBACK_DAYS = 14
+POLL_WINDOW_STEP_DAYS = 2
+POLL_INGEST_WORKERS = 4
 POLL_DEADLINE_SECONDS = 180.0
 POLL_MAX_PULLS_PER_TICK = 150
 ROLES_DAILY_RETRY_SECONDS = 300.0
+ROLES_DAILY_TIMEOUT_RETRY_SECONDS = 120.0
 
 AUTHOR_COUNT_CACHE_TTL_DAYS = 30
 
@@ -388,6 +392,217 @@ def _ingest_community_pull(
         "merged_at": merged_iso,
         "files_fetched": need_files,
     }, False
+
+
+def _compute_poll_search_window(
+    store: Store,
+    repository: str,
+    moment: datetime,
+) -> tuple[datetime, str]:
+    """Compute an incremental GitHub search start timestamp bounded to the 7-day rolling window.
+
+    Priority:
+    1) Saved ``last_merged_checkpoint:<repo>`` minus ``POLL_OVERLAP_MINUTES``
+    2) Latest stored PR ``merged_at`` in SQLite minus ``POLL_OVERLAP_MINUTES`` (when within 7d)
+    3) Cold start: ``moment - POLL_INITIAL_LOOKBACK_HOURS`` (24h)
+    """
+    rolling_floor = moment - timedelta(days=DAILY_LOOKBACK_DAYS)
+    overlap = timedelta(minutes=POLL_OVERLAP_MINUTES)
+
+    raw_ckpt = (store.get_roles_meta(_checkpoint_key(repository)) or "").strip()
+    if raw_ckpt:
+        try:
+            parsed = parse_time(raw_ckpt)
+            start = max(rolling_floor, min(moment, parsed - overlap))
+            return start, "checkpoint"
+        except Exception:
+            pass
+
+    latest_fn = getattr(store, "latest_pull_merged_at", None)
+    raw_latest = latest_fn(repository) if callable(latest_fn) else None
+    if raw_latest:
+        try:
+            parsed = parse_time(raw_latest)
+            if parsed >= rolling_floor:
+                start = max(rolling_floor, min(moment, parsed - overlap))
+                return start, "latest_stored_pr"
+        except Exception:
+            pass
+
+    return moment - timedelta(hours=POLL_INITIAL_LOOKBACK_HOURS), "initial_24h"
+
+
+def _iter_poll_search_chunks(
+    start: datetime,
+    end: datetime,
+    *,
+    step_days: int = POLL_WINDOW_STEP_DAYS,
+) -> list[tuple[datetime, datetime]]:
+    """Slice ``[start, end]`` into oldest-first bounded chunks (single chunk when <= step_days)."""
+    if end <= start:
+        return [(start, end)]
+    step = timedelta(days=max(1, int(step_days)))
+    if (end - start) <= step:
+        return [(start, end)]
+    chunks: list[tuple[datetime, datetime]] = []
+    cursor = start
+    while cursor < end:
+        nxt = min(end, cursor + step)
+        chunks.append((cursor, nxt))
+        cursor = nxt
+    return chunks
+
+
+def _fetch_and_persist_pull_batch(
+    config: Config,
+    store: Store,
+    numbers: list[int],
+    *,
+    org: str,
+    org_members: frozenset[str],
+    pull_fetcher=None,
+    files_fetcher=None,
+    max_workers: int = POLL_INGEST_WORKERS,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Fetch a small batch of PRs concurrently (bounded) and persist sequentially to SQLite.
+
+    Returns ``(stored_infos, excluded_count, rate_limited)``.
+    """
+    if not numbers:
+        return [], 0, False
+    from .tracing import submit_with_context
+
+    get_pr = pull_fetcher or fetch_pull_request
+    get_files = files_fetcher or fetch_pull_files
+    repo = config.github_repository
+    token = config.effective_github_token
+
+    raw_pulls: list[tuple[int, dict[str, Any] | None, BaseException | None]] = []
+    workers = max(1, min(int(max_workers), len(numbers)))
+    if workers == 1:
+        for num in numbers:
+            try:
+                raw_pulls.append((num, get_pr(repo, num, token), None))
+            except (TransientAPIError, RuntimeError) as exc:
+                raw_pulls.append((num, None, exc))
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [(num, submit_with_context(pool, get_pr, repo, num, token)) for num in numbers]
+            for num, fut in futs:
+                try:
+                    raw_pulls.append((num, fut.result(), None))
+                except (TransientAPIError, RuntimeError) as exc:
+                    raw_pulls.append((num, None, exc))
+
+    candidates: list[dict[str, Any]] = []
+    excluded_count = 0
+    rate_limited = False
+    for num, pull, exc in raw_pulls:
+        if exc is not None:
+            if isinstance(exc, TransientAPIError):
+                logging.warning(
+                    "Contributor roles poll hit rate limit on PR #%d (%s); will resume next cycle",
+                    num,
+                    exc,
+                )
+                rate_limited = True
+                break
+            logging.warning("Contributor roles poll could not ingest PR #%d: %s", num, exc)
+            continue
+        if not isinstance(pull, dict) or not pull.get("merged"):
+            excluded_count += 1
+            continue
+        user = pull.get("user") if isinstance(pull.get("user"), dict) else {}
+        login = user.get("login")
+        user_id = user.get("id")
+        user_type = str(user.get("type") or "")
+        association = str(pull.get("author_association") or "")
+        merged_raw = pull.get("merged_at")
+        if not isinstance(login, str) or not isinstance(user_id, int) or user_id <= 0 or not isinstance(merged_raw, str):
+            excluded_count += 1
+            continue
+        if _is_excluded_author(
+            login,
+            user_type,
+            association,
+            config.maintainer_logins,
+            org_members=org_members,
+            org=org,
+        ):
+            excluded_count += 1
+            continue
+        labels = _label_names(pull)
+        need_files = _needs_pull_files(store, repo, user_id, login, labels)
+        candidates.append({
+            "number": num,
+            "user_id": user_id,
+            "login": login,
+            "merged_iso": iso(parse_time(merged_raw)),
+            "title": pull.get("title") if isinstance(pull.get("title"), str) else "",
+            "labels": labels,
+            "need_files": need_files,
+        })
+
+    files_by_number: dict[int, list[str]] = {}
+    file_errors: dict[int, BaseException] = {}
+    need_file_nums = [c["number"] for c in candidates if c["need_files"]]
+    if need_file_nums:
+        file_workers = max(1, min(int(max_workers), len(need_file_nums)))
+        if file_workers == 1:
+            for num in need_file_nums:
+                try:
+                    files_by_number[num] = get_files(repo, num, token)
+                except (TransientAPIError, RuntimeError) as exc:
+                    file_errors[num] = exc
+        else:
+            with ThreadPoolExecutor(max_workers=file_workers) as pool:
+                futs = [(num, submit_with_context(pool, get_files, repo, num, token)) for num in need_file_nums]
+                for num, fut in futs:
+                    try:
+                        files_by_number[num] = fut.result()
+                    except (TransientAPIError, RuntimeError) as exc:
+                        file_errors[num] = exc
+
+    stored_infos: list[dict[str, Any]] = []
+    for cand in candidates:
+        num = cand["number"]
+        if num in file_errors:
+            exc = file_errors[num]
+            if isinstance(exc, TransientAPIError):
+                logging.warning(
+                    "Contributor roles poll hit rate limit fetching files for PR #%d (%s); will resume next cycle",
+                    num,
+                    exc,
+                )
+                rate_limited = True
+                break
+            logging.warning("Contributor roles poll could not fetch files for PR #%d: %s", num, exc)
+            continue
+        files = files_by_number.get(num, []) if cand["need_files"] else []
+        already_existed = store.get_pull(repo, num) is not None
+        store.upsert_pull(
+            repository=repo,
+            number=num,
+            github_user_id=cand["user_id"],
+            github_login=cand["login"],
+            merged_at=cand["merged_iso"],
+            title=cand["title"],
+            labels=cand["labels"],
+            files=files,
+        )
+        if not already_existed:
+            cached = store.get_author_merged_count(repo, cand["login"])
+            if cached is not None and cand["merged_iso"] > str(cached.get("fetched_at") or ""):
+                store.increment_author_merged_count(repo, cand["login"], delta=1)
+        stored_infos.append({
+            "user_id": cand["user_id"],
+            "login": cand["login"],
+            "number": num,
+            "merged_at": cand["merged_iso"],
+            "files_fetched": cand["need_files"],
+        })
+
+    return stored_infos, excluded_count, rate_limited
 
 
 def _detect_mapping_conflicts(
@@ -899,9 +1114,10 @@ def poll_merged_prs_for_roles(
     org = repo.split("/", 1)[0] if "/" in repo else ""
     token = config.effective_github_token
     search_fn = search_merged_fn or _search_merged_rows_per_day
-    span_stack = ExitStack()
     outer_poll_span = None
-    try:
+    with ExitStack() as span_stack:
+        span_stack.callback(_roles_poll_lock.release)
+        span_stack.callback(_try_release_lease, store, lease_key, lease_owner)
         if current_agent_name() is None:
             outer_poll_span = span_stack.enter_context(
                 agent_span(
@@ -919,6 +1135,8 @@ def poll_merged_prs_for_roles(
             )
         window_start = moment - timedelta(days=DAILY_LOOKBACK_DAYS)
         window_start_iso = iso(window_start)
+        search_start, search_source = _compute_poll_search_window(store, repo, moment)
+        search_chunks = _iter_poll_search_chunks(search_start, moment)
 
         if org_members_fetcher is not None:
             org_members = frozenset(m.lower() for m in org_members_fetcher(org, token))
@@ -959,132 +1177,190 @@ def poll_merged_prs_for_roles(
                 present_member_ids=present_ids,
             )
 
+        numbers: set[int] = set()
+        stored = 0
+        skipped_existing = 0
+        skipped_excluded = 0
+        files_skipped = 0
+        rate_limited = stored_rate_limited
+        timed_out = False
+        chunks_completed = 0
+        affected_authors: dict[int, dict[str, Any]] = {}
+        if deadline is not None:
+            match_reserve = min(60.0, max(20.0, float(deadline_seconds or POLL_DEADLINE_SECONDS) * 0.35))
+            fetch_deadline = deadline - match_reserve
+        else:
+            fetch_deadline = None
+
         with child_span(
             "ingest_merged_prs",
             kind=OPENINFERENCE_SPAN_KIND_CHAIN,
             input_value={
                 "repository": repo,
                 "window_start": window_start_iso,
+                "search_start": iso(search_start),
+                "search_source": search_source,
+                "search_chunks": len(search_chunks),
                 "max_pulls": int(max_pulls),
             },
             attributes={
                 "engagement.repository": repo,
+                "engagement.search_source": search_source,
+                "engagement.search_chunks": len(search_chunks),
                 "engagement.max_pulls": int(max_pulls),
             },
         ) as ingest_span:
-            try:
-                raw_discovered = search_fn(repo, window_start, moment, token)
-            except TransientAPIError as error:
-                ingest_span.set_attributes({"engagement.rate_limited": True, "engagement.prs_discovered": 0})
-                ingest_span.set_output({"rate_limited": True, "prs_discovered": 0})
-                if stored_roles_granted:
-                    try:
-                        announce_pending_role_grants(
-                            config,
-                            store,
-                            now=moment,
-                            limit=announcement_chunk_limit,
-                        )
-                    except TransientAPIError:
-                        pass
-                    if not config.roles_announce_enabled:
-                        logging.info(
-                            "Role announcements disabled (ROLES_ANNOUNCE_ENABLED=false); granted %d roles silently",
-                            stored_roles_granted,
-                        )
-                logging.warning(
-                    "Contributor roles poll deferred due to GitHub rate limit (%s); checkpoint unchanged",
-                    error,
-                )
-                return RolesPollResult(
-                    discovered=0,
-                    stored=0,
-                    skipped_existing=0,
-                    skipped_excluded=0,
-                    authors_evaluated=0,
-                    authors_matched=0,
-                    roles_granted=stored_roles_granted,
-                    rate_limited=True,
-                )
-
-            rows_by_number: dict[int, dict[str, Any]] = {}
-            numbers: set[int] = set()
-            for entry in raw_discovered or ():
-                if isinstance(entry, dict) and isinstance(entry.get("number"), int):
-                    num = int(entry["number"])
-                    numbers.add(num)
-                    rows_by_number[num] = entry
-                elif isinstance(entry, int):
-                    numbers.add(entry)
-
-            stored = 0
-            skipped_existing = 0
-            skipped_excluded = 0
-            files_skipped = 0
-            rate_limited = stored_rate_limited
-            timed_out = False
-            affected_authors: dict[int, dict[str, Any]] = {}
-            if deadline is not None:
-                match_reserve = min(60.0, max(20.0, float(deadline_seconds or POLL_DEADLINE_SECONDS) * 0.35))
-                fetch_deadline = deadline - match_reserve
-            else:
-                fetch_deadline = None
-
-            for number in sorted(numbers, reverse=True):
-                if store.get_pull(repo, number) is not None:
-                    skipped_existing += 1
-                    continue
-                search_row = rows_by_number.get(number)
-                if search_row is not None:
-                    search_login = str(search_row.get("login") or "").strip()
-                    if search_login and _is_excluded_author(
-                        search_login,
-                        str(search_row.get("type") or ""),
-                        str(search_row.get("author_association") or ""),
-                        config.maintainer_logins,
-                        org_members=org_members,
-                        org=org,
-                    ):
-                        skipped_excluded += 1
-                        continue
-                if stored >= max_pulls or (fetch_deadline is not None and time.monotonic() >= fetch_deadline):
+            for chunk_idx, (chunk_start, chunk_end) in enumerate(search_chunks):
+                if chunk_idx > 0 and (
+                    stored >= max_pulls
+                    or (fetch_deadline is not None and time.monotonic() >= fetch_deadline)
+                ):
                     timed_out = True
                     break
                 try:
-                    info, excluded = _ingest_community_pull(
+                    raw_discovered = search_fn(repo, chunk_start, chunk_end, token)
+                except TransientAPIError as error:
+                    if chunk_idx == 0 and stored == 0:
+                        ingest_span.set_attributes({"engagement.rate_limited": True, "engagement.prs_discovered": 0})
+                        ingest_span.set_output({"rate_limited": True, "prs_discovered": 0})
+                        if stored_roles_granted:
+                            try:
+                                announce_pending_role_grants(
+                                    config,
+                                    store,
+                                    now=moment,
+                                    limit=announcement_chunk_limit,
+                                )
+                            except TransientAPIError:
+                                pass
+                            if not config.roles_announce_enabled:
+                                logging.info(
+                                    "Role announcements disabled (ROLES_ANNOUNCE_ENABLED=false); granted %d roles silently",
+                                    stored_roles_granted,
+                                )
+                        logging.warning(
+                            "Contributor roles poll deferred due to GitHub rate limit (%s); checkpoint unchanged",
+                            error,
+                        )
+                        rl_attrs = {
+                            "engagement.phase": "incomplete",
+                            "engagement.prs_discovered": 0,
+                            "engagement.prs_stored": 0,
+                            "engagement.roles_granted": stored_roles_granted,
+                            "engagement.rate_limited": True,
+                            "engagement.timed_out": False,
+                        }
+                        rl_output = {
+                            "phase": "incomplete",
+                            "prs_discovered": 0,
+                            "prs_stored": 0,
+                            "roles_granted": stored_roles_granted,
+                            "rate_limited": True,
+                            "timed_out": False,
+                        }
+                        target_span = outer_poll_span if outer_poll_span is not None else current_agent_span()
+                        if target_span is not None and target_span.active:
+                            target_span.set_attributes(rl_attrs)
+                            target_span.set_output(rl_output)
+                        return RolesPollResult(
+                            discovered=0,
+                            stored=0,
+                            skipped_existing=0,
+                            skipped_excluded=0,
+                            authors_evaluated=0,
+                            authors_matched=0,
+                            roles_granted=stored_roles_granted,
+                            rate_limited=True,
+                        )
+                    logging.warning(
+                        "Contributor roles poll hit GitHub search rate limit on chunk %d/%d (%s); "
+                        "preserving %d completed chunks",
+                        chunk_idx + 1,
+                        len(search_chunks),
+                        error,
+                        chunks_completed,
+                    )
+                    rate_limited = True
+                    break
+
+                chunk_rows: dict[int, dict[str, Any]] = {}
+                chunk_numbers: list[int] = []
+                for entry in raw_discovered or ():
+                    if isinstance(entry, dict) and isinstance(entry.get("number"), int):
+                        num = int(entry["number"])
+                        chunk_rows[num] = entry
+                    elif isinstance(entry, int):
+                        num = entry
+                    else:
+                        continue
+                    if num not in numbers:
+                        numbers.add(num)
+                        chunk_numbers.append(num)
+
+                to_fetch: list[int] = []
+                for number in sorted(chunk_numbers):
+                    if store.get_pull(repo, number) is not None:
+                        skipped_existing += 1
+                        continue
+                    search_row = chunk_rows.get(number)
+                    if search_row is not None:
+                        search_login = str(search_row.get("login") or "").strip()
+                        if search_login and _is_excluded_author(
+                            search_login,
+                            str(search_row.get("type") or ""),
+                            str(search_row.get("author_association") or ""),
+                            config.maintainer_logins,
+                            org_members=org_members,
+                            org=org,
+                        ):
+                            skipped_excluded += 1
+                            continue
+                    to_fetch.append(number)
+
+                chunk_timed_out = False
+                chunk_rate_limited = False
+                idx = 0
+                while idx < len(to_fetch):
+                    if stored >= max_pulls or (fetch_deadline is not None and time.monotonic() >= fetch_deadline):
+                        chunk_timed_out = True
+                        timed_out = True
+                        break
+                    remaining_budget = max(1, int(max_pulls) - stored)
+                    batch_size = min(POLL_INGEST_WORKERS, remaining_budget, len(to_fetch) - idx)
+                    batch = to_fetch[idx : idx + batch_size]
+                    idx += batch_size
+                    batch_infos, batch_excluded, batch_rl = _fetch_and_persist_pull_batch(
                         config,
                         store,
-                        number,
+                        batch,
                         org=org,
                         org_members=org_members,
                         pull_fetcher=pull_fetcher,
                         files_fetcher=files_fetcher,
                     )
-                except TransientAPIError as error:
-                    logging.warning(
-                        "Contributor roles poll hit rate limit on PR #%d (%s); will resume next cycle",
-                        number,
-                        error,
-                    )
-                    rate_limited = True
+                    skipped_excluded += batch_excluded
+                    for info in batch_infos:
+                        stored += 1
+                        if not info.get("files_fetched", True):
+                            files_skipped += 1
+                        if info["merged_at"] >= window_start_iso:
+                            uid = info["user_id"]
+                            entry = affected_authors.setdefault(
+                                uid,
+                                {"user_id": uid, "login": info["login"], "pulls": []},
+                            )
+                            entry["login"] = info["login"]
+                            entry["pulls"].append({"number": info["number"], "merged_at": info["merged_at"]})
+                    if batch_rl:
+                        chunk_rate_limited = True
+                        rate_limited = True
+                        break
+
+                if not chunk_timed_out and not chunk_rate_limited:
+                    chunks_completed += 1
+                    store.set_roles_meta(_checkpoint_key(repo), iso(chunk_end), moment_iso)
+                else:
                     break
-                except RuntimeError as error:
-                    logging.warning("Contributor roles poll could not ingest PR #%d: %s", number, error)
-                    continue
-                if excluded or info is None:
-                    skipped_excluded += 1
-                    continue
-                stored += 1
-                if not info.get("files_fetched", True):
-                    files_skipped += 1
-                if info["merged_at"] >= window_start_iso:
-                    uid = info["user_id"]
-                    entry = affected_authors.setdefault(
-                        uid,
-                        {"user_id": uid, "login": info["login"], "pulls": []},
-                    )
-                    entry["login"] = info["login"]
-                    entry["pulls"].append({"number": info["number"], "merged_at": info["merged_at"]})
 
             ingest_span.set_attributes({
                 "engagement.prs_discovered": len(numbers),
@@ -1092,6 +1368,7 @@ def poll_merged_prs_for_roles(
                 "engagement.prs_existing": skipped_existing,
                 "engagement.prs_excluded": skipped_excluded,
                 "engagement.files_skipped": files_skipped,
+                "engagement.chunks_completed": chunks_completed,
                 "engagement.rate_limited": bool(rate_limited),
                 "engagement.timed_out": bool(timed_out),
             })
@@ -1101,6 +1378,8 @@ def poll_merged_prs_for_roles(
                 "prs_existing": skipped_existing,
                 "prs_excluded": skipped_excluded,
                 "files_skipped": files_skipped,
+                "chunks_completed": chunks_completed,
+                "search_source": search_source,
                 "rate_limited": bool(rate_limited),
                 "timed_out": bool(timed_out),
             })
@@ -1349,10 +1628,6 @@ def poll_merged_prs_for_roles(
             rate_limited=rate_limited,
             timed_out=timed_out,
         )
-    finally:
-        span_stack.close()
-        _try_release_lease(store, lease_key, lease_owner)
-        _roles_poll_lock.release()
 
 
 def daily_is_due(now: datetime, hhmm: str, timezone: str, last_date: str | None) -> bool:
@@ -1557,49 +1832,73 @@ def run_daily_roles_if_due(
             else nullcontext()
         )
         with eng_cm as eng_span:
-            result = runner(
-                config,
-                store,
-                guild=guild,
-                loop=loop,
-                now=moment,
-                **poll_kwargs,
-            )
-            if eng_span is not None and result is not None:
-                phase = "incomplete" if (result.rate_limited or result.timed_out) else "completed"
-                run_summary = {
-                    "phase": phase,
-                    "prs_discovered": result.discovered,
-                    "prs_stored": result.stored,
-                    "prs_existing": result.skipped_existing,
-                    "prs_excluded": result.skipped_excluded,
-                    "files_skipped": result.files_skipped,
-                    "authors_evaluated": result.authors_evaluated,
-                    "authors_matched": result.authors_matched,
-                    "roles_granted": result.roles_granted,
-                    "announce_enabled": bool(config.roles_announce_enabled),
-                    "rate_limited": bool(result.rate_limited),
-                    "timed_out": bool(result.timed_out),
-                }
-                eng_span.set_attributes({
-                    "engagement.phase": phase,
-                    "engagement.prs_discovered": result.discovered,
-                    "engagement.prs_stored": result.stored,
-                    "engagement.prs_existing": result.skipped_existing,
-                    "engagement.prs_excluded": result.skipped_excluded,
-                    "engagement.files_skipped": result.files_skipped,
-                    "engagement.authors_evaluated": result.authors_evaluated,
-                    "engagement.authors_matched": result.authors_matched,
-                    "engagement.roles_granted": result.roles_granted,
-                    "engagement.announce_enabled": bool(config.roles_announce_enabled),
-                })
-                eng_span.set_output(run_summary)
+            try:
+                result = runner(
+                    config,
+                    store,
+                    guild=guild,
+                    loop=loop,
+                    now=moment,
+                    **poll_kwargs,
+                )
+            except BaseException as exc:
+                if eng_span is not None:
+                    eng_span.set_attributes({
+                        "engagement.phase": "error",
+                        "engagement.error_type": type(exc).__name__,
+                    })
+                    eng_span.set_output({
+                        "phase": "error",
+                        "error_type": type(exc).__name__,
+                        "error": str(exc)[:300],
+                    })
+                raise
+            if eng_span is not None:
+                if result is None:
+                    eng_span.set_attributes({"engagement.phase": "skipped"})
+                    eng_span.set_output({"phase": "skipped", "reason": "poll_skipped_or_locked"})
+                else:
+                    phase = "incomplete" if (result.rate_limited or result.timed_out) else "completed"
+                    run_summary = {
+                        "phase": phase,
+                        "prs_discovered": result.discovered,
+                        "prs_stored": result.stored,
+                        "prs_existing": result.skipped_existing,
+                        "prs_excluded": result.skipped_excluded,
+                        "files_skipped": result.files_skipped,
+                        "authors_evaluated": result.authors_evaluated,
+                        "authors_matched": result.authors_matched,
+                        "roles_granted": result.roles_granted,
+                        "announce_enabled": bool(config.roles_announce_enabled),
+                        "rate_limited": bool(result.rate_limited),
+                        "timed_out": bool(result.timed_out),
+                    }
+                    eng_span.set_attributes({
+                        "engagement.phase": phase,
+                        "engagement.prs_discovered": result.discovered,
+                        "engagement.prs_stored": result.stored,
+                        "engagement.prs_existing": result.skipped_existing,
+                        "engagement.prs_excluded": result.skipped_excluded,
+                        "engagement.files_skipped": result.files_skipped,
+                        "engagement.authors_evaluated": result.authors_evaluated,
+                        "engagement.authors_matched": result.authors_matched,
+                        "engagement.roles_granted": result.roles_granted,
+                        "engagement.announce_enabled": bool(config.roles_announce_enabled),
+                        "engagement.rate_limited": bool(result.rate_limited),
+                        "engagement.timed_out": bool(result.timed_out),
+                    })
+                    eng_span.set_output(run_summary)
         if result is None:
             return None
         if result.rate_limited or result.timed_out:
-            if result.rate_limited and not force:
+            if not force:
+                retry_delay = (
+                    ROLES_DAILY_RETRY_SECONDS
+                    if result.rate_limited
+                    else ROLES_DAILY_TIMEOUT_RETRY_SECONDS
+                )
                 with _roles_daily_state_lock:
-                    _roles_daily_retry_after[(repo.lower(), run_date)] = clock() + ROLES_DAILY_RETRY_SECONDS
+                    _roles_daily_retry_after[(repo.lower(), run_date)] = clock() + retry_delay
             logging.warning(
                 "Contributor roles daily run for %s incomplete (rate_limited=%s, timed_out=%s; "
                 "%d PRs, %d new grants so far); day left unmarked to resume automatically",
@@ -1709,9 +2008,10 @@ def run_roles_backfill(
         "engagement.repository": repo,
         "engagement.announce_enabled": bool(config.roles_announce_enabled),
     }
-    span_stack = ExitStack()
     outer_backfill_span = None
-    try:
+    with ExitStack() as span_stack:
+        span_stack.callback(_roles_backfill_lock.release)
+        span_stack.callback(_try_release_lease, store, lease_key, lease_owner)
         if current_agent_name() is None:
             _emit_engagement_start_span(
                 task="roles_backfill",
@@ -2039,10 +2339,6 @@ def run_roles_backfill(
                 "timed_out": timed_out,
             })
         return result
-    finally:
-        span_stack.close()
-        _try_release_lease(store, lease_key, lease_owner)
-        _roles_backfill_lock.release()
 
 
 def format_backfill_result(result: BackfillResult | None) -> str:

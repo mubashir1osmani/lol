@@ -1015,6 +1015,16 @@ class LensObservabilityParityTests(unittest.TestCase):
         fake_litellm.responses = fake_litellm_responses
         role_api_calls: list[tuple[str, str]] = []
 
+        # Corroborating Discord message evidence for alex-builds (below 0.85 strong threshold so LLM still decides).
+        self.store.save_member_identity_note(
+            "100000000000000001",
+            inferred_github_login="alex-builds",
+            confidence=0.65,
+            evidence=["discussed litellm adapter PR in #contributors"],
+            message_links=["https://discord.com/channels/300000000000000001/1/901"],
+            updated_at=now.isoformat(),
+        )
+
         with (
             mock.patch.dict(sys.modules, {"litellm": fake_litellm}),
             mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}),

@@ -327,6 +327,21 @@ class WeeklyTests(unittest.TestCase):
             discord_members_intent=True,
         )
 
+        # Corroborating Discord message evidence (below deterministic 0.85 threshold, so LLM still runs).
+        for uid, gh_login in (
+            ("200000000000000004", "gh-twit-user"),
+            ("200000000000000005", "gh-name-user"),
+            ("200000000000000006", "gh-fuzzy-win"),
+        ):
+            store.save_member_identity_note(
+                uid,
+                inferred_github_login=gh_login,
+                confidence=0.65,
+                evidence=[f"discussed {gh_login} PR in #contributors"],
+                message_links=[f"https://discord.com/channels/333/444/{uid[-6:]}"],
+                updated_at=datetime(2026, 11, 26, tzinfo=timezone.utc).isoformat(),
+            )
+
         with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_gh), \
                 self.assertLogs(level="INFO") as logs:
             report = build_weekly_report(
@@ -418,6 +433,14 @@ class WeeklyTests(unittest.TestCase):
                 "evidence": [],
             })
 
+        store2.save_member_identity_note(
+            "200000000000000006",
+            inferred_github_login="gh-fuzzy-win",
+            confidence=0.65,
+            evidence=["discussed gh-fuzzy-win PR in #contributors"],
+            message_links=["https://discord.com/channels/333/444/000006"],
+            updated_at=datetime(2026, 11, 26, tzinfo=timezone.utc).isoformat(),
+        )
         with mock.patch.dict("os.environ", {"MATCH_MODEL": ""}, clear=False), \
                 mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_gh):
             report_fb = build_weekly_report(

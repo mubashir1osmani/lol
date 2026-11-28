@@ -660,7 +660,7 @@ class TestListWiseLLMSelection(unittest.TestCase):
         ]
         groups = [{"login": "jdoe_dev", "user_id": 88, "pulls": []}]
 
-        # 1) >=0.85 with >=2 corroborating signals -> ACCEPTED!
+        # 1a) >=0.85 with >=2 signals but NO Discord message evidence -> blocked with llm_no_message_evidence!
         def accept_multi(model, messages):
             return json.dumps({
                 "discord_id": "500000000000000001",
@@ -669,9 +669,31 @@ class TestListWiseLLMSelection(unittest.TestCase):
                 "evidence": ["login prefix jdoe matches jdoe99", "name Jordan Doe matches Jordan D"],
             })
 
-        matched, skipped, _details, _diag = match_community_contributors_with_diagnostics(
+        matched_no_ev, skipped_no_ev, _details_no_ev, diag_no_ev = match_community_contributors_with_diagnostics(
             groups, cfg, None, members=members, skip_github_enrichment=True, llm_complete=accept_multi
         )
+        self.assertEqual(len(matched_no_ev), 0)
+        self.assertEqual(skipped_no_ev, 1)
+        self.assertEqual(dict(diag_no_ev.skip_reasons), {"llm_no_message_evidence": 1})
+
+        # 1b) >=0.85 with >=2 corroborating signals INCLUDING Discord message evidence -> ACCEPTED!
+        with tempfile.TemporaryDirectory() as td:
+            ev_store = Store(f"{td}/ev.sqlite3")
+            try:
+                ev_store.save_member_identity_note(
+                    "500000000000000001",
+                    inferred_github_login="jdoe_dev",
+                    confidence=0.65,
+                    evidence=["discussed their PR in #contributors"],
+                    message_links=["https://discord.com/channels/1/2/50001"],
+                    updated_at=datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc).isoformat(),
+                )
+                matched, skipped, _details, _diag = match_community_contributors_with_diagnostics(
+                    groups, cfg, ev_store, now=datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc),
+                    members=members, skip_github_enrichment=True, llm_complete=accept_multi,
+                )
+            finally:
+                ev_store.close()
         self.assertEqual(len(matched), 1)
         self.assertEqual(matched[0]["discord_id"], "500000000000000001")
         self.assertEqual(skipped, 0)

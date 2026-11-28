@@ -932,8 +932,12 @@ class DailyRolesSchedulerTests(unittest.TestCase):
                 org_members_fetcher=lambda org, tok: frozenset(),
                 members=members,
             )
-        self.assertEqual(len(daily_windows), 1)
-        self.assertEqual(daily_windows[0][1] - daily_windows[0][0], timedelta(days=7))
+        # Daily run uses incremental windowing from the latest stored PR (2026-11-15T10:00Z - 5m)
+        # bounded inside the 7-day rolling window, and MUST NOT touch historical Sep/Oct backfill windows.
+        self.assertGreaterEqual(len(daily_windows), 1)
+        self.assertEqual(daily_windows[0][0], datetime(2026, 11, 15, 9, 55, tzinfo=UTC))
+        self.assertEqual(daily_windows[-1][1], daily_day)
+        self.assertLessEqual(daily_windows[-1][1] - daily_windows[0][0], timedelta(days=7))
         self.assertTrue(has_pending_backfill(cfg, self.store))
         add_role_daily.assert_not_called()
         post_daily.assert_not_called()
@@ -1022,7 +1026,12 @@ class DailyRolesSchedulerTests(unittest.TestCase):
                 github_getter=_stub_github_profile_get,
             )
 
-        self.assertEqual(search_windows, [(now - timedelta(days=7), now)])
+        # Incremental search resumes from the latest stored PR (2026-11-24T10:00Z - 5m overlap)
+        # through `now`, staying strictly inside the 7-day rolling window.
+        self.assertGreaterEqual(len(search_windows), 1)
+        self.assertEqual(search_windows[0][0], datetime(2026, 11, 24, 9, 55, tzinfo=UTC))
+        self.assertEqual(search_windows[-1][1], now)
+        self.assertLessEqual(search_windows[-1][1] - search_windows[0][0], timedelta(days=7))
         # ONLY recent-dev (merged 2d ago) and late-joiner (merged 3d ago) are evaluated & granted!
         self.assertEqual(res.authors_evaluated, 2)
         self.assertEqual(res.authors_matched, 2)
@@ -1270,6 +1279,15 @@ class DailyRolesSchedulerTests(unittest.TestCase):
                 "reason": "none of these",
                 "evidence": [],
             })
+
+        self.store.save_member_identity_note(
+            "9003",
+            inferred_github_login="miracode",
+            confidence=0.65,
+            evidence=["discussed proxy PR changes in #contributors"],
+            message_links=["https://discord.com/channels/1/2/900301"],
+            updated_at=now.isoformat(),
+        )
 
         with self.assertLogs(level="INFO") as logs:
             matched, skipped, _details, _diag = match_community_contributors_with_diagnostics(

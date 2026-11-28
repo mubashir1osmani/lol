@@ -6,6 +6,7 @@ roles keep working when the package is not installed.
 
 import json
 import re
+import time
 from dataclasses import dataclass
 
 from .reviews import (
@@ -21,6 +22,12 @@ from .tracing import (
     build_trace_metadata,
     configure_litellm_tracing,
     current_agent_name,
+    emit_llm_span,
+    ensure_litellm_instrumented,
+    is_litellm_completion_instrumented,
+    is_litellm_responses_instrumented,
+    is_tracing_enabled,
+    llm_span_count,
     tool_span,
 )
 
@@ -179,7 +186,44 @@ def complete_litellm(
     }
     if metadata:
         kwargs["metadata"] = metadata
+    if is_tracing_enabled() and not is_litellm_completion_instrumented():
+        ensure_litellm_instrumented()
+    need_fallback_span = is_tracing_enabled() and not is_litellm_completion_instrumented()
+    if need_fallback_span:
+        start_ns = time.time_ns()
+        before_count = llm_span_count()
+        try:
+            response = litellm.completion(**kwargs)
+            content = _extract_completion_content(response)
+        except BaseException as exc:
+            if llm_span_count() == before_count:
+                emit_llm_span(
+                    "litellm.completion",
+                    model=model,
+                    input_messages=messages,
+                    input_value=messages,
+                    error=exc,
+                    start_time_ns=start_ns,
+                    end_time_ns=time.time_ns(),
+                )
+            raise
+        if llm_span_count() == before_count:
+            emit_llm_span(
+                "litellm.completion",
+                model=model,
+                input_messages=messages,
+                input_value=messages,
+                response=response,
+                output_text=content,
+                start_time_ns=start_ns,
+                end_time_ns=time.time_ns(),
+            )
+        return content
     response = litellm.completion(**kwargs)
+    return _extract_completion_content(response)
+
+
+def _extract_completion_content(response: object) -> str:
     choices = getattr(response, "choices", None)
     if choices is None and isinstance(response, dict):
         choices = response.get("choices")
@@ -349,6 +393,53 @@ def responses_litellm(
         kwargs["previous_response_id"] = previous_response_id
     if metadata:
         kwargs["metadata"] = metadata
+    if is_tracing_enabled() and not is_litellm_responses_instrumented():
+        ensure_litellm_instrumented()
+    need_fallback_span = is_tracing_enabled() and not is_litellm_responses_instrumented()
+    if need_fallback_span:
+        input_messages: list[dict[str, object]] = []
+        if instructions:
+            input_messages.append({"role": "system", "content": instructions})
+        if isinstance(input_data, str):
+            input_messages.append({"role": "user", "content": input_data})
+        elif isinstance(input_data, list):
+            for item in input_data:
+                if isinstance(item, dict) and item.get("role"):
+                    input_messages.append({"role": item["role"], "content": item.get("content", "")})
+        start_ns = time.time_ns()
+        before_count = llm_span_count()
+        try:
+            response = litellm.responses(**kwargs)
+            parsed = parse_responses_output(response)
+        except BaseException as exc:
+            if llm_span_count() == before_count:
+                emit_llm_span(
+                    "litellm.responses",
+                    model=model,
+                    input_messages=input_messages or None,
+                    input_value=input_data,
+                    error=exc,
+                    start_time_ns=start_ns,
+                    end_time_ns=time.time_ns(),
+                )
+            raise
+        if llm_span_count() == before_count:
+            out_text = parsed.text or (
+                json.dumps([{"name": tc.name, "arguments": tc.arguments} for tc in parsed.tool_calls])
+                if parsed.tool_calls
+                else ""
+            )
+            emit_llm_span(
+                "litellm.responses",
+                model=model,
+                input_messages=input_messages or None,
+                input_value=input_data,
+                response=response,
+                output_text=out_text,
+                start_time_ns=start_ns,
+                end_time_ns=time.time_ns(),
+            )
+        return parsed
     response = litellm.responses(**kwargs)
     return parse_responses_output(response)
 

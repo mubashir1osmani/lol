@@ -30,6 +30,7 @@ import logging
 import os
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, nullcontext
@@ -38,6 +39,7 @@ from urllib.parse import urlsplit, urlunsplit
 OPENINFERENCE_SPAN_KIND_ATTR = "openinference.span.kind"
 OPENINFERENCE_SPAN_KIND_AGENT = "AGENT"
 OPENINFERENCE_SPAN_KIND_CHAIN = "CHAIN"
+OPENINFERENCE_SPAN_KIND_LLM = "LLM"
 OPENINFERENCE_SPAN_KIND_TOOL = "TOOL"
 OPENINFERENCE_SPAN_KIND_RETRIEVER = "RETRIEVER"
 OPENINFERENCE_AGENT_NAME_ATTR = "agent.name"
@@ -104,16 +106,22 @@ _DEFAULT_SERVICE_NAME = "aria-litellm-discord"
 _OTLP_EXPORT_TIMEOUT_SECONDS = 30
 _OTLP_BATCH_MAX_SIZE = 16
 _OTLP_EXPORT_TIMEOUT_MS = 30_000
-_AGENT_FLUSH_TIMEOUT_MS = 5_000
+_AGENT_FLUSH_TIMEOUT_MS = 15_000
+_OTLP_EXPORT_MAX_RETRIES = 2
+_OTLP_EXPORT_RETRY_DELAYS = (0.5, 1.5)
 
 _guard = threading.Lock()
 _configured = False
 _tracer_provider = None
 _tracer = None
+_litellm_instrumented_provider = None
 _atexit_registered = False
 
 _ACTIVE_AGENT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "contributor_bot_active_agent", default=None
+)
+_LLM_SPAN_COUNTER: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "contributor_bot_llm_span_counter", default=0
 )
 _ACTIVE_AGENT_SPAN_HANDLE: contextvars.ContextVar[_SpanHandle | None] = contextvars.ContextVar(
     "contributor_bot_active_agent_span_handle", default=None
@@ -226,20 +234,24 @@ def flush_tracing(timeout_millis: int = _AGENT_FLUSH_TIMEOUT_MS) -> bool:
             result = force_flush(timeout_millis=timeout_millis)
         except TypeError:
             result = force_flush()
-        return True if result is None else bool(result)
+        ok = True if result is None else bool(result)
+        if not ok:
+            logging.warning("Tracing force_flush returned False (timeout_millis=%s)", timeout_millis)
+        return ok
     except Exception:
-        logging.debug("Tracing force_flush failed", exc_info=True)
+        logging.warning("Tracing force_flush failed", exc_info=True)
         return False
 
 
 def shutdown_tracing() -> None:
     """Flush and shut down the active TracerProvider, if tracing was configured."""
-    global _configured, _tracer_provider, _tracer
+    global _configured, _tracer_provider, _tracer, _litellm_instrumented_provider
     with _guard:
         provider = _tracer_provider
         _configured = False
         _tracer_provider = None
         _tracer = None
+        _litellm_instrumented_provider = None
     if provider is None:
         return
     force_flush = getattr(provider, "force_flush", None)
@@ -258,11 +270,12 @@ def shutdown_tracing() -> None:
 
 def _reset_tracing_state() -> None:
     """Reset module-level tracing state (intended for unit tests)."""
-    global _configured, _tracer_provider, _tracer
+    global _configured, _tracer_provider, _tracer, _litellm_instrumented_provider
     with _guard:
         _configured = False
         _tracer_provider = None
         _tracer = None
+        _litellm_instrumented_provider = None
 
 
 def get_tracer():
@@ -270,8 +283,77 @@ def get_tracer():
     return _tracer
 
 
+def is_tracing_enabled() -> bool:
+    """True when an active TracerProvider/tracer is configured."""
+    return _resolve_tracer() is not None
+
+
+class _RetryingSpanExporter:
+    """Retry transient OTLP export failures so root AGENT spans are not dropped on keep-alive resets."""
+
+    def __init__(self, inner, *, max_retries: int = _OTLP_EXPORT_MAX_RETRIES, sleep_fn=time.sleep) -> None:
+        self._inner = inner
+        self._max_retries = max(0, int(max_retries))
+        self._sleep = sleep_fn
+
+    def _is_failure(self, result: object) -> bool:
+        if result is None:
+            return False
+        name = getattr(result, "name", None)
+        if isinstance(name, str):
+            return name.upper() != "SUCCESS"
+        return result is False
+
+    def export(self, spans):
+        last_result = None
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                last_result = self._inner.export(spans)
+                last_exc = None
+                if not self._is_failure(last_result):
+                    return last_result
+            except Exception as exc:
+                last_exc = exc
+                last_result = None
+            if attempt < self._max_retries:
+                delay = _OTLP_EXPORT_RETRY_DELAYS[min(attempt, len(_OTLP_EXPORT_RETRY_DELAYS) - 1)]
+                self._sleep(delay)
+        span_names = [getattr(s, "name", "?") for s in (spans or ())[:8]]
+        if last_exc is not None:
+            logging.warning(
+                "OTLP span export failed after %d attempts for spans=%s: %s",
+                self._max_retries + 1,
+                span_names,
+                last_exc,
+            )
+            raise last_exc
+        logging.warning(
+            "OTLP span export returned %r after %d attempts for spans=%s",
+            last_result,
+            self._max_retries + 1,
+            span_names,
+        )
+        return last_result
+
+    def force_flush(self, timeout_millis: int = 30_000):
+        fn = getattr(self._inner, "force_flush", None)
+        if not callable(fn):
+            return True
+        try:
+            return fn(timeout_millis=timeout_millis)
+        except TypeError:
+            return fn()
+
+    def shutdown(self):
+        fn = getattr(self._inner, "shutdown", None)
+        if callable(fn):
+            return fn()
+        return None
+
+
 def _build_otlp_exporter(OTLPSpanExporter, endpoint: str, headers: dict[str, str]):
-    """Build an OTLP HTTP exporter with gzip compression and 30s timeout when supported."""
+    """Build a retrying OTLP HTTP exporter with gzip compression and 30s timeout when supported."""
     kwargs: dict[str, object] = {
         "endpoint": endpoint,
         "headers": headers or None,
@@ -286,9 +368,10 @@ def _build_otlp_exporter(OTLPSpanExporter, endpoint: str, headers: dict[str, str
         kwargs["compression"] = compression
     kwargs["timeout"] = _OTLP_EXPORT_TIMEOUT_SECONDS
     try:
-        return OTLPSpanExporter(**kwargs)
+        raw = OTLPSpanExporter(**kwargs)
     except TypeError:
-        return OTLPSpanExporter(endpoint=endpoint, headers=headers or None)
+        raw = OTLPSpanExporter(endpoint=endpoint, headers=headers or None)
+    return _RetryingSpanExporter(raw)
 
 
 def _build_batch_processor(BatchSpanProcessor, exporter):
@@ -303,8 +386,82 @@ def _build_batch_processor(BatchSpanProcessor, exporter):
         return BatchSpanProcessor(exporter)
 
 
+def _tracer_matches_provider(tracer_obj, provider) -> bool:
+    """True when ``tracer_obj`` (or its wrapped OITracer) exports via ``provider``."""
+    if tracer_obj is None or provider is None:
+        return False
+    wrapped = getattr(tracer_obj, "__wrapped__", tracer_obj)
+    prov_proc = getattr(provider, "_active_span_processor", None)
+    tracer_proc = getattr(wrapped, "span_processor", None)
+    if prov_proc is not None and tracer_proc is not None:
+        return tracer_proc is prov_proc
+    tracer_prov = getattr(wrapped, "tracer_provider", None)
+    if tracer_prov is not None:
+        return tracer_prov is provider
+    return True
+
+
+def _is_litellm_func_instrumented(func_name: str) -> bool:
+    """True when ``litellm.<func_name>`` is wrapped by LiteLLMInstrumentor for our active provider."""
+    litellm_mod = sys.modules.get("litellm")
+    if litellm_mod is None:
+        return False
+    fn = getattr(litellm_mod, func_name, None)
+    if fn is None:
+        return False
+    underlying = getattr(fn, "__func__", fn)
+    if bool(getattr(underlying, "is_wrapper", False)):
+        owner = getattr(fn, "__self__", None)
+        oi_tracer = getattr(owner, "_tracer", None)
+        if _tracer_provider is not None and oi_tracer is not None:
+            return _tracer_matches_provider(oi_tracer, _tracer_provider)
+        return True
+    if (
+        getattr(litellm_mod, "__file__", None) is None
+        and _tracer_provider is not None
+        and _litellm_instrumented_provider is _tracer_provider
+    ):
+        return True
+    return False
+
+
+def is_litellm_responses_instrumented() -> bool:
+    """True when ``litellm.responses`` is wrapped by LiteLLMInstrumentor for our active provider."""
+    return _is_litellm_func_instrumented("responses")
+
+
+def is_litellm_completion_instrumented() -> bool:
+    """True when ``litellm.completion`` is wrapped by LiteLLMInstrumentor for our active provider."""
+    return _is_litellm_func_instrumented("completion")
+
+
+def ensure_litellm_instrumented() -> bool:
+    """Attempt to (re)instrument ``LiteLLMInstrumentor`` against the active provider if unbound."""
+    if _tracer_provider is None:
+        return False
+    if is_litellm_responses_instrumented() and is_litellm_completion_instrumented():
+        return True
+    litellm_mod = sys.modules.get("litellm")
+    if litellm_mod is None or getattr(litellm_mod, "__file__", None) is None:
+        return is_litellm_responses_instrumented()
+    try:
+        from openinference.instrumentation.litellm import LiteLLMInstrumentor
+    except ImportError:
+        return False
+    with _guard:
+        if _tracer_provider is None:
+            return False
+        try:
+            _instrument_litellm(LiteLLMInstrumentor, _tracer_provider)
+        except Exception:
+            logging.warning("Failed to re-instrument LiteLLMInstrumentor", exc_info=True)
+            return False
+    return is_litellm_responses_instrumented()
+
+
 def _instrument_litellm(LiteLLMInstrumentor, provider) -> None:
     """Instrument LiteLLM with TraceConfig that drops duplicate invocation_parameters bloat."""
+    global _litellm_instrumented_provider
     trace_config = None
     try:
         from openinference.instrumentation import TraceConfig
@@ -312,13 +469,22 @@ def _instrument_litellm(LiteLLMInstrumentor, provider) -> None:
     except Exception:
         trace_config = None
     instrumentor = LiteLLMInstrumentor()
+    if getattr(instrumentor, "is_instrumented_by_opentelemetry", False):
+        oi_tracer = getattr(instrumentor, "_tracer", None)
+        if not _tracer_matches_provider(oi_tracer, provider):
+            try:
+                instrumentor.uninstrument()
+            except Exception:
+                logging.debug("LiteLLMInstrumentor uninstrument failed before re-instrumenting", exc_info=True)
     if trace_config is not None:
         try:
             instrumentor.instrument(tracer_provider=provider, config=trace_config)
+            _litellm_instrumented_provider = provider
             return
         except TypeError:
             pass
     instrumentor.instrument(tracer_provider=provider)
+    _litellm_instrumented_provider = provider
 
 
 def install_tracer_provider(provider, *, instrument_litellm: bool = False) -> None:
@@ -601,24 +767,30 @@ def child_span(
 
     span_name = (name or "step").strip() or "step"
     span_kind = (kind or OPENINFERENCE_SPAN_KIND_CHAIN).strip() or OPENINFERENCE_SPAN_KIND_CHAIN
+    if span_kind == OPENINFERENCE_SPAN_KIND_LLM:
+        _LLM_SPAN_COUNTER.set(_LLM_SPAN_COUNTER.get() + 1)
+    agent_handle = _ACTIVE_AGENT_SPAN_HANDLE.get()
+    active_sid = agent_handle.session_id if agent_handle is not None else ""
     with tracer.start_as_current_span(span_name) as span:
-        handle = _SpanHandle(span, "")
+        handle = _SpanHandle(span, active_sid)
         handle_token = _ACTIVE_SPAN_HANDLE.set(handle)
         span.set_attribute(OPENINFERENCE_SPAN_KIND_ATTR, span_kind)
+        if active_sid:
+            span.set_attribute(OPENINFERENCE_SESSION_ID_ATTR, active_sid)
         if input_value is not None:
             handle.set_input(input_value)
         if attributes:
             handle.set_attributes(attributes)
         try:
             yield handle
-        except Exception as exc:
+        except BaseException as exc:
             record_exc = getattr(span, "record_exception", None)
             if callable(record_exc):
                 try:
                     record_exc(exc)
                 except Exception:
                     pass
-            _set_span_status(span, ok=False, description=str(exc))
+            _set_span_status(span, ok=False, description=str(exc) or type(exc).__name__)
             raise
         else:
             _set_span_status(span, ok=True)
@@ -644,6 +816,173 @@ def tool_span(
         attributes=merged,
     ) as handle:
         yield handle
+
+
+def _infer_llm_provider(model: str) -> str:
+    raw = (model or "").strip()
+    if "/" in raw:
+        return raw.split("/", 1)[0].strip() or "litellm"
+    return "litellm"
+
+
+@contextmanager
+def llm_span(
+    name: str,
+    *,
+    model: str,
+    input_messages: list[Mapping[str, object]] | None = None,
+    input_value: object = None,
+    attributes: Mapping[str, object] | None = None,
+) -> Iterator[_SpanHandle]:
+    """Open an OpenInference ``LLM`` child span (fallback when LiteLLMInstrumentor is unbound)."""
+    merged: dict[str, object] = {
+        "llm.model_name": (model or "").strip(),
+        "llm.provider": _infer_llm_provider(model),
+    }
+    if input_messages:
+        for idx, msg in enumerate(input_messages):
+            role = msg.get("role")
+            content = msg.get("content")
+            if role:
+                merged[f"llm.input_messages.{idx}.message.role"] = str(role)
+            if content is not None:
+                merged[f"llm.input_messages.{idx}.message.content"] = str(content)
+    if attributes:
+        merged.update(attributes)
+    with child_span(
+        name,
+        kind=OPENINFERENCE_SPAN_KIND_LLM,
+        input_value=input_value,
+        attributes=merged,
+    ) as handle:
+        yield handle
+
+
+def llm_span_count() -> int:
+    """Return the current ContextVar count of LLM spans emitted via ``child_span``."""
+    return _LLM_SPAN_COUNTER.get()
+
+
+def emit_llm_span(
+    name: str,
+    *,
+    model: str,
+    input_messages: list[Mapping[str, object]] | None = None,
+    input_value: object = None,
+    response: object = None,
+    output_text: str | None = None,
+    error: BaseException | None = None,
+    start_time_ns: int | None = None,
+    end_time_ns: int | None = None,
+    attributes: Mapping[str, object] | None = None,
+) -> None:
+    """Emit a completed OpenInference ``LLM`` child span (fallback when LiteLLMInstrumentor didn't)."""
+    tracer = _resolve_tracer()
+    if tracer is None:
+        return
+    merged: dict[str, object] = {
+        "llm.model_name": (model or "").strip(),
+        "llm.provider": _infer_llm_provider(model),
+    }
+    if input_messages:
+        for idx, msg in enumerate(input_messages):
+            role = msg.get("role")
+            content = msg.get("content")
+            if role:
+                merged[f"llm.input_messages.{idx}.message.role"] = str(role)
+            if content is not None:
+                merged[f"llm.input_messages.{idx}.message.content"] = str(content)
+    if attributes:
+        merged.update(attributes)
+
+    agent_handle = _ACTIVE_AGENT_SPAN_HANDLE.get()
+    active_sid = agent_handle.session_id if agent_handle is not None else ""
+    start_span_fn = getattr(tracer, "start_span", None)
+    if callable(start_span_fn):
+        try:
+            span = start_span_fn(name, start_time=start_time_ns)
+        except TypeError:
+            span = start_span_fn(name)
+        handle = _SpanHandle(span, active_sid)
+        try:
+            _LLM_SPAN_COUNTER.set(_LLM_SPAN_COUNTER.get() + 1)
+            span.set_attribute(OPENINFERENCE_SPAN_KIND_ATTR, OPENINFERENCE_SPAN_KIND_LLM)
+            if active_sid:
+                span.set_attribute(OPENINFERENCE_SESSION_ID_ATTR, active_sid)
+            if input_value is not None:
+                handle.set_input(input_value)
+            handle.set_attributes(merged)
+            if response is not None or output_text is not None:
+                record_llm_response_on_span(handle, response, output_text)
+            if error is not None:
+                record_exc = getattr(span, "record_exception", None)
+                if callable(record_exc):
+                    try:
+                        record_exc(error)
+                    except Exception:
+                        pass
+                _set_span_status(span, ok=False, description=str(error) or type(error).__name__)
+            else:
+                _set_span_status(span, ok=True)
+        finally:
+            try:
+                span.end(end_time=end_time_ns)
+            except TypeError:
+                span.end()
+        return
+
+    with llm_span(
+        name,
+        model=model,
+        input_messages=input_messages,
+        input_value=input_value,
+        attributes=attributes,
+    ) as handle:
+        if response is not None or output_text is not None:
+            record_llm_response_on_span(handle, response, output_text)
+        if error is not None:
+            record_exc = getattr(handle._span, "record_exception", None)
+            if callable(record_exc):
+                try:
+                    record_exc(error)
+                except Exception:
+                    pass
+            _set_span_status(handle._span, ok=False, description=str(error) or type(error).__name__)
+
+
+def record_llm_response_on_span(handle: _SpanHandle, response: object, output_text: str | None = None) -> None:
+    """Populate OpenInference LLM output & token-count attributes on ``handle``."""
+    if handle is _NOOP_SPAN or handle is None:
+        return
+    attrs: dict[str, object] = {}
+    if output_text is not None:
+        attrs["llm.output_messages.0.message.role"] = "assistant"
+        attrs["llm.output_messages.0.message.content"] = output_text
+        handle.set_output(output_text)
+    usage = getattr(response, "usage", None)
+    if usage is None and isinstance(response, Mapping):
+        usage = response.get("usage")
+    if usage is not None:
+        def _uget(*keys: str) -> int | None:
+            for k in keys:
+                val = usage.get(k) if isinstance(usage, Mapping) else getattr(usage, k, None)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    return val
+            return None
+
+        prompt_toks = _uget("input_tokens", "prompt_tokens")
+        completion_toks = _uget("output_tokens", "completion_tokens")
+        total_toks = _uget("total_tokens")
+        if total_toks is None and prompt_toks is not None and completion_toks is not None:
+            total_toks = prompt_toks + completion_toks
+        if prompt_toks is not None:
+            attrs["llm.token_count.prompt"] = prompt_toks
+        if completion_toks is not None:
+            attrs["llm.token_count.completion"] = completion_toks
+        if total_toks is not None:
+            attrs["llm.token_count.total"] = total_toks
+    if attrs:
+        handle.set_attributes(attrs)
 
 
 @contextmanager
@@ -706,14 +1045,14 @@ def agent_span(
             with _using_session_cm(sid):
                 try:
                     yield handle
-                except Exception as exc:
+                except BaseException as exc:
                     record_exc = getattr(span, "record_exception", None)
                     if callable(record_exc):
                         try:
                             record_exc(exc)
                         except Exception:
                             pass
-                    _set_span_status(span, ok=False, description=str(exc))
+                    _set_span_status(span, ok=False, description=str(exc) or type(exc).__name__)
                     raise
                 else:
                     _set_span_status(span, ok=True)
@@ -726,9 +1065,15 @@ def agent_span(
 
 
 def submit_with_context(pool, fn, *args, **kwargs):
-    """Submit ``fn`` to a ThreadPoolExecutor while preserving OTel contextvars."""
+    """Submit ``fn`` to a ThreadPoolExecutor while preserving OTel + contextvars context."""
     ctx = contextvars.copy_context()
-    return pool.submit(ctx.run, fn, *args, **kwargs)
+    otel_ctx = capture_otel_context()
+
+    def _run():
+        with ensure_otel_context(otel_ctx):
+            return fn(*args, **kwargs)
+
+    return pool.submit(ctx.run, _run)
 
 
 def capture_otel_context():

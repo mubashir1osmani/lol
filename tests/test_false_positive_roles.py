@@ -343,7 +343,7 @@ class FourTierMatchingOrderTests(unittest.TestCase):
         self.assertEqual(matched_low, [])
         self.assertEqual(dict(diag_low.skip_reasons), {"llm_below_threshold": 1})
 
-        # 2 independent signals AND confidence >= 0.85 -> ACCEPTED with evidence!
+        # 2 independent signals AND confidence >= 0.85 WITHOUT Discord message evidence -> PENDING/SKIPPED!
         def llm_accept(model, messages):
             payload = json.loads(messages[1]["content"])
             return json.dumps({
@@ -353,6 +353,21 @@ class FourTierMatchingOrderTests(unittest.TestCase):
                 "evidence": ["GitHub name matches global_name", "login prefix matches username"],
             })
 
+        matched_no_msg, _sk_nm, _details_nm, diag_nm = match_community_contributors_with_diagnostics(
+            group, self.config, self.store, now=self.now, members=members, graphql_caller=gql_rich, llm_complete=llm_accept,
+        )
+        self.assertEqual(matched_no_msg, [])
+        self.assertEqual(dict(diag_nm.skip_reasons), {"llm_no_message_evidence": 1})
+
+        # Same candidate WITH corroborating Discord message evidence -> ACCEPTED via LLM!
+        self.store.save_member_identity_note(
+            "200000000000000001",
+            inferred_github_login="kpatel-gh",
+            confidence=0.65,
+            evidence=["discussed router fix in #general"],
+            message_links=["https://discord.com/channels/1/2/40001"],
+            updated_at=self.now.isoformat(),
+        )
         matched_ok, _sk, details_ok, _diag_ok = match_community_contributors_with_diagnostics(
             group, self.config, self.store, now=self.now, members=members, graphql_caller=gql_rich, llm_complete=llm_accept,
         )
