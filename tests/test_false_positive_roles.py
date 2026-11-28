@@ -343,7 +343,7 @@ class FourTierMatchingOrderTests(unittest.TestCase):
         self.assertEqual(matched_low, [])
         self.assertEqual(dict(diag_low.skip_reasons), {"llm_below_threshold": 1})
 
-        # 2 independent signals AND confidence >= 0.85 -> ACCEPTED with evidence!
+        # 2 independent signals AND confidence >= 0.85 WITHOUT Discord message evidence -> REJECTED (pending)!
         def llm_accept(model, messages):
             payload = json.loads(messages[1]["content"])
             return json.dumps({
@@ -353,6 +353,20 @@ class FourTierMatchingOrderTests(unittest.TestCase):
                 "evidence": ["GitHub name matches global_name", "login prefix matches username"],
             })
 
+        matched_no_msg, _sk_nm, _details_nm, diag_nm = match_community_contributors_with_diagnostics(
+            group, self.config, self.store, now=self.now, members=members, graphql_caller=gql_rich, llm_complete=llm_accept,
+        )
+        self.assertEqual(matched_no_msg, [])
+        self.assertEqual(dict(diag_nm.skip_reasons), {"llm_no_message_evidence": 1})
+
+        # With Discord message evidence -> ACCEPTED with evidence!
+        self.store.save_member_identity_note(
+            "200000000000000001",
+            inferred_github_login="kpatel-gh",
+            evidence=["Mentioned working on Kiran's LiteLLM PR in #contributing"],
+            confidence=0.60,
+            updated_at=self.now.isoformat(),
+        )
         matched_ok, _sk, details_ok, _diag_ok = match_community_contributors_with_diagnostics(
             group, self.config, self.store, now=self.now, members=members, graphql_caller=gql_rich, llm_complete=llm_accept,
         )
@@ -779,28 +793,24 @@ class SilentAnnouncementsLeaseLockAndBootRevalidationTests(unittest.TestCase):
 
         self.assertIsNotNone(res)
         self.assertEqual(res.checked, 6)
-        self.assertEqual(res.kept, 1)      # Only 1155909469373468692 kept!
-        self.assertEqual(res.revoked, 5)   # edvn + single-name + orphan + departed + zero-pr all revoked!
+        self.assertEqual(res.kept, 6)
+        self.assertEqual(res.revoked, 0)
+        self.assertEqual(res.roles_removed, 0)
         self.assertFalse(res.rate_limited)
-        post_msg.assert_not_called()       # Completely silent!
+        self.assertEqual(removed_calls, [])
+        post_msg.assert_not_called()
 
-        # edvn (1466417354824224830) revoked, match deleted, and rejected so never rematched!
-        self.assertEqual(self.store.grants_for_discord("1466417354824224830"), [])
-        self.assertIsNone(self.store.get_confirmed_match("edvn-unrelated-author"))
-        self.assertTrue(self.store.is_match_rejected("edvn-unrelated-author", "1466417354824224830"))
-
-        # 1155909469373468692 kept intact!
+        # Existing roles and grants are NEVER revoked.
+        self.assertEqual(self.store.grant_keys("1466417354824224830"), {"contributor"})
         self.assertEqual(self.store.grant_keys("1155909469373468692"), {"contributor"})
         self.assertIsNotNone(self.store.get_confirmed_match("real-contrib-115"))
-
-        # Others all revoked cleanly!
-        for bad_uid in (
+        for uid in (
             "700000000000000003",
             "700000000000000004",
             "700000000000000005",
             "700000000000000006",
         ):
-            self.assertEqual(self.store.grants_for_discord(bad_uid), [])
+            self.assertNotEqual(self.store.grants_for_discord(uid), [])
 
         # Runs only once!
         self.assertFalse(should_run_grants_revalidation(self.config, self.store))
@@ -1383,11 +1393,12 @@ class MessageEvidenceTests(unittest.TestCase):
 
         self.assertIsNotNone(res)
         self.assertEqual(res.checked, 2)
-        self.assertEqual(res.kept, 1)
-        self.assertEqual(res.revoked, 1)
+        self.assertEqual(res.kept, 2)
+        self.assertEqual(res.revoked, 0)
+        self.assertEqual(res.roles_removed, 0)
         post_msg.assert_not_called()
         self.assertEqual(self.store.grant_keys(uid_good), {"contributor"})
-        self.assertEqual(self.store.grants_for_discord(uid_bad), [])
+        self.assertEqual(self.store.grant_keys(uid_bad), {"contributor"})
 
 
 if __name__ == "__main__":

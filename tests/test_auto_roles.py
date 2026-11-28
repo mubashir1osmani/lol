@@ -933,7 +933,8 @@ class DailyRolesSchedulerTests(unittest.TestCase):
                 members=members,
             )
         self.assertEqual(len(daily_windows), 1)
-        self.assertEqual(daily_windows[0][1] - daily_windows[0][0], timedelta(days=7))
+        self.assertGreaterEqual(daily_windows[0][0], daily_day - timedelta(days=7))
+        self.assertEqual(daily_windows[0][1], daily_day)
         self.assertTrue(has_pending_backfill(cfg, self.store))
         add_role_daily.assert_not_called()
         post_daily.assert_not_called()
@@ -1022,7 +1023,7 @@ class DailyRolesSchedulerTests(unittest.TestCase):
                 github_getter=_stub_github_profile_get,
             )
 
-        self.assertEqual(search_windows, [(now - timedelta(days=7), now)])
+        self.assertEqual(search_windows, [(datetime(2026, 11, 24, 9, 55, tzinfo=UTC), now)])
         # ONLY recent-dev (merged 2d ago) and late-joiner (merged 3d ago) are evaluated & granted!
         self.assertEqual(res.authors_evaluated, 2)
         self.assertEqual(res.authors_matched, 2)
@@ -1215,7 +1216,7 @@ class DailyRolesSchedulerTests(unittest.TestCase):
             joined_at=datetime(2026, 11, 12, 12, 0, tzinfo=UTC),  # 15 days ago (>7d) -> full pool only!
         ))
         recent_mira = member_from_raw({
-            "user": {"id": "9003", "username": "mira_codes", "global_name": "Mira K"},
+            "user": {"id": "900000000000000003", "username": "mira_codes", "global_name": "Mira K"},
             "joined_at": "2026-11-22T12:00:00+00:00",  # 5 days ago -> IN 7-day priority pool
         })
         old_lookalike = member_from_raw({
@@ -1227,6 +1228,13 @@ class DailyRolesSchedulerTests(unittest.TestCase):
             "joined_at": "2023-08-01T12:00:00+00:00",  # full pool only
         })
         members = [recent_john, mid_john, recent_mira, old_lookalike, veteran]
+        self.store.save_member_identity_note(
+            "900000000000000003",
+            inferred_github_login="miracode",
+            evidence=["Mentioned working on LiteLLM PR in #contributing"],
+            confidence=0.60,
+            updated_at=now.isoformat(),
+        )
 
         cfg = get_config(minimal_roles_env(self.temp.name, TYPESAFE_API_KEY="jev-test-key"))
 
@@ -1257,12 +1265,12 @@ class DailyRolesSchedulerTests(unittest.TestCase):
             login = payload["github_author"]["login"]
             cand_ids = [c["discord_id"] for c in payload["candidates"]]
             llm_calls.append((login, cand_ids))
-            if login == "miracode" and "9003" in cand_ids:
+            if login == "miracode" and "900000000000000003" in cand_ids:
                 return _json.dumps({
-                    "discord_id": "9003",
+                    "discord_id": "900000000000000003",
                     "confidence": 0.93,
-                    "reason": "username and display name match",
-                    "evidence": ["login prefix matches username", "name matches display_name"],
+                    "reason": "username, display name, and Discord message evidence match",
+                    "evidence": ["login prefix matches username", "message_evidence confirms LiteLLM PR"],
                 })
             return _json.dumps({
                 "discord_id": None,
@@ -1286,13 +1294,13 @@ class DailyRolesSchedulerTests(unittest.TestCase):
         by_login = {g["login"]: g["discord_id"] for g in matched}
         self.assertEqual(by_login, {
             "gh-jsmith": "9001",    # matched recent_john uniquely in 7-day priority pool!
-            "miracode": "9003",     # matched 5-day joiner via priority-pool list-wise LLM!
+            "miracode": "900000000000000003",     # matched 5-day joiner via priority-pool list-wise LLM!
             "veteran-dev": "9005",  # fell back to full member list!
         })
         # Exact pool-size log emitted (2 joined within 7d; 15d-old & 22d-old excluded from recent pool)!
         self.assertTrue(any("match pool: recent=2 full=5" in line for line in logs.output))
-        # LLM was called ONLY ONCE (on the 7d recent pool for miracode -> 9003), NEVER on the full pool (9002 or 9004)!
-        self.assertEqual(llm_calls, [("miracode", ["9003"])])
+        # LLM was called ONLY ONCE (on the 7d recent pool for miracode -> 900000000000000003), NEVER on the full pool (9002 or 9004)!
+        self.assertEqual(llm_calls, [("miracode", ["900000000000000003"])])
 
 
 if __name__ == "__main__":

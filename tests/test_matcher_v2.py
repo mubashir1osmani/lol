@@ -660,7 +660,7 @@ class TestListWiseLLMSelection(unittest.TestCase):
         ]
         groups = [{"login": "jdoe_dev", "user_id": 88, "pulls": []}]
 
-        # 1) >=0.85 with >=2 corroborating signals -> ACCEPTED!
+        # 1) >=0.85 with >=2 corroborating signals WITHOUT Discord message evidence -> REJECTED!
         def accept_multi(model, messages):
             return json.dumps({
                 "discord_id": "500000000000000001",
@@ -669,8 +669,27 @@ class TestListWiseLLMSelection(unittest.TestCase):
                 "evidence": ["login prefix jdoe matches jdoe99", "name Jordan Doe matches Jordan D"],
             })
 
-        matched, skipped, _details, _diag = match_community_contributors_with_diagnostics(
+        matched_nm, skipped_nm, _details_nm, diag_nm = match_community_contributors_with_diagnostics(
             groups, cfg, None, members=members, skip_github_enrichment=True, llm_complete=accept_multi
+        )
+        self.assertEqual(matched_nm, [])
+        self.assertEqual(skipped_nm, 1)
+        self.assertEqual(dict(diag_nm.skip_reasons), {"llm_no_message_evidence": 1})
+
+        # 1b) With Discord message evidence -> ACCEPTED!
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        msg_store = Store(str(Path(tmp.name) / "roles.db"))
+        self.addCleanup(msg_store.close)
+        msg_store.save_member_identity_note(
+            "500000000000000001",
+            inferred_github_login="jdoe_dev",
+            evidence=["Discussed their LiteLLM PR in #contributing"],
+            confidence=0.60,
+            updated_at="2026-11-26T00:00:00+00:00",
+        )
+        matched, skipped, _details, _diag = match_community_contributors_with_diagnostics(
+            groups, cfg, msg_store, members=members, skip_github_enrichment=True, llm_complete=accept_multi
         )
         self.assertEqual(len(matched), 1)
         self.assertEqual(matched[0]["discord_id"], "500000000000000001")

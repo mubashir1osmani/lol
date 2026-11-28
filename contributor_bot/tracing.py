@@ -40,8 +40,10 @@ OPENINFERENCE_SPAN_KIND_AGENT = "AGENT"
 OPENINFERENCE_SPAN_KIND_CHAIN = "CHAIN"
 OPENINFERENCE_SPAN_KIND_TOOL = "TOOL"
 OPENINFERENCE_SPAN_KIND_RETRIEVER = "RETRIEVER"
+OPENINFERENCE_SPAN_KIND_LLM = "LLM"
 OPENINFERENCE_AGENT_NAME_ATTR = "agent.name"
 OPENINFERENCE_TOOL_NAME_ATTR = "tool.name"
+OPENINFERENCE_LLM_MODEL_ATTR = "llm.model_name"
 OPENINFERENCE_SESSION_ID_ATTR = "session.id"
 OPENINFERENCE_INPUT_VALUE_ATTR = "input.value"
 OPENINFERENCE_INPUT_MIME_ATTR = "input.mime_type"
@@ -104,7 +106,7 @@ _DEFAULT_SERVICE_NAME = "aria-litellm-discord"
 _OTLP_EXPORT_TIMEOUT_SECONDS = 30
 _OTLP_BATCH_MAX_SIZE = 16
 _OTLP_EXPORT_TIMEOUT_MS = 30_000
-_AGENT_FLUSH_TIMEOUT_MS = 5_000
+_AGENT_FLUSH_TIMEOUT_MS = 30_000
 
 _guard = threading.Lock()
 _configured = False
@@ -226,9 +228,12 @@ def flush_tracing(timeout_millis: int = _AGENT_FLUSH_TIMEOUT_MS) -> bool:
             result = force_flush(timeout_millis=timeout_millis)
         except TypeError:
             result = force_flush()
-        return True if result is None else bool(result)
+        ok = True if result is None else bool(result)
+        if not ok:
+            logging.warning("Tracing force_flush returned False (timeout_millis=%s)", timeout_millis)
+        return ok
     except Exception:
-        logging.debug("Tracing force_flush failed", exc_info=True)
+        logging.warning("Tracing force_flush failed", exc_info=True)
         return False
 
 
@@ -611,14 +616,15 @@ def child_span(
             handle.set_attributes(attributes)
         try:
             yield handle
-        except Exception as exc:
-            record_exc = getattr(span, "record_exception", None)
-            if callable(record_exc):
-                try:
-                    record_exc(exc)
-                except Exception:
-                    pass
-            _set_span_status(span, ok=False, description=str(exc))
+        except BaseException as exc:
+            if isinstance(exc, Exception):
+                record_exc = getattr(span, "record_exception", None)
+                if callable(record_exc):
+                    try:
+                        record_exc(exc)
+                    except Exception:
+                        pass
+            _set_span_status(span, ok=False, description=str(exc) or type(exc).__name__)
             raise
         else:
             _set_span_status(span, ok=True)
@@ -644,6 +650,38 @@ def tool_span(
         attributes=merged,
     ) as handle:
         yield handle
+
+
+@contextmanager
+def llm_span(
+    name: str,
+    *,
+    model: str | None = None,
+    input_value: object = None,
+    attributes: Mapping[str, object] | None = None,
+) -> Iterator[_SpanHandle]:
+    """Open an OpenInference ``LLM`` child span."""
+    merged: dict[str, object] = {}
+    if model:
+        merged[OPENINFERENCE_LLM_MODEL_ATTR] = str(model).strip()
+    if attributes:
+        merged.update(attributes)
+    with child_span(
+        name,
+        kind=OPENINFERENCE_SPAN_KIND_LLM,
+        input_value=input_value,
+        attributes=merged,
+    ) as handle:
+        yield handle
+
+
+def litellm_responses_is_instrumented() -> bool:
+    """Return True when ``litellm.responses`` is wrapped by ``LiteLLMInstrumentor``."""
+    litellm_mod = sys.modules.get("litellm")
+    if litellm_mod is None:
+        return False
+    responses_fn = getattr(litellm_mod, "responses", None)
+    return bool(getattr(responses_fn, "is_wrapper", False))
 
 
 @contextmanager
@@ -688,47 +726,56 @@ def agent_span(
             handle = _SpanHandle(span, sid)
             agent_handle_token = _ACTIVE_AGENT_SPAN_HANDLE.set(handle)
             handle_token = _ACTIVE_SPAN_HANDLE.set(handle)
-            span.set_attribute(OPENINFERENCE_SPAN_KIND_ATTR, OPENINFERENCE_SPAN_KIND_AGENT)
-            span.set_attribute(OPENINFERENCE_AGENT_NAME_ATTR, agent_name)
-            span.set_attribute(OPENINFERENCE_SESSION_ID_ATTR, sid)
-            if source_type:
-                _set_safe_attribute(span, AGENT_SOURCE_TYPE_ATTR, str(source_type).strip())
-            if source_url and str(source_url).strip().startswith("https://"):
-                _set_safe_attribute(span, AGENT_SOURCE_URL_ATTR, str(source_url).strip())
-            if source_title:
-                clean_title = truncate_source_title(source_title)
-                if clean_title:
-                    _set_safe_attribute(span, AGENT_SOURCE_TITLE_ATTR, clean_title)
-            if input_value is not None:
-                handle.set_input(input_value)
-            if attributes:
-                handle.set_attributes(attributes)
-            with _using_session_cm(sid):
-                try:
-                    yield handle
-                except Exception as exc:
-                    record_exc = getattr(span, "record_exception", None)
-                    if callable(record_exc):
-                        try:
-                            record_exc(exc)
-                        except Exception:
-                            pass
-                    _set_span_status(span, ok=False, description=str(exc))
-                    raise
-                else:
-                    _set_span_status(span, ok=True)
-                finally:
-                    _ACTIVE_SPAN_HANDLE.reset(handle_token)
-                    _ACTIVE_AGENT_SPAN_HANDLE.reset(agent_handle_token)
+            try:
+                span.set_attribute(OPENINFERENCE_SPAN_KIND_ATTR, OPENINFERENCE_SPAN_KIND_AGENT)
+                span.set_attribute(OPENINFERENCE_AGENT_NAME_ATTR, agent_name)
+                span.set_attribute(OPENINFERENCE_SESSION_ID_ATTR, sid)
+                if source_type:
+                    _set_safe_attribute(span, AGENT_SOURCE_TYPE_ATTR, str(source_type).strip())
+                if source_url and str(source_url).strip().startswith("https://"):
+                    _set_safe_attribute(span, AGENT_SOURCE_URL_ATTR, str(source_url).strip())
+                if source_title:
+                    clean_title = truncate_source_title(source_title)
+                    if clean_title:
+                        _set_safe_attribute(span, AGENT_SOURCE_TITLE_ATTR, clean_title)
+                if input_value is not None:
+                    handle.set_input(input_value)
+                if attributes:
+                    handle.set_attributes(attributes)
+                with _using_session_cm(sid):
+                    try:
+                        yield handle
+                    except BaseException as exc:
+                        if isinstance(exc, Exception):
+                            record_exc = getattr(span, "record_exception", None)
+                            if callable(record_exc):
+                                try:
+                                    record_exc(exc)
+                                except Exception:
+                                    pass
+                        _set_span_status(span, ok=False, description=str(exc) or type(exc).__name__)
+                        raise
+                    else:
+                        _set_span_status(span, ok=True)
+            finally:
+                _ACTIVE_SPAN_HANDLE.reset(handle_token)
+                _ACTIVE_AGENT_SPAN_HANDLE.reset(agent_handle_token)
     finally:
         _ACTIVE_AGENT.reset(token)
-        flush_tracing()
+        if not flush_tracing(_AGENT_FLUSH_TIMEOUT_MS):
+            flush_tracing(_AGENT_FLUSH_TIMEOUT_MS)
 
 
 def submit_with_context(pool, fn, *args, **kwargs):
-    """Submit ``fn`` to a ThreadPoolExecutor while preserving OTel contextvars."""
+    """Submit ``fn`` to a ThreadPoolExecutor while preserving OTel and contextvar state."""
     ctx = contextvars.copy_context()
-    return pool.submit(ctx.run, fn, *args, **kwargs)
+    otel_ctx = capture_otel_context()
+
+    def _run_with_otel(*run_args, **run_kwargs):
+        with ensure_otel_context(otel_ctx, force=True):
+            return fn(*run_args, **run_kwargs)
+
+    return pool.submit(ctx.run, _run_with_otel, *args, **kwargs)
 
 
 def capture_otel_context():
@@ -741,8 +788,8 @@ def capture_otel_context():
 
 
 @contextmanager
-def ensure_otel_context(captured_context) -> Iterator[None]:
-    """Attach ``captured_context`` if the current thread/task lost its active OTel span."""
+def ensure_otel_context(captured_context, *, force: bool = False) -> Iterator[None]:
+    """Attach ``captured_context`` if the current thread/task lost its active OTel span (or when ``force`` is True)."""
     if captured_context is None:
         yield
         return
@@ -751,17 +798,18 @@ def ensure_otel_context(captured_context) -> Iterator[None]:
     if otel_ctx is None:
         yield
         return
-    already_active = False
-    if otel_trace is not None:
-        try:
-            cur_span = otel_trace.get_current_span()
-            span_ctx = cur_span.get_span_context() if cur_span is not None else None
-            already_active = bool(span_ctx is not None and getattr(span_ctx, "is_valid", False))
-        except Exception:
-            already_active = False
-    if already_active:
-        yield
-        return
+    if not force:
+        already_active = False
+        if otel_trace is not None:
+            try:
+                cur_span = otel_trace.get_current_span()
+                span_ctx = cur_span.get_span_context() if cur_span is not None else None
+                already_active = bool(span_ctx is not None and getattr(span_ctx, "is_valid", False))
+            except Exception:
+                already_active = False
+        if already_active:
+            yield
+            return
     token = otel_ctx.attach(captured_context)
     try:
         yield

@@ -624,6 +624,16 @@ class Store:
                 ).fetchone()
         return int(row["n"])
 
+    def latest_pull_merged_at(self, repository: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(merged_at) AS latest FROM merged_pull_requests WHERE repository = ?",
+                (repository,),
+            ).fetchone()
+        if row is None or not row["latest"]:
+            return None
+        return str(row["latest"])
+
     def grant_keys(self, discord_id: str) -> set[str]:
         with self._lock:
             rows = self._conn.execute(
@@ -662,15 +672,23 @@ class Store:
                 self._conn.commit()
         return keys
 
-    def record_grant(self, discord_id: str, role_key: str, role_name: str, granted_at: str) -> bool:
+    def record_grant(
+        self,
+        discord_id: str,
+        role_key: str,
+        role_name: str,
+        granted_at: str,
+        *,
+        announced_at: str | None = None,
+    ) -> bool:
         """Insert a grant. Return False when this Discord user already has the role key."""
         with self._lock:
             cursor = self._conn.execute(
                 """
                 INSERT OR IGNORE INTO role_grants (discord_id, role_key, role_name, granted_at, announced_at)
-                VALUES (?, ?, ?, ?, NULL)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (discord_id, role_key, role_name, granted_at),
+                (discord_id, role_key, role_name, granted_at, announced_at),
             )
             self._conn.commit()
             return cursor.rowcount == 1

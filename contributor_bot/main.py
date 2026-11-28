@@ -27,11 +27,10 @@ from .pr_board import sync_pr_board
 from .review_job import poll_review_channels, recover_pending_reviews
 from .roles_sync import (
     log_roles_daily_boot_status,
-    revalidate_all_grants_on_boot,
+    rehydrate_grants_from_discord,
     run_daily_roles_if_due,
     run_roles_backfill,
     should_run_boot_backfill,
-    should_run_grants_revalidation,
 )
 from .store import Store
 from .server import start_http_server, stop_http_server
@@ -368,6 +367,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
     next_lifecycle_poll = 0.0
     next_kb_refresh = 0.0
     boot_backfill_started = False
+    grants_rehydrated = False
     while not stop_event.is_set():
         gateway_live = gateway is not None and gateway.connected.is_set()
         guild, loop = (
@@ -402,11 +402,12 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
                 except Exception:
                     logging.exception("Weekly merge summary watchdog check failed")
             if roles_daily:
-                if should_run_grants_revalidation(config, store):
+                if not grants_rehydrated:
                     try:
-                        revalidate_all_grants_on_boot(config, store, guild=guild, loop=loop)
+                        if rehydrate_grants_from_discord(config, store, guild=guild, loop=loop) is not None:
+                            grants_rehydrated = True
                     except Exception:
-                        logging.exception("Boot all-grants re-validation failed")
+                        logging.exception("Boot contributor role grant rehydration failed")
                 if not boot_backfill_started and should_run_boot_backfill(config, store):
                     boot_backfill_started = True
                     logging.info("Starting one-time contributor roles backfill on boot (ROLES_BACKFILL_ON_BOOT=true)")

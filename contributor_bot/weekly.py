@@ -888,6 +888,7 @@ def _search_merged_pages(
                     "user_id": user.get("id") if isinstance(user.get("id"), int) else None,
                     "author_association": item.get("author_association")
                     if isinstance(item.get("author_association"), str) else "",
+                    "closed_at": item.get("closed_at") if isinstance(item.get("closed_at"), str) else "",
                 })
             if len(items) < 100:
                 break
