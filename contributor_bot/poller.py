@@ -19,22 +19,51 @@ OPENING = "Thank you to this week's contributors!"
 CLOSING = "We appreciate everything you do to help build LiteLLM!"
 
 
-def extract_pr_numbers(message: dict[str, Any], repository: str) -> list[int]:
+_URL_TRAILING_PUNCT = ".,;!?:)]}'\"`*_~"
+_HASH_PR_RE = re.compile(r"(?<![A-Za-z0-9_])(?:pr\s*#?|#)([1-9][0-9]{0,7})\b", re.IGNORECASE)
+
+
+def extract_pr_numbers_ordered(
+    message: dict[str, Any],
+    repository: str,
+    *,
+    allow_hash: bool = False,
+) -> list[int]:
+    """Return deduplicated PR numbers in order of appearance.
+
+    Handles query strings like ``?overview=false``, subpaths like ``/files`` or
+    ``/commits/...``, fragments, markdown links, angle brackets, and backticks.
+    """
     text = message.get("content") or ""
     for embed in message.get("embeds") or []:
         text += " " + (embed.get("url") or "")
-    numbers = set()
-    for candidate in re.findall(r"https?://[^\s<>]+", text, re.IGNORECASE):
+    ordered: list[int] = []
+    seen: set[int] = set()
+    for candidate in re.findall(r"https?://[^\s<>`\"']+", text, re.IGNORECASE):
+        cleaned = candidate.rstrip(_URL_TRAILING_PUNCT)
         try:
-            url = urlsplit(candidate.rstrip(".,;!?:)]}'\""))
+            url = urlsplit(cleaned)
         except ValueError:
             continue
         if url.hostname not in {"github.com", "www.github.com"} or url.username or url.password:
             continue
         match = re.fullmatch(r"/([^/]+/[^/]+)/pull/([1-9][0-9]*)(?:/.*)?", url.path)
         if match and match[1].lower() == repository.lower():
-            numbers.add(int(match[2]))
-    return sorted(numbers)
+            num = int(match[2])
+            if num not in seen:
+                seen.add(num)
+                ordered.append(num)
+    if allow_hash:
+        for match in _HASH_PR_RE.finditer(text):
+            num = int(match.group(1))
+            if num not in seen:
+                seen.add(num)
+                ordered.append(num)
+    return ordered
+
+
+def extract_pr_numbers(message: dict[str, Any], repository: str) -> list[int]:
+    return sorted(extract_pr_numbers_ordered(message, repository, allow_hash=False))
 
 
 def _pull(state, number):

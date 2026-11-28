@@ -1,0 +1,691 @@
+"""Tests for PR review intent planning, multi-PR sequential execution,
+consolidated senior-maintainer composition, dedupe, autorouter, and Lens nesting.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest import mock
+
+from contributor_bot import pr_review_agent, review_agent, review_job, tracing
+from contributor_bot.config import Config, get_config
+from contributor_bot.poller import extract_pr_numbers_ordered
+from contributor_bot.review_agent import AgentResult, ReviewContext, _run_sdk_session
+from contributor_bot.review_planner import (
+    PRReviewOutcome,
+    ReviewPlan,
+    compose_consolidated_review,
+    plan_review_request,
+    scrub_ai_tells,
+    split_review_chunks,
+)
+from contributor_bot.reviews import VERDICT_LOOKS_GOOD, VERDICT_NEEDS_WORK, discord_length
+from contributor_bot.routing import (
+    FALLBACK_REVIEW_MODEL,
+    FAST_MODEL,
+    STRONG_REVIEW_MODEL,
+    complete_with_fallback,
+    is_complex_pr,
+    select_review_model,
+    supports_custom_temperature,
+)
+from contributor_bot.store import Store
+
+try:
+    from opentelemetry.sdk.trace import TracerProvider as SdkTracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    HAS_OTEL_SDK = True
+except ImportError:
+    HAS_OTEL_SDK = False
+
+
+def _config(db_path: str, **overrides) -> Config:
+    base = Config(
+        discord_token="tok",
+        contributions_channel_id="111111111111111111",
+        announcements_channel_id="222222222222222222",
+        github_repository="BerriAI/litellm",
+        pr_review_enabled=True,
+        review_channel_ids=("1391835163780186154",),
+        review_classify=True,
+        review_classifier_model=FAST_MODEL,
+        review_model="anthropic/claude-sonnet-4-5",
+        review_cooldown_seconds=600,
+        review_daily_run_budget=0,
+        review_max_steps=4,
+        review_timeout_seconds=30,
+        review_usage_cap=0,
+        review_maintainer_role_id="555555555555555555",
+        discord_guild_id="123456789012345678",
+        discord_application_id="999999999999999999",
+        roles_db_path=db_path,
+    )
+    return replace(base, **overrides)
+
+
+def _span_attrs(span) -> dict:
+    return dict(getattr(span, "attributes", None) or {})
+
+
+def _span_id(span) -> int | None:
+    ctx = getattr(span, "context", None)
+    return getattr(ctx, "span_id", None)
+
+
+def _parent_span_id(span) -> int | None:
+    parent = getattr(span, "parent", None)
+    return getattr(parent, "span_id", None)
+
+
+def _trace_id(span) -> int | None:
+    ctx = getattr(span, "context", None)
+    return getattr(ctx, "trace_id", None)
+
+
+class UrlExtractionAndDedupeTests(unittest.TestCase):
+    def test_extract_pr_numbers_ordered_handles_query_params_subpaths_punctuation_and_dedupe(self) -> None:
+        msg = {
+            "content": (
+                "hey @Aria can you review "
+                "https://github.com/BerriAI/litellm/pull/54852?overview=false, "
+                "`https://github.com/BerriAI/litellm/pull/54805/files#diff-abc123`, "
+                "(https://github.com/BerriAI/litellm/pull/54852/commits/deadbeef) "
+                "and https://github.com/BerriAI/litellm/pull/54805?w=1."
+            ),
+            "author": {"bot": False},
+        }
+        nums = extract_pr_numbers_ordered(msg, "BerriAI/litellm", allow_hash=False)
+        # First-seen order preserved, duplicates removed, query/fragment/subpath/punctuation handled!
+        self.assertEqual(nums, [54852, 54805])
+
+
+class AutorouterModelSelectionTests(unittest.TestCase):
+    def test_default_routes_use_haiku_for_intent_opus55_for_review_and_compose_sonnet55_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(os.path.join(tmp, "bot.db"), review_model="")
+
+        intent_route = select_review_model(cfg, "intent")
+        self.assertEqual(intent_route.primary, FAST_MODEL)
+        self.assertEqual(intent_route.primary, "anthropic/claude-haiku-4-5")
+        self.assertEqual(intent_route.tier, "fast")
+
+        review_route = select_review_model(cfg, "review")
+        self.assertEqual(review_route.primary, STRONG_REVIEW_MODEL)
+        self.assertEqual(review_route.primary, "anthropic/claude-opus-5-5")
+        self.assertEqual(review_route.fallback, FALLBACK_REVIEW_MODEL)
+        self.assertEqual(review_route.fallback, "anthropic/claude-sonnet-5-5")
+        self.assertEqual(review_route.tier, "strong")
+
+        compose_route = select_review_model(cfg, "compose", pr_count=2)
+        self.assertEqual(compose_route.primary, STRONG_REVIEW_MODEL)
+        self.assertEqual(compose_route.fallback, FALLBACK_REVIEW_MODEL)
+        self.assertTrue(compose_route.escalated)
+
+    def test_standard_override_auto_escalates_to_opus_for_complex_or_multi_pr_diffs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(
+                os.path.join(tmp, "bot.db"),
+                review_model="",
+                review_standard_model="anthropic/claude-sonnet-5-5",
+            )
+
+        small = select_review_model(cfg, "review", diff_lines=40, changed_files=2, pr_count=1, file_paths=["tests/test_a.py"])
+        self.assertEqual(small.primary, "anthropic/claude-sonnet-5-5")
+        self.assertFalse(small.escalated)
+
+        big_diff = select_review_model(cfg, "review", diff_lines=320, changed_files=2, pr_count=1)
+        self.assertEqual(big_diff.primary, STRONG_REVIEW_MODEL)
+        self.assertTrue(big_diff.escalated)
+        self.assertIn("diff_lines=320", big_diff.reason)
+
+        many_files = select_review_model(cfg, "review", diff_lines=50, changed_files=7, pr_count=1)
+        self.assertEqual(many_files.primary, STRONG_REVIEW_MODEL)
+        self.assertTrue(many_files.escalated)
+
+        multi_pr = select_review_model(cfg, "review", diff_lines=20, changed_files=1, pr_count=2)
+        self.assertEqual(multi_pr.primary, STRONG_REVIEW_MODEL)
+        self.assertTrue(multi_pr.escalated)
+
+        critical = select_review_model(cfg, "review", diff_lines=15, changed_files=1, file_paths=["litellm/proxy/proxy_server.py"])
+        self.assertEqual(critical.primary, STRONG_REVIEW_MODEL)
+        self.assertTrue(critical.escalated)
+        self.assertIn("critical_path", critical.reason)
+
+        self.assertTrue(is_complex_pr(diff_lines=250)[0])
+        self.assertFalse(is_complex_pr(diff_lines=10, changed_files=1, pr_count=1)[0])
+
+    def test_optional_env_overrides_work_and_no_new_env_vars_are_required(self) -> None:
+        base_env = {
+            "DISCORD_BOT_TOKEN": "tok",
+            "OSS_CONTRIBUTIONS_CHANNEL_ID": "111",
+            "ANNOUNCEMENTS_CHANNEL_ID": "222",
+        }
+        cfg = get_config(base_env)
+        self.assertEqual(cfg.review_strong_model, "")
+        self.assertEqual(cfg.review_standard_model, "")
+        self.assertEqual(cfg.review_fallback_model, "")
+        self.assertEqual(select_review_model(cfg, "review").primary, STRONG_REVIEW_MODEL)
+        self.assertEqual(select_review_model(cfg, "review").fallback, FALLBACK_REVIEW_MODEL)
+
+        custom = get_config(base_env | {
+            "REVIEW_STRONG_MODEL": "anthropic/claude-opus-4-6",
+            "REVIEW_STANDARD_MODEL": "anthropic/claude-sonnet-4-6",
+            "REVIEW_FALLBACK_MODEL": "anthropic/claude-sonnet-4-5",
+        })
+        self.assertEqual(select_review_model(custom, "review", diff_lines=300).primary, "anthropic/claude-opus-4-6")
+        self.assertEqual(select_review_model(custom, "review", diff_lines=300).fallback, "anthropic/claude-sonnet-4-5")
+        self.assertEqual(select_review_model(custom, "review", diff_lines=10).primary, "anthropic/claude-sonnet-4-6")
+
+    def test_complete_with_fallback_falls_back_from_opus_to_sonnet_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(os.path.join(tmp, "bot.db"), review_model="")
+        route = select_review_model(cfg, "compose", pr_count=2)
+        tried: list[str] = []
+
+        def fake_complete(model: str, messages: list[dict], **_kwargs) -> str:
+            tried.append(model)
+            if model == STRONG_REVIEW_MODEL:
+                raise RuntimeError("anthropic 529 overloaded")
+            return "clean reply"
+
+        text, used_model, fell_back = complete_with_fallback(
+            cfg, route, [{"role": "user", "content": "hi"}], complete_fn=fake_complete,
+        )
+        self.assertEqual(tried, [STRONG_REVIEW_MODEL, FALLBACK_REVIEW_MODEL])
+        self.assertEqual(text, "clean reply")
+        self.assertEqual(used_model, FALLBACK_REVIEW_MODEL)
+        self.assertTrue(fell_back)
+
+    def test_sdk_session_falls_back_to_sonnet_when_opus_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(os.path.join(tmp, "bot.db"), review_model="")
+        seen_models: list[str] = []
+
+        class LitellmModel:
+            def __init__(self, model):
+                self.model = model
+
+        class Agent:
+            def __init__(self, **kwargs):
+                self.model = kwargs["model"]
+
+        class Runner:
+            @staticmethod
+            async def run(agent, incoming, context=None, max_turns=None, hooks=None):
+                seen_models.append(agent.model.model)
+                if agent.model.model == STRONG_REVIEW_MODEL:
+                    raise RuntimeError("rate_limit_error on opus")
+                context.verdict_posted = True
+                context.verdict = VERDICT_LOOKS_GOOD
+                context.verdict_ready = True
+                return SimpleNamespace(final_output="looks good")
+
+        sdk = SimpleNamespace(
+            Agent=Agent,
+            Runner=Runner,
+            ModelSettings=lambda **kw: kw,
+            LitellmModel=LitellmModel,
+            function_tool=lambda **_kw: (lambda fn: fn),
+            RunContextWrapper=object,
+            RunHooks=type("RunHooks", (), {}),
+            MaxTurnsExceeded=type("MaxTurnsExceeded", (Exception,), {}),
+            set_tracing_disabled=lambda _d: None,
+        )
+        ctx = ReviewContext(config=cfg, store=None, number=54805, thread_id="900", post_to_discord=False)
+        with mock.patch("contributor_bot.review_agent._load_sdk", return_value=sdk):
+            result = _run_sdk_session(ctx, "review #54805", cfg)
+
+        self.assertEqual(seen_models, [STRONG_REVIEW_MODEL, FALLBACK_REVIEW_MODEL])
+        self.assertEqual(result.model_used, FALLBACK_REVIEW_MODEL)
+        self.assertTrue(result.fallback_used)
+        self.assertEqual(result.verdict, VERDICT_LOOKS_GOOD)
+
+    def test_claude_5_5_omits_custom_temperature(self) -> None:
+        self.assertFalse(supports_custom_temperature("anthropic/claude-opus-5-5"))
+        self.assertFalse(supports_custom_temperature("anthropic/claude-sonnet-5-5"))
+        self.assertTrue(supports_custom_temperature("openai/gpt-4o-mini"))
+        self.assertTrue(supports_custom_temperature("anthropic/claude-haiku-4-5"))
+
+
+class CompositionToneAndChunkingTests(unittest.TestCase):
+    def test_scrub_ai_tells_removes_filler_headings_emojis_and_em_dashes(self) -> None:
+        raw = (
+            "Great question! Thanks for submitting these PRs 🎉\n\n"
+            "## PR #54805\n"
+            "needs work — timeout missing\n"
+            "- litellm/router.py:42: missing timeout — pass `timeout=30` to `httpx.AsyncClient`.\n\n"
+            "I hope this helps! Let me know if you have any questions."
+        )
+        cleaned = scrub_ai_tells(raw)
+        self.assertNotIn("Great question", cleaned)
+        self.assertNotIn("Thanks for submitting", cleaned)
+        self.assertNotIn("I hope this helps", cleaned)
+        self.assertNotIn("Let me know if you have any questions", cleaned)
+        self.assertNotIn("🎉", cleaned)
+        self.assertNotIn("## ", cleaned)
+        self.assertNotIn("—", cleaned)
+        self.assertIn("litellm/router.py:42", cleaned)
+
+    def test_compose_self_check_reverts_when_llm_drops_a_pr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(os.path.join(tmp, "bot.db"))
+        plan = ReviewPlan(
+            intent="review",
+            pr_numbers=(54805, 54852),
+            specific_asks=(),
+            should_act=True,
+            reason="explicit",
+            model_id=FAST_MODEL,
+            source="heuristic",
+            user_id="222000000000000001",
+        )
+        outcomes = [
+            PRReviewOutcome(
+                number=54805,
+                status="reviewed",
+                verdict=VERDICT_NEEDS_WORK,
+                ready=False,
+                bullets=("- litellm/a.py:10: missing error handling. Catch httpx.TimeoutException and re-raise APITimeoutError.",),
+            ),
+            PRReviewOutcome(
+                number=54852,
+                status="reviewed",
+                verdict=VERDICT_LOOKS_GOOD,
+                ready=True,
+                bullets=(),
+            ),
+        ]
+        # LLM edit pass mistakenly drops #54852!
+        composed = compose_consolidated_review(
+            cfg,
+            plan,
+            outcomes,
+            complete_fn=lambda _m, _msgs, **_kw: "<@222000000000000001>\n\n**#54805** - needs work\n- litellm/a.py:10: fix timeout.",
+        )
+        self.assertIn("#54805", composed.text)
+        self.assertIn("#54852", composed.text)
+        self.assertLess(composed.text.index("#54805"), composed.text.index("#54852"))
+        self.assertFalse(composed.rewritten)
+        # Self-check caught the missing PR in the LLM draft and reverted to the verified deterministic draft.
+        self.assertFalse(composed.self_check_passed)
+        self.assertEqual(composed.covered_prs, (54805, 54852))
+
+    def test_split_review_chunks_splits_cleanly_per_pr_within_discord_limit(self) -> None:
+        long_bullet = "- litellm/llms/provider/handler.py:120: " + ("concrete fix detail " * 18) + "."
+        sec1 = "**#54805** - needs work\n" + "\n".join(long_bullet for _ in range(4))
+        sec2 = "**#54852** - needs work\n" + "\n".join(long_bullet for _ in range(4))
+        full = f"<@222000000000000001>\n\n{sec1}\n\n{sec2}"
+        self.assertGreater(discord_length(full), 2000)
+
+        chunks = split_review_chunks(full, limit=1900)
+        self.assertGreaterEqual(len(chunks), 2)
+        for chunk in chunks:
+            self.assertLessEqual(discord_length(chunk), 1900)
+            self.assertNotIn("...", chunk)
+        # First chunk covers #54805, second chunk covers #54852 — split cleanly between PR sections.
+        self.assertIn("#54805", chunks[0])
+        self.assertIn("#54852", chunks[-1])
+        self.assertNotIn("#54852", chunks[0])
+
+
+class EndToEndMultiPrPlanExecuteComposeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "test.db")
+        self.store = Store(self.db_path)
+        self.config = _config(self.db_path)
+        review_job.reset_plan_dedupe_for_tests()
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_two_pr_message_plans_reviews_both_in_order_posts_one_reply_and_nests_lens_spans(self) -> None:
+        exporter = None
+        provider = None
+        if HAS_OTEL_SDK:
+            tracing._reset_tracing_state()
+            exporter = InMemorySpanExporter()
+            provider = SdkTracerProvider()
+            provider.add_span_processor(SimpleSpanProcessor(exporter))
+            tracing.install_tracer_provider(provider)
+
+        try:
+            review_order: list[int] = []
+            seen_asks: list[tuple[str, ...]] = []
+            posted_messages: list[str] = []
+            created_threads: list[str] = []
+            plan_models: list[str] = []
+            compose_models: list[str] = []
+
+            def fake_plan_complete(model: str, messages: list[dict], **_kwargs) -> str:
+                plan_models.append(model)
+                return json.dumps({
+                    "intent": "review",
+                    "pr_numbers": [54805, 54852],
+                    "specific_asks": ["check timeout handling"],
+                    "reason": "user asked to review two PRs",
+                })
+
+            def fake_compose_complete(model: str, messages: list[dict], **_kwargs) -> str:
+                compose_models.append(model)
+                # Include subtle AI tells to prove the programmatic scrubber removes them!
+                return (
+                    "Great question!\n\n"
+                    "<@222000000000000001>\n\n"
+                    "**#54805** - needs work\n"
+                    "- litellm/llms/gnani/client.py:42: root cause is missing request timeout in `GnaniClient.call` — "
+                    "pass `timeout=timeout or DEFAULT_REQUEST_TIMEOUT` to `httpx.AsyncClient`.\n\n"
+                    "**#54852** - looks good\n"
+                    "Clean diff and tests cover the retry path.\n\n"
+                    "I hope this helps! 🎉"
+                )
+
+            def fake_sdk_session(ctx: ReviewContext, prompt: str, config) -> AgentResult:
+                review_order.append(ctx.number)
+                seen_asks.append(ctx.specific_asks)
+                self.assertFalse(ctx.post_to_discord)
+                self.assertEqual(ctx.total_prs_in_plan, 2)
+                self.assertIn("check timeout handling", prompt)
+                if ctx.number == 54805:
+                    ctx.verdict_posted = True
+                    ctx.verdict = VERDICT_NEEDS_WORK
+                    ctx.verdict_ready = False
+                    ctx.verdict_bullets = [
+                        "- litellm/llms/gnani/client.py:42: root cause is missing request timeout. "
+                        "Pass `timeout=timeout or DEFAULT_REQUEST_TIMEOUT` to `httpx.AsyncClient`."
+                    ]
+                    ctx.verdict_findings = [
+                        {
+                            "path": "litellm/llms/gnani/client.py",
+                            "line": 42,
+                            "reason": "missing request timeout",
+                            "suggestion": "pass `timeout=timeout or DEFAULT_REQUEST_TIMEOUT` to `httpx.AsyncClient`",
+                        }
+                    ]
+                    return AgentResult("collected", verdict_posted=True, ready=False, verdict=VERDICT_NEEDS_WORK, head_sha="a" * 40)
+                ctx.verdict_posted = True
+                ctx.verdict = VERDICT_LOOKS_GOOD
+                ctx.verdict_ready = True
+                return AgentResult("collected", verdict_posted=True, ready=True, verdict=VERDICT_LOOKS_GOOD, head_sha="b" * 40)
+
+            message = {
+                "id": "1576292666428109001",
+                "channel_id": "1391835163780186154",
+                "guild_id": "123456789012345678",
+                "author": {"id": "222000000000000001", "username": "alice", "bot": False},
+                "content": (
+                    "hey @Aria can you review "
+                    "https://github.com/BerriAI/litellm/pull/54805?overview=false "
+                    "and https://github.com/BerriAI/litellm/pull/54852 "
+                    "(duplicate: https://github.com/BerriAI/litellm/pull/54805) "
+                    "and focus on timeout handling?"
+                ),
+            }
+
+            with (
+                mock.patch.object(review_job, "acknowledge_message"),
+                mock.patch.object(
+                    review_job,
+                    "start_public_thread",
+                    side_effect=lambda _c, _m, _t, name: (created_threads.append(name), {"id": "1576292666428109001"})[1],
+                ),
+                mock.patch.object(review_job, "fetch_recent_messages", return_value=[]),
+                mock.patch.object(
+                    review_job,
+                    "post_message",
+                    side_effect=lambda _c, _t, payload, **_kw: (
+                        posted_messages.append(str(payload.get("content") or "")),
+                        {"id": f"88800000000000000{len(posted_messages)}"},
+                    )[1],
+                ),
+                mock.patch.object(review_agent, "_run_sdk_session", side_effect=fake_sdk_session),
+            ):
+                pr_review_agent.handle_routed_message(
+                    self.config,
+                    self.store,
+                    "1391835163780186154",
+                    message,
+                    route_info={"target": "pr_review_agent", "reason": "pr_review_request", "pr_numbers": [54805, 54852]},
+                    plan_complete_fn=fake_plan_complete,
+                    compose_complete_fn=fake_compose_complete,
+                )
+                import threading
+                for t in list(threading.enumerate()):
+                    if t.name == "pr-review":
+                        t.join(timeout=5.0)
+
+            # 1) Model routing verified: Haiku for plan, Opus 5.5 for compose.
+            self.assertEqual(plan_models, [FAST_MODEL])
+            self.assertEqual(compose_models, [STRONG_REVIEW_MODEL])
+
+            # 2) Both PRs reviewed in exact requested order, deduped, with specific_asks forwarded.
+            self.assertEqual(review_order, [54805, 54852])
+            self.assertEqual(seen_asks, [("check timeout handling",), ("check timeout handling",)])
+
+            # 3) ONE thread created, ONE consolidated Discord reply posted covering both PRs in order.
+            self.assertEqual(created_threads, ["pr 54805 + 54852 review"])
+            self.assertEqual(len(posted_messages), 1)
+            reply = posted_messages[0]
+            self.assertIn("<@222000000000000001>", reply)
+            self.assertIn("#54805", reply)
+            self.assertIn("#54852", reply)
+            self.assertLess(reply.index("#54805"), reply.index("#54852"))
+            self.assertIn("needs work", reply)
+            self.assertIn("looks good", reply)
+            self.assertIn("litellm/llms/gnani/client.py:42", reply)
+            # Zero AI tells survived!
+            self.assertNotIn("Great question", reply)
+            self.assertNotIn("I hope this helps", reply)
+            self.assertNotIn("🎉", reply)
+            self.assertNotIn("—", reply)
+            # Maintainer role pinged because #54852 is ready!
+            self.assertIn("<@&555555555555555555>", reply)
+
+            # 4) Both PRs marked done in SQLite under the shared thread.
+            rec_1 = self.store.review_thread("BerriAI/litellm", 54805)
+            rec_2 = self.store.review_thread("BerriAI/litellm", 54852)
+            self.assertIsNotNone(rec_1["last_reviewed_at"])
+            self.assertIsNotNone(rec_2["last_reviewed_at"])
+            self.assertEqual(rec_1["thread_id"], rec_2["thread_id"])
+
+            # 5) Lens OTel nesting verified: pr_review_agent -> (pr_review_plan, review_pr x2 -> pr_review_session, pr_review_compose)
+            if HAS_OTEL_SDK and exporter is not None:
+                spans = exporter.get_finished_spans()
+                self.assertEqual(len({_trace_id(s) for s in spans}), 1)
+                roots = [s for s in spans if _parent_span_id(s) is None]
+                self.assertEqual([r.name for r in roots], ["pr_review_agent"])
+                root_id = _span_id(roots[0])
+
+                plan_spans = [s for s in spans if s.name == "pr_review_plan"]
+                review_pr_spans = [s for s in spans if s.name == "review_pr"]
+                session_spans = [s for s in spans if s.name == "pr_review_session"]
+                compose_spans = [s for s in spans if s.name == "pr_review_compose"]
+
+                self.assertEqual(len(plan_spans), 1)
+                self.assertEqual(_parent_span_id(plan_spans[0]), root_id)
+                plan_attrs = _span_attrs(plan_spans[0])
+                self.assertEqual(plan_attrs["plan.intent"], "review")
+                self.assertEqual(json.loads(plan_attrs["plan.pr_numbers"]), [54805, 54852])
+                self.assertEqual(json.loads(plan_attrs["plan.specific_asks"]), ["check timeout handling"])
+
+                self.assertEqual(len(review_pr_spans), 2)
+                self.assertEqual([_span_attrs(s)["pr.number"] for s in review_pr_spans], [54805, 54852])
+                for rspan in review_pr_spans:
+                    self.assertEqual(_parent_span_id(rspan), root_id)
+
+                self.assertEqual(len(session_spans), 2)
+                review_pr_ids = {_span_id(s) for s in review_pr_spans}
+                for sspan in session_spans:
+                    self.assertIn(_parent_span_id(sspan), review_pr_ids)
+
+                self.assertEqual(len(compose_spans), 1)
+                self.assertEqual(_parent_span_id(compose_spans[0]), root_id)
+        finally:
+            if HAS_OTEL_SDK and provider is not None:
+                tracing._reset_tracing_state()
+                provider.shutdown()
+
+    def test_one_pr_failure_path_still_reviews_other_pr_and_reports_failure_in_single_reply(self) -> None:
+        posted_messages: list[str] = []
+
+        def fake_sdk_session(ctx: ReviewContext, prompt: str, config) -> AgentResult:
+            if ctx.number == 54805:
+                raise RuntimeError("GitHub API 502 while fetching diff")
+            ctx.verdict_posted = True
+            ctx.verdict = VERDICT_NEEDS_WORK
+            ctx.verdict_ready = False
+            ctx.verdict_bullets = [
+                "- litellm/router.py:88: cooldown key collides across deployments. Include `model_id` in the key tuple."
+            ]
+            return AgentResult("collected", verdict_posted=True, ready=False, verdict=VERDICT_NEEDS_WORK, head_sha="c" * 40)
+
+        message = {
+            "id": "1576292666428109002",
+            "channel_id": "1391835163780186154",
+            "author": {"id": "222000000000000002", "bot": False},
+            "content": (
+                "please review https://github.com/BerriAI/litellm/pull/54805 "
+                "and https://github.com/BerriAI/litellm/pull/54852"
+            ),
+        }
+
+        with (
+            mock.patch.object(review_job, "acknowledge_message"),
+            mock.patch.object(review_job, "start_public_thread", return_value={"id": "1576292666428109002"}),
+            mock.patch.object(review_job, "fetch_recent_messages", return_value=[]),
+            mock.patch.object(
+                review_job,
+                "post_message",
+                side_effect=lambda _c, _t, payload, **_kw: (
+                    posted_messages.append(str(payload.get("content") or "")),
+                    {"id": "888000000000000010"},
+                )[1],
+            ),
+            mock.patch.object(review_agent, "_run_sdk_session", side_effect=fake_sdk_session),
+        ):
+            pr_review_agent.handle_routed_message(
+                replace(self.config, review_classify=False),
+                self.store,
+                "1391835163780186154",
+                message,
+                compose_complete_fn=None,
+            )
+            import threading
+            for t in list(threading.enumerate()):
+                if t.name == "pr-review":
+                    t.join(timeout=5.0)
+
+        self.assertEqual(len(posted_messages), 1)
+        reply = posted_messages[0]
+        self.assertIn("#54805", reply)
+        self.assertIn("#54852", reply)
+        self.assertLess(reply.index("#54805"), reply.index("#54852"))
+        # Failure for #54805 is reported, while #54852 gets its full review!
+        self.assertIn("couldn't complete", reply.lower())
+        self.assertIn("litellm/router.py:88", reply)
+        req_1 = self.store.get_review_request("BerriAI/litellm", 54805, "1576292666428109002")
+        req_2 = self.store.get_review_request("BerriAI/litellm", 54852, "1576292666428109002")
+        self.assertEqual(req_1["status"], "failed")
+        self.assertEqual(req_2["status"], "done")
+
+    def test_duplicate_message_delivery_never_posts_same_review_twice(self) -> None:
+        posted_messages: list[str] = []
+        plan = ReviewPlan(
+            intent="review",
+            pr_numbers=(54805, 54852),
+            specific_asks=(),
+            should_act=True,
+            reason="explicit",
+            model_id=FAST_MODEL,
+            source="heuristic",
+            user_id="222000000000000003",
+        )
+
+        with (
+            mock.patch.object(review_job, "start_public_thread", return_value={"id": "1576292666428109003"}),
+            mock.patch.object(
+                review_job,
+                "perform_review",
+                side_effect=lambda _c, _s, num, **_kw: {
+                    "status": "reviewed",
+                    "pr_number": num,
+                    "verdict": VERDICT_LOOKS_GOOD,
+                    "verdict_posted": True,
+                    "ready": True,
+                    "bullets": [],
+                    "findings": [],
+                    "head_sha": "d" * 40,
+                },
+            ),
+            mock.patch.object(
+                review_job,
+                "post_message",
+                side_effect=lambda _c, _t, payload, **_kw: (
+                    posted_messages.append(str(payload.get("content") or "")),
+                    {"id": "888000000000000020"},
+                )[1],
+            ),
+        ):
+            first = review_job.execute_review_plan(
+                self.config,
+                self.store,
+                plan,
+                channel_id="1391835163780186154",
+                message_id="1576292666428109003",
+            )
+            second = review_job.execute_review_plan(
+                self.config,
+                self.store,
+                plan,
+                channel_id="1391835163780186154",
+                message_id="1576292666428109003",
+            )
+
+        self.assertEqual(first["status"], "posted")
+        self.assertEqual(second["status"], "duplicate_skipped")
+        self.assertEqual(len(posted_messages), 1)
+
+    def test_thread_context_planning_distinguishes_question_vs_multi_pr_rereview(self) -> None:
+        cfg = replace(self.config, review_classify=False)
+        q_plan = plan_review_request(
+            cfg,
+            {
+                "id": "1576292666428109010",
+                "channel_id": "1576292666428109001",
+                "author": {"id": "222000000000000001", "bot": False},
+                "content": "why did you flag the timeout on #54805?",
+            },
+            thread_pr_numbers=[54805, 54852],
+            thread_history="bot: #54805 needs work - missing timeout",
+        )
+        self.assertEqual(q_plan.intent, "question")
+        self.assertEqual(q_plan.pr_numbers, (54805,))
+        self.assertTrue(q_plan.should_act)
+        self.assertTrue(q_plan.thread_context_used)
+
+        re_plan = plan_review_request(
+            cfg,
+            {
+                "id": "1576292666428109011",
+                "channel_id": "1576292666428109001",
+                "author": {"id": "222000000000000001", "bot": False},
+                "content": "pushed fixes for both, please re-review",
+            },
+            thread_pr_numbers=[54805, 54852],
+            thread_history="bot: #54805 needs work; #54852 needs work",
+        )
+        self.assertEqual(re_plan.intent, "re_review")
+        self.assertEqual(re_plan.pr_numbers, (54805, 54852))
+        self.assertTrue(re_plan.should_act)
+
+
+if __name__ == "__main__":
+    unittest.main()

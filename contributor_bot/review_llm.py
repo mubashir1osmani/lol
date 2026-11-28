@@ -163,6 +163,8 @@ def complete_litellm(
     *,
     timeout: float = 60.0,
     metadata: dict | None = None,
+    temperature: float = 0.2,
+    max_tokens: int = 700,
 ) -> str:
     """One ``litellm.completion`` call. Provider keys come from the process environment."""
     try:
@@ -170,13 +172,17 @@ def complete_litellm(
     except ImportError as error:
         raise RuntimeError("litellm is not installed") from error
     configure_litellm_tracing()
+    from .routing import supports_custom_temperature
+
     kwargs: dict = {
         "model": model,
         "messages": messages,
-        "temperature": 0.2,
-        "max_tokens": 700,
+        "max_tokens": max_tokens,
         "timeout": timeout,
+        "drop_params": True,
     }
+    if supports_custom_temperature(model):
+        kwargs["temperature"] = temperature
     if metadata:
         kwargs["metadata"] = metadata
     response = litellm.completion(**kwargs)
