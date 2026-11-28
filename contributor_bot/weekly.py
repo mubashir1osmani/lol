@@ -403,22 +403,28 @@ def summarize_pr_titles(
         or getattr(config, "fast_model", None)
         or FAST_MODEL
     )
+    items_payload = {str(num): title for num, title in pulls_by_num.items()}
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "Rewrite each pull request title as a casual, lowercase plain-English summary "
+                "of roughly 6 to 8 words. Drop conventional-commit prefixes (like fix(...): or feat:) "
+                "and ticket/issue IDs. No trailing punctuation, no links, no mentions. "
+                "Reply with a single JSON object mapping each PR number string to its summary."
+            ),
+        },
+        {"role": "user", "content": json.dumps(items_payload)},
+    ]
     from contextlib import nullcontext
-    from .engagement_agent import WEEKLY_SUMMARY_INSTRUCTIONS, run_weekly_summary_agent
     from .tracing import (
         AGENT_ENGAGEMENT,
         OPENINFERENCE_SPAN_KIND_CHAIN,
         agent_span,
+        build_trace_metadata,
         child_span,
         current_agent_name,
     )
-
-    items_payload = {str(num): title for num, title in pulls_by_num.items()}
-    user_prompt = json.dumps(items_payload)
-    messages = [
-        {"role": "system", "content": WEEKLY_SUMMARY_INSTRUCTIONS},
-        {"role": "user", "content": user_prompt},
-    ]
 
     session_id = f"{AGENT_ENGAGEMENT}:weekly_summary:{len(pulls_by_num)}prs"
     outer_cm = (
@@ -444,14 +450,12 @@ def summarize_pr_titles(
                 if summarizer is not None:
                     raw = summarizer(model, messages)
                 else:
-                    raw = run_weekly_summary_agent(
-                        config,
-                        model=model,
-                        user_prompt=user_prompt,
-                        pr_count=len(pulls_by_num),
+                    from .review_llm import complete_litellm
+                    metadata = build_trace_metadata(
+                        AGENT_ENGAGEMENT,
                         session_id=session_id,
-                        timeout=llm_timeout,
                     )
+                    raw = complete_litellm(model, messages, timeout=llm_timeout, metadata=metadata)
                 start = raw.find("{")
                 end = raw.rfind("}")
                 parsed = json.loads(raw[start: end + 1]) if isinstance(raw, str) and start >= 0 and end >= start else {}

@@ -2516,26 +2516,36 @@ def _select_with_llm(
         "options": [pair.member.discord_id for pair in bounded] + ["none of these"],
     }
 
-    from .engagement_agent import ROLE_MATCHER_INSTRUCTIONS, run_role_matcher_agent
-    from .tracing import AGENT_ENGAGEMENT
-
-    user_prompt = json.dumps(payload)
     messages = [
-        {"role": "system", "content": ROLE_MATCHER_INSTRUCTIONS},
-        {"role": "user", "content": user_prompt},
+        {
+            "role": "system",
+            "content": (
+                "You match a GitHub contributor to the correct Discord member from a shortlist of up to 5 candidates, "
+                "or choose 'none of these' (discord_id: null) if none is clearly the same person. "
+                "You MUST require at least 2 independent corroborating signals AND confidence >= 0.85 to select a candidate. "
+                "Never accept on a single signal, common first name, or weak coincidence — return discord_id: null instead. "
+                "Return ONLY one JSON object with keys: "
+                "discord_id (string matching one candidate's discord_id, or null for none of these), "
+                "confidence (float 0.0 to 1.0), "
+                "reason (short plain-English explanation), "
+                "evidence (array of >= 2 distinct concrete corroborating signals used, e.g. ['name matches global_name', 'twitter matches username', 'posted PR link']). "
+                "No markdown fences."
+            ),
+        },
+        {"role": "user", "content": json.dumps(payload)},
     ]
 
     if llm_complete is not None:
         raw = llm_complete(model, messages)
     else:
-        raw = run_role_matcher_agent(
-            config,
-            model=model,
-            user_prompt=user_prompt,
-            github_login=profile.login,
+        from .review_llm import complete_litellm
+        from .tracing import AGENT_ENGAGEMENT, build_trace_metadata
+        metadata = build_trace_metadata(
+            AGENT_ENGAGEMENT,
             session_id=f"{AGENT_ENGAGEMENT}:role_matcher:{profile.login}",
-            timeout=timeout,
+            extra={"github_login": profile.login},
         )
+        raw = complete_litellm(model, messages, timeout=timeout, metadata=metadata)
 
     parsed: dict = {}
     if isinstance(raw, dict):

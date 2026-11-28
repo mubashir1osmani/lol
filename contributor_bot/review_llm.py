@@ -15,8 +15,7 @@ from .reviews import (
     load_review_standards,
     normalize_verdict,
 )
-from .sdk_runner import run_text_agent
-from .tracing import AGENT_PR_REVIEW, current_agent_name
+from .tracing import AGENT_PR_REVIEW, build_trace_metadata, configure_litellm_tracing, current_agent_name
 
 DIFF_CHUNK_CHARS = 20_000
 DIFF_MAX_CHUNKS = 3
@@ -151,6 +150,53 @@ def parse_review_json(text: str) -> dict:
     }
 
 
+def complete_litellm(
+    model: str,
+    messages: list[dict],
+    *,
+    timeout: float = 60.0,
+    metadata: dict | None = None,
+) -> str:
+    """One ``litellm.completion`` call. Provider keys come from the process environment."""
+    try:
+        import litellm
+    except ImportError as error:
+        raise RuntimeError("litellm is not installed") from error
+    configure_litellm_tracing()
+    kwargs: dict = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.2,
+        "max_tokens": 700,
+        "timeout": timeout,
+    }
+    if metadata:
+        kwargs["metadata"] = metadata
+    response = litellm.completion(**kwargs)
+    choices = getattr(response, "choices", None)
+    if choices is None and isinstance(response, dict):
+        choices = response.get("choices")
+    if not choices:
+        raise RuntimeError("litellm returned an empty review")
+    message = getattr(choices[0], "message", None)
+    if message is None and isinstance(choices[0], dict):
+        message = choices[0].get("message") or {}
+    content = getattr(message, "content", None)
+    if content is None and isinstance(message, dict):
+        content = message.get("content")
+    if isinstance(content, list):
+        texts = []
+        for part in content:
+            if isinstance(part, dict):
+                texts.append(str(part.get("text") or ""))
+            else:
+                texts.append(str(getattr(part, "text", part)))
+        content = "".join(texts)
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("litellm returned an empty review")
+    return content
+
+
 def _chunk_messages(chunk: str, index: int, total: int) -> list[dict]:
     return [
         {"role": "system", "content": _SYSTEM},
@@ -182,22 +228,8 @@ def _merge_messages(notes: list[str], omitted: list[str]) -> list[dict]:
 def run_llm_review(diff: str, model: str, complete=None, *, session_id: str | None = None) -> dict:
     """Review a diff in at most a few chunks, then one combined JSON object."""
     if complete is None:
-        agent_name = current_agent_name() or AGENT_PR_REVIEW
-
-        def complete(selected_model: str, messages: list[dict]) -> str:
-            system = next((m.get("content") or "" for m in messages if m.get("role") == "system"), _SYSTEM)
-            user = next((m.get("content") or "" for m in reversed(messages) if m.get("role") == "user"), "")
-            return run_text_agent(
-                name="pr_diff_reviewer",
-                instructions=str(system),
-                prompt=str(user),
-                model=selected_model,
-                agent_name=agent_name,
-                session_id=session_id,
-                max_turns=2,
-                max_tokens=700,
-                timeout=60.0,
-            )
+        metadata = build_trace_metadata(current_agent_name() or AGENT_PR_REVIEW, session_id=session_id)
+        complete = lambda m, msgs: complete_litellm(m, msgs, metadata=metadata)
     chunks, omitted = chunk_diff(diff)
     if not chunks:
         return {

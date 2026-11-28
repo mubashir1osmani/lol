@@ -1077,60 +1077,130 @@ def poll_merged_prs_for_roles(
             sleep_fn=sleep_fn,
         )
 
+        from .tracing import (
+            OPENINFERENCE_SPAN_KIND_CHAIN,
+            child_span,
+            current_agent_span,
+            current_span,
+            log_decision,
+        )
+
         roles_granted = stored_roles_granted
-        for uid, discord_id in resolved_map.items():
-            login = affected_authors[uid]["login"]
-            lifetime_count = ensure_author_merged_count(
-                config,
-                store,
-                login,
-                uid,
-                now=moment,
-                count_fetcher=count_fetcher,
-            )
-            try:
-                granted = apply_roles(
+        with child_span(
+            "grant_roles",
+            kind=OPENINFERENCE_SPAN_KIND_CHAIN,
+            input_value={
+                "authors_to_grant": len(resolved_map),
+                "stored_roles_granted": stored_roles_granted,
+            },
+            attributes={
+                "engagement.authors_to_grant": len(resolved_map),
+                "engagement.stored_roles_granted": stored_roles_granted,
+            },
+        ) as grant_step_span:
+            for uid, discord_id in resolved_map.items():
+                login = affected_authors[uid]["login"]
+                lifetime_count = ensure_author_merged_count(
                     config,
                     store,
-                    discord_id,
+                    login,
                     uid,
-                    shoutout=False,
-                    announce=False,
-                    mark_announced=False,
-                    lifetime_merged_count=lifetime_count,
-                    github_login=login,
-                    present_member_ids=present_ids,
+                    now=moment,
+                    count_fetcher=count_fetcher,
                 )
-                roles_granted += len(granted)
+                try:
+                    granted = apply_roles(
+                        config,
+                        store,
+                        discord_id,
+                        uid,
+                        shoutout=False,
+                        announce=False,
+                        mark_announced=False,
+                        lifetime_merged_count=lifetime_count,
+                        github_login=login,
+                        present_member_ids=present_ids,
+                    )
+                    roles_granted += len(granted)
+                except TransientAPIError as error:
+                    logging.warning("Role assignment deferred for user %s: %s", discord_id, error)
+                    rate_limited = True
+                    break
+            grant_step_span.set_attributes({
+                "engagement.roles_granted": roles_granted,
+                "engagement.rate_limited": bool(rate_limited),
+            })
+            grant_step_span.set_output({
+                "authors_to_grant": len(resolved_map),
+                "stored_roles_granted": stored_roles_granted,
+                "roles_granted": roles_granted,
+                "rate_limited": bool(rate_limited),
+            })
+
+        pending_before_announce = len(store.all_unannounced_grants())
+        with child_span(
+            "announcement_decision",
+            kind=OPENINFERENCE_SPAN_KIND_CHAIN,
+            input_value={
+                "announce_enabled": bool(config.roles_announce_enabled),
+                "roles_granted": roles_granted,
+                "pending_grants": pending_before_announce,
+            },
+            attributes={
+                "engagement.announce_enabled": bool(config.roles_announce_enabled),
+                "engagement.pending_grants": pending_before_announce,
+                "engagement.roles_granted": roles_granted,
+            },
+        ) as announce_span:
+            announced_chunks = 0
+            announce_deferred = False
+            try:
+                announced_chunks = announce_pending_role_grants(
+                    config,
+                    store,
+                    now=moment,
+                    limit=announcement_chunk_limit,
+                )
             except TransientAPIError as error:
-                logging.warning("Role assignment deferred for user %s: %s", discord_id, error)
+                logging.warning("Batched role announcement deferred due to Discord rate limit: %s", error)
                 rate_limited = True
-                break
-
-        try:
-            announce_pending_role_grants(
-                config,
-                store,
-                now=moment,
-                limit=announcement_chunk_limit,
-            )
-        except TransientAPIError as error:
-            logging.warning("Batched role announcement deferred due to Discord rate limit: %s", error)
-            rate_limited = True
-        from .tracing import current_span, log_decision
-
-        duration_s = round(time.monotonic() - t_start, 3)
-        if not config.roles_announce_enabled and roles_granted > 0:
-            log_decision(
-                "roles_granted_silent",
-                "Role announcements disabled (ROLES_ANNOUNCE_ENABLED=false); granted %d roles silently",
-                roles_granted,
-                attributes={
+                announce_deferred = True
+            if announce_deferred:
+                announce_decision = "deferred_rate_limit"
+            elif not config.roles_announce_enabled:
+                announce_decision = "disabled_silent"
+            elif announced_chunks > 0:
+                announce_decision = "posted"
+            else:
+                announce_decision = "no_pending_grants"
+            if not config.roles_announce_enabled and roles_granted > 0:
+                silent_attrs = {
                     "engagement.roles_granted": roles_granted,
                     "engagement.announce_enabled": False,
-                },
-            )
+                }
+                log_decision(
+                    "roles_granted_silent",
+                    "Role announcements disabled (ROLES_ANNOUNCE_ENABLED=false); granted %d roles silently",
+                    roles_granted,
+                    attributes=silent_attrs,
+                )
+                root_handle = outer_poll_span or current_agent_span()
+                if root_handle is not None and root_handle.active:
+                    root_handle.add_event("roles_granted_silent", silent_attrs)
+            announce_span.set_attributes({
+                "engagement.announcement_decision": announce_decision,
+                "engagement.announced_chunks": announced_chunks,
+                "engagement.rate_limited": bool(announce_deferred),
+            })
+            announce_span.set_output({
+                "decision": announce_decision,
+                "announce_enabled": bool(config.roles_announce_enabled),
+                "pending_grants": pending_before_announce,
+                "announced_chunks": announced_chunks,
+                "roles_granted": roles_granted,
+            })
 
+        duration_s = round(time.monotonic() - t_start, 3)
         poll_attrs = {
             "engagement.prs_discovered": len(numbers),
             "engagement.prs_stored": stored,
@@ -1145,8 +1215,6 @@ def poll_merged_prs_for_roles(
             "engagement.rate_limited": bool(rate_limited),
             "engagement.timed_out": bool(timed_out),
         }
-        active = current_span()
-        active.set_attributes(poll_attrs)
         poll_output = {
             "prs_discovered": len(numbers),
             "prs_stored": stored,
@@ -1161,26 +1229,42 @@ def poll_merged_prs_for_roles(
             "rate_limited": bool(rate_limited),
             "timed_out": bool(timed_out),
         }
+        with child_span(
+            "run_summary",
+            kind=OPENINFERENCE_SPAN_KIND_CHAIN,
+            input_value={"repository": repo, "authors_evaluated": len(author_list)},
+            attributes=poll_attrs,
+        ) as summary_span:
+            summary_span.set_output(poll_output)
+            log_decision(
+                "roles_poll_complete",
+                "Contributor roles poll for %s complete: discovered=%d stored=%d existing=%d "
+                "excluded=%d files_skipped=%d matched=%d/%d roles_granted=%d in %.2fs",
+                repo,
+                len(numbers),
+                stored,
+                skipped_existing,
+                skipped_excluded,
+                files_skipped,
+                matched_count,
+                len(author_list),
+                roles_granted,
+                duration_s,
+                attributes=poll_attrs,
+            )
+        active = current_span()
+        active.set_attributes(poll_attrs)
         active.set_output(poll_output)
         if outer_poll_span is not None:
             outer_poll_span.set_attributes(poll_attrs)
             outer_poll_span.set_output(poll_output)
-        log_decision(
-            "roles_poll_complete",
-            "Contributor roles poll for %s complete: discovered=%d stored=%d existing=%d "
-            "excluded=%d files_skipped=%d matched=%d/%d roles_granted=%d in %.2fs",
-            repo,
-            len(numbers),
-            stored,
-            skipped_existing,
-            skipped_excluded,
-            files_skipped,
-            matched_count,
-            len(author_list),
-            roles_granted,
-            duration_s,
-            attributes=poll_attrs,
-        )
+            outer_poll_span.add_event("roles_poll_complete", poll_attrs)
+        else:
+            root_handle = current_agent_span()
+            if root_handle is not None and root_handle.active:
+                root_handle.set_attributes(poll_attrs)
+                root_handle.set_output(poll_output)
+                root_handle.add_event("roles_poll_complete", poll_attrs)
         return RolesPollResult(
             discovered=len(numbers),
             stored=stored,

@@ -241,18 +241,15 @@ def _haiku_decision(config, text: str, complete=None) -> Decision:
     model = config.review_classifier_model or FAST_MODEL
     if complete is None:
         try:
-            from .sdk_runner import run_text_agent
-            from .tracing import AGENT_SUPPORT, current_agent_name
-            raw = run_text_agent(
-                name="message_router_classifier",
-                instructions='Reply with JSON only: {"reply": true|false, "route": "simple_qa|pr_review|bug_report|maintainer_only", "reason": "short"}',
-                prompt=(text or "")[:800],
-                model=model,
-                config=config,
-                agent_name=current_agent_name() or AGENT_SUPPORT,
-                max_turns=2,
-                max_tokens=300,
-                timeout=15.0,
+            from .review_llm import complete_litellm
+            from .tracing import AGENT_SUPPORT, build_trace_metadata, current_agent_name
+            raw = complete_litellm(
+                model,
+                [
+                    {"role": "system", "content": "Reply with JSON only: {\"reply\": true|false, \"route\": \"simple_qa|pr_review|bug_report|maintainer_only\", \"reason\": \"short\"}"},
+                    {"role": "user", "content": (text or "")[:800]},
+                ],
+                metadata=build_trace_metadata(current_agent_name() or AGENT_SUPPORT),
             )
         except Exception as error:
             logging.warning("Haiku decision fallback failed: %s", error)

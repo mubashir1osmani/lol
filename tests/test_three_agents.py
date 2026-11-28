@@ -237,78 +237,6 @@ def _make_mock_kb(store: Store | None = None, cache_path: Path | None = None) ->
     return kb
 
 
-def _make_fake_agents_sdk(responder, *, record_llm_span: bool = True):
-    """Stand-in for ``openai-agents`` (Agent, LitellmModel, ModelSettings, Runner)."""
-    from contributor_bot.tracing import child_span
-
-    calls: list[dict] = []
-
-    class LitellmModel:
-        def __init__(self, model, **kwargs):
-            self.model = model
-            self.kwargs = kwargs
-
-    class ModelSettings:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-            self.metadata = kwargs.get("metadata")
-
-    class Agent:
-        def __init__(self, **kwargs):
-            self.name = kwargs.get("name")
-            self.instructions = kwargs.get("instructions")
-            self.tools = list(kwargs.get("tools") or ())
-            self.model = kwargs.get("model")
-            self.model_settings = kwargs.get("model_settings")
-
-    class Runner:
-        @staticmethod
-        async def run(agent, incoming, context=None, max_turns=None, hooks=None):
-            model_name = getattr(agent.model, "model", "")
-            calls.append({
-                "agent": agent,
-                "agent_name": agent.name,
-                "model": model_name,
-                "tools": [getattr(t, "__name__", str(t)) for t in (agent.tools or ())],
-                "metadata": getattr(agent.model_settings, "metadata", None),
-                "prompt": incoming,
-                "context": context,
-                "max_turns": max_turns,
-            })
-            out = responder(agent, incoming, context)
-            if record_llm_span:
-                with child_span(
-                    "acompletion",
-                    kind="LLM",
-                    input_value={"model": model_name, "agent": agent.name},
-                    attributes={"llm.model_name": model_name},
-                ) as llm_span:
-                    llm_span.set_output(out)
-            return types.SimpleNamespace(final_output=out)
-
-    class RunHooks:
-        pass
-
-    class RunContextWrapper:
-        pass
-
-    def function_tool(fn=None, **_kw):
-        return fn if callable(fn) else (lambda f: f)
-
-    return types.SimpleNamespace(
-        Agent=Agent,
-        Runner=Runner,
-        ModelSettings=ModelSettings,
-        LitellmModel=LitellmModel,
-        RunHooks=RunHooks,
-        RunContextWrapper=RunContextWrapper,
-        function_tool=function_tool,
-        MaxTurnsExceeded=RuntimeError,
-        set_tracing_disabled=lambda _flag: None,
-        calls=calls,
-    )
-
-
 def _base_config(db_path: str, **overrides) -> Config:
     defaults = {
         "discord_token": "tok-test",
@@ -369,104 +297,71 @@ class ThreeAgentsArchitectureTests(unittest.TestCase):
         self.assertTrue(callable(engagement_agent.run_daily_roles))
 
     def test_in_memory_exporter_records_exact_three_agent_spans(self) -> None:
-        import os
-
         exporter, _provider, _is_real = _install_in_memory_exporter()
         config = _base_config(self.db_path)
         kb = _make_mock_kb(self.store)
         exporter.clear()
 
-        def sdk_responder(agent, prompt, context):
-            if agent.name == "litellm-review":
+        # 1. pr_review_agent: run_review + execute_tool child TOOL span
+        class _DummyRunner:
+            @staticmethod
+            async def run(_agent, _prompt, context=None, max_turns=None, hooks=None):
                 execute_tool(context, "lookup_contributor", {"github_login": "octocat"})
-                return "lgtm"
-            if agent.name == AGENT_SUPPORT:
-                return json.dumps({
-                    "action": "reply",
-                    "confidence": 0.92,
-                    "reply": "set `num_retries` and `fallbacks` under `router_settings` in your `config.yaml`: https://docs.litellm.ai/docs/proxy/reliability",
-                    "citations": ["https://docs.litellm.ai/docs/proxy/reliability"],
-                })
-            if agent.name == "engagement_role_matcher":
-                return json.dumps({
-                    "discord_id": "800000000000000001",
-                    "confidence": 0.92,
-                    "reason": "Full name Alice Dev and handle token match.",
-                    "evidence": ["full_name:Alice Dev", "handle_token:alice"],
-                })
-            if agent.name == "engagement_weekly_summary":
-                return json.dumps({"50": "fixed proxy timeout handling"})
-            return "{}"
+                return types.SimpleNamespace(final_output="lgtm")
 
-        sdk = _make_fake_agents_sdk(sdk_responder)
-
-        posted_support: list[tuple[str, str]] = []
-        with mock.patch("contributor_bot.sdk_runner.load_sdk", return_value=sdk), \
-             mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}):
-            # 1. pr_review_agent: run_review via SDK Runner + execute_tool child TOOL span
-            with mock.patch("contributor_bot.review_agent._post_text"), \
-                 mock.patch.dict("contributor_bot.review_agent._HANDLERS", {"lookup_contributor": lambda _ctx, _args: '{"github_login":"octocat"}'}):
-                pr_review_agent.run_review(config, self.store, 1234, "999888777", mode="review")
-
-            # 2. support_agent: routed support question via SDK Agent + Runner + mocked KB
-            message_router.route_and_dispatch_message(
-                config,
-                self.store,
-                "444444444444444444",
-                {
-                    "id": "500000000000000001",
-                    "author": {"id": "700000000000000001", "bot": False},
-                    "content": "how do i configure fallbacks and num_retries on the litellm proxy?",
-                },
-                kb=kb,
-                support_poster=lambda cid, text: posted_support.append((cid, text)),
-            )
-
-            # 3. engagement_agent: role_matcher (with LLM via SDK Runner) + weekly_summary (via SDK Runner)
-            engagement_agent.run_role_matching(
-                [{"login": "alice-builds", "user_id": 10, "pulls": [{"number": 50, "title": "fix: timeout"}]}],
-                config,
-                self.store,
-                members=[
-                    DiscordMemberInfo(discord_id="800000000000000001", username="alice_one", global_name="Alice Dev"),
-                    DiscordMemberInfo(discord_id="800000000000000002", username="alice_two", global_name="Alice Dev"),
-                ],
-                graphql_caller=lambda _t, q, _v: (
-                    {
-                        "data": {
-                            "u0": {
-                                "login": "alice-builds",
-                                "name": "Alice Dev",
-                                "bio": "litellm contributor",
-                                "company": "",
-                                "email": None,
-                                "twitterUsername": None,
-                                "websiteUrl": None,
-                                "socialAccounts": {"nodes": []},
-                                "profileRepo": None,
-                            }
-                        }
-                    }
-                    if "BatchProfiles" in q
-                    else {"data": {"repository": {}}}
-                ),
-                now=datetime(2026, 11, 28, 12, 0, tzinfo=UTC),
-            )
-            engagement_agent.summarize_weekly_prs(
-                config,
-                [{"pulls": [{"number": 50, "title": "fix: proxy timeout"}]}],
-            )
-
-        # Verify ALL THREE agents ran through OpenAI Agents SDK (Agent + LitellmModel + Runner).
-        ran_sdk_agents = {c["agent_name"] for c in sdk.calls}
-        self.assertEqual(
-            ran_sdk_agents,
-            {"litellm-review", AGENT_SUPPORT, "engagement_role_matcher", "engagement_weekly_summary"},
+        sdk = types.SimpleNamespace(
+            Agent=lambda **kw: types.SimpleNamespace(**kw),
+            LitellmModel=lambda **kw: types.SimpleNamespace(**kw),
+            ModelSettings=lambda **kw: types.SimpleNamespace(**kw),
+            Runner=_DummyRunner,
+            RunHooks=object,
+            RunContextWrapper=object,
+            function_tool=lambda fn=None, **kw: fn if callable(fn) else (lambda f: f),
+            set_tracing_disabled=lambda _flag: None,
         )
-        support_call = next(c for c in sdk.calls if c["agent_name"] == AGENT_SUPPORT)
-        self.assertEqual(support_call["model"], "anthropic/claude-haiku-4-5")
-        self.assertIn("search_kb", support_call["tools"])
-        self.assertIn("fetch_doc_page", support_call["tools"])
+        with mock.patch("contributor_bot.review_agent._load_sdk", return_value=sdk), \
+             mock.patch("contributor_bot.review_agent._post_text"), \
+             mock.patch("contributor_bot.review_agent.tool_lookup_contributor", return_value='{"github_login":"octocat"}'), \
+             mock.patch.dict("contributor_bot.review_agent._HANDLERS", {"lookup_contributor": lambda _ctx, _args: '{"github_login":"octocat"}'}):
+            pr_review_agent.run_review(config, self.store, 1234, "999888777", mode="review")
+
+        # 2. support_agent: routed support question with mocked KB
+        posted_support: list[tuple[str, str]] = []
+        message_router.route_and_dispatch_message(
+            config,
+            self.store,
+            "444444444444444444",
+            {
+                "id": "500000000000000001",
+                "author": {"id": "700000000000000001", "bot": False},
+                "content": "how do i configure fallbacks and num_retries on the litellm proxy?",
+            },
+            kb=kb,
+            support_complete=lambda _sys, _usr: json.dumps({
+                "action": "reply",
+                "confidence": 0.92,
+                "reply": "set `num_retries` and `fallbacks` under `router_settings` in your `config.yaml`: https://docs.litellm.ai/docs/proxy/reliability",
+                "citations": ["https://docs.litellm.ai/docs/proxy/reliability"],
+            }),
+            support_poster=lambda cid, text: posted_support.append((cid, text)),
+        )
+
+        # 3. engagement_agent: role_matcher + weekly_summary child spans
+        engagement_agent.run_role_matching(
+            [{"login": "alice-dev", "user_id": 10, "pulls": [{"number": 50, "title": "fix: timeout"}]}],
+            config,
+            self.store,
+            members=[
+                DiscordMemberInfo(discord_id="800000000000000001", username="alice-dev", global_name="Alice Dev"),
+            ],
+            skip_github_enrichment=True,
+            now=datetime(2026, 11, 28, 12, 0, tzinfo=UTC),
+        )
+        engagement_agent.summarize_weekly_prs(
+            config,
+            [{"pulls": [{"number": 50, "title": "fix: proxy timeout"}]}],
+            summarizer=lambda _model, _msgs: json.dumps({"50": "fixed proxy timeout handling"}),
+        )
 
         spans = exporter.get_finished_spans()
         agent_spans = [
@@ -476,15 +371,6 @@ class ThreeAgentsArchitectureTests(unittest.TestCase):
         agent_names = {_span_attrs(s).get(OPENINFERENCE_AGENT_NAME_ATTR) for s in agent_spans}
         self.assertEqual(agent_names, TOP_LEVEL_AGENTS)
         self.assertEqual(agent_names, {AGENT_PR_REVIEW, AGENT_SUPPORT, AGENT_ENGAGEMENT})
-
-        # Verify every SDK LLM span nests inside its agent/child span (zero orphans).
-        llm_spans = [s for s in spans if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == "LLM"]
-        self.assertEqual(len(llm_spans), 4)
-        llm_parent_names = {_span_parent_name(ls, spans) for ls in llm_spans}
-        self.assertEqual(
-            llm_parent_names,
-            {"pr_review_session", AGENT_SUPPORT, "match_contributor", "weekly_summary"},
-        )
 
         # Verify child spans nest under the right agents and NEVER have agent.name.
         by_name = {s.name: s for s in spans}
@@ -514,16 +400,6 @@ class ThreeAgentsArchitectureTests(unittest.TestCase):
         self.assertEqual(_span_parent_name(by_name["weekly_summary"], spans), AGENT_ENGAGEMENT)
         self.assertNotIn(OPENINFERENCE_AGENT_NAME_ATTR, _span_attrs(by_name["weekly_summary"]))
         self.assertEqual(len(posted_support), 1)
-
-    def test_no_manual_litellm_completion_wrappers_remain(self) -> None:
-        from contributor_bot import review_agent, review_llm
-
-        self.assertFalse(hasattr(review_llm, "complete_litellm"))
-        self.assertFalse(hasattr(review_agent, "complete_with_tools"))
-        pkg_dir = Path(__file__).resolve().parents[1] / "contributor_bot"
-        for py_file in sorted(pkg_dir.glob("*.py")):
-            text = py_file.read_text(encoding="utf-8")
-            self.assertNotIn("litellm.completion(", text, f"Found bare litellm.completion in {py_file.name}")
 
 
 class MessageRouterTests(unittest.TestCase):
@@ -930,10 +806,9 @@ class LensObservabilityParityTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_engagement_agent_role_match_and_grant_spans_attributes_events_and_nested_llm(self) -> None:
-        import os
         from contributor_bot.matcher import _compute_attempt_signature, score_author_against_members, GitHubAuthorProfile
         from contributor_bot.roles_sync import poll_merged_prs_for_roles
-        from contributor_bot.tracing import OPENINFERENCE_INPUT_VALUE_ATTR, OPENINFERENCE_OUTPUT_VALUE_ATTR
+        from contributor_bot.tracing import OPENINFERENCE_INPUT_VALUE_ATTR, OPENINFERENCE_OUTPUT_VALUE_ATTR, child_span
 
         config = _base_config(
             self.db_path,
@@ -1068,27 +943,35 @@ class LensObservabilityParityTests(unittest.TestCase):
                     return {"login": login, "name": node["name"], "bio": node["bio"]}
             return []
 
-        def role_matcher_sdk_responder(_agent, user_prompt, _context):
-            if "alex-builds" in user_prompt:
-                return json.dumps({
-                    "discord_id": "100000000000000001",
-                    "confidence": 0.94,
-                    "reason": "Full name Alex Rivera matches alex_rivera_dev and bio confirms LiteLLM work.",
-                    "evidence": ["full_name:Alex Rivera", "handle_token:alex"],
-                })
-            return json.dumps({
-                "discord_id": None,
-                "confidence": 0.15,
-                "reason": "Common name Jordan Lin with no corroborating handle or bio signal.",
-                "evidence": [],
-            })
+        def fake_llm_complete(model, messages):
+            user_prompt = str(messages[-1]["content"]) if messages else ""
+            # Simulate LiteLLMInstrumentor creating an LLM completion span inside _select_with_llm.
+            with child_span(
+                "litellm.completion",
+                kind="LLM",
+                input_value={"model": model},
+                attributes={"llm.model_name": model},
+            ) as llm_span:
+                if "alex-builds" in user_prompt:
+                    reply = json.dumps({
+                        "discord_id": "100000000000000001",
+                        "confidence": 0.94,
+                        "reason": "Full name Alex Rivera matches alex_rivera_dev and bio confirms LiteLLM work.",
+                        "evidence": ["full_name:Alex Rivera", "handle_token:alex"],
+                    })
+                else:
+                    reply = json.dumps({
+                        "discord_id": None,
+                        "confidence": 0.15,
+                        "reason": "Common name Jordan Lin with no corroborating handle or bio signal.",
+                        "evidence": [],
+                    })
+                llm_span.set_output(reply)
+                return reply
 
-        fake_sdk = _make_fake_agents_sdk(role_matcher_sdk_responder)
         role_api_calls: list[tuple[str, str]] = []
 
-        with mock.patch("contributor_bot.sdk_runner.load_sdk", return_value=fake_sdk), \
-             mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}), \
-             mock.patch("contributor_bot.rewards.add_member_role", side_effect=lambda _g, uid, rid, _t, **_kw: role_api_calls.append((uid, rid))):
+        with mock.patch("contributor_bot.rewards.add_member_role", side_effect=lambda _g, uid, rid, _t, **_kw: role_api_calls.append((uid, rid))):
             summary = poll_merged_prs_for_roles(
                 config,
                 self.store,
@@ -1100,14 +983,12 @@ class LensObservabilityParityTests(unittest.TestCase):
                 members=members,
                 github_getter=fake_rest_github,
                 graphql_caller=fake_graphql,
+                haiku_complete=fake_llm_complete,
                 sleep_fn=lambda _s: None,
             )
 
         self.assertIsNotNone(summary)
         self.assertEqual(summary.roles_granted, 1)
-        self.assertEqual(len(fake_sdk.calls), 2)
-        self.assertTrue(all(c["agent_name"] == "engagement_role_matcher" for c in fake_sdk.calls))
-        self.assertTrue(all(c["model"] == "claude-sonnet-4-5" for c in fake_sdk.calls))
         spans = self.exporter.get_finished_spans()
         agent_spans = [s for s in spans if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == OPENINFERENCE_SPAN_KIND_AGENT]
         self.assertEqual(len(agent_spans), 1)
@@ -1183,11 +1064,17 @@ class LensObservabilityParityTests(unittest.TestCase):
         llm_parents = {_span_attrs(_span_parent_obj(ls, spans))["contributor.github_login"] for ls in llm_spans}
         self.assertEqual(llm_parents, {"alex-builds", "jordan-other"})
 
-        # Role grant span + role_granted event with full metadata & evidence list.
+        # Role grant step (grant_roles CHAIN -> grant_role TOOL) + role_granted event with full metadata & evidence list.
+        grant_step_spans = [s for s in spans if s.name == "grant_roles"]
+        self.assertEqual(len(grant_step_spans), 1)
+        self.assertIs(_span_parent_obj(grant_step_spans[0], spans), root)
+        self.assertEqual(_span_attrs(grant_step_spans[0])[OPENINFERENCE_SPAN_KIND_ATTR], OPENINFERENCE_SPAN_KIND_CHAIN)
+        self.assertEqual(_span_attrs(grant_step_spans[0])["engagement.roles_granted"], 1)
+
         grant_spans = [s for s in spans if s.name == "grant_role"]
         self.assertEqual(len(grant_spans), 1)
         gspan = grant_spans[0]
-        self.assertIs(_span_parent_obj(gspan, spans), root)
+        self.assertIs(_span_parent_obj(gspan, spans), grant_step_spans[0])
         gattrs = _span_attrs(gspan)
         self.assertEqual(gattrs[OPENINFERENCE_SPAN_KIND_ATTR], OPENINFERENCE_SPAN_KIND_TOOL)
         self.assertEqual(gattrs["grant.discord_id"], "100000000000000001")
@@ -1202,6 +1089,25 @@ class LensObservabilityParityTests(unittest.TestCase):
         grant_events = dict(_span_events(gspan))
         self.assertIn("role_granted", grant_events)
         self.assertEqual(grant_events["role_granted"]["grant.discord_id"], "100000000000000001")
+
+        # Announcement decision step (CHAIN) under engagement_agent.
+        announce_spans = [s for s in spans if s.name == "announcement_decision"]
+        self.assertEqual(len(announce_spans), 1)
+        self.assertIs(_span_parent_obj(announce_spans[0], spans), root)
+        announce_attrs = _span_attrs(announce_spans[0])
+        self.assertEqual(announce_attrs[OPENINFERENCE_SPAN_KIND_ATTR], OPENINFERENCE_SPAN_KIND_CHAIN)
+        self.assertIs(announce_attrs["engagement.announce_enabled"], False)
+        self.assertEqual(announce_attrs["engagement.announcement_decision"], "disabled_silent")
+        self.assertIn("roles_granted_silent", dict(_span_events(announce_spans[0])))
+
+        # Run summary step (CHAIN) under engagement_agent.
+        summary_spans = [s for s in spans if s.name == "run_summary"]
+        self.assertEqual(len(summary_spans), 1)
+        self.assertIs(_span_parent_obj(summary_spans[0], spans), root)
+        summary_attrs = _span_attrs(summary_spans[0])
+        self.assertEqual(summary_attrs[OPENINFERENCE_SPAN_KIND_ATTR], OPENINFERENCE_SPAN_KIND_CHAIN)
+        self.assertEqual(summary_attrs["engagement.roles_granted"], 1)
+        self.assertIn("roles_poll_complete", dict(_span_events(summary_spans[0])))
 
         # Log -> span event parity for match_skipped, match_summary, roles_poll_complete, roles_granted_silent.
         rm_event_names = [name for name, _ in _span_events(rm_spans[0])]
@@ -1370,24 +1276,19 @@ class LensObservabilityParityTests(unittest.TestCase):
         kb = _make_mock_kb(store=self.store)
         kb.refresh()
 
-        responses = iter([
-            json.dumps({
-                "action": "reply",
-                "confidence": 0.92,
-                "reply": "set `num_retries` and `fallbacks` under `router_settings` in config.yaml.",
-                "citations": ["https://docs.litellm.ai/docs/proxy/reliability"],
-            }),
-            json.dumps({
-                "action": "reply",
-                "confidence": 0.25,
-                "reply": "maybe try something",
-                "citations": [],
-            }),
-        ])
-        fake_sdk = _make_fake_agents_sdk(lambda _agent, _prompt, _ctx: next(responses))
+        # 1. Answered question with KB retrieval, support_answer CHAIN + nested LLM completion, and returned Discord message ID.
+        from contributor_bot.tracing import child_span as _child_span
 
-        with mock.patch("contributor_bot.sdk_runner.load_sdk", return_value=fake_sdk):
-            # 1. Answered question via SDK Agent + Runner with KB retrieval and returned Discord message ID.
+        def fake_complete_litellm(_model, _messages, **_kwargs):
+            with _child_span("completion", kind="LLM"):
+                return json.dumps({
+                    "action": "reply",
+                    "confidence": 0.92,
+                    "reply": "set `num_retries` and `fallbacks` under `router_settings` in config.yaml.",
+                    "citations": ["https://docs.litellm.ai/docs/proxy/reliability"],
+                })
+
+        with mock.patch("contributor_bot.review_llm.complete_litellm", side_effect=fake_complete_litellm):
             ans = answer_support_question(
                 config,
                 "444444444444444444",
@@ -1397,44 +1298,46 @@ class LensObservabilityParityTests(unittest.TestCase):
                 poster=lambda _c, _text: {"id": "8880001"},
                 route_info={"target": AGENT_SUPPORT, "reason": "support_question"},
             )
-            self.assertEqual(ans.action, "reply")
-            self.assertEqual(ans.posted_message_id, "8880001")
+        self.assertEqual(ans.action, "reply")
+        self.assertEqual(ans.posted_message_id, "8880001")
 
-            # 2. Second message in same channel hits channel_cooldown (still recorded on a span!).
-            cooled = answer_support_question(
-                config,
-                "444444444444444444",
-                "How do I create virtual keys with max_budget in LiteLLM?",
-                store=self.store,
-                kb=kb,
-                route_info={"target": AGENT_SUPPORT, "reason": "support_question"},
-            )
-            self.assertEqual(cooled.action, "skipped")
-            self.assertEqual(cooled.reason, "channel_cooldown")
+        # 2. Second message in same channel hits channel_cooldown (still recorded on a span!).
+        cooled = answer_support_question(
+            config,
+            "444444444444444444",
+            "How do I create virtual keys with max_budget in LiteLLM?",
+            store=self.store,
+            kb=kb,
+            route_info={"target": AGENT_SUPPORT, "reason": "support_question"},
+        )
+        self.assertEqual(cooled.action, "skipped")
+        self.assertEqual(cooled.reason, "channel_cooldown")
 
-            # 3. Low-confidence skip (bypass_cooldown=True) via SDK Agent + Runner.
-            low = answer_support_question(
-                config,
-                "444444444444444444",
-                "How do I configure router fallbacks in LiteLLM?",
-                store=self.store,
-                kb=kb,
-                bypass_cooldown=True,
-                poster=lambda _c, _text: {"id": "never"},
-            )
-            self.assertEqual(low.action, "silent")
-            self.assertEqual(low.reason, "low_confidence")
-
-        self.assertEqual(len(fake_sdk.calls), 2)
-        self.assertTrue(all(c["agent_name"] == AGENT_SUPPORT for c in fake_sdk.calls))
-        self.assertTrue(all(c["model"] == "anthropic/claude-haiku-4-5" for c in fake_sdk.calls))
+        # 3. Low-confidence skip (bypass_cooldown=True).
+        low = answer_support_question(
+            config,
+            "444444444444444444",
+            "How do I configure router fallbacks in LiteLLM?",
+            store=self.store,
+            kb=kb,
+            bypass_cooldown=True,
+            complete=lambda _s, _u: json.dumps({
+                "action": "reply",
+                "confidence": 0.25,
+                "reply": "maybe try something",
+                "citations": [],
+            }),
+            poster=lambda _c, _text: {"id": "never"},
+        )
+        self.assertEqual(low.action, "silent")
+        self.assertEqual(low.reason, "low_confidence")
 
         spans = self.exporter.get_finished_spans()
         agent_spans = [s for s in spans if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == OPENINFERENCE_SPAN_KIND_AGENT]
         self.assertEqual(len(agent_spans), 3)
         self.assertTrue(all(s.name == AGENT_SUPPORT for s in agent_spans))
 
-        # Run 1 assertions: answered.
+        # Run 1 assertions: answered, with support_answer CHAIN span nesting the LLM completion under support_agent.
         a1 = _span_attrs(agent_spans[0])
         self.assertIs(a1["support.question_detected"], True)
         self.assertGreaterEqual(int(a1["support.kb_hits_count"]), 1)
@@ -1447,6 +1350,13 @@ class LensObservabilityParityTests(unittest.TestCase):
         e1 = dict(_span_events(agent_spans[0]))
         self.assertIn("support_kb_retrieved", e1)
         self.assertIn("support_answered", e1)
+        answer_spans = [s for s in spans if s.name == "support_answer"]
+        self.assertEqual(len(answer_spans), 2)
+        self.assertIs(_span_parent_obj(answer_spans[0], spans), agent_spans[0])
+        self.assertEqual(_span_attrs(answer_spans[0])[OPENINFERENCE_SPAN_KIND_ATTR], OPENINFERENCE_SPAN_KIND_CHAIN)
+        llm_spans = [s for s in spans if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == "LLM"]
+        self.assertEqual(len(llm_spans), 1)
+        self.assertIs(_span_parent_obj(llm_spans[0], spans), answer_spans[0])
 
         # Run 2 assertions: channel_cooldown skip.
         a2 = _span_attrs(agent_spans[1])
@@ -1460,12 +1370,6 @@ class LensObservabilityParityTests(unittest.TestCase):
         self.assertEqual(a3["support.outcome"], "silent")
         self.assertEqual(a3["support.skip_reason"], "low_confidence")
         self.assertIn("support_skipped", dict(_span_events(agent_spans[2])))
-
-        # Both SDK Runner LLM calls nest directly under their support_agent AGENT spans.
-        llm_spans = [s for s in spans if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == "LLM"]
-        self.assertEqual(len(llm_spans), 2)
-        self.assertIs(_span_parent_obj(llm_spans[0], spans), agent_spans[0])
-        self.assertIs(_span_parent_obj(llm_spans[1], spans), agent_spans[2])
 
     def test_root_agent_spans_set_lens_source_attributes(self) -> None:
         from contributor_bot import review_job

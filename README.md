@@ -343,11 +343,11 @@ them. With `PR_REVIEW_ENABLED=true` an agent pre-reviews a pull request in a
 Discord thread. It stays off by default, and turning it on does not change who
 the Friday roundup thanks.
 
-All three Aria agents (`pr_review_agent`, `support_agent`, and
-`engagement_agent`) run on the OpenAI Agents SDK (`openai-agents[litellm]`)
-through `LitellmModel` and `Runner`, so `REVIEW_MODEL=anthropic/claude-sonnet-4-5`
-still uses `ANTHROPIC_API_KEY` (or whichever provider key LiteLLM expects) and
-OpenInference tracing is uniform across every agent run. `REVIEW_AGENT_MAX_TOKENS`, `REVIEW_AGENT_MAX_STEPS`, and
+The agent runs on the OpenAI Agents SDK (`openai-agents`) through
+`LitellmModel`, so `REVIEW_MODEL=anthropic/claude-sonnet-4-5` still uses
+`ANTHROPIC_API_KEY` (or whichever provider key LiteLLM expects). Message
+classification stays a small `litellm.completion` call and does not need the
+Agents SDK. `REVIEW_AGENT_MAX_TOKENS`, `REVIEW_AGENT_MAX_STEPS`, and
 `REVIEW_DAILY_RUN_BUDGET` are unlimited when unset, empty, or `0`. A positive
 `REVIEW_AGENT_MAX_TOKENS` caps **output** tokens only. Each turn re-sends the
 prompt, so adding those input totals together used to stop a large pull
@@ -566,10 +566,14 @@ third-party imports) until `OTEL_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) is
 set. When set, the bot configures an OTel `TracerProvider` with an OTLP HTTP
 span exporter, calls `LiteLLMInstrumentor().instrument(tracer_provider=provider)`
 (without adding `"otel"` to `litellm.callbacks`, which Lens v0.6.0 hides as
-gateway-internal), and wraps each logical task (`role_matcher`, `pr_review`,
-`pr_review_followup`, `discord_qa`, `weekly_summary`, `message_router`,
-`pr_review_classifier`) in an OpenInference `AGENT` span so Lens shows one run
-per task with its nested LLM calls.
+gateway-internal), and emits exactly three top-level OpenInference `AGENT`
+spans: `pr_review_agent` (multi-turn tool loop on the OpenAI Agents SDK with
+`LitellmModel`), `engagement_agent` (pipeline of `litellm.completion()` calls
+wrapped in per-step child `CHAIN` spans: `role_matcher` / `match_contributor`,
+`grant_roles`, `announcement_decision`, `run_summary`, and `weekly_summary`),
+and `support_agent` (KB retrieval + `support_answer` `CHAIN` span wrapping
+`litellm.completion()`). Each root `AGENT` span carries `agent.source.*`
+attributes linking runs back to Discord.
 
 ### Bot environment variables
 

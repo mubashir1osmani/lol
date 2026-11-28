@@ -1,8 +1,8 @@
 """Discord thread lifecycle for a LiteLLM pull-request pre-review.
 
-Posts only in Discord. GitHub is read through review_github; all model calls go
-through the OpenAI Agents SDK (``LitellmModel``). A per-PR cooldown and an
-in-process lock limit repeat work.
+Posts only in Discord. GitHub is read through review_github; the model call
+goes through review_llm. A per-PR cooldown and an in-process lock limit
+repeat work.
 """
 
 import logging
@@ -27,6 +27,7 @@ from .api import (
 )
 from .config import Config, is_discord_id
 from .review_agent import history_text, run_review_session
+from .review_llm import complete_litellm
 from .reviews import (
     classify_review_request,
     cooldown_remaining,
@@ -672,21 +673,15 @@ def schedule_webhook_recheck(config: Config, store: Store, event: str, payload: 
 
 
 def _classify_complete(config: Config, system: str, text: str, *, session_id: str | None = None) -> str:
-    from .sdk_runner import run_text_agent
-    from .tracing import AGENT_PR_REVIEW
-
+    from .tracing import AGENT_PR_REVIEW, build_trace_metadata
     model = config.review_classifier_model or config.review_model
-    return run_text_agent(
-        name="pr_review_classifier",
-        instructions=system,
-        prompt=text,
-        model=model,
-        config=config,
-        agent_name=AGENT_PR_REVIEW,
-        session_id=session_id,
-        max_turns=2,
-        max_tokens=700,
-        timeout=30.0,
+    return complete_litellm(
+        model,
+        [
+            {"role": "system", "content": system},
+            {"role": "user", "content": text},
+        ],
+        metadata=build_trace_metadata(AGENT_PR_REVIEW, session_id=session_id),
     )
 
 
@@ -1171,6 +1166,18 @@ def _answer_if_decided(config: Config, channel_id: str, message: dict) -> None:
     from .support_agent import handle_routed_message as handle_support
 
     handle_support(config, None, channel_id, message)
+
+
+def _routed_complete(config, tier, *, session_id):
+    def complete(system, body):
+        from .routing import complete_auto
+        from .tracing import AGENT_SUPPORT
+
+        return complete_auto(config, [
+            {"role": "system", "content": system},
+            {"role": "user", "content": body},
+        ], session_id=session_id, tier=tier, agent=AGENT_SUPPORT)
+    return complete
 
 
 def _message_created_at(message: dict) -> datetime | None:

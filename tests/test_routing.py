@@ -108,7 +108,7 @@ class DecisionTests(unittest.TestCase):
     def test_missing_key_uses_haiku_json(self):
         reset_decision_cache()
         config = Config("token", "123", "456", review_classifier_model="anthropic/claude-haiku-4-5")
-        with mock.patch("contributor_bot.sdk_runner.run_text_agent", return_value='{"reply": true, "route": "bug_report", "reason": "traceback"}'):
+        with mock.patch("contributor_bot.review_llm.complete_litellm", return_value='{"reply": true, "route": "bug_report", "reason": "traceback"}'):
             decision = decide(config, "the proxy crashes when I set num_retries, here is the traceback and the rest of the log")
         self.assertTrue(decision.reply)
         self.assertEqual(decision.route, "bug_report")

@@ -13,17 +13,10 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from . import sdk_runner
 from .config import Config
 from .schedule import UTC
-from .sdk_runner import build_agent, configure_sdk_tracing, extract_final_output, run_agent_sync
 from .store import Store
-from .tracing import (
-    AGENT_ENGAGEMENT,
-    agent_span,
-    build_sdk_trace_metadata,
-    configure_litellm_tracing,
-)
+from .tracing import AGENT_ENGAGEMENT, agent_span
 
 AGENT_NAME = AGENT_ENGAGEMENT
 
@@ -32,129 +25,6 @@ PROMPT = (
     "GitHub profile/commit enrichment, PR-link message evidence, and guild member "
     "metadata, then summarize merged PRs into a warm, concise weekly community thank-you."
 )
-
-ROLE_MATCHER_INSTRUCTIONS = (
-    "You match a GitHub contributor to the correct Discord member from a shortlist of up to 5 candidates, "
-    "or choose 'none of these' (discord_id: null) if none is clearly the same person. "
-    "You MUST require at least 2 independent corroborating signals AND confidence >= 0.85 to select a candidate. "
-    "Never accept on a single signal, common first name, or weak coincidence — return discord_id: null instead. "
-    "Return ONLY one JSON object with keys: "
-    "discord_id (string matching one candidate's discord_id, or null for none of these), "
-    "confidence (float 0.0 to 1.0), "
-    "reason (short plain-English explanation), "
-    "evidence (array of >= 2 distinct concrete corroborating signals used, e.g. ['name matches global_name', 'twitter matches username', 'posted PR link']). "
-    "No markdown fences."
-)
-
-WEEKLY_SUMMARY_INSTRUCTIONS = (
-    "Rewrite each pull request title as a casual, lowercase plain-English summary "
-    "of roughly 6 to 8 words. Drop conventional-commit prefixes (like fix(...): or feat:) "
-    "and ticket/issue IDs. No trailing punctuation, no links, no mentions. "
-    "Reply with a single JSON object mapping each PR number string to its summary."
-)
-
-
-def _load_sdk():
-    """Import the OpenAI Agents SDK lazily (patchable in unit tests)."""
-    return sdk_runner.load_sdk()
-
-
-def build_role_matcher_agent(
-    sdk,
-    *,
-    model: str,
-    session_id: str,
-    github_login: str,
-):
-    """Build the OpenAI Agents SDK ``Agent`` for contributor role matching."""
-    metadata = build_sdk_trace_metadata(
-        AGENT_NAME,
-        session_id=session_id,
-        extra={"github_login": github_login},
-    )
-    return build_agent(
-        sdk,
-        name="engagement_role_matcher",
-        instructions=ROLE_MATCHER_INSTRUCTIONS,
-        model=model,
-        tools=(),
-        temperature=0.2,
-        max_tokens=700,
-        metadata=metadata,
-    )
-
-
-def run_role_matcher_agent(
-    config: Config | None,
-    *,
-    model: str,
-    user_prompt: str,
-    github_login: str,
-    session_id: str | None = None,
-    timeout: float = 20.0,
-) -> str:
-    """Run contributor list-wise selection via the OpenAI Agents SDK ``Runner``."""
-    configure_litellm_tracing()
-    sdk = _load_sdk()
-    configure_sdk_tracing(sdk, config)
-    sid = session_id or f"{AGENT_NAME}:role_matcher:{github_login}"
-    agent = build_role_matcher_agent(
-        sdk,
-        model=model,
-        session_id=sid,
-        github_login=github_login,
-    )
-    result = run_agent_sync(agent, user_prompt, sdk=sdk, max_turns=2, timeout=timeout)
-    return extract_final_output(result)
-
-
-def build_weekly_summary_agent(
-    sdk,
-    *,
-    model: str,
-    session_id: str,
-    pr_count: int,
-):
-    """Build the OpenAI Agents SDK ``Agent`` for weekly merged-PR title summarization."""
-    metadata = build_sdk_trace_metadata(
-        AGENT_NAME,
-        session_id=session_id,
-        extra={"pr_count": pr_count},
-    )
-    return build_agent(
-        sdk,
-        name="engagement_weekly_summary",
-        instructions=WEEKLY_SUMMARY_INSTRUCTIONS,
-        model=model,
-        tools=(),
-        temperature=0.2,
-        max_tokens=700,
-        metadata=metadata,
-    )
-
-
-def run_weekly_summary_agent(
-    config: Config | None,
-    *,
-    model: str,
-    user_prompt: str,
-    pr_count: int,
-    session_id: str | None = None,
-    timeout: float = 20.0,
-) -> str:
-    """Run weekly PR title summarization via the OpenAI Agents SDK ``Runner``."""
-    configure_litellm_tracing()
-    sdk = _load_sdk()
-    configure_sdk_tracing(sdk, config)
-    sid = session_id or f"{AGENT_NAME}:weekly_summary:{pr_count}prs"
-    agent = build_weekly_summary_agent(
-        sdk,
-        model=model,
-        session_id=sid,
-        pr_count=pr_count,
-    )
-    result = run_agent_sync(agent, user_prompt, sdk=sdk, max_turns=2, timeout=timeout)
-    return extract_final_output(result)
 
 TOOLS = (
     {
@@ -280,17 +150,11 @@ def run_roles_backfill(config: Config, store: Store, **kwargs):
 __all__ = [
     "AGENT_NAME",
     "PROMPT",
-    "ROLE_MATCHER_INSTRUCTIONS",
     "TOOLS",
-    "WEEKLY_SUMMARY_INSTRUCTIONS",
-    "build_role_matcher_agent",
-    "build_weekly_summary_agent",
     "run_daily_roles",
     "run_grants_revalidation",
-    "run_role_matcher_agent",
     "run_role_matching",
     "run_roles_backfill",
     "run_weekly_summary",
-    "run_weekly_summary_agent",
     "summarize_weekly_prs",
 ]
