@@ -39,7 +39,6 @@ from contributor_bot.review_agent import (
     _TOOL_LIMIT,
     _json,
     _run_sdk_session,
-    complete_with_tools,
     completion_from_response,
     execute_tool,
     run_agent_loop,
@@ -433,11 +432,6 @@ class GatewayTests(unittest.TestCase):
         self.assertTrue(get_config(env | {"REVIEW_AGENT_TRACING": "true"}).review_agent_tracing)
         self.assertFalse(get_config(env | {"REVIEW_AGENT_TRACING": "false"}).review_agent_tracing)
         self.assertFalse(config.discord_members_intent)
-        fake = mock.Mock()
-        fake.completion.return_value = {"choices": [{"message": {"content": "hi"}}], "usage": {"total_tokens": 3}}
-        with mock.patch.dict("sys.modules", {"litellm": fake}):
-            complete_with_tools("anthropic/claude-sonnet-4-5", [{"role": "user", "content": "x"}], [], timeout=30)
-        self.assertEqual(fake.completion.call_args.kwargs["max_tokens"], MODEL_OUTPUT_TOKENS)
         self.assertGreaterEqual(MODEL_OUTPUT_TOKENS, 4096)
         message = {"content": "please review https://github.com/BerriAI/litellm/pull/9", "author": {"bot": False}}
         asked, numbers = message_decision(replace(config, review_classify=False), message)

@@ -343,11 +343,11 @@ them. With `PR_REVIEW_ENABLED=true` an agent pre-reviews a pull request in a
 Discord thread. It stays off by default, and turning it on does not change who
 the Friday roundup thanks.
 
-The agent runs on the OpenAI Agents SDK (`openai-agents`) through
-`LitellmModel`, so `REVIEW_MODEL=anthropic/claude-sonnet-4-5` still uses
-`ANTHROPIC_API_KEY` (or whichever provider key LiteLLM expects). Message
-classification stays a small `litellm.completion` call and does not need the
-Agents SDK. `REVIEW_AGENT_MAX_TOKENS`, `REVIEW_AGENT_MAX_STEPS`, and
+All three Aria agents (`pr_review_agent`, `support_agent`, and
+`engagement_agent`) run on the OpenAI Agents SDK (`openai-agents[litellm]`)
+through `LitellmModel` and `Runner`, so `REVIEW_MODEL=anthropic/claude-sonnet-4-5`
+still uses `ANTHROPIC_API_KEY` (or whichever provider key LiteLLM expects) and
+OpenInference tracing is uniform across every agent run. `REVIEW_AGENT_MAX_TOKENS`, `REVIEW_AGENT_MAX_STEPS`, and
 `REVIEW_DAILY_RUN_BUDGET` are unlimited when unset, empty, or `0`. A positive
 `REVIEW_AGENT_MAX_TOKENS` caps **output** tokens only. Each turn re-sends the
 prompt, so adding those input totals together used to stop a large pull

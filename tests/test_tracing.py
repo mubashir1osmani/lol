@@ -18,9 +18,9 @@ from contributor_bot.matcher import (
 from contributor_bot.questions import answer_question, _recent as _qa_recent
 from contributor_bot.review_agent import run_review_session
 from contributor_bot.review_job import message_decision
-from contributor_bot.review_llm import complete_litellm
 from contributor_bot.routing import decide, reset_decision_cache
 from contributor_bot.schedule import UTC
+from contributor_bot.sdk_runner import run_text_agent
 from contributor_bot.tracing import (
     AGENT_ENGAGEMENT,
     AGENT_PR_REVIEW,
@@ -245,6 +245,78 @@ def _fake_litellm_module(callbacks=None, *, recorded_spans: list[_FakeSpan] | No
     return mod
 
 
+def _fake_agents_sdk(
+    *,
+    recorded_spans: list[_FakeSpan] | None = None,
+    responder=None,
+):
+    """Stand-in for ``openai-agents`` (Agent, LitellmModel, ModelSettings, Runner)."""
+    calls: list[dict] = []
+
+    class LitellmModel:
+        def __init__(self, model, **kwargs):
+            self.model = model
+            self.kwargs = kwargs
+
+    class ModelSettings:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.metadata = kwargs.get("metadata")
+
+    class Agent:
+        def __init__(self, **kwargs):
+            self.name = kwargs.get("name")
+            self.instructions = kwargs.get("instructions")
+            self.tools = list(kwargs.get("tools") or ())
+            self.model = kwargs.get("model")
+            self.model_settings = kwargs.get("model_settings")
+
+    class Runner:
+        @staticmethod
+        async def run(agent, incoming, context=None, max_turns=None, hooks=None):
+            active_parent = _ACTIVE_SPAN.get()
+            if recorded_spans is not None:
+                child = _FakeSpan("acompletion", parent=active_parent)
+                child.set_attribute("openinference.span.kind", "LLM")
+                child.set_attribute("session.id", _ACTIVE_OI_SESSION.get())
+                child.set_attribute("llm.model_name", getattr(agent.model, "model", ""))
+                recorded_spans.append(child)
+            calls.append({
+                "agent": agent,
+                "agent_name": agent.name,
+                "model": getattr(agent.model, "model", ""),
+                "settings": getattr(agent.model_settings, "kwargs", {}),
+                "metadata": getattr(agent.model_settings, "metadata", None),
+                "prompt": incoming,
+                "max_turns": max_turns,
+                "parent": active_parent,
+            })
+            out = responder(agent, incoming, context) if callable(responder) else '{"ok": true}'
+            return types.SimpleNamespace(final_output=out)
+
+    class RunHooks:
+        pass
+
+    class RunContextWrapper:
+        pass
+
+    def function_tool(fn=None, **_kw):
+        return fn if callable(fn) else (lambda f: f)
+
+    return types.SimpleNamespace(
+        Agent=Agent,
+        Runner=Runner,
+        ModelSettings=ModelSettings,
+        LitellmModel=LitellmModel,
+        RunHooks=RunHooks,
+        RunContextWrapper=RunContextWrapper,
+        function_tool=function_tool,
+        MaxTurnsExceeded=RuntimeError,
+        set_tracing_disabled=lambda _flag: None,
+        calls=calls,
+    )
+
+
 class TracingConfigTests(unittest.TestCase):
     def setUp(self) -> None:
         _reset_tracing_state()
@@ -408,23 +480,33 @@ class TracingConfigTests(unittest.TestCase):
         self.assertEqual(len(state_on["instrument_calls"]), 1)
         self.assertEqual(fake_litellm_on.callbacks, [])
 
-    def test_complete_litellm_instruments_openinference_without_otel_callback(self):
+    def test_run_text_agent_instruments_openinference_without_otel_callback(self):
         fake_mods, state = _fake_otel_and_openinference_modules()
         fake_litellm = _fake_litellm_module(recorded_spans=state["spans"])
         fake_mods["litellm"] = fake_litellm
-        meta = build_trace_metadata("role_matcher", session_id="role_matcher:octocat", extra={"github_login": "octocat"})
+        fake_sdk = _fake_agents_sdk(recorded_spans=state["spans"])
         with mock.patch.dict(sys.modules, fake_mods):
             with mock.patch.dict(os.environ, {"OTEL_ENDPOINT": "https://lens.example.com/v1/traces"}, clear=True):
-                result = complete_litellm("openai/gpt-4o-mini", [{"role": "user", "content": "hi"}], metadata=meta)
+                result = run_text_agent(
+                    name="role_matcher",
+                    instructions="match contributor",
+                    prompt="hi",
+                    model="openai/gpt-4o-mini",
+                    agent_name="role_matcher",
+                    session_id="role_matcher:octocat",
+                    extra_metadata={"github_login": "octocat"},
+                    sdk=fake_sdk,
+                )
         self.assertEqual(result, '{"ok": true}')
-        self.assertEqual(len(fake_litellm.calls), 1)
-        callbacks_at_call, kwargs, _parent = fake_litellm.calls[0]
-        self.assertEqual(callbacks_at_call, [])
+        self.assertEqual(len(fake_sdk.calls), 1)
+        self.assertEqual(fake_litellm.callbacks, [])
         self.assertEqual(len(state["instrument_calls"]), 1)
-        self.assertEqual(kwargs["metadata"]["generation_name"], "role_matcher")
-        self.assertEqual(kwargs["metadata"]["agent_name"], "role_matcher")
-        self.assertEqual(kwargs["metadata"]["session_id"], "role_matcher:octocat")
-        self.assertEqual(kwargs["metadata"]["requester_metadata"]["github_login"], "octocat")
+        call = fake_sdk.calls[0]
+        self.assertEqual(call["model"], "openai/gpt-4o-mini")
+        self.assertEqual(call["metadata"]["generation_name"], "role_matcher")
+        self.assertEqual(call["metadata"]["agent_name"], "role_matcher")
+        self.assertEqual(call["metadata"]["session_id"], "role_matcher:octocat")
+        self.assertEqual(call["metadata"]["github_login"], "octocat")
 
     def test_agent_span_records_exceptions_and_error_status(self):
         fake_mods, state = _fake_otel_and_openinference_modules()
@@ -453,8 +535,7 @@ class AgentSpanWrappingTests(unittest.TestCase):
 
     def test_role_matcher_wraps_run_in_agent_span_and_propagates_context_across_threads(self):
         fake_mods, state = _fake_otel_and_openinference_modules()
-        fake_litellm = _fake_litellm_module(recorded_spans=state["spans"])
-        fake_mods["litellm"] = fake_litellm
+        fake_sdk = _fake_agents_sdk(recorded_spans=state["spans"])
 
         config = types.SimpleNamespace(
             github_repository="BerriAI/litellm",
@@ -496,7 +577,8 @@ class AgentSpanWrappingTests(unittest.TestCase):
                 }
             return {"data": {"repository": {}}}
 
-        with mock.patch.dict(sys.modules, fake_mods):
+        with mock.patch.dict(sys.modules, fake_mods), \
+             mock.patch("contributor_bot.sdk_runner.load_sdk", return_value=fake_sdk):
             with mock.patch.dict(
                 os.environ,
                 {"OTEL_ENDPOINT": "https://lens.example.com/v1/traces", "ANTHROPIC_API_KEY": "test-key"},
@@ -510,6 +592,10 @@ class AgentSpanWrappingTests(unittest.TestCase):
                     members=members,
                     graphql_caller=fake_graphql,
                 )
+
+        self.assertEqual(len(fake_sdk.calls), 2)
+        self.assertTrue(all(call["model"] == "anthropic/claude-sonnet-4-5" for call in fake_sdk.calls))
+        self.assertTrue(all(call["agent_name"] == "engagement_role_matcher" for call in fake_sdk.calls))
 
         agent_spans = [s for s in state["spans"] if s.attributes.get(OPENINFERENCE_SPAN_KIND_ATTR) == OPENINFERENCE_SPAN_KIND_AGENT]
         chain_spans = [s for s in state["spans"] if s.attributes.get(OPENINFERENCE_SPAN_KIND_ATTR) == OPENINFERENCE_SPAN_KIND_CHAIN]
@@ -619,6 +705,7 @@ class AgentSpanWrappingTests(unittest.TestCase):
         fake_mods, state = _fake_otel_and_openinference_modules()
         fake_litellm = _fake_litellm_module(recorded_spans=state["spans"])
         fake_mods["litellm"] = fake_litellm
+        fake_sdk = _fake_agents_sdk(recorded_spans=state["spans"])
 
         config = types.SimpleNamespace(
             github_repository="BerriAI/litellm",
@@ -632,28 +719,37 @@ class AgentSpanWrappingTests(unittest.TestCase):
             review_require_ask=False,
             discord_token="tok",
         )
-        with mock.patch.dict(sys.modules, fake_mods):
+        with mock.patch.dict(sys.modules, fake_mods), \
+             mock.patch("contributor_bot.sdk_runner.load_sdk", return_value=fake_sdk):
             with mock.patch.dict(
                 os.environ,
                 {"OTEL_ENDPOINT": "https://lens.example.com/v1/traces", "ANTHROPIC_API_KEY": "test-key"},
                 clear=True,
             ):
-                # 1. Engagement agent -> weekly_summary child span
+                # 1. Engagement agent -> weekly_summary child span (via SDK Runner)
                 summarize_pr_titles(config, [{"pulls": [{"number": 10, "title": "feat: add lens"}]}])
-                # 2. Support agent (via backward-compatible questions.answer_question facade)
-                with mock.patch("contributor_bot.questions.post_message"):
+                # 2. Support agent (via backward-compatible questions.answer_question facade -> SDK Runner)
+                with mock.patch("contributor_bot.questions.post_message"), \
+                     mock.patch(
+                         "contributor_bot.support_agent.LiteLLMKnowledgeBase.search",
+                         return_value=[
+                             types.SimpleNamespace(
+                                 doc=types.SimpleNamespace(
+                                     title="Quick Start",
+                                     url="https://docs.litellm.ai/docs/proxy/quick_start",
+                                     source="docs_index",
+                                     content="Run pytest to run tests.",
+                                 ),
+                                 score=5.0,
+                             )
+                         ],
+                     ):
                     answer_question(
                         config,
                         "555666777",
                         "how do i run tests?",
-                        complete=lambda _s, _b: (
-                            fake_litellm.completion(
-                                model="anthropic/claude-haiku-4-5",
-                                messages=[{"role": "user", "content": "how do i run tests?"}],
-                            )["choices"][0]["message"]["content"]
-                        ),
                     )
-                # 3. PR review agent -> pr_review_classifier child span
+                # 3. PR review agent -> pr_review_classifier child span (via SDK Runner)
                 message_decision(
                     config,
                     {
@@ -685,23 +781,31 @@ class AgentSpanWrappingTests(unittest.TestCase):
         self.assertNotIn("role_matcher", agent_names)
         self.assertNotIn("weekly_summary", agent_names)
 
-        # Verify no "otel" callback was ever added to litellm.
+        # Verify every task executed via OpenAI Agents SDK Runner + LitellmModel (not bare litellm.completion).
+        sdk_agent_names = {c["agent_name"] for c in fake_sdk.calls}
+        self.assertIn("engagement_weekly_summary", sdk_agent_names)
+        self.assertIn(AGENT_SUPPORT, sdk_agent_names)
+        self.assertIn("pr_review_classifier", sdk_agent_names)
+        self.assertEqual(fake_litellm.calls, [])
         self.assertEqual(fake_litellm.callbacks, [])
 
     def test_role_matcher_single_call_tags_metadata(self):
-        fake = _fake_litellm_module()
+        fake_sdk = _fake_agents_sdk()
         profile = GitHubAuthorProfile(login="octocat", name="Mona Octocat")
         member = DiscordMemberInfo(discord_id="123456789012345678", username="octocat", global_name="Mona")
         candidate = CandidatePair(profile=profile, member=member, heuristic_score=0.9, signals=("exact_login",))
         config = types.SimpleNamespace(match_model="anthropic/claude-sonnet-4-5", review_model="anthropic/claude-sonnet-4-5")
-        with mock.patch.dict(sys.modules, {"litellm": fake}):
+        with mock.patch("contributor_bot.sdk_runner.load_sdk", return_value=fake_sdk):
             with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}, clear=True):
                 _select_with_llm(config, profile, [candidate])
-        self.assertEqual(len(fake.calls), 1)
-        _, kwargs, _ = fake.calls[0]
-        self.assertEqual(kwargs["metadata"]["agent_name"], AGENT_ENGAGEMENT)
-        self.assertEqual(kwargs["metadata"]["generation_name"], AGENT_ENGAGEMENT)
-        self.assertEqual(kwargs["metadata"]["session_id"], "engagement_agent:role_matcher:octocat")
+        self.assertEqual(len(fake_sdk.calls), 1)
+        call = fake_sdk.calls[0]
+        self.assertEqual(call["agent_name"], "engagement_role_matcher")
+        self.assertEqual(call["model"], "anthropic/claude-sonnet-4-5")
+        self.assertEqual(call["metadata"]["agent_name"], AGENT_ENGAGEMENT)
+        self.assertEqual(call["metadata"]["generation_name"], AGENT_ENGAGEMENT)
+        self.assertEqual(call["metadata"]["session_id"], "engagement_agent:role_matcher:octocat")
+        self.assertEqual(call["metadata"]["github_login"], "octocat")
 
     def test_sdk_metadata_values_are_all_strings(self):
         meta = build_sdk_trace_metadata("pr_review", session_id="s1", extra={"pr_number": 99, "empty": ""})

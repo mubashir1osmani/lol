@@ -40,15 +40,18 @@ from .api import (
 from .config import Config
 from .poller import extract_pr_numbers
 from .reviews import discord_safe
+from . import sdk_runner
 from .schedule import UTC, iso, parse_time
+from .sdk_runner import bind_tool, build_agent, configure_sdk_tracing, extract_final_output, run_agent_sync
 from .store import Store
 from .tracing import (
     AGENT_SUPPORT,
     OPENINFERENCE_SPAN_KIND_CHAIN,
     OPENINFERENCE_SPAN_KIND_RETRIEVER,
     agent_span,
-    build_trace_metadata,
+    build_sdk_trace_metadata,
     child_span,
+    configure_litellm_tracing,
     discord_source_url,
     log_decision,
     tool_span,
@@ -693,6 +696,107 @@ def _build_kb_context(kb: LiteLLMKnowledgeBase, hits: list[KBSearchHit], *, fetc
     return "\n\n---\n\n".join(blocks)
 
 
+@dataclass
+class SupportContext:
+    kb: LiteLLMKnowledgeBase
+    allowed_urls: set[str]
+    fetch_pages: bool = True
+
+
+def _load_sdk():
+    """Import the OpenAI Agents SDK lazily (patchable in unit tests)."""
+    return sdk_runner.load_sdk()
+
+
+def _support_sdk_tools(sdk) -> list:
+    def search_kb(ctx, query: str) -> str:
+        hits = ctx.context.kb.search(query, limit=4, refresh_if_needed=False)
+        results = []
+        for hit in hits:
+            if hit.score >= MIN_KB_SCORE:
+                ctx.context.allowed_urls.add(hit.doc.url)
+            results.append({
+                "title": hit.doc.title,
+                "url": hit.doc.url,
+                "source": hit.doc.source,
+                "score": round(hit.score, 2),
+                "content": hit.doc.content[:1200],
+            })
+        return json.dumps({"hits": results}, ensure_ascii=False)
+
+    def fetch_doc_page(ctx, url: str) -> str:
+        if not ctx.context.fetch_pages:
+            return json.dumps({"error": "doc page fetching is disabled"}, ensure_ascii=False)
+        content = ctx.context.kb.fetch_doc_markdown(url)
+        if not content:
+            return json.dumps({"error": "could not fetch that docs.litellm.ai page"}, ensure_ascii=False)
+        ctx.context.allowed_urls.add(url.strip())
+        return json.dumps({"url": url.strip(), "content": content[:3500]}, ensure_ascii=False)
+
+    return [
+        bind_tool(
+            sdk,
+            "search_kb",
+            "Search the cached LiteLLM docs, blog, and README knowledge base for relevant excerpts.",
+            search_kb,
+            param_types={"query": str},
+        ),
+        bind_tool(
+            sdk,
+            "fetch_doc_page",
+            "Fetch and cache the full markdown of a docs.litellm.ai page to verify exact config or usage.",
+            fetch_doc_page,
+            param_types={"url": str},
+        ),
+    ]
+
+
+def build_support_agent(
+    sdk,
+    config: Config,
+    *,
+    session_id: str,
+    channel_id: str,
+    tools: list | None = None,
+):
+    """Build the ``support_agent`` OpenAI Agents SDK ``Agent`` backed by ``LitellmModel``."""
+    metadata = build_sdk_trace_metadata(
+        AGENT_NAME,
+        session_id=session_id,
+        extra={"channel_id": str(channel_id)},
+    )
+    return build_agent(
+        sdk,
+        name=AGENT_NAME,
+        instructions=PROMPT,
+        model=_support_model(config),
+        tools=_support_sdk_tools(sdk) if tools is None else tools,
+        temperature=0.2,
+        max_tokens=700,
+        metadata=metadata,
+    )
+
+
+def _run_support_sdk(
+    config: Config,
+    user_prompt: str,
+    *,
+    kb: LiteLLMKnowledgeBase,
+    allowed_urls: set[str],
+    session_id: str,
+    channel_id: str,
+    fetch_pages: bool = True,
+    timeout: float = 30.0,
+) -> str:
+    configure_litellm_tracing()
+    sdk = _load_sdk()
+    configure_sdk_tracing(sdk, config)
+    ctx = SupportContext(kb=kb, allowed_urls=allowed_urls, fetch_pages=fetch_pages)
+    agent = build_support_agent(sdk, config, session_id=session_id, channel_id=channel_id)
+    result = run_agent_sync(agent, user_prompt, sdk=sdk, context=ctx, max_turns=4, timeout=timeout)
+    return extract_final_output(result)
+
+
 def _support_model(config: Config) -> str:
     return (
         getattr(config, "support_agent_model", "")
@@ -854,28 +958,19 @@ def answer_support_question(
             f"LiteLLM Knowledge Base excerpts:\n{kb_context}"
         )
 
-        if complete is None:
-            from .review_llm import complete_litellm
-
-            model = _support_model(config)
-            metadata = build_trace_metadata(
-                AGENT_NAME,
-                session_id=session_id,
-                extra={"channel_id": str(channel_id)},
-            )
-            complete_fn = lambda system, body: complete_litellm(
-                model,
-                [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": body},
-                ],
-                metadata=metadata,
-            )
-        else:
-            complete_fn = complete
-
         try:
-            raw = complete_fn(PROMPT, user_prompt)
+            if complete is None:
+                raw = _run_support_sdk(
+                    config,
+                    user_prompt,
+                    kb=active_kb,
+                    allowed_urls=allowed_urls,
+                    session_id=session_id,
+                    channel_id=str(channel_id),
+                    fetch_pages=fetch_pages,
+                )
+            else:
+                raw = complete(PROMPT, user_prompt)
         except Exception as error:
             logging.warning("Support agent LLM call failed: %s", error)
             outcome = SupportOutcome(action="silent", reason="llm_error")
@@ -1142,8 +1237,10 @@ __all__ = [
     "KBDocument",
     "KBSearchHit",
     "LiteLLMKnowledgeBase",
+    "SupportContext",
     "SupportOutcome",
     "answer_support_question",
+    "build_support_agent",
     "format_support_reply",
     "handle_routed_message",
     "is_support_channel_allowed",

@@ -18,7 +18,8 @@ from contributor_bot.interactions import REVIEW_SLASH_COMMANDS, SLASH_COMMANDS, 
 from contributor_bot.review_agent import tool_submit_verdict
 from contributor_bot.review_github import Snapshot, gather_snapshot
 from contributor_bot.review_job import handle_channel_message, perform_review, poll_review_channels, schedule_webhook_recheck
-from contributor_bot.review_llm import chunk_diff, complete_litellm, parse_review_json, run_llm_review
+from contributor_bot.review_llm import chunk_diff, parse_review_json, run_llm_review
+from contributor_bot.sdk_runner import run_text_agent
 from contributor_bot.reviews import (
     DEFAULT_REVIEW_BOTS,
     asks_for_review,
@@ -296,14 +297,45 @@ class LlmAndGithubMockTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0], "openai/gpt-4o-mini")
 
-    def test_completion_uses_the_litellm_sdk(self):
-        fake = mock.Mock()
-        fake.completion.return_value = {"choices": [{"message": {"content": "hi from the model"}}]}
-        with mock.patch.dict("sys.modules", {"litellm": fake}):
-            self.assertEqual(complete_litellm("openai/gpt-4o-mini", [{"role": "user", "content": "diff"}]), "hi from the model")
-        fake.completion.assert_called_once()
-        self.assertEqual(fake.completion.call_args.kwargs["model"], "openai/gpt-4o-mini")
-        self.assertEqual(fake.completion.call_args.kwargs["temperature"], 0.2)
+    def test_text_agent_uses_openai_agents_sdk_and_litellm_model(self):
+        captured = {}
+
+        class LitellmModel:
+            def __init__(self, model, **kwargs):
+                captured["model"] = model
+
+        class ModelSettings:
+            def __init__(self, **kwargs):
+                captured["settings"] = kwargs
+
+        class Agent:
+            def __init__(self, **kwargs):
+                captured["agent"] = kwargs
+
+        class Runner:
+            @staticmethod
+            async def run(agent, incoming, **kwargs):
+                captured["prompt"] = incoming
+                return type("Result", (), {"final_output": "hi from the model"})()
+
+        sdk = type("SDK", (), {
+            "Agent": Agent,
+            "Runner": Runner,
+            "ModelSettings": ModelSettings,
+            "LitellmModel": LitellmModel,
+            "set_tracing_disabled": lambda _self, _flag: None,
+        })()
+        out = run_text_agent(
+            name="test_agent",
+            instructions="be concise",
+            prompt="diff",
+            model="openai/gpt-4o-mini",
+            sdk=sdk,
+        )
+        self.assertEqual(out, "hi from the model")
+        self.assertEqual(captured["model"], "openai/gpt-4o-mini")
+        self.assertEqual(captured["settings"]["temperature"], 0.2)
+        self.assertEqual(captured["prompt"], "diff")
 
     def test_diff_fetch_is_a_get(self):
         with mock.patch.object(api, "_http", return_value=(200, {}, b"diff --git a/a.py b/a.py\n+x\n")) as http:

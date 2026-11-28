@@ -10,14 +10,14 @@ import base64
 import contextvars
 import json
 import logging
-import os
 import re
 import time
 from dataclasses import dataclass, field
-from types import SimpleNamespace
 from urllib.parse import quote, urlencode
 
+from . import sdk_runner
 from .api import GITHUB_API, edit_message, github_get_json, post_message
+from .sdk_runner import bind_tool, configure_sdk_tracing
 from .review_github import gather_snapshot
 from .reviews import (
     VERDICT_BELOW_STANDARDS,
@@ -213,36 +213,6 @@ def completion_from_response(response) -> Completion:
     if not isinstance(total, int):
         total = 0
     return Completion(content, calls, total)
-
-
-def complete_with_tools(
-    model: str,
-    messages: list,
-    tools: list,
-    *,
-    timeout: float,
-    metadata: dict | None = None,
-) -> Completion:
-    """One litellm.completion call with tools. Imported only when a review runs."""
-    try:
-        import litellm
-    except ImportError as error:
-        raise RuntimeError("litellm is not installed") from error
-    from .tracing import configure_litellm_tracing
-    configure_litellm_tracing()
-    kwargs: dict = {
-        "model": model,
-        "messages": messages,
-        "tools": tools,
-        "tool_choice": "auto",
-        "temperature": 0.2,
-        "max_tokens": MODEL_OUTPUT_TOKENS,
-        "timeout": max(5, int(timeout)),
-    }
-    if metadata:
-        kwargs["metadata"] = metadata
-    response = litellm.completion(**kwargs)
-    return completion_from_response(response)
 
 
 def _tool(name: str, description: str, properties: dict, required: list[str] | None = None) -> dict:
@@ -983,41 +953,12 @@ class TokenBudgetExceeded(RuntimeError):
 
 def _load_sdk():
     """Import the Agents SDK only when a review runs. Tests do not install it."""
-    try:
-        from agents import (
-            Agent,
-            MaxTurnsExceeded,
-            ModelSettings,
-            RunContextWrapper,
-            RunHooks,
-            Runner,
-            function_tool,
-            set_tracing_disabled,
-        )
-        from agents.extensions.models.litellm_model import LitellmModel
-    except ImportError as error:
-        raise RuntimeError("openai-agents is not installed") from error
-    return SimpleNamespace(
-        Agent=Agent,
-        Runner=Runner,
-        ModelSettings=ModelSettings,
-        LitellmModel=LitellmModel,
-        function_tool=function_tool,
-        RunContextWrapper=RunContextWrapper,
-        RunHooks=RunHooks,
-        MaxTurnsExceeded=MaxTurnsExceeded,
-        set_tracing_disabled=set_tracing_disabled,
-    )
+    return sdk_runner.load_sdk()
 
 
 def _configure_tracing(sdk, config) -> None:
     """Tracing talks to OpenAI. Leave it off unless a key or the flag asks for it."""
-    flag = getattr(config, "review_agent_tracing", None)
-    if flag is True:
-        sdk.set_tracing_disabled(False)
-        return
-    if flag is False or not os.environ.get("OPENAI_API_KEY", "").strip():
-        sdk.set_tracing_disabled(True)
+    configure_sdk_tracing(sdk, config)
 
 
 def _usage_field(usage, *names: str) -> int | None:
@@ -1095,19 +1036,8 @@ def _is_tool_call(item) -> bool:
 
 
 def _as_tool(sdk, name: str, description: str, fn):
-    """Bind a tool. The context annotation has to be the real RunContextWrapper class.
-
-    ``from __future__ import annotations`` would leave it as a string, and the
-    SDK would then send ``ctx`` to the model as a parameter.
-    """
-    fn.__annotations__["ctx"] = sdk.RunContextWrapper
-    fn.__annotations__["return"] = str
-    return sdk.function_tool(
-        name_override=name,
-        description_override=description,
-        strict_mode=False,
-        use_docstring_info=False,
-    )(fn)
+    """Bind a tool. The context annotation has to be the real RunContextWrapper class."""
+    return bind_tool(sdk, name, description, fn)
 
 
 def _sdk_tools(sdk) -> list:
