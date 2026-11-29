@@ -39,6 +39,7 @@ from .tracing import (
     agent_span,
     child_span,
     discord_source_url,
+    make_run_session_id,
     truncate_source_title,
 )
 
@@ -63,11 +64,25 @@ def handle_routed_message(
 ) -> None:
     """Entry point for a Discord channel message routed to ``pr_review_agent``."""
     from .review_job import handle_review_channel_message
+    from .review_llm import cost_tracking_scope
 
     text = str(message.get("content") or "")
     message_id = str(message.get("id") or "")
     guild_id = str(message.get("guild_id") or getattr(config, "discord_guild_id", None) or "")
-    session_id = f"{AGENT_NAME}:{channel_id}:{message_id or 'msg'}"
+    author_id = str((message.get("author") or {}).get("id") or "")
+    route_prs = [int(n) for n in (route_info.get("pr_numbers") or ()) if str(n).isdigit()] if isinstance(route_info, dict) else []
+    session_id = (
+        f"{AGENT_NAME}:{channel_id}:{message_id}"
+        if message_id
+        else make_run_session_id(f"{AGENT_NAME}:{channel_id}")
+    )
+    tags = [f"channel:{channel_id}"] + [f"pr:{n}" for n in route_prs[:8]]
+    meta = {
+        "repository": config.github_repository,
+        "channel_id": str(channel_id),
+        "message_id": message_id,
+        "pr_numbers": route_prs,
+    }
     with agent_span(
         AGENT_NAME,
         session_id=session_id,
@@ -76,37 +91,45 @@ def handle_routed_message(
             "discord.channel_id": str(channel_id),
             "discord.message_id": message_id,
             "pr.repository": config.github_repository,
+            "review.pr_numbers": route_prs,
         },
         source_type="discord",
         source_url=discord_source_url(guild_id, channel_id, message_id),
         source_title=truncate_source_title(text, fallback=f"PR review request in #{channel_id}"),
+        user_id=author_id or None,
+        metadata=meta,
+        tags=tags,
     ) as span:
-        if route_info is not None:
-            with child_span(
-                "message_router",
-                kind=OPENINFERENCE_SPAN_KIND_CHAIN,
-                input_value={"channel_id": str(channel_id), "content": text[:500]},
-                attributes={
-                    "router.target": AGENT_NAME,
-                    "router.reason": str(route_info.get("reason") or ""),
-                    "router.pr_numbers": list(route_info.get("pr_numbers") or ()),
-                },
-            ) as router_span:
-                router_span.set_output(route_info)
-        outcome = handle_review_channel_message(
-            config,
-            store,
-            channel_id,
-            message,
-            plan_complete_fn=plan_complete_fn,
-            compose_complete_fn=compose_complete_fn,
-        )
-        span.set_output(outcome or {"handled": True})
+        with cost_tracking_scope(getattr(config, "review_max_cost_usd", 1.0)) as cost_tracker:
+            if route_info is not None:
+                with child_span(
+                    "message_router",
+                    kind=OPENINFERENCE_SPAN_KIND_CHAIN,
+                    input_value={"channel_id": str(channel_id), "content": text[:500]},
+                    attributes={
+                        "router.target": AGENT_NAME,
+                        "router.reason": str(route_info.get("reason") or ""),
+                        "router.pr_numbers": list(route_info.get("pr_numbers") or ()),
+                    },
+                ) as router_span:
+                    router_span.set_output(route_info)
+            outcome = handle_review_channel_message(
+                config,
+                store,
+                channel_id,
+                message,
+                plan_complete_fn=plan_complete_fn,
+                compose_complete_fn=compose_complete_fn,
+            )
+            if cost_tracker.llm_calls > 0:
+                span.set_attributes(cost_tracker.span_attributes())
+            span.set_output(outcome or {"handled": True})
 
 
 def handle_thread_followup(config: Config, store: Store, message: dict) -> None:
     """Entry point for a follow-up or recheck message inside an existing review thread."""
     from .review_job import handle_thread_message, rehydrate_review_thread
+    from .review_llm import cost_tracking_scope
 
     channel_id = str(message.get("channel_id") or "")
     author = message.get("author") or {}
@@ -134,9 +157,22 @@ def handle_thread_followup(config: Config, store: Store, message: dict) -> None:
     text = str(message.get("content") or "")
     guild_id = str(message.get("guild_id") or getattr(config, "discord_guild_id", None) or "")
     message_id = str(message.get("id") or "")
+    author_id = str(author.get("id") or "")
+    session_id = (
+        f"{AGENT_NAME}:{config.github_repository}#{primary}:{message_id}"
+        if message_id
+        else make_run_session_id(f"{AGENT_NAME}:{config.github_repository}#{primary}")
+    )
+    tags = [f"channel:{channel_id}", "mode:followup"] + [f"pr:{n}" for n in numbers[:8]]
+    meta = {
+        "repository": config.github_repository,
+        "pr_numbers": numbers,
+        "thread_id": channel_id,
+        "message_id": message_id,
+    }
     with agent_span(
         AGENT_NAME,
-        session_id=f"{AGENT_NAME}:{config.github_repository}#{primary}",
+        session_id=session_id,
         input_value={
             "repository": config.github_repository,
             "pr_numbers": numbers,
@@ -146,15 +182,22 @@ def handle_thread_followup(config: Config, store: Store, message: dict) -> None:
         attributes={
             "pr.repository": config.github_repository,
             "pr.number": primary,
+            "review.pr_numbers": numbers,
             "discord.thread_id": channel_id,
             "review.mode": "followup",
         },
         source_type="discord",
         source_url=discord_source_url(guild_id, channel_id, message_id),
         source_title=truncate_source_title(text, fallback=f"PR #{primary} review thread"),
+        user_id=author_id or None,
+        metadata=meta,
+        tags=tags,
     ) as span:
-        handle_thread_message(config, store, message)
-        span.set_output({"thread_id": channel_id, "pr_numbers": numbers})
+        with cost_tracking_scope(getattr(config, "review_max_cost_usd", 1.0)) as cost_tracker:
+            handle_thread_message(config, store, message)
+            if cost_tracker.llm_calls > 0:
+                span.set_attributes(cost_tracker.span_attributes())
+            span.set_output({"thread_id": channel_id, "pr_numbers": numbers})
 
 
 def run_review(

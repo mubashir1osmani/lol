@@ -1622,10 +1622,13 @@ class LensObservabilityParityTests(unittest.TestCase):
             "How do I configure router fallbacks and num_retries in LiteLLM proxy?",
         )
 
-        # 4. engagement_agent scheduled role match (no source.url)
+        # 4. engagement_agent scheduled role match carries consistent agent.source.* attributes
         a_eng = _span_attrs(agent_spans[3])
         self.assertEqual(a_eng[AGENT_SOURCE_TYPE_ATTR], "discord")
-        self.assertNotIn(AGENT_SOURCE_URL_ATTR, a_eng)
+        self.assertEqual(
+            a_eng[AGENT_SOURCE_URL_ATTR],
+            f"https://discord.com/channels/{guild_id}/222222222222222222",
+        )
         self.assertEqual(a_eng[AGENT_SOURCE_TITLE_ATTR], "Daily contributor role match")
 
         # Child spans must not carry agent.source.* attributes.

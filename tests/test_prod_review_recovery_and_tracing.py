@@ -770,16 +770,15 @@ class LensNestingAndEngagementFlushTests(unittest.TestCase):
             self.assertEqual(_span_attrs(root)[AGENT_SOURCE_TYPE_ATTR], "discord")
             self.assertIn("discord.com/channels/", _span_attrs(root)[AGENT_SOURCE_URL_ATTR])
 
-    def test_daily_roles_emits_and_flushes_engagement_agent_root_span_at_run_start(self) -> None:
-        """Issue #4: engagement_agent root span must be emitted and flushed BEFORE a long poll finishes."""
+    def test_daily_roles_emits_single_engagement_root_with_per_run_session_and_no_stub(self) -> None:
+        """Goals 2 & 3: one engagement_agent root per run (no ~3ms started stub) and zero spans when skipped."""
         now = datetime(2026, 11, 28, 21, 42, tzinfo=UTC)
         seen_during_poll: dict = {}
 
         def slow_poll_fn(cfg, st, **_kwargs) -> RolesPollResult:
-            # Snapshot finished spans and flush count WHILE the daily run is still executing!
+            # No stub '(started)' root span should be emitted before the run completes.
             finished_so_far = list(self.exporter.get_finished_spans())
             seen_during_poll["spans"] = finished_so_far
-            seen_during_poll["flush_calls"] = self.provider.flush_calls
             return RolesPollResult(
                 discovered=12,
                 stored=5,
@@ -793,34 +792,40 @@ class LensNestingAndEngagementFlushTests(unittest.TestCase):
         result = run_daily_roles_if_due(self.config, self.store, now, poll_fn=slow_poll_fn)
         self.assertIsNotNone(result)
 
-        # BEFORE poll_fn returned, an engagement_agent root span was already ended & flushed!
-        start_spans = [
+        start_stubs = [
             s for s in seen_during_poll["spans"]
             if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == OPENINFERENCE_SPAN_KIND_AGENT
             and s.name == AGENT_ENGAGEMENT
         ]
-        self.assertEqual(len(start_spans), 1)
-        self.assertGreaterEqual(seen_during_poll["flush_calls"], 1)
-        start_attrs = _span_attrs(start_spans[0])
-        self.assertEqual(start_attrs["engagement.phase"], "started")
-        self.assertEqual(start_attrs[AGENT_SOURCE_TYPE_ATTR], "discord")
-        self.assertIn("started", start_attrs[AGENT_SOURCE_TITLE_ATTR].lower())
-        expected_sid = "engagement_agent:daily_roles:BerriAI/litellm:2026-11-28"
-        self.assertEqual(start_attrs[OPENINFERENCE_SESSION_ID_ATTR], expected_sid)
+        self.assertEqual(len(start_stubs), 0)
 
-        # AFTER run_daily_roles_if_due finishes, the completed engagement_agent root span is also flushed.
         all_agent_spans = [
             s for s in self.exporter.get_finished_spans()
             if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == OPENINFERENCE_SPAN_KIND_AGENT
             and s.name == AGENT_ENGAGEMENT
         ]
-        self.assertEqual(len(all_agent_spans), 2)
-        completed_attrs = _span_attrs(all_agent_spans[-1])
+        self.assertEqual(len(all_agent_spans), 1)
+        completed_attrs = _span_attrs(all_agent_spans[0])
         self.assertEqual(completed_attrs["engagement.phase"], "completed")
-        self.assertEqual(completed_attrs[OPENINFERENCE_SESSION_ID_ATTR], expected_sid)
+        self.assertEqual(completed_attrs[AGENT_SOURCE_TYPE_ATTR], "discord")
+        self.assertIn(AGENT_SOURCE_URL_ATTR, completed_attrs)
+        self.assertEqual(completed_attrs[AGENT_SOURCE_TITLE_ATTR], "Daily contributor role match")
+        sid = completed_attrs[OPENINFERENCE_SESSION_ID_ATTR]
+        self.assertTrue(sid.startswith("engagement_agent:daily_roles:BerriAI/litellm:2026-11-28:"))
+        self.assertGreater(len(sid), len("engagement_agent:daily_roles:BerriAI/litellm:2026-11-28:"))
         self.assertEqual(completed_attrs["engagement.prs_discovered"], 12)
         self.assertEqual(completed_attrs["engagement.roles_granted"], 2)
-        self.assertGreaterEqual(self.provider.flush_calls, 2)
+        self.assertGreaterEqual(self.provider.flush_calls, 1)
+
+        # Second invocation on the same day is skipped (already completed) and emits zero spans.
+        second = run_daily_roles_if_due(self.config, self.store, now, poll_fn=slow_poll_fn)
+        self.assertIsNone(second)
+        all_agent_spans_after = [
+            s for s in self.exporter.get_finished_spans()
+            if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == OPENINFERENCE_SPAN_KIND_AGENT
+            and s.name == AGENT_ENGAGEMENT
+        ]
+        self.assertEqual(len(all_agent_spans_after), 1)
 
     def test_poll_merged_prs_emits_ingest_span_and_flushes_progressively(self) -> None:
         """Issue #4: long poll stages (ingest_merged_prs, role_matcher, grant_roles, announcement) flush progressively."""

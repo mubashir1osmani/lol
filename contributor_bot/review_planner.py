@@ -287,6 +287,7 @@ def plan_review_request(
         build_trace_metadata,
         child_span,
         current_agent_name,
+        normalize_model_name,
     )
 
     repo = getattr(config, "github_repository", "BerriAI/litellm")
@@ -326,7 +327,7 @@ def plan_review_request(
             "pr.repository": repo,
             "plan.in_thread": in_thread,
             "plan.router_tier": route.tier,
-            "plan.router_model": route.primary,
+            "plan.router_model": normalize_model_name(route.primary),
         },
     ) as span:
         intent = h_intent
@@ -423,7 +424,7 @@ def plan_review_request(
             specific_asks=specific_asks,
             should_act=should_act,
             reason=reason,
-            model_id=model_used,
+            model_id=normalize_model_name(model_used),
             source=source,
             user_id=user_id,
             author_name=author_name,
@@ -645,12 +646,15 @@ def compose_consolidated_review(
     and human senior-maintainer tone, verifies every PR in ``plan`` is covered in
     order, scrubs AI tells, and splits cleanly for Discord's 2000-char limit.
     """
+    from .review_llm import active_cost_tracker
+    from .routing import FAST_MODEL, ModelRoute
     from .tracing import (
         AGENT_PR_REVIEW,
         OPENINFERENCE_SPAN_KIND_CHAIN,
         build_trace_metadata,
         child_span,
         current_agent_name,
+        normalize_model_name,
     )
 
     ordered_nums = plan.pr_numbers if plan.pr_numbers else tuple(o.number for o in outcomes)
@@ -658,6 +662,21 @@ def compose_consolidated_review(
     failed_prs = tuple(o.number for o in outcomes if o.status in {"error", "budget"})
     draft = build_structured_review_draft(plan, outcomes)
     route = select_review_model(config, "compose", pr_count=len(ordered_nums))
+    tracker = active_cost_tracker()
+    budget_skipped_compose = False
+    if tracker is not None and complete_fn is None:
+        if tracker.is_over_budget():
+            budget_skipped_compose = True
+        elif tracker.should_degrade():
+            degraded_primary = route.fallback or FAST_MODEL
+            route = ModelRoute(
+                task=route.task,
+                primary=degraded_primary,
+                fallback=FAST_MODEL if degraded_primary != FAST_MODEL else None,
+                tier="standard" if degraded_primary != FAST_MODEL else "fast",
+                reason="budget_degraded_compose",
+                escalated=False,
+            )
 
     with child_span(
         "pr_review_compose",
@@ -673,9 +692,10 @@ def compose_consolidated_review(
             "compose.pr_count": len(ordered_nums),
             "compose.pr_numbers": list(ordered_nums),
             "compose.failed_prs": list(failed_prs),
-            "compose.router_model": route.primary,
+            "compose.router_model": normalize_model_name(route.primary),
             "compose.router_tier": route.tier,
             "compose.router_escalated": bool(route.escalated),
+            "compose.budget_skipped": bool(budget_skipped_compose),
         },
     ) as span:
         final_text = draft
@@ -688,7 +708,8 @@ def compose_consolidated_review(
         needs_edit_pass = (
             complete_fn is not None
             or (
-                (multi_pr or bool(plan.specific_asks) or any(o.bullets or o.status == "error" for o in outcomes))
+                not budget_skipped_compose
+                and (multi_pr or bool(plan.specific_asks) or any(o.bullets or o.status == "error" for o in outcomes))
                 and _has_model_credentials(route.primary)
             )
         )
@@ -716,7 +737,7 @@ def compose_consolidated_review(
                     max_tokens=1800,
                     complete_fn=complete_fn,
                 )
-                model_used = used_model
+                model_used = normalize_model_name(used_model)
                 fallback_used = fb
                 scrubbed = scrub_ai_tells(edited_raw)
                 if _verify_all_prs_covered(scrubbed, ordered_nums, multi_pr=multi_pr, failed_prs=failed_prs):

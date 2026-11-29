@@ -389,13 +389,13 @@ def select_review_model(
         or getattr(config, "fast_model", None)
         or FAST_MODEL
     )
-    if normalized_task in {"intent", "classify", "plan"}:
+    if normalized_task in {"intent", "classify", "plan", "substep", "summarize", "triage"}:
         return ModelRoute(
             task=normalized_task,
             primary=fast,
             fallback=None,
             tier="fast",
-            reason="intent_classification",
+            reason="fast_substep" if normalized_task not in {"intent", "classify", "plan"} else "intent_classification",
             escalated=False,
         )
 
@@ -443,14 +443,15 @@ def select_review_model(
         )
 
     if normalized_task == "followup":
-        primary = configured_standard or strong
-        tier = "standard" if configured_standard else "strong"
+        primary = configured_standard or fallback or fast
+        tier = "fast" if primary == fast else "standard"
+        followup_fb = fast if primary != fast else None
         return ModelRoute(
             task="followup",
             primary=primary,
-            fallback=fallback if primary != fallback else None,
+            fallback=followup_fb,
             tier=tier,
-            reason="followup",
+            reason="followup_cheaper_model",
             escalated=False,
         )
 
