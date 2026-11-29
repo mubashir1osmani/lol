@@ -265,6 +265,7 @@ def perform_review(
 ) -> dict:
     """Run one pre-review. Returns a small status dict for the caller."""
     from contextlib import nullcontext
+    from .review_llm import active_cost_tracker, cost_tracking_scope
     from .tracing import (
         AGENT_PR_REVIEW,
         agent_span,
@@ -272,6 +273,7 @@ def perform_review(
         current_span,
         discord_source_url,
         log_decision,
+        make_run_session_id,
         truncate_source_title,
     )
 
@@ -280,10 +282,13 @@ def perform_review(
     src_channel = channel_id or (existing_rec.get("thread_id") if existing_rec else None) or (existing_rec.get("channel_id") if existing_rec else None)
     src_message = message_id if channel_id else (None if (existing_rec and existing_rec.get("thread_id")) else (existing_rec.get("message_id") if existing_rec else None))
     resolved_title = truncate_source_title(source_title, fallback=f"PR #{number} review ({source})")
+    tags = [f"pr:{int(number)}", f"source:{source}"]
+    if src_channel:
+        tags.append(f"channel:{src_channel}")
     outer_cm = (
         agent_span(
             AGENT_PR_REVIEW,
-            session_id=f"{AGENT_PR_REVIEW}:{repository}#{number}",
+            session_id=make_run_session_id(f"{AGENT_PR_REVIEW}:{repository}#{number}"),
             input_value={
                 "repository": repository,
                 "pr_number": int(number),
@@ -299,57 +304,72 @@ def perform_review(
             source_type="discord",
             source_url=discord_source_url(getattr(config, "discord_guild_id", None), src_channel, src_message),
             source_title=resolved_title,
+            metadata={
+                "repository": repository,
+                "pr_numbers": [int(number)],
+                "channel_id": str(src_channel or ""),
+                "source": source,
+            },
+            tags=tags,
         )
         if current_agent_name() is None
         else nullcontext()
     )
+    cost_cm = (
+        cost_tracking_scope(getattr(config, "review_max_cost_usd", 1.0))
+        if active_cost_tracker() is None
+        else nullcontext(active_cost_tracker())
+    )
     with outer_cm as outer_span:
-        if not _try_lock(repository, number):
-            log_decision(
-                "review_skipped",
-                "PR review for #%s skipped (%s); already in progress",
-                number,
-                source,
-                attributes={
-                    "pr.number": int(number),
-                    "review.source": source,
-                    "review.skip_reason": "in_flight_dedupe",
-                },
-            )
-            outcome = {"status": "busy", "thread_id": None, "detail": "already checking that pr.", "skip_reason": "in_flight_dedupe"}
-            target_span = outer_span if outer_span is not None else current_span()
-            target_span.set_attributes({"review.status": "busy", "review.skip_reason": "in_flight_dedupe"})
-            target_span.set_output(outcome)
-            return outcome
-        try:
-            outcome = _perform_review(
-                config,
-                store,
-                number,
-                channel_id=channel_id,
-                message_id=message_id,
-                source=source,
-                candidate_numbers=candidate_numbers,
-                post_to_discord=post_to_discord,
-                specific_asks=specific_asks,
-                total_prs_in_plan=total_prs_in_plan,
-                thread_id_override=thread_id_override,
-            )
-            if outer_span is not None:
-                outer_span.set_output(outcome)
-            return outcome
-        except Exception as error:
-            logging.exception("Unexpected error during PR review for #%s (%s)", number, source)
-            _record_request_outcome(
-                store, repository, number, message_id, status="failed", error=str(error), increment_attempts=True,
-            )
-            outcome = {"status": "error", "thread_id": None, "detail": "the reviewer hit an error. try /recheck in a bit."}
-            if outer_span is not None:
-                outer_span.set_attributes({"review.status": "error"})
-                outer_span.set_output(outcome)
-            return outcome
-        finally:
-            _unlock(repository, number)
+        with cost_cm as cost_tracker:
+            if not _try_lock(repository, number):
+                log_decision(
+                    "review_skipped",
+                    "PR review for #%s skipped (%s); already in progress",
+                    number,
+                    source,
+                    attributes={
+                        "pr.number": int(number),
+                        "review.source": source,
+                        "review.skip_reason": "in_flight_dedupe",
+                    },
+                )
+                outcome = {"status": "busy", "thread_id": None, "detail": "already checking that pr.", "skip_reason": "in_flight_dedupe"}
+                target_span = outer_span if outer_span is not None else current_span()
+                target_span.set_attributes({"review.status": "busy", "review.skip_reason": "in_flight_dedupe"})
+                target_span.set_output(outcome)
+                return outcome
+            try:
+                outcome = _perform_review(
+                    config,
+                    store,
+                    number,
+                    channel_id=channel_id,
+                    message_id=message_id,
+                    source=source,
+                    candidate_numbers=candidate_numbers,
+                    post_to_discord=post_to_discord,
+                    specific_asks=specific_asks,
+                    total_prs_in_plan=total_prs_in_plan,
+                    thread_id_override=thread_id_override,
+                )
+                if outer_span is not None:
+                    if cost_tracker is not None and cost_tracker.llm_calls > 0:
+                        outer_span.set_attributes(cost_tracker.span_attributes())
+                    outer_span.set_output(outcome)
+                return outcome
+            except Exception as error:
+                logging.exception("Unexpected error during PR review for #%s (%s)", number, source)
+                _record_request_outcome(
+                    store, repository, number, message_id, status="failed", error=str(error), increment_attempts=True,
+                )
+                outcome = {"status": "error", "thread_id": None, "detail": "the reviewer hit an error. try /recheck in a bit."}
+                if outer_span is not None:
+                    outer_span.set_attributes({"review.status": "error"})
+                    outer_span.set_output(outcome)
+                return outcome
+            finally:
+                _unlock(repository, number)
 
 
 def _perform_review(
@@ -858,7 +878,9 @@ def message_decision(config: Config, message: dict, *, emit_agent_span: bool = T
         agent_span,
         child_span,
         current_agent_name,
+        current_session_id,
         discord_source_url,
+        make_run_session_id,
         truncate_source_title,
     )
 
@@ -866,16 +888,31 @@ def message_decision(config: Config, message: dict, *, emit_agent_span: bool = T
     channel_id = message.get("channel_id") or message.get("id") or ""
     guild_id = str(message.get("guild_id") or getattr(config, "discord_guild_id", None) or "")
     msg_id = str(message.get("id") or "")
-    session_id = f"{AGENT_PR_REVIEW}:classifier:{channel_id}" if channel_id else None
+    author_id = str((message.get("author") or {}).get("id") or "")
+    # Goal 2: per-run unique session id for standalone classifier invocations;
+    # inherit the active run's session id when already inside an agent_span.
+    active_sid = current_session_id()
+    if active_sid:
+        session_id = active_sid
+    elif channel_id:
+        session_id = make_run_session_id(f"{AGENT_PR_REVIEW}:classifier:{channel_id}")
+    else:
+        session_id = make_run_session_id(f"{AGENT_PR_REVIEW}:classifier")
+    tags = ["step:classifier"]
+    if channel_id:
+        tags.append(f"channel:{channel_id}")
     outer_cm = (
         agent_span(
             AGENT_PR_REVIEW,
             session_id=session_id,
             input_value=text[:800],
-            attributes={"discord.channel_id": str(channel_id)},
+            attributes={"discord.channel_id": str(channel_id), "discord.message_id": msg_id},
             source_type="discord",
             source_url=discord_source_url(guild_id, message.get("channel_id"), msg_id),
             source_title=truncate_source_title(text, fallback="PR review request"),
+            user_id=author_id or None,
+            metadata={"channel_id": str(channel_id), "message_id": msg_id, "repository": config.github_repository},
+            tags=tags,
         )
         if emit_agent_span and current_agent_name() is None
         else nullcontext()
@@ -1313,10 +1350,21 @@ def execute_review_plan(
             "posted_message_ids": [],
         }
 
+    from .review_llm import active_cost_tracker, cost_tracking_scope
+    from .tracing import make_run_session_id
+
+    plan_sid = (
+        f"{AGENT_PR_REVIEW}:{channel_id or 'plan'}:{message_id}"
+        if message_id
+        else make_run_session_id(f"{AGENT_PR_REVIEW}:{channel_id or 'plan'}:{ordered_prs[0]}")
+    )
+    plan_tags = [f"pr:{n}" for n in ordered_prs[:8]]
+    if channel_id:
+        plan_tags.append(f"channel:{channel_id}")
     outer_cm = (
         agent_span(
             AGENT_PR_REVIEW,
-            session_id=f"{AGENT_PR_REVIEW}:{channel_id or 'plan'}:{message_id or ordered_prs[0]}",
+            session_id=plan_sid,
             input_value={
                 "repository": repository,
                 "channel_id": str(channel_id),
@@ -1336,33 +1384,49 @@ def execute_review_plan(
                 plan.raw_text,
                 fallback=f"PR {', '.join(f'#{n}' for n in ordered_prs)} review",
             ),
+            user_id=plan.user_id or None,
+            metadata={
+                "repository": repository,
+                "channel_id": str(channel_id),
+                "message_id": str(message_id),
+                "pr_numbers": ordered_prs,
+            },
+            tags=plan_tags,
         )
         if current_agent_name() is None
         else nullcontext()
     )
+    cost_cm = (
+        cost_tracking_scope(getattr(config, "review_max_cost_usd", 1.0))
+        if active_cost_tracker() is None
+        else nullcontext(active_cost_tracker())
+    )
 
     try:
         with outer_cm as outer_span:
-            outcome = _execute_review_plan_body(
-                config,
-                store,
-                plan,
-                ordered_prs=ordered_prs,
-                channel_id=channel_id,
-                message_id=message_id,
-                source_map=source_map,
-                cooldown_map=cooldown_map,
-                thread_id=thread_id,
-                compose_complete_fn=compose_complete_fn,
-            )
-            if outer_span is not None:
-                outer_span.set_output({
-                    "status": outcome.get("status"),
-                    "thread_id": outcome.get("thread_id"),
-                    "pr_numbers": outcome.get("pr_numbers"),
-                    "posted_message_ids": outcome.get("posted_message_ids"),
-                })
-            return outcome
+            with cost_cm as cost_tracker:
+                outcome = _execute_review_plan_body(
+                    config,
+                    store,
+                    plan,
+                    ordered_prs=ordered_prs,
+                    channel_id=channel_id,
+                    message_id=message_id,
+                    source_map=source_map,
+                    cooldown_map=cooldown_map,
+                    thread_id=thread_id,
+                    compose_complete_fn=compose_complete_fn,
+                )
+                if outer_span is not None:
+                    if cost_tracker is not None and cost_tracker.llm_calls > 0:
+                        outer_span.set_attributes(cost_tracker.span_attributes())
+                    outer_span.set_output({
+                        "status": outcome.get("status"),
+                        "thread_id": outcome.get("thread_id"),
+                        "pr_numbers": outcome.get("pr_numbers"),
+                        "posted_message_ids": outcome.get("posted_message_ids"),
+                    })
+                return outcome
     except Exception:
         _unclaim_plan_post_key(store, channel_id, message_id)
         raise
@@ -1650,20 +1714,29 @@ def handle_thread_message(config: Config, store: Store, message: dict) -> None:
     message_id = str(message.get("id") or "")
     known_nums = [int(rec["number"]) for rec in records]
     from contextlib import nullcontext
+    from .review_llm import active_cost_tracker, cost_tracking_scope
     from .tracing import (
         AGENT_PR_REVIEW,
         agent_span,
         current_agent_name,
         discord_source_url,
+        make_run_session_id,
         truncate_source_title,
     )
 
     guild_id = str(message.get("guild_id") or getattr(config, "discord_guild_id", None) or "")
+    author_id = str((message.get("author") or {}).get("id") or "")
     primary = known_nums[0]
+    thread_sid = (
+        f"{AGENT_PR_REVIEW}:{config.github_repository}#{primary}:{message_id}"
+        if message_id
+        else make_run_session_id(f"{AGENT_PR_REVIEW}:{config.github_repository}#{primary}")
+    )
+    thread_tags = [f"channel:{channel_id}", "mode:followup"] + [f"pr:{n}" for n in known_nums[:8]]
     outer_cm = (
         agent_span(
             AGENT_PR_REVIEW,
-            session_id=f"{AGENT_PR_REVIEW}:{config.github_repository}#{primary}",
+            session_id=thread_sid,
             input_value={
                 "repository": config.github_repository,
                 "pr_numbers": known_nums,
@@ -1673,18 +1746,35 @@ def handle_thread_message(config: Config, store: Store, message: dict) -> None:
             attributes={
                 "pr.repository": config.github_repository,
                 "pr.number": primary,
+                "review.pr_numbers": known_nums,
                 "discord.thread_id": channel_id,
                 "review.mode": "followup",
             },
             source_type="discord",
             source_url=discord_source_url(guild_id, channel_id, message_id),
             source_title=truncate_source_title(text, fallback=f"PR #{primary} review thread"),
+            user_id=author_id or None,
+            metadata={
+                "repository": config.github_repository,
+                "pr_numbers": known_nums,
+                "thread_id": channel_id,
+                "message_id": message_id,
+            },
+            tags=thread_tags,
         )
         if current_agent_name() is None
         else nullcontext()
     )
-    with outer_cm:
-        _handle_thread_message_body(config, store, message, channel_id, records, known_nums)
+    cost_cm = (
+        cost_tracking_scope(getattr(config, "review_max_cost_usd", 1.0))
+        if active_cost_tracker() is None
+        else nullcontext(active_cost_tracker())
+    )
+    with outer_cm as outer_span:
+        with cost_cm as cost_tracker:
+            _handle_thread_message_body(config, store, message, channel_id, records, known_nums)
+            if outer_span is not None and cost_tracker is not None and cost_tracker.llm_calls > 0:
+                outer_span.set_attributes(cost_tracker.span_attributes())
 
 
 def _handle_thread_message_body(
@@ -1833,21 +1923,29 @@ def handle_review_channel_message(
     3. ``pr_review_compose`` — draft, self-check/edit, verify coverage, and post ONE reply.
     """
     from contextlib import nullcontext
+    from .review_llm import active_cost_tracker, cost_tracking_scope
     from .tracing import (
         AGENT_PR_REVIEW,
         agent_span,
         current_agent_name,
         discord_source_url,
+        make_run_session_id,
         truncate_source_title,
     )
 
     message_id = str(message.get("id") or "")
     text = str(message.get("content") or "")
     guild_id = str(message.get("guild_id") or getattr(config, "discord_guild_id", None) or "")
+    author_id = str((message.get("author") or {}).get("id") or "")
+    ch_sid = (
+        f"{AGENT_PR_REVIEW}:{channel_id}:{message_id}"
+        if message_id
+        else make_run_session_id(f"{AGENT_PR_REVIEW}:{channel_id}")
+    )
     outer_cm = (
         agent_span(
             AGENT_PR_REVIEW,
-            session_id=f"{AGENT_PR_REVIEW}:{channel_id}:{message_id or 'msg'}",
+            session_id=ch_sid,
             input_value={"channel_id": str(channel_id), "message_id": message_id, "content": text[:800]},
             attributes={
                 "discord.channel_id": str(channel_id),
@@ -1857,22 +1955,37 @@ def handle_review_channel_message(
             source_type="discord",
             source_url=discord_source_url(guild_id, channel_id, message_id),
             source_title=truncate_source_title(text, fallback=f"PR review request in #{channel_id}"),
+            user_id=author_id or None,
+            metadata={
+                "repository": config.github_repository,
+                "channel_id": str(channel_id),
+                "message_id": message_id,
+            },
+            tags=[f"channel:{channel_id}"],
         )
         if current_agent_name() is None
         else nullcontext()
     )
+    cost_cm = (
+        cost_tracking_scope(getattr(config, "review_max_cost_usd", 1.0))
+        if active_cost_tracker() is None
+        else nullcontext(active_cost_tracker())
+    )
     with outer_cm as outer_span:
-        outcome = _handle_review_channel_message_body(
-            config,
-            store,
-            channel_id,
-            message,
-            plan_complete_fn=plan_complete_fn,
-            compose_complete_fn=compose_complete_fn,
-        )
-        if outer_span is not None:
-            outer_span.set_output(outcome)
-        return outcome
+        with cost_cm as cost_tracker:
+            outcome = _handle_review_channel_message_body(
+                config,
+                store,
+                channel_id,
+                message,
+                plan_complete_fn=plan_complete_fn,
+                compose_complete_fn=compose_complete_fn,
+            )
+            if outer_span is not None:
+                if cost_tracker is not None and cost_tracker.llm_calls > 0:
+                    outer_span.set_attributes(cost_tracker.span_attributes())
+                outer_span.set_output(outcome)
+            return outcome
 
 
 def _handle_review_channel_message_body(

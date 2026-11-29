@@ -104,7 +104,12 @@ _BASE_SYSTEM_PROMPT = (
     "- If the PR is clean, submit verdict='looks good' with findings_json='[]' so the bot posts one line.\n"
     "- For a follow-up question in the thread, answer concisely with post_message. "
     "Call submit_verdict on a follow-up only when asked to recheck the PR.\n"
-    "- Never ping the maintainer role yourself. ping_maintainer refuses unless submit_verdict marked the PR looks good."
+    "- Never ping the maintainer role yourself. ping_maintainer refuses unless submit_verdict marked the PR looks good.\n"
+    "\n"
+    "Cost and call efficiency (strict):\n"
+    "- Call review_bundle ONCE at the start; do NOT also call get_pr, list_files, or list_bot_reviews afterward (review_bundle already includes them). Only call get_ci if a check failed and you need failure annotations.\n"
+    "- Batch read_file_diff calls in parallel for the most relevant changed code files only (skip lockfiles, snapshots, and generated JSON). Never call the same read tool twice with identical arguments.\n"
+    "- Aim to finish and call submit_verdict within 4 to 6 tool turns."
 )
 
 
@@ -125,12 +130,103 @@ def redact(text: str) -> str:
 
 # Each tool result stays small enough to fit in the next model call. A huge diff
 # is cut here instead of failing the run or blowing the context window.
-TOOL_RESULT_CHARS = 8000
+TOOL_RESULT_CHARS = 6000
+MAX_FILE_DIFF_CHARS = 4500
+MAX_READ_FILE_CHARS = 4500
 # Anthropic counts max_tokens as the output budget and rejects a tiny value
 # mid tool-call. 8192 leaves room for a verdict without truncating the call.
 MODEL_OUTPUT_TOKENS = 8192
-# Unlimited steps still stop here so a tool loop cannot run forever.
-STEP_SAFETY_CEILING = 50
+# Unlimited steps still stop here so a tool loop cannot run forever or blow cost budget.
+STEP_SAFETY_CEILING = 12
+_GENERATED_OR_LOCK_SUFFIXES = (
+    ".lock",
+    ".min.js",
+    ".min.css",
+    ".snap",
+    ".pb.go",
+    "_pb2.py",
+    ".map",
+)
+_GENERATED_OR_LOCK_NAMES = frozenset({
+    "package-lock.json",
+    "poetry.lock",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "uv.lock",
+    "cargo.lock",
+    "model_prices_and_context_window.json",
+})
+_READ_ONLY_DEDUPE_TOOLS = frozenset({
+    "get_pr",
+    "get_issue",
+    "list_files",
+    "read_file_diff",
+    "read_file",
+    "search_code",
+    "list_bot_reviews",
+    "get_ci",
+    "review_bundle",
+    "lookup_contributor",
+})
+_BUNDLE_COVERED_TOOLS = frozenset({"get_pr", "list_files", "list_bot_reviews"})
+
+
+def _is_generated_or_lock_path(path: str) -> bool:
+    low = (path or "").strip().lower()
+    name = low.rsplit("/", 1)[-1]
+    return name in _GENERATED_OR_LOCK_NAMES or any(low.endswith(suf) for suf in _GENERATED_OR_LOCK_SUFFIXES)
+
+
+def summarize_large_diff(path: str, patch: str, *, max_chars: int = MAX_FILE_DIFF_CHARS) -> dict:
+    """Return a bounded diff payload, summarizing lockfiles/generated/huge patches cleanly."""
+    raw = patch or ""
+    if not raw:
+        return {"path": path, "patch": "(no patch text)"}
+    lines = raw.splitlines()
+    added = sum(1 for ln in lines if ln.startswith("+") and not ln.startswith("+++"))
+    removed = sum(1 for ln in lines if ln.startswith("-") and not ln.startswith("---"))
+    hunks = [ln for ln in lines if ln.startswith("@@")]
+
+    if _is_generated_or_lock_path(path) and len(raw) > 1200:
+        return {
+            "path": path,
+            "generated_or_lockfile": True,
+            "truncated": True,
+            "hunks": len(hunks),
+            "added_lines": added,
+            "removed_lines": removed,
+            "total_chars": len(raw),
+            "patch": raw[:800] + "\n... (generated/lockfile diff summarized to save context)",
+        }
+
+    if len(raw) <= max_chars:
+        return {"path": path, "patch": raw}
+
+    kept: list[str] = []
+    used = 0
+    kept_hunks = 0
+    for line in lines:
+        add_len = len(line) + 1
+        if used + add_len > max_chars - 120:
+            break
+        kept.append(line)
+        used += add_len
+        if line.startswith("@@"):
+            kept_hunks += 1
+    omitted_hunks = max(0, len(hunks) - kept_hunks)
+    summary_tail = (
+        f"\n... (truncated: {len(lines) - len(kept)} more lines, "
+        f"{omitted_hunks} omitted hunk(s), +{added}/-{removed} total)"
+    )
+    return {
+        "path": path,
+        "truncated": True,
+        "added_lines": added,
+        "removed_lines": removed,
+        "total_lines": len(lines),
+        "omitted_hunks": omitted_hunks,
+        "patch": "\n".join(kept) + summary_tail,
+    }
 
 
 def step_cap(configured: int) -> int:
@@ -159,6 +255,11 @@ class Completion:
     content: str | None
     tool_calls: list[ToolCall]
     total_tokens: int
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
+    cost_usd: float = 0.0
 
 
 @dataclass
@@ -172,6 +273,10 @@ class AgentResult:
     steps: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
+    cost_usd: float = 0.0
+    budget_degraded: bool = False
     tool_calls: int = 0
     step_seconds: list = field(default_factory=list)
     findings: list = field(default_factory=list)
@@ -190,8 +295,10 @@ def _attr(obj, key):
     return getattr(obj, key, None)
 
 
-def completion_from_response(response) -> Completion:
+def completion_from_response(response, *, model: str | None = None) -> Completion:
     """Normalize a litellm response object or dict."""
+    from .review_llm import estimate_cost_usd, extract_usage_tokens
+
     choices = _attr(response, "choices") or []
     if not choices:
         raise RuntimeError("litellm returned no choices")
@@ -217,7 +324,32 @@ def completion_from_response(response) -> Completion:
     total = _attr(usage, "total_tokens") if usage is not None else 0
     if not isinstance(total, int):
         total = 0
-    return Completion(content, calls, total)
+    toks = extract_usage_tokens(response)
+    if total == 0:
+        total = toks["input_tokens"] + toks["output_tokens"]
+    resp_model = model or _attr(response, "model")
+    cost = (
+        estimate_cost_usd(
+            resp_model,
+            input_tokens=toks["input_tokens"],
+            output_tokens=toks["output_tokens"],
+            cache_read_tokens=toks["cache_read_tokens"],
+            cache_creation_tokens=toks["cache_creation_tokens"],
+            response=response,
+        )
+        if (toks["input_tokens"] or toks["output_tokens"] or toks["cache_read_tokens"])
+        else 0.0
+    )
+    return Completion(
+        content,
+        calls,
+        total,
+        input_tokens=toks["input_tokens"],
+        output_tokens=toks["output_tokens"],
+        cache_read_tokens=toks["cache_read_tokens"],
+        cache_creation_tokens=toks["cache_creation_tokens"],
+        cost_usd=cost,
+    )
 
 
 def complete_with_tools(
@@ -227,27 +359,61 @@ def complete_with_tools(
     *,
     timeout: float,
     metadata: dict | None = None,
+    enable_prompt_caching: bool = True,
 ) -> Completion:
     """One litellm.completion call with tools. Imported only when a review runs."""
     try:
         import litellm
     except ImportError as error:
         raise RuntimeError("litellm is not installed") from error
-    from .tracing import configure_litellm_tracing
+    from .review_llm import active_cost_tracker, inject_anthropic_cache_control
+    from .routing import supports_custom_temperature
+    from .tracing import (
+        configure_litellm_tracing,
+        current_session_id,
+        llm_model_context,
+        using_session_context,
+    )
+
     configure_litellm_tracing()
+    prepared_messages = (
+        inject_anthropic_cache_control(messages, model)
+        if enable_prompt_caching
+        else messages
+    )
     kwargs: dict = {
         "model": model,
-        "messages": messages,
+        "messages": prepared_messages,
         "tools": tools,
         "tool_choice": "auto",
-        "temperature": 0.2,
         "max_tokens": MODEL_OUTPUT_TOKENS,
         "timeout": max(5, int(timeout)),
     }
+    if supports_custom_temperature(model):
+        kwargs["temperature"] = 0.2
     if metadata:
         kwargs["metadata"] = metadata
-    response = litellm.completion(**kwargs)
-    return completion_from_response(response)
+    session_id = (
+        str(metadata.get("session_id") or "").strip()
+        if isinstance(metadata, dict)
+        else ""
+    ) or current_session_id()
+    with using_session_context(session_id):
+        with llm_model_context(model):
+            response = litellm.completion(**kwargs)
+    completion = completion_from_response(response, model=model)
+    tracker = active_cost_tracker()
+    if tracker is not None:
+        tracker.record_call(
+            model,
+            input_tokens=completion.input_tokens,
+            output_tokens=completion.output_tokens,
+            cache_read_tokens=completion.cache_read_tokens,
+            cache_creation_tokens=completion.cache_creation_tokens,
+            cost_usd=completion.cost_usd,
+            response=response,
+        )
+    return completion
 
 
 def _tool(name: str, description: str, properties: dict, required: list[str] | None = None) -> dict:
@@ -348,6 +514,12 @@ class ReviewContext:
     steps: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
+    cost_usd: float = 0.0
+    budget_usd: float = 1.0
+    budget_degraded: bool = False
+    budget_exceeded: bool = False
     tool_calls: int = 0
     step_seconds: list = field(default_factory=list)
     otel_context: object = None
@@ -360,6 +532,10 @@ class ReviewContext:
     escalated: bool = False
     author_id: int | None = None
     pr_title: str = ""
+    dedupe_repeated_tool_outputs: bool = False
+    file_contents_cache: dict = field(default_factory=dict)
+    search_cache: dict = field(default_factory=dict)
+    seen_tool_calls: set = field(default_factory=set)
 
 
 def _safe_path(path: object) -> str:
@@ -501,7 +677,7 @@ def tool_read_file_diff(ctx: ReviewContext, args: dict) -> str:
         if item.get("filename") != path:
             continue
         patch = item.get("patch") if isinstance(item.get("patch"), str) else ""
-        return _json({"path": path, "patch": patch or "(no patch text)"})
+        return _json(summarize_large_diff(path, patch))
     return _json({"error": "that file is not in the pull request diff"})
 
 
@@ -510,6 +686,9 @@ def tool_read_file(ctx: ReviewContext, args: dict) -> str:
     ref_name = args.get("ref")
     if ref_name not in {"head", "base"}:
         return _json({"error": "ref must be head or base"})
+    cache_key = (path, ref_name)
+    if cache_key in ctx.file_contents_cache:
+        return _json(ctx.file_contents_cache[cache_key])
     pull = _snapshot(ctx)
     sha = pull.head_sha if ref_name == "head" else pull.base_sha
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
@@ -523,13 +702,17 @@ def tool_read_file(ctx: ReviewContext, args: dict) -> str:
     if not isinstance(payload, dict):
         return _json({"error": "GitHub did not return a file"})
     if payload.get("encoding") != "base64" or not isinstance(payload.get("content"), str):
-        return _json({"path": path, "ref": ref_name, "text": "(file is too large or not text)"})
+        result = {"path": path, "ref": ref_name, "text": "(file is too large or not text)"}
+        ctx.file_contents_cache[cache_key] = result
+        return _json(result)
     try:
         text = base64.b64decode(payload["content"], validate=False).decode("utf-8", errors="replace")
     except (ValueError, TypeError):
         return _json({"error": "could not decode that file"})
-    shown = text[:6000]
-    return _json({"path": path, "ref": ref_name, "truncated": len(text) > len(shown), "text": shown})
+    shown = text[:MAX_READ_FILE_CHARS]
+    result = {"path": path, "ref": ref_name, "truncated": len(text) > len(shown), "text": shown}
+    ctx.file_contents_cache[cache_key] = result
+    return _json(result)
 
 
 def tool_search_code(ctx: ReviewContext, args: dict) -> str:
@@ -540,6 +723,8 @@ def tool_search_code(ctx: ReviewContext, args: dict) -> str:
     cleaned = re.sub(r"\s+", " ", cleaned).strip()[:200]
     if not cleaned:
         return _json({"error": "query is required"})
+    if cleaned in ctx.search_cache:
+        return _json(ctx.search_cache[cleaned])
     params = urlencode({"q": f"repo:{ctx.config.github_repository} {cleaned}", "per_page": 8})
     payload = github_get_json(f"{GITHUB_API}/search/code?{params}", ctx.config.effective_github_token, pace=True)
     items = payload.get("items") if isinstance(payload, dict) else None
@@ -547,7 +732,9 @@ def tool_search_code(ctx: ReviewContext, args: dict) -> str:
     for item in items or []:
         if isinstance(item, dict) and isinstance(item.get("path"), str):
             hits.append({"path": item["path"]})
-    return _json({"hits": hits[:8]})
+    result = {"hits": hits[:8]}
+    ctx.search_cache[cleaned] = result
+    return _json(result)
 
 
 def tool_list_bot_reviews(ctx: ReviewContext, _args: dict) -> str:
@@ -878,20 +1065,46 @@ def execute_tool(ctx: ReviewContext, name: str, arguments: dict) -> str:
     handler = _HANDLERS.get(name)
     if handler is None:
         return _json({"error": "unknown tool"})
+    normalized_args = arguments or {}
+    dedupe_key = (name, json.dumps(normalized_args, sort_keys=True, default=str))
     tool_input: dict[str, object] = {
         "pr_number": int(ctx.number),
         "repository": str(getattr(ctx.config, "github_repository", "") or ""),
     }
-    if arguments:
-        tool_input.update(arguments)
+    if normalized_args:
+        tool_input.update(normalized_args)
     with ensure_otel_context(ctx.otel_context):
         with tool_span(
             name,
             input_value=tool_input,
             attributes={"pr.number": int(ctx.number)},
         ) as span:
+            if ctx.dedupe_repeated_tool_outputs and name in _READ_ONLY_DEDUPE_TOOLS:
+                if dedupe_key in ctx.seen_tool_calls:
+                    out = _json({
+                        "deduplicated": True,
+                        "tool": name,
+                        "note": "already returned earlier in this session; reuse the prior result",
+                    })
+                    span.set_attributes({"tool.deduplicated": True})
+                    span.set_output(out)
+                    return out
+                if (
+                    name in _BUNDLE_COVERED_TOOLS
+                    and ("review_bundle", "{}") in ctx.seen_tool_calls
+                ):
+                    out = _json({
+                        "deduplicated": True,
+                        "tool": name,
+                        "note": "review_bundle already returned this data earlier; reuse the review_bundle output",
+                    })
+                    span.set_attributes({"tool.deduplicated": True})
+                    span.set_output(out)
+                    return out
             try:
-                out = handler(ctx, arguments or {})
+                out = handler(ctx, normalized_args)
+                if name in _READ_ONLY_DEDUPE_TOOLS:
+                    ctx.seen_tool_calls.add(dedupe_key)
                 span.set_output(out[:4000] if isinstance(out, str) else out)
                 return out
             except ValueError as error:
@@ -944,27 +1157,52 @@ def run_agent_loop(
     max_steps: int,
     max_tokens: int,
     timeout_seconds: float,
+    max_cost_usd: float = 0.0,
+    degrade_model: str | None = None,
+    degrade_ratio: float = 0.60,
     now=time.monotonic,
 ) -> AgentResult:
     """Call the model until it stops requesting tools, or a configured cap runs out.
 
-    ``max_steps``, ``max_tokens``, and ``timeout_seconds`` of 0 mean no cap.
-    Steps still stop at ``STEP_SAFETY_CEILING``. Live reviews go through the
-    Agents SDK. This loop is the same budget and truncation behavior, tested
-    without that package installed.
+    ``max_steps``, ``max_tokens``, ``timeout_seconds``, and ``max_cost_usd`` of 0
+    mean no cap. Steps still stop at ``STEP_SAFETY_CEILING``. Live reviews go
+    through the Agents SDK. This loop is the same budget and truncation behavior,
+    tested without that package installed.
     """
+    from .review_llm import estimate_cost_usd
+    from .tracing import normalize_model_name
+
     start = now()
     tokens = 0
+    total_input = 0
+    total_output = 0
+    total_cache_read = 0
+    total_cache_creation = 0
+    total_cost = 0.0
+    current_model = model
+    degraded = False
     steps = step_cap(max_steps)
+    completed_steps = 0
     for _step in range(steps):
         if timeout_seconds > 0 and now() >= start + timeout_seconds:
-            return AgentResult("ran out of budget (time) before i finished. try /recheck in a bit.", exhausted="time")
+            return AgentResult(
+                "ran out of budget (time) before i finished. try /recheck in a bit.",
+                exhausted="time",
+                steps=completed_steps,
+                input_tokens=total_input,
+                output_tokens=total_output,
+                cache_read_tokens=total_cache_read,
+                cache_creation_tokens=total_cache_creation,
+                cost_usd=round(total_cost, 6),
+                budget_degraded=degraded,
+                model_used=normalize_model_name(current_model),
+            )
         remaining = 180.0 if timeout_seconds <= 0 else max(5.0, start + timeout_seconds - now())
         shrink_tool_outputs(messages, TOOL_RESULT_CHARS)
         completion = None
         for attempt in range(3):
             try:
-                completion = complete(model, messages, TOOLS, timeout=remaining)
+                completion = complete(current_model, messages, TOOLS, timeout=remaining)
                 break
             except Exception as error:
                 if "not installed" in str(error):
@@ -976,11 +1214,69 @@ def run_agent_loop(
                 return AgentResult("the model call failed. try /recheck in a bit.", exhausted="error")
         if completion is None:
             return AgentResult("the diff was too big to send after trimming. try /recheck in a bit.", exhausted="error")
+        completed_steps += 1
         tokens += completion.total_tokens or max(1, len(completion.content or "") // 4)
+        total_input += int(getattr(completion, "input_tokens", 0) or 0)
+        total_output += int(getattr(completion, "output_tokens", 0) or 0)
+        total_cache_read += int(getattr(completion, "cache_read_tokens", 0) or 0)
+        total_cache_creation += int(getattr(completion, "cache_creation_tokens", 0) or 0)
+        turn_cost = float(getattr(completion, "cost_usd", 0.0) or 0.0)
+        if turn_cost <= 0.0 and (completion.input_tokens or completion.output_tokens or completion.cache_read_tokens):
+            turn_cost = estimate_cost_usd(
+                current_model,
+                input_tokens=completion.input_tokens,
+                output_tokens=completion.output_tokens,
+                cache_read_tokens=completion.cache_read_tokens,
+                cache_creation_tokens=completion.cache_creation_tokens,
+            )
+        total_cost += turn_cost
+        if max_cost_usd > 0 and completion.tool_calls and total_cost >= max_cost_usd:
+            return AgentResult(
+                "ran out of budget (cost) before i finished. try /recheck in a bit.",
+                exhausted="cost",
+                steps=completed_steps,
+                input_tokens=total_input,
+                output_tokens=total_output,
+                cache_read_tokens=total_cache_read,
+                cache_creation_tokens=total_cache_creation,
+                cost_usd=round(total_cost, 6),
+                budget_degraded=degraded,
+                model_used=normalize_model_name(current_model),
+            )
+        if (
+            max_cost_usd > 0
+            and degrade_model
+            and current_model != degrade_model
+            and completion.tool_calls
+            and total_cost >= max_cost_usd * degrade_ratio
+        ):
+            current_model = degrade_model
+            degraded = True
         if max_tokens > 0 and completion.tool_calls and tokens > max_tokens:
-            return AgentResult("ran out of budget (tokens) before i finished. try /recheck in a bit.", exhausted="tokens")
+            return AgentResult(
+                "ran out of budget (tokens) before i finished. try /recheck in a bit.",
+                exhausted="tokens",
+                steps=completed_steps,
+                input_tokens=total_input,
+                output_tokens=total_output,
+                cache_read_tokens=total_cache_read,
+                cache_creation_tokens=total_cache_creation,
+                cost_usd=round(total_cost, 6),
+                budget_degraded=degraded,
+                model_used=normalize_model_name(current_model),
+            )
         if not completion.tool_calls:
-            return AgentResult(redact(completion.content or "").strip() or "(no reply)")
+            return AgentResult(
+                redact(completion.content or "").strip() or "(no reply)",
+                steps=completed_steps,
+                input_tokens=total_input,
+                output_tokens=total_output,
+                cache_read_tokens=total_cache_read,
+                cache_creation_tokens=total_cache_creation,
+                cost_usd=round(total_cost, 6),
+                budget_degraded=degraded,
+                model_used=normalize_model_name(current_model),
+            )
         messages.append({
             "role": "assistant",
             "content": completion.content,
@@ -999,11 +1295,30 @@ def run_agent_loop(
                 "tool_call_id": call.id,
                 "content": execute(call.name, call.arguments),
             })
-    return AgentResult("ran out of budget (steps) before i finished. try /recheck in a bit.", exhausted="steps")
+    return AgentResult(
+        "ran out of budget (steps) before i finished. try /recheck in a bit.",
+        exhausted="steps",
+        steps=completed_steps,
+        input_tokens=total_input,
+        output_tokens=total_output,
+        cache_read_tokens=total_cache_read,
+        cache_creation_tokens=total_cache_creation,
+        cost_usd=round(total_cost, 6),
+        budget_degraded=degraded,
+        model_used=normalize_model_name(current_model),
+    )
 
 
 class TokenBudgetExceeded(RuntimeError):
     """The configured token cap was crossed while the model still wanted tools."""
+
+
+class CostBudgetExceeded(RuntimeError):
+    """The per-review USD budget cap was crossed while the model still wanted tools."""
+
+
+class CostDegradeRequested(RuntimeError):
+    """The soft cost threshold was crossed; switch to a cheaper model to finish."""
 
 
 def _load_sdk():
@@ -1084,16 +1399,22 @@ def _asks_for_tools(response) -> bool:
     return False
 
 
-def _usage_hooks(sdk, ctx: ReviewContext, limit: int):
-    """Record every model call. A positive cap counts output tokens only.
-
-    ``limit`` of 0 never raises. Re-sent input tokens are recorded for the
-    smoke harness and are not part of the cap.
-    """
+def _usage_hooks(
+    sdk,
+    ctx: ReviewContext,
+    limit: int,
+    *,
+    active_model: str = "",
+    can_degrade: bool = False,
+):
+    """Record every model call, cache usage, and USD cost; enforce token and cost guards."""
+    from .review_llm import active_cost_tracker, estimate_cost_usd, extract_usage_tokens
 
     class _Hooks(sdk.RunHooks):
         def __init__(self):
             self.limit = limit
+            self.active_model = active_model
+            self.can_degrade = can_degrade
             self._started = None
 
         async def on_llm_start(self, context, agent, system_prompt, input_items):
@@ -1101,17 +1422,140 @@ def _usage_hooks(sdk, ctx: ReviewContext, limit: int):
 
         async def on_llm_end(self, context, agent, response):
             entered, left = _response_usage(response)
+            toks = extract_usage_tokens(response)
+            in_tok = toks["input_tokens"] or entered
+            out_tok = toks["output_tokens"] or left
+            cache_read = toks["cache_read_tokens"]
+            cache_create = toks["cache_creation_tokens"]
+            model_for_cost = self.active_model or ctx.model_used or _capable_model(ctx.config)
+            call_cost = estimate_cost_usd(
+                model_for_cost,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read_tokens=cache_read,
+                cache_creation_tokens=cache_create,
+                response=response,
+            )
             ctx.steps += 1
-            ctx.input_tokens += entered
-            ctx.output_tokens += left
+            ctx.input_tokens += in_tok
+            ctx.output_tokens += out_tok
+            ctx.cache_read_tokens += cache_read
+            ctx.cache_creation_tokens += cache_create
+            ctx.cost_usd += call_cost
             ctx.tool_calls += sum(1 for item in (getattr(response, "output", None) or []) if _is_tool_call(item))
+            tracker = active_cost_tracker()
+            if tracker is not None:
+                tracker.record_call(
+                    model_for_cost,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    cache_read_tokens=cache_read,
+                    cache_creation_tokens=cache_create,
+                    cost_usd=call_cost,
+                    response=response,
+                )
             if self._started is not None:
                 ctx.step_seconds.append(round(time.monotonic() - self._started, 3))
                 self._started = None
-            if self.limit > 0 and ctx.output_tokens > self.limit and _asks_for_tools(response):
+            effective_cost = tracker.cost_usd if tracker is not None else ctx.cost_usd
+            effective_budget = (
+                tracker.budget_usd if (tracker is not None and tracker.budget_usd > 0) else ctx.budget_usd
+            )
+            wants_tools = _asks_for_tools(response)
+            if effective_budget > 0 and effective_cost >= effective_budget and wants_tools:
+                ctx.budget_exceeded = True
+                if tracker is not None:
+                    tracker.budget_exceeded = True
+                raise CostBudgetExceeded(f"review cost ${effective_cost:.4f} >= ${effective_budget:.2f}")
+            if (
+                effective_budget > 0
+                and self.can_degrade
+                and not ctx.budget_degraded
+                and not ctx.verdict_posted
+                and effective_cost >= effective_budget * 0.60
+                and wants_tools
+            ):
+                ctx.budget_degraded = True
+                if tracker is not None:
+                    tracker.degraded = True
+                raise CostDegradeRequested(f"review cost ${effective_cost:.4f} crossed soft threshold")
+            if self.limit > 0 and ctx.output_tokens > self.limit and wants_tools:
                 raise TokenBudgetExceeded()
 
     return _Hooks()
+
+
+def _wrap_sdk_model(
+    base_model,
+    *,
+    model_name: str,
+    otel_ctx,
+    session_id: str,
+):
+    """Wrap an Agents SDK LitellmModel so every model call carries OTel context, session.id,
+    normalized llm.model_name, and Anthropic prompt-caching metadata."""
+    get_response = getattr(base_model, "get_response", None)
+    if not callable(get_response):
+        return base_model
+
+    from .review_llm import anthropic_cache_injection_points, is_anthropic_model
+    from .tracing import (
+        ensure_otel_context,
+        llm_model_context,
+        normalize_model_name,
+        using_session_context,
+    )
+
+    norm_model = normalize_model_name(model_name)
+    cache_points = anthropic_cache_injection_points(model_name) if is_anthropic_model(model_name) else None
+
+    def _with_cache_settings(args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+        if not cache_points:
+            return args, kwargs
+        ms = kwargs.get("model_settings")
+        if ms is None and len(args) >= 3:
+            ms = args[2]
+        if ms is not None and hasattr(ms, "extra_args"):
+            extra = dict(getattr(ms, "extra_args", None) or {})
+            if "cache_control_injection_points" not in extra:
+                extra["cache_control_injection_points"] = list(cache_points)
+                try:
+                    ms.extra_args = extra
+                except Exception:
+                    pass
+        return args, kwargs
+
+    class _TracedSDKModel:
+        def __init__(self, inner):
+            self._inner = inner
+            self.model = getattr(inner, "model", model_name)
+
+        def __getattr__(self, item):
+            return getattr(self._inner, item)
+
+        async def get_response(self, *args, **kwargs):
+            args, kwargs = _with_cache_settings(args, kwargs)
+            with ensure_otel_context(otel_ctx):
+                with using_session_context(session_id):
+                    with llm_model_context(norm_model):
+                        return await self._inner.get_response(*args, **kwargs)
+
+        def stream_response(self, *args, **kwargs):
+            args, kwargs = _with_cache_settings(args, kwargs)
+            stream_fn = getattr(self._inner, "stream_response", None)
+            if not callable(stream_fn):
+                raise AttributeError("stream_response")
+
+            async def _gen():
+                with ensure_otel_context(otel_ctx):
+                    with using_session_context(session_id):
+                        with llm_model_context(norm_model):
+                            async for event in stream_fn(*args, **kwargs):
+                                yield event
+
+            return _gen()
+
+    return _TracedSDKModel(base_model)
 
 
 def _is_tool_call(item) -> bool:
@@ -1277,41 +1721,57 @@ def _select_session_route(ctx: ReviewContext, config, mode: str):
 
 
 def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "review") -> AgentResult:
-    """One Agents SDK run using the PR review autorouter (Opus 5.5 default, Sonnet 5.5 fallback)."""
+    """One Agents SDK run using the PR review autorouter (Opus default, Sonnet fallback)
+    with Anthropic prompt caching, session propagation, and hard USD budget guard."""
     from .async_loop import run_coro_sync
+    from .review_llm import anthropic_cache_injection_points, is_anthropic_model
+    from .routing import FAST_MODEL
     from .tracing import (
         AGENT_PR_REVIEW,
         build_sdk_trace_metadata,
         capture_otel_context,
         configure_litellm_tracing,
+        current_session_id,
         current_span,
         ensure_otel_context,
+        llm_model_context,
+        normalize_model_name,
+        using_session_context,
     )
     configure_litellm_tracing()
     sdk = _load_sdk()
     _configure_tracing(sdk, config)
     otel_ctx = ctx.otel_context if ctx.otel_context is not None else capture_otel_context()
     ctx.otel_context = otel_ctx
+    ctx.dedupe_repeated_tool_outputs = True
+    ctx.budget_usd = float(getattr(config, "review_max_cost_usd", 1.0) or 0.0)
     route = _select_session_route(ctx, config, getattr(ctx, "mode", mode) or mode)
     ctx.model_used = route.primary
     ctx.fallback_used = False
     ctx.escalated = route.escalated
     current_span().set_attributes({
-        "review.model": route.primary,
+        "review.model": normalize_model_name(route.primary),
         "review.model_tier": route.tier,
         "review.model_escalated": bool(route.escalated),
         "review.model_route_reason": route.reason,
+        "review.budget_usd": ctx.budget_usd,
     })
 
     repo = getattr(config, "github_repository", "") or "BerriAI/litellm"
+    active_sid = current_session_id() or f"{AGENT_PR_REVIEW}:{repo}#{ctx.number}"
     trace_metadata = build_sdk_trace_metadata(
         AGENT_PR_REVIEW,
-        session_id=f"{AGENT_PR_REVIEW}:{repo}#{ctx.number}",
+        session_id=active_sid,
         extra={"repository": repo, "pr_number": ctx.number, "thread_id": ctx.thread_id},
     )
     turns = step_cap(config.review_max_steps)
     timeout = float(config.review_timeout_seconds or 0)
     cap = config.review_usage_cap
+    degrade_target = (
+        route.fallback
+        if (route.fallback and route.fallback != route.primary)
+        else FAST_MODEL
+    )
 
     def _build_agent(model_name: str):
         from .routing import supports_custom_temperature
@@ -1322,37 +1782,120 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
         }
         if supports_custom_temperature(model_name):
             settings_kwargs["temperature"] = 0.2
+        if is_anthropic_model(model_name):
+            settings_kwargs["extra_args"] = {
+                "cache_control_injection_points": anthropic_cache_injection_points(model_name),
+            }
+        try:
+            model_settings = sdk.ModelSettings(**settings_kwargs)
+        except TypeError:
+            settings_kwargs.pop("extra_args", None)
+            model_settings = sdk.ModelSettings(**settings_kwargs)
+        wrapped_model = _wrap_sdk_model(
+            sdk.LitellmModel(model=model_name),
+            model_name=model_name,
+            otel_ctx=otel_ctx,
+            session_id=active_sid,
+        )
         return sdk.Agent(
             name="litellm-review",
             instructions=build_system_prompt(),
             tools=_sdk_tools(sdk),
-            model=sdk.LitellmModel(model=model_name),
-            model_settings=sdk.ModelSettings(**settings_kwargs),
+            model=wrapped_model,
+            model_settings=model_settings,
         )
 
-    async def once(agent_obj, limit: int):
+    async def once(
+        agent_obj,
+        limit: int,
+        *,
+        run_prompt: str = prompt,
+        run_turns: int = turns,
+        active_model: str = route.primary,
+        can_degrade: bool = True,
+    ):
         _TOOL_LIMIT.set(limit)
-        hooks = _usage_hooks(sdk, ctx, cap)
+        hooks = _usage_hooks(
+            sdk,
+            ctx,
+            cap,
+            active_model=active_model,
+            can_degrade=can_degrade,
+        )
         with ensure_otel_context(otel_ctx):
-            run = sdk.Runner.run(agent_obj, prompt, context=ctx, max_turns=turns, hooks=hooks)
-            if timeout > 0:
-                return await asyncio.wait_for(run, timeout)
-            return await run
+            with using_session_context(active_sid):
+                with llm_model_context(active_model):
+                    run = sdk.Runner.run(agent_obj, run_prompt, context=ctx, max_turns=run_turns, hooks=hooks)
+                    if timeout > 0:
+                        return await asyncio.wait_for(run, timeout)
+                    return await run
 
-    def _execute_with_model(model_name: str):
+    def _execute_with_model(
+        model_name: str,
+        *,
+        run_prompt: str = prompt,
+        run_turns: int = turns,
+        can_degrade: bool = True,
+    ):
         agent_obj = _build_agent(model_name)
         try:
-            return run_coro_sync(once(agent_obj, TOOL_RESULT_CHARS))
+            return run_coro_sync(
+                once(
+                    agent_obj,
+                    TOOL_RESULT_CHARS,
+                    run_prompt=run_prompt,
+                    run_turns=run_turns,
+                    active_model=model_name,
+                    can_degrade=can_degrade,
+                )
+            )
         except Exception as error:
             if not _is_context_error(error):
                 raise
             logging.warning("Review context was too large; truncated tool output and retrying")
-            return run_coro_sync(once(agent_obj, 2000))
+            return run_coro_sync(
+                once(
+                    agent_obj,
+                    2000,
+                    run_prompt=run_prompt,
+                    run_turns=run_turns,
+                    active_model=model_name,
+                    can_degrade=can_degrade,
+                )
+            )
 
     try:
         try:
-            result = _execute_with_model(route.primary)
-        except (TokenBudgetExceeded, TimeoutError):
+            can_degrade = bool(degrade_target and degrade_target != route.primary)
+            result = _execute_with_model(route.primary, can_degrade=can_degrade)
+        except CostDegradeRequested as degrade_err:
+            logging.warning(
+                "Review #%s approaching cost budget (%s); degrading %s -> %s",
+                ctx.number,
+                degrade_err,
+                route.primary,
+                degrade_target,
+            )
+            ctx.model_used = degrade_target
+            ctx.fallback_used = True
+            ctx.budget_degraded = True
+            current_span().set_attributes({
+                "review.model": normalize_model_name(degrade_target),
+                "review.budget_degraded": True,
+                "review.degraded_from": normalize_model_name(route.primary),
+            })
+            finalize_prompt = (
+                f"{prompt}\n\n"
+                "Cost budget notice: finish immediately using already-gathered evidence "
+                "(or one review_bundle call if needed) and call submit_verdict now."
+            )
+            result = _execute_with_model(
+                degrade_target,
+                run_prompt=finalize_prompt,
+                run_turns=min(3, turns),
+                can_degrade=False,
+            )
+        except (TokenBudgetExceeded, CostBudgetExceeded, TimeoutError):
             raise
         except Exception as primary_error:
             if (
@@ -1374,11 +1917,20 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
             ctx.model_used = route.fallback
             ctx.fallback_used = True
             current_span().set_attributes({
-                "review.model": route.fallback,
+                "review.model": normalize_model_name(route.fallback),
                 "review.fallback_used": True,
-                "review.fallback_from": route.primary,
+                "review.fallback_from": normalize_model_name(route.primary),
             })
-            result = _execute_with_model(route.fallback)
+            result = _execute_with_model(
+                route.fallback,
+                can_degrade=bool(FAST_MODEL and FAST_MODEL != route.fallback),
+            )
+    except CostBudgetExceeded:
+        if ctx.verdict_posted:
+            return _stamp(AgentResult("verdict submitted before budget limit."), ctx)
+        return _stamp(AgentResult(
+            "ran out of budget (cost) before i finished. try /recheck in a bit.", exhausted="cost",
+        ), ctx)
     except TokenBudgetExceeded:
         return _stamp(AgentResult(
             "ran out of budget (tokens) before i finished. try /recheck in a bit.", exhausted="tokens",
@@ -1410,32 +1962,46 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
 
 
 def _stamp(result: AgentResult, ctx: ReviewContext) -> AgentResult:
+    from .review_llm import estimate_cost_usd
+    from .tracing import normalize_model_name
+
     result.steps = ctx.steps
     result.input_tokens = ctx.input_tokens
     result.output_tokens = ctx.output_tokens
+    result.cache_read_tokens = ctx.cache_read_tokens
+    result.cache_creation_tokens = ctx.cache_creation_tokens
     result.tool_calls = ctx.tool_calls
     result.step_seconds = list(ctx.step_seconds)
-    model = ctx.model_used or _capable_model(ctx.config)
+    model = normalize_model_name(ctx.model_used or _capable_model(ctx.config))
     result.model_used = model
     result.fallback_used = bool(ctx.fallback_used)
     result.escalated = bool(ctx.escalated)
+    result.budget_degraded = bool(ctx.budget_degraded)
     result.author_id = ctx.author_id
     result.pr_title = ctx.pr_title
     if ctx.verdict_posted:
         result.verdict_posted = True
         result.verdict = ctx.verdict
         result.ready = ctx.verdict_ready
-    cost = 0.0
-    try:
-        import litellm
-        cost = float(litellm.completion_cost(
-            model=model,
-            prompt_tokens=ctx.input_tokens,
-            completion_tokens=ctx.output_tokens,
-        ))
-    except Exception:
-        cost = 0.0
-    logging.info("Review model=%s cost_usd=%.6f", model, cost)
+    cost = float(ctx.cost_usd or 0.0)
+    if cost <= 0.0 and (ctx.input_tokens or ctx.output_tokens or ctx.cache_read_tokens):
+        cost = estimate_cost_usd(
+            model,
+            input_tokens=ctx.input_tokens,
+            output_tokens=ctx.output_tokens,
+            cache_read_tokens=ctx.cache_read_tokens,
+            cache_creation_tokens=ctx.cache_creation_tokens,
+        )
+    result.cost_usd = round(cost, 6)
+    logging.info(
+        "Review model=%s cost_usd=%.6f calls=%d input_tokens=%d cache_read_tokens=%d output_tokens=%d",
+        model,
+        result.cost_usd,
+        result.steps,
+        result.input_tokens,
+        result.cache_read_tokens,
+        result.output_tokens,
+    )
     return result
 
 
@@ -1450,15 +2016,18 @@ def run_review_session(
     post_to_discord: bool = True,
     specific_asks: tuple[str, ...] | list[str] = (),
     total_prs_in_plan: int = 1,
+    user_id: str | None = None,
 ) -> AgentResult:
     """Run the agent for one review or one follow-up question."""
     from contextlib import nullcontext
+    from .review_llm import active_cost_tracker, cost_tracking_scope
     from .tracing import (
         AGENT_PR_REVIEW,
         OPENINFERENCE_SPAN_KIND_CHAIN,
         agent_span,
         child_span,
         current_agent_name,
+        discord_source_url,
     )
 
     ctx = ReviewContext(
@@ -1470,6 +2039,7 @@ def run_review_session(
         mode=mode,
         total_prs_in_plan=max(1, int(total_prs_in_plan)),
         specific_asks=tuple(specific_asks or ()),
+        budget_usd=float(getattr(config, "review_max_cost_usd", 1.0) or 0.0),
     )
     task = (
         f"Review pull request #{number} in {config.github_repository}. "
@@ -1500,7 +2070,6 @@ def run_review_session(
         "discord.thread_id": str(thread_id),
         "review.mode": mode,
     }
-    from .tracing import discord_source_url
     outer_cm = (
         agent_span(
             AGENT_PR_REVIEW,
@@ -1510,91 +2079,112 @@ def run_review_session(
             source_type="discord",
             source_url=discord_source_url(getattr(config, "discord_guild_id", None), thread_id),
             source_title=f"PR #{number} {mode}",
+            user_id=user_id,
+            metadata={"repository": config.github_repository, "pr_numbers": [int(number)], "channel_id": str(thread_id)},
+            tags=[f"pr:{int(number)}", f"channel:{thread_id}", f"mode:{mode}"],
         )
         if current_agent_name() is None
         else nullcontext()
     )
+    cost_cm = (
+        cost_tracking_scope(ctx.budget_usd)
+        if active_cost_tracker() is None
+        else nullcontext(active_cost_tracker())
+    )
     with outer_cm as outer_span:
-        with child_span(
-            child_name,
-            kind=OPENINFERENCE_SPAN_KIND_CHAIN,
-            input_value=input_payload,
-            attributes=span_attrs,
-        ) as span:
-            from .tracing import capture_otel_context
-            ctx.otel_context = capture_otel_context()
-            try:
-                result = _run_sdk_session(ctx, task, config)
-            except RuntimeError as error:
-                if "not installed" not in str(error):
-                    raise
-                result = AgentResult("the review agent isn't installed on this bot, so it did not run.", exhausted="error")
-            result.verdict_posted = ctx.verdict_posted
-            result.ready = ctx.verdict_ready if ctx.verdict_posted else None
-            result.verdict = ctx.verdict
-            result.findings = list(ctx.verdict_findings)
-            result.bullets = list(ctx.verdict_bullets)
-            result.posted_message_ids = list(ctx.posted_ids)
-            if ctx.snapshot is not None:
-                if isinstance(getattr(ctx.snapshot, "head_sha", ""), str):
-                    result.head_sha = ctx.snapshot.head_sha
-                if result.author_id is None and getattr(ctx.snapshot, "author_id", None):
-                    result.author_id = ctx.snapshot.author_id
-                if not result.pr_title and isinstance(getattr(ctx.snapshot, "title", ""), str):
-                    result.pr_title = ctx.snapshot.title
-            if not ctx.verdict_posted and not ctx.posted_ids:
-                note = result.text or "i didn't finish a verdict. try /recheck."
-                lowered = note.lower()
-                if mode == "review" and not result.exhausted and ("ready for maintainer" in lowered or lowered.startswith("looks good")):
-                    note = "i didn't file a verdict, so this isn't ready for a maintainer. try /recheck."
-                if not result.text or not ctx.post_to_discord:
-                    result.text = note
-                if ctx.post_to_discord and (mode == "followup" or result.exhausted or mode == "review"):
-                    try:
-                        _post_text(ctx, note)
-                        result.posted_message_ids = list(ctx.posted_ids)
-                    except Exception:
-                        logging.exception("Could not post the agent note for #%s", number)
-            primary_msg_id = result.posted_message_ids[0] if result.posted_message_ids else ""
-            result_attrs = {
-                "pr.number": int(number),
-                "review.verdict": result.verdict or ("followup" if mode == "followup" else "none"),
-                "review.verdict_posted": bool(result.verdict_posted),
-                "review.findings_count": len(result.findings),
-                "review.findings": result.findings[:10],
-                "review.bullets": result.bullets[:10],
-                "review.posted_message_ids": result.posted_message_ids,
-                "review.posted_message_id": primary_msg_id,
-                "review.steps": int(result.steps),
-            }
-            if result.ready is not None:
-                result_attrs["review.ready"] = bool(result.ready)
-            if result.exhausted:
-                result_attrs["review.exhausted"] = str(result.exhausted)
-            output_payload = {
-                "pr_number": int(number),
-                "mode": mode,
-                "verdict_posted": result.verdict_posted,
-                "verdict": result.verdict,
-                "ready": result.ready,
-                "findings_count": len(result.findings),
-                "findings": result.findings[:10],
-                "bullets": result.bullets[:10],
-                "posted_message_ids": result.posted_message_ids,
-                "posted_message_id": primary_msg_id,
-                "exhausted": result.exhausted,
-                "steps": result.steps,
-                "text": (result.text or "")[:1000],
-            }
-            span.set_attributes(result_attrs)
-            span.set_output(output_payload)
-            from .tracing import current_agent_span
-            target_agent = outer_span if outer_span is not None else current_agent_span()
-            if target_agent is not None and target_agent.active:
-                target_agent.set_attributes(result_attrs)
-                if outer_span is not None:
-                    outer_span.set_output(output_payload)
-            return result
+        with cost_cm as cost_tracker:
+            with child_span(
+                child_name,
+                kind=OPENINFERENCE_SPAN_KIND_CHAIN,
+                input_value=input_payload,
+                attributes=span_attrs,
+            ) as span:
+                from .tracing import capture_otel_context
+                ctx.otel_context = capture_otel_context()
+                try:
+                    result = _run_sdk_session(ctx, task, config)
+                except RuntimeError as error:
+                    if "not installed" not in str(error):
+                        raise
+                    result = AgentResult("the review agent isn't installed on this bot, so it did not run.", exhausted="error")
+                result.verdict_posted = ctx.verdict_posted
+                result.ready = ctx.verdict_ready if ctx.verdict_posted else None
+                result.verdict = ctx.verdict
+                result.findings = list(ctx.verdict_findings)
+                result.bullets = list(ctx.verdict_bullets)
+                result.posted_message_ids = list(ctx.posted_ids)
+                if ctx.snapshot is not None:
+                    if isinstance(getattr(ctx.snapshot, "head_sha", ""), str):
+                        result.head_sha = ctx.snapshot.head_sha
+                    if result.author_id is None and getattr(ctx.snapshot, "author_id", None):
+                        result.author_id = ctx.snapshot.author_id
+                    if not result.pr_title and isinstance(getattr(ctx.snapshot, "title", ""), str):
+                        result.pr_title = ctx.snapshot.title
+                if not ctx.verdict_posted and not ctx.posted_ids:
+                    note = result.text or "i didn't finish a verdict. try /recheck."
+                    lowered = note.lower()
+                    if mode == "review" and not result.exhausted and ("ready for maintainer" in lowered or lowered.startswith("looks good")):
+                        note = "i didn't file a verdict, so this isn't ready for a maintainer. try /recheck."
+                    if not result.text or not ctx.post_to_discord:
+                        result.text = note
+                    if ctx.post_to_discord and (mode == "followup" or result.exhausted or mode == "review"):
+                        try:
+                            _post_text(ctx, note)
+                            result.posted_message_ids = list(ctx.posted_ids)
+                        except Exception:
+                            logging.exception("Could not post the agent note for #%s", number)
+                primary_msg_id = result.posted_message_ids[0] if result.posted_message_ids else ""
+                result_attrs = {
+                    "pr.number": int(number),
+                    "review.verdict": result.verdict or ("followup" if mode == "followup" else "none"),
+                    "review.verdict_posted": bool(result.verdict_posted),
+                    "review.findings_count": len(result.findings),
+                    "review.findings": result.findings[:10],
+                    "review.bullets": result.bullets[:10],
+                    "review.posted_message_ids": result.posted_message_ids,
+                    "review.posted_message_id": primary_msg_id,
+                    "review.steps": int(result.steps),
+                    "review.cost_usd": round(float(result.cost_usd), 6),
+                    "review.budget_usd": round(float(ctx.budget_usd), 4),
+                    "review.budget_degraded": bool(result.budget_degraded),
+                    "review.input_tokens": int(result.input_tokens),
+                    "review.output_tokens": int(result.output_tokens),
+                    "review.cache_read_tokens": int(result.cache_read_tokens),
+                    "review.cache_creation_tokens": int(result.cache_creation_tokens),
+                }
+                if result.ready is not None:
+                    result_attrs["review.ready"] = bool(result.ready)
+                if result.exhausted:
+                    result_attrs["review.exhausted"] = str(result.exhausted)
+                output_payload = {
+                    "pr_number": int(number),
+                    "mode": mode,
+                    "verdict_posted": result.verdict_posted,
+                    "verdict": result.verdict,
+                    "ready": result.ready,
+                    "findings_count": len(result.findings),
+                    "findings": result.findings[:10],
+                    "bullets": result.bullets[:10],
+                    "posted_message_ids": result.posted_message_ids,
+                    "posted_message_id": primary_msg_id,
+                    "exhausted": result.exhausted,
+                    "steps": result.steps,
+                    "cost_usd": round(float(result.cost_usd), 6),
+                    "cache_read_tokens": int(result.cache_read_tokens),
+                    "text": (result.text or "")[:1000],
+                }
+                span.set_attributes(result_attrs)
+                span.set_output(output_payload)
+                from .tracing import current_agent_span
+                target_agent = outer_span if outer_span is not None else current_agent_span()
+                if target_agent is not None and target_agent.active:
+                    agent_attrs = dict(result_attrs)
+                    if cost_tracker is not None and cost_tracker.llm_calls > 0:
+                        agent_attrs.update(cost_tracker.span_attributes())
+                    target_agent.set_attributes(agent_attrs)
+                    if outer_span is not None:
+                        outer_span.set_output(output_payload)
+                return result
 
 
 def history_text(messages: list[dict]) -> str:
