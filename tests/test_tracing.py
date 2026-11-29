@@ -732,6 +732,133 @@ class RenderBlueprintAndDependencyTests(unittest.TestCase):
         for dep in req_lines:
             self.assertIn(f'"{dep}"', ci_text)
 
+    def test_render_build_script_overrides_readonly_cargo_home_and_system_rustc(self):
+        import json as _json
+        import shutil
+        import stat
+        import subprocess
+        import tempfile
+
+        if not shutil.which("bash"):
+            self.skipTest("bash not available")
+
+        root = Path(__file__).resolve().parents[1]
+        script = root / "scripts" / "render_build.sh"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            ro_cargo = tmp / "readonly-cargo"
+            ro_rustup = tmp / "readonly-rustup"
+            ro_cargo.mkdir()
+            ro_rustup.mkdir()
+            ro_cargo.chmod(0o555)
+            ro_rustup.chmod(0o555)
+            try:
+                cache_root = tmp / "xdg-cache"
+                fake_sys_bin = tmp / "sys-bin"
+                fake_sys_bin.mkdir()
+                curl_log = tmp / "curl-calls.log"
+                pip_log = tmp / "pip-calls.jsonl"
+
+                # Simulate Render's preinstalled system rustc >= 1.88 (must NOT be reused).
+                sys_rustc = fake_sys_bin / "rustc"
+                sys_rustc.write_text("#!/usr/bin/env bash\necho 'rustc 1.90.0 (render-system)'\n", encoding="utf-8")
+                sys_rustc.chmod(0o755)
+
+                # Fake curl returns an installer script that writes pinned rustc into $CARGO_HOME/bin.
+                fake_curl = fake_sys_bin / "curl"
+                fake_curl.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f"echo \"$*\" >> {str(curl_log)!r}\n"
+                    "cat <<'EOF'\n"
+                    "#!/usr/bin/env sh\n"
+                    "set -eu\n"
+                    "mkdir -p \"${CARGO_HOME}/bin\" \"${RUSTUP_HOME}\"\n"
+                    "cat > \"${CARGO_HOME}/bin/rustc\" <<'RUSTC'\n"
+                    "#!/usr/bin/env bash\n"
+                    "echo 'rustc 1.98.0 (pinned-test)'\n"
+                    "RUSTC\n"
+                    "chmod +x \"${CARGO_HOME}/bin/rustc\"\n"
+                    "cat > \"${CARGO_HOME}/bin/rustup\" <<'RUSTUP'\n"
+                    "#!/usr/bin/env bash\n"
+                    "exit 0\n"
+                    "RUSTUP\n"
+                    "chmod +x \"${CARGO_HOME}/bin/rustup\"\n"
+                    "EOF\n",
+                    encoding="utf-8",
+                )
+                fake_curl.chmod(0o755)
+
+                # Fake pip verifies CARGO_HOME is writable and records env passed to maturin/cargo.
+                fake_pip = fake_sys_bin / "pip"
+                fake_pip.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, os, pathlib, shutil, sys\n"
+                    "cache_dir = pathlib.Path(os.environ['CARGO_HOME']) / 'registry' / 'cache'\n"
+                    "cache_dir.mkdir(parents=True, exist_ok=True)\n"
+                    "(cache_dir / 'probe').write_text('ok')\n"
+                    "entry = {\n"
+                    "    'args': sys.argv[1:],\n"
+                    "    'CARGO_HOME': os.environ.get('CARGO_HOME'),\n"
+                    "    'RUSTUP_HOME': os.environ.get('RUSTUP_HOME'),\n"
+                    "    'RUSTUP_TOOLCHAIN': os.environ.get('RUSTUP_TOOLCHAIN'),\n"
+                    "    'MATURIN_PEP517_ARGS': os.environ.get('MATURIN_PEP517_ARGS'),\n"
+                    "    'PATH': os.environ.get('PATH'),\n"
+                    "    'which_rustc': shutil.which('rustc'),\n"
+                    "}\n"
+                    f"with open({str(pip_log)!r}, 'a', encoding='utf-8') as f:\n"
+                    "    f.write(json.dumps(entry) + '\\n')\n",
+                    encoding="utf-8",
+                )
+                fake_pip.chmod(0o755)
+
+                env = {
+                    "PATH": f"{fake_sys_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "CARGO_HOME": str(ro_cargo),
+                    "RUSTUP_HOME": str(ro_rustup),
+                    "XDG_CACHE_HOME": str(cache_root),
+                    "HOME": str(tmp),
+                }
+
+                # First run: must ignore read-only CARGO_HOME/RUSTUP_HOME and system rustc 1.90.0.
+                proc1 = subprocess.run(
+                    ["bash", str(script)],
+                    cwd=str(root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc1.returncode, 0, f"stderr:\n{proc1.stderr}\nstdout:\n{proc1.stdout}")
+                self.assertEqual(len(curl_log.read_text(encoding="utf-8").splitlines()), 1)
+
+                pip_calls = [_json.loads(line) for line in pip_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(pip_calls), 2)
+                install_call = pip_calls[1]
+                expected_cargo = str(cache_root / "cargo")
+                expected_rustup = str(cache_root / "rustup")
+                self.assertEqual(install_call["args"], ["install", "-r", "requirements.txt"])
+                self.assertEqual(install_call["CARGO_HOME"], expected_cargo)
+                self.assertEqual(install_call["RUSTUP_HOME"], expected_rustup)
+                self.assertEqual(install_call["RUSTUP_TOOLCHAIN"], "1.98.0")
+                self.assertEqual(install_call["MATURIN_PEP517_ARGS"], "--profile ci")
+                self.assertTrue(install_call["PATH"].startswith(f"{expected_cargo}/bin:"))
+                self.assertEqual(install_call["which_rustc"], f"{expected_cargo}/bin/rustc")
+
+                # Second run: pinned 1.98.0 already in CARGO_HOME/bin -> must NOT re-download rustup.
+                proc2 = subprocess.run(
+                    ["bash", str(script)],
+                    cwd=str(root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc2.returncode, 0, f"stderr:\n{proc2.stderr}\nstdout:\n{proc2.stdout}")
+                self.assertEqual(len(curl_log.read_text(encoding="utf-8").splitlines()), 1)
+            finally:
+                ro_cargo.chmod(stat.S_IRWXU)
+                ro_rustup.chmod(stat.S_IRWXU)
+
 
 if __name__ == "__main__":
     unittest.main()
