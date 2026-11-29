@@ -336,6 +336,75 @@ class DashboardLensLogicTests(unittest.TestCase):
         self.assertEqual(cases[2]["summary"], "Support native Lens callback")
         self.assertNotIn(long_uuid_1, cases[2]["summary"])
 
+    def test_dataset_strips_guillemet_and_angle_discord_mentions(self) -> None:
+        payload = {
+            "id": "dataset-mentions",
+            "name": "aria-pr-review-cases",
+            "revision": 3,
+            "cases": [
+                {
+                    "id": "fb-55120-followup-a1b2c3d4",
+                    "input": {
+                        "message": (
+                            "\u2039@1406459939375022130\u203a \u2039@!999888777\u203a "
+                            "\u2039@&555444333\u203a \u2039#111222333\u203a "
+                            "<@444555666> <@&777888999> <#222333444> "
+                            "Check timeout handling on \u2039https://github.com/BerriAI/litellm/pull/55120\u203a"
+                        )
+                    },
+                    "expected": (
+                        "[source: maintainer-feedback] "
+                        "\u2039@1406459939375022130\u203a \u2039@&555444333\u203a \u2039#111222333\u203a "
+                        "needs work: verify retry timeout budget"
+                    ),
+                }
+            ],
+        }
+        summary = lens_client.summarize_dataset_payload(payload)
+        case = summary["recent_cases"][0]
+        self.assertEqual(case["pr_number"], 55120)
+        self.assertEqual(case["summary"], "Check timeout handling on PR #55120")
+        self.assertEqual(case["expected_preview"], "needs work: verify retry timeout budget")
+        for field in (case["summary"], case["expected_preview"]):
+            self.assertNotIn("\u2039", field)
+            self.assertNotIn("\u203a", field)
+            self.assertNotIn("<@", field)
+            self.assertNotIn("<#", field)
+
+    def test_dataset_truncates_on_word_boundary_with_ellipsis(self) -> None:
+        long_title = " ".join(["specification"] * 20)
+        long_expected = (
+            "The provider adapter drops streaming chunks whenever retry backoff expires and "
+            "fails to emit remaining usage telemetry across multiple fallback deployments "
+            "while handling specific edge cases in router cooldown tracking and remaining "
+            "error classification paths under high concurrency load in production"
+        )
+        self.assertGreater(len(long_expected), 280)
+        payload = {
+            "id": "dataset-trunc",
+            "name": "aria-pr-review-cases",
+            "revision": 4,
+            "cases": [
+                {
+                    "id": "case-trunc-1",
+                    "input": {"title": long_title},
+                    "expected": long_expected,
+                }
+            ],
+        }
+        summary = lens_client.summarize_dataset_payload(payload)
+        case = summary["recent_cases"][0]
+
+        self.assertLessEqual(len(case["summary"]), 140)
+        self.assertTrue(case["summary"].endswith("\u2026"))
+        self.assertTrue(case["summary"][:-1].endswith("specification"))
+
+        self.assertLessEqual(len(case["expected_preview"]), 280)
+        self.assertTrue(case["expected_preview"].endswith("\u2026"))
+        # Every word before the ellipsis must be a complete word from the source text
+        last_word = case["expected_preview"][:-1].split()[-1]
+        self.assertIn(last_word, long_expected.split())
+
     def test_lens_client_sends_bearer_token_and_falls_back_on_dataset_404(self) -> None:
         calls: list[tuple[str, str, str | None]] = []
 
