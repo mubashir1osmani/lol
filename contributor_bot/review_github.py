@@ -4,13 +4,22 @@ This module never approves, merges, or comments. The only GitHub write in the
 process remains the optional contributor-role invite, which is not called here.
 """
 
+import base64
 import logging
 import re
 from dataclasses import dataclass, field
+from urllib.parse import quote
 
 from .api import GITHUB_API, fetch_pull_diff, github_get_json, github_graphql
+from .reviews import extract_pr_template_kept_lines, is_clean_merge_diff
 
 _SHA = re.compile(r"[0-9a-f]{40}")
+_PR_TEMPLATE_PATHS = (
+    ".github/PULL_REQUEST_TEMPLATE/general.md",
+    ".github/pull_request_template.md",
+)
+_PR_TEMPLATE_CACHE: dict[tuple[str, str], tuple[str, ...]] = {}
+
 _QUERY = """
 query ReviewThreads($owner: String!, $name: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $name) {
@@ -56,6 +65,9 @@ class Snapshot:
     threads: list | None = None
     check_runs: list | None = None
     combined_state: str | None = None
+    workflow_runs: list | None = None
+    equivalent_head_shas: tuple[str, ...] = ()
+    pr_template_kept_lines: tuple[str, ...] = ()
     diff: str = ""
     body: str = ""
 
@@ -112,6 +124,19 @@ def _check_runs(repository: str, sha: str, token: str | None) -> list:
     return runs
 
 
+def _workflow_runs(repository: str, sha: str, token: str | None) -> list:
+    if not _SHA.fullmatch(sha):
+        raise ValueError("Unexpected commit sha")
+    payload = github_get_json(
+        f"{GITHUB_API}/repos/{repository}/actions/runs?head_sha={sha}&per_page=100",
+        token,
+        pace=True,
+    )
+    if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
+        raise RuntimeError("GitHub returned an unexpected workflow-runs response")
+    return [item for item in payload["workflow_runs"] if isinstance(item, dict)]
+
+
 def _combined_state(repository: str, sha: str, token: str | None) -> str | None:
     """Commit statuses only. Empty status lists are ignored so check runs can stand alone."""
     if not _SHA.fullmatch(sha):
@@ -125,6 +150,99 @@ def _combined_state(repository: str, sha: str, token: str | None) -> str | None:
     if state in {"success", "pending", "failure", "error"}:
         return state
     return None
+
+
+def _equivalent_head_shas(
+    repository: str,
+    number: int,
+    head_sha: str,
+    base_sha: str,
+    token: str | None,
+) -> tuple[str, ...]:
+    """Return prior PR head SHAs that are diff-equivalent to head_sha across a clean base merge."""
+    if not (_SHA.fullmatch(head_sha) and _SHA.fullmatch(base_sha)):
+        return ()
+    commits = github_get_json(
+        f"{GITHUB_API}/repos/{repository}/pulls/{number}/commits?per_page=100",
+        token,
+        pace=True,
+    )
+    if not isinstance(commits, list) or not commits:
+        return ()
+    head_commit = next(
+        (c for c in reversed(commits) if isinstance(c, dict) and c.get("sha") == head_sha),
+        None,
+    )
+    if not isinstance(head_commit, dict):
+        return ()
+    parents = [
+        p.get("sha")
+        for p in (head_commit.get("parents") or [])
+        if isinstance(p, dict) and isinstance(p.get("sha"), str) and _SHA.fullmatch(p["sha"])
+    ]
+    if len(parents) < 2:
+        return ()
+    commit_shas = {c.get("sha") for c in commits if isinstance(c, dict) and isinstance(c.get("sha"), str)}
+    pr_parents = [sha for sha in parents if sha != base_sha and sha in commit_shas]
+    if not pr_parents:
+        pr_parents = [sha for sha in parents if sha != base_sha][:1]
+    equivalent: list[str] = []
+    head_compare = github_get_json(
+        f"{GITHUB_API}/repos/{repository}/compare/{base_sha}...{head_sha}",
+        token,
+        pace=True,
+    )
+    head_files = head_compare.get("files") if isinstance(head_compare, dict) else None
+    if not isinstance(head_files, list):
+        return ()
+    for parent_sha in pr_parents[:2]:
+        parent_compare = github_get_json(
+            f"{GITHUB_API}/repos/{repository}/compare/{base_sha}...{parent_sha}",
+            token,
+            pace=True,
+        )
+        parent_files = parent_compare.get("files") if isinstance(parent_compare, dict) else None
+        if is_clean_merge_diff(parent_files, head_files):
+            equivalent.append(parent_sha)
+    return tuple(equivalent)
+
+
+def _pr_template_kept_lines(repository: str, base_sha: str, token: str | None) -> tuple[str, ...]:
+    if not _SHA.fullmatch(base_sha):
+        return ()
+    cache_key = (repository.lower(), base_sha)
+    if cache_key in _PR_TEMPLATE_CACHE:
+        return _PR_TEMPLATE_CACHE[cache_key]
+    kept: list[str] = []
+    for rel_path in _PR_TEMPLATE_PATHS:
+        try:
+            quoted = quote(rel_path, safe="/")
+            payload = github_get_json(
+                f"{GITHUB_API}/repos/{repository}/contents/{quoted}?ref={base_sha}",
+                token,
+                pace=True,
+            )
+        except Exception:
+            continue
+        if not isinstance(payload, dict) or payload.get("encoding") != "base64":
+            continue
+        raw_content = payload.get("content")
+        if not isinstance(raw_content, str):
+            continue
+        try:
+            text = base64.b64decode(raw_content, validate=False).decode("utf-8", errors="replace")
+        except (ValueError, TypeError):
+            continue
+        for line in extract_pr_template_kept_lines(text):
+            if line not in kept:
+                kept.append(line)
+        if kept:
+            break
+    result = tuple(kept)
+    if len(_PR_TEMPLATE_CACHE) >= 32:
+        _PR_TEMPLATE_CACHE.clear()
+    _PR_TEMPLATE_CACHE[cache_key] = result
+    return result
 
 
 def _threads(repository: str, number: int, token: str | None) -> list | None:
@@ -175,7 +293,7 @@ def _diff(repository: str, number: int, token: str | None) -> str:
 
 
 def gather_snapshot(repository: str, number: int, token: str | None) -> Snapshot:
-    """Fetch the pull request, bot reviews, CI, and diff. Reads only."""
+    """Fetch the pull request, bot reviews, CI, Actions runs, and clean-merge state. Reads only."""
     pull = _pull(repository, number, token)
     user = pull.get("user") if isinstance(pull.get("user"), dict) else {}
     login = user.get("login") if isinstance(user.get("login"), str) else ""
@@ -208,9 +326,9 @@ def gather_snapshot(repository: str, number: int, token: str | None) -> Snapshot
         return snapshot
     if not _SHA.fullmatch(sha):
         raise RuntimeError("GitHub pull request is missing a head sha")
-    base = f"{GITHUB_API}/repos/{repository}/pulls/{number}"
-    snapshot.reviews = _pages(f"{base}/reviews", token, "reviews")
-    snapshot.comments = _pages(f"{base}/comments", token, "comments")
+    base_url = f"{GITHUB_API}/repos/{repository}/pulls/{number}"
+    snapshot.reviews = _pages(f"{base_url}/reviews", token, "reviews")
+    snapshot.comments = _pages(f"{base_url}/comments", token, "comments")
     snapshot.threads = _threads(repository, number, token)
     try:
         snapshot.check_runs = _check_runs(repository, sha, token)
@@ -222,6 +340,24 @@ def gather_snapshot(repository: str, number: int, token: str | None) -> Snapshot
     except Exception as error:
         logging.warning("Combined status for #%s is unavailable: %s", number, error)
         snapshot.combined_state = None
+    try:
+        snapshot.workflow_runs = _workflow_runs(repository, sha, token)
+    except Exception as error:
+        logging.warning("Workflow runs for #%s are unavailable: %s", number, error)
+        snapshot.workflow_runs = None
+    if snapshot.base_sha:
+        try:
+            snapshot.equivalent_head_shas = _equivalent_head_shas(
+                repository, number, sha, snapshot.base_sha, token,
+            )
+        except Exception as error:
+            logging.warning("Clean-merge commit check for #%s is unavailable: %s", number, error)
+            snapshot.equivalent_head_shas = ()
+        try:
+            snapshot.pr_template_kept_lines = _pr_template_kept_lines(repository, snapshot.base_sha, token)
+        except Exception as error:
+            logging.warning("PR template lookup for #%s is unavailable: %s", number, error)
+            snapshot.pr_template_kept_lines = ()
     # The full unified diff is not shown to the model. File patches are read
-    # one path at a time, and only when a bot finding or a failing check names it.
+    # one path at a time via pr_hunks / symbol.
     return snapshot
