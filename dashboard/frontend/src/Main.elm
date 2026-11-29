@@ -1495,6 +1495,14 @@ viewDatasetCase item =
 
             else
                 trimmed
+        showPreview =
+            let
+                trimmedPreview =
+                    String.trim item.expectedPreview
+            in
+            not (String.isEmpty trimmedPreview)
+                && String.toLower trimmedPreview
+                /= String.toLower cleanSummary
     in
     div [ class "case-item" ]
         [ div [ class "case-top" ]
@@ -1502,7 +1510,7 @@ viewDatasetCase item =
                 [ span [ class "case-id-chip" ] [ text displayShortId ]
                 , case item.prNumber of
                     Just num ->
-                        a [ href item.prUrl, target "_blank", rel "noopener noreferrer" ]
+                        a [ class "case-pr-link", href item.prUrl, target "_blank", rel "noopener noreferrer" ]
                             [ text ("PR #" ++ String.fromInt num) ]
 
                     Nothing ->
@@ -1513,12 +1521,12 @@ viewDatasetCase item =
                   else
                     text ""
                 ]
-            , div [ class "controls" ]
+            , div [ class "case-tags" ]
                 [ span [ class "pill pill-neutral" ] [ text item.kind ]
                 , polarityBadge
                 ]
             ]
-        , if not (String.isEmpty item.expectedPreview) && item.expectedPreview /= cleanSummary then
+        , if showPreview then
             p [ class "case-preview" ] [ text item.expectedPreview ]
 
           else

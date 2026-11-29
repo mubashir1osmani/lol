@@ -32,6 +32,11 @@ _USER_AGENT = "aria-dashboard-server"
 _SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 _PR_HASH_RE = re.compile(r"#([1-9][0-9]*)\b")
 _PR_WORD_RE = re.compile(r"(?i)\b(?:pr|pull\s+request)\s*#?([1-9][0-9]*)\b")
+_GITHUB_PR_URL_RE = re.compile(
+    r"<?https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/([1-9][0-9]*)(?:[^\s)>]*)?>?"
+)
+_RAW_URL_RE = re.compile(r"<?https?://[^\s>]+>?")
+_DISCORD_MENTION_RE = re.compile(r"<(?:@[!&]?|#)\d+>")
 _FB_CASE_ID_RE = re.compile(r"^fb-([1-9][0-9]*)-(pr_review|recheck|followup|planner)-([0-9a-f]{8,})$")
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _SOURCE_HEADER_RE = re.compile(r"^\s*\[source\s*:([^\]]*)\]\s*", re.IGNORECASE)
@@ -572,7 +577,11 @@ def _extract_case_pr_number(case: Mapping[str, object]) -> int | None:
                     if val > 0:
                         return val
     search_blob = text or (json.dumps(structured, default=str) if structured else "")
-    match = _PR_WORD_RE.search(search_blob) or _PR_HASH_RE.search(search_blob)
+    match = (
+        _GITHUB_PR_URL_RE.search(search_blob)
+        or _PR_WORD_RE.search(search_blob)
+        or _PR_HASH_RE.search(search_blob)
+    )
     if match:
         num = int(match.group(1))
         if num > 0:
@@ -616,12 +625,37 @@ def _classify_feedback_polarity(case: Mapping[str, object], source_header: str, 
     return "unlabeled"
 
 
+def _clean_case_text(
+    text: str,
+    *,
+    pr_number: int | None = None,
+    strip_leading_pr: bool = False,
+) -> str:
+    """Strip Discord mentions and raw URLs, rewriting GitHub PR URLs to ``PR #N``."""
+    cleaned = sanitize_error_text(text)
+    cleaned = _DISCORD_MENTION_RE.sub("", cleaned)
+    cleaned = _GITHUB_PR_URL_RE.sub(lambda m: f"PR #{m.group(1)}", cleaned)
+    cleaned = _RAW_URL_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split()).strip(" -:·—|,")
+    if strip_leading_pr and pr_number is not None:
+        lead_re = re.compile(rf"(?i)^(?:pr|pull\s+request)\s*#?{pr_number}\b\s*[:\-·—|]*\s*")
+        stripped = lead_re.sub("", cleaned, count=1).strip()
+        if stripped:
+            cleaned = stripped
+        elif lead_re.match(cleaned):
+            cleaned = ""
+    return cleaned
+
+
+def _norm_compare(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
 def _case_summary(
     case: Mapping[str, object],
     pr_number: int | None,
     *,
     kind: str = "other",
-    expected_preview: str = "",
 ) -> str:
     text, structured = _extract_case_content(case)
     summary = ""
@@ -653,15 +687,15 @@ def _case_summary(
                 continue
             summary = line
             break
-    if not summary:
-        kind_label = kind.replace("_", " ") if kind and kind != "other" else "review"
-        if pr_number is not None:
-            summary = f"{kind_label.capitalize()} case"
-        elif expected_preview:
-            summary = expected_preview
-        else:
-            summary = f"{kind_label.capitalize()} case"
-    cleaned = sanitize_error_text(summary)
+    cleaned = _clean_case_text(summary, pr_number=pr_number, strip_leading_pr=True)
+    if not cleaned:
+        kind_labels = {
+            "pr_review": "PR review case",
+            "recheck": "Recheck case",
+            "followup": "Follow-up case",
+            "planner": "Planner case",
+        }
+        cleaned = kind_labels.get(kind, "Review case")
     return cleaned[:137] + "..." if len(cleaned) > 140 else cleaned
 
 
@@ -700,8 +734,12 @@ def summarize_dataset_payload(
         source_match = _SOURCE_HEADER_RE.match(raw_expected)
         source_header = source_match.group(1).strip() if source_match else ("maintainer-feedback" if is_fb else "seed")
         expected_body = raw_expected[source_match.end():].strip() if source_match else raw_expected.strip()
-        expected_clean = sanitize_error_text(expected_body)
-        expected_preview = expected_clean[:177] + "..." if len(expected_clean) > 180 else expected_clean
+        expected_clean = _clean_case_text(expected_body)
+        expected_preview = expected_clean[:280]
+
+        summary_text = _case_summary(case, pr_number, kind=kind)
+        if expected_preview and _norm_compare(expected_preview) == _norm_compare(summary_text):
+            expected_preview = ""
 
         polarity = "seed"
         if is_fb:
@@ -724,7 +762,7 @@ def summarize_dataset_payload(
             "source": sanitize_error_text(source_header)[:80],
             "is_feedback": is_fb,
             "polarity": polarity,
-            "summary": _case_summary(case, pr_number, kind=kind, expected_preview=expected_preview),
+            "summary": summary_text,
             "expected_preview": expected_preview,
         })
 

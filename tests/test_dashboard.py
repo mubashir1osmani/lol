@@ -285,6 +285,7 @@ class DashboardLensLogicTests(unittest.TestCase):
     def test_dataset_cases_use_short_id_and_never_duplicate_long_uuid(self) -> None:
         long_uuid_1 = "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc"
         long_uuid_2 = "9a12b34c-5d6e-4f78-9012-abcdef123456"
+        long_uuid_3 = "11223344-5566-4777-8888-999900001111"
         payload = {
             "id": long_uuid_1,
             "name": "aria-pr-review-cases",
@@ -303,20 +304,37 @@ class DashboardLensLogicTests(unittest.TestCase):
                     "input": {},
                     "expected": "needs work\n- litellm/router.py:42 - missing retry guard",
                 },
+                {
+                    "id": long_uuid_3,
+                    "input": {
+                        "message": "<@123456789> please review https://github.com/BerriAI/litellm/pull/55099 and see https://docs.example.com/spec"
+                    },
+                    "expected": "looks good <@987654321>",
+                },
             ],
         }
         summary = lens_client.summarize_dataset_payload(payload)
         cases = summary["recent_cases"]
-        # Reversed order: long_uuid_2 first, long_uuid_1 second
-        self.assertEqual(cases[0]["short_id"], "9a12b34c")
-        self.assertNotEqual(cases[0]["summary"], long_uuid_2)
-        self.assertNotIn(long_uuid_2, cases[0]["summary"])
-        self.assertIn("needs work", cases[0]["summary"])
+        # Reversed order: long_uuid_3, long_uuid_2, long_uuid_1
+        self.assertEqual(cases[0]["short_id"], "11223344")
+        self.assertEqual(cases[0]["pr_number"], 55099)
+        self.assertEqual(cases[0]["pr_url"], "https://github.com/BerriAI/litellm/pull/55099")
+        self.assertNotIn("<@123456789>", cases[0]["summary"])
+        self.assertNotIn("https://", cases[0]["summary"])
+        self.assertIn("PR #55099", cases[0]["summary"])
+        self.assertNotIn("<@987654321>", cases[0]["expected_preview"])
 
-        self.assertEqual(cases[1]["short_id"], "3cf7148e")
-        self.assertEqual(cases[1]["pr_number"], 55012)
-        self.assertIn("Support native Lens callback", cases[1]["summary"])
-        self.assertNotIn(long_uuid_1, cases[1]["summary"])
+        # Empty input gets a concise distinct title, keeping expected_preview separate (not duplicated)
+        self.assertEqual(cases[1]["short_id"], "9a12b34c")
+        self.assertEqual(cases[1]["summary"], "Review case")
+        self.assertNotEqual(cases[1]["summary"], cases[1]["expected_preview"])
+        self.assertIn("missing retry guard", cases[1]["expected_preview"])
+
+        # Leading redundant "PR #55012:" stripped from summary since PR link is shown beside it
+        self.assertEqual(cases[2]["short_id"], "3cf7148e")
+        self.assertEqual(cases[2]["pr_number"], 55012)
+        self.assertEqual(cases[2]["summary"], "Support native Lens callback")
+        self.assertNotIn(long_uuid_1, cases[2]["summary"])
 
     def test_lens_client_sends_bearer_token_and_falls_back_on_dataset_404(self) -> None:
         calls: list[tuple[str, str, str | None]] = []
