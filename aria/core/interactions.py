@@ -17,6 +17,7 @@ from aria.core.config import Config, is_discord_id
 from aria.integrations.oauth import authorize_url
 from aria.integrations.pr_board import format_pr_board_summary
 from aria.engagement.present import my_prs_text, review_status
+from aria.pr_review.review_feedback import handle_feedback_command
 from aria.pr_review.review_job import handle_review_command
 from aria.engagement.roles import DEFAULT_ROLE_NAMES, MergedPull, earned_role_keys
 from aria.core.schedule import UTC, iso, parse_time
@@ -234,6 +235,10 @@ def handle_interaction(config: Config, store: Store, payload: dict) -> dict:
         if not config.pr_review_enabled:
             return _ephemeral("pr pre-review is off on this bot.")
         return handle_review_command(config, store, payload)
+    if name == "aria-feedback":
+        if not config.pr_review_enabled:
+            return _ephemeral("pr pre-review is off on this bot.")
+        return handle_feedback_command(config, store, payload)
     return _ephemeral("unknown command.")
 
 
