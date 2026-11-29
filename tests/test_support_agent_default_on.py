@@ -6,15 +6,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
-from contributor_bot import message_router
-from contributor_bot.config import get_config
-from contributor_bot.gateway import (
+from aria.core import message_router
+from aria.core.config import get_config
+from aria.core.gateway import (
     _dispatch_gateway_message,
     _message_payload,
     build_intents,
 )
-from contributor_bot.store import Store
-from contributor_bot.support_agent import (
+from aria.core.store import Store
+from aria.support.support_agent import (
     AGENT_NAME,
     PROMPT,
     LiteLLMKnowledgeBase,
@@ -26,7 +26,7 @@ from contributor_bot.support_agent import (
     refresh_knowledge_base,
     reset_support_cooldowns,
 )
-from contributor_bot.tracing import (
+from aria.core.tracing import (
     AGENT_SOURCE_TITLE_ATTR,
     AGENT_SOURCE_TYPE_ATTR,
     AGENT_SOURCE_URL_ATTR,

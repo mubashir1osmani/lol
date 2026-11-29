@@ -7,12 +7,12 @@ from datetime import datetime
 from unittest import mock
 from urllib.request import Request
 
-from contributor_bot.api import _graphql_query_allowed, github_graphql
-from contributor_bot.config import Config, get_config
-from contributor_bot.gateway import commands_for_guild
-from contributor_bot.interactions import PR_BOARD_SLASH_COMMANDS, handle_interaction
-from contributor_bot.main import _run_loop
-from contributor_bot.pr_board import (
+from aria.core.api import _graphql_query_allowed, github_graphql
+from aria.core.config import Config, get_config
+from aria.core.gateway import commands_for_guild
+from aria.core.interactions import PR_BOARD_SLASH_COMMANDS, handle_interaction
+from aria.main import _run_loop
+from aria.integrations.pr_board import (
     STATUS_APPROVED,
     STATUS_CHANGES_REQUESTED,
     STATUS_CLOSED,
@@ -25,8 +25,8 @@ from contributor_bot.pr_board import (
     resolve_project_metadata,
     sync_pr_board,
 )
-from contributor_bot.schedule import UTC
-from contributor_bot.store import Store
+from aria.core.schedule import UTC
+from aria.core.store import Store
 
 
 def _pr_node(
@@ -382,7 +382,7 @@ class IdempotentSyncAndCommandTests(unittest.TestCase):
         disabled_cfg = Config("token", "111", "222", announcements_enabled=False, merged_weekly_enabled=False)
         stop_event = threading.Event()
         stop_event.set()
-        with self.assertLogs(level="INFO") as cm, mock.patch("contributor_bot.main.sync_pr_board") as sync_mock:
+        with self.assertLogs(level="INFO") as cm, mock.patch("aria.main.sync_pr_board") as sync_mock:
             _run_loop(disabled_cfg, stop_event, store=self.store, gateway=None)
         board_logs = [line for line in cm.output if "Contributor PR board is disabled" in line]
         self.assertEqual(len(board_logs), 1)

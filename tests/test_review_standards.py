@@ -11,8 +11,8 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from contributor_bot.config import Config
-from contributor_bot.review_agent import (
+from aria.core.config import Config
+from aria.pr_review.review_agent import (
     SYSTEM_PROMPT,
     TOOLS,
     ReviewContext,
@@ -21,10 +21,10 @@ from contributor_bot.review_agent import (
     tool_ping_maintainer,
     tool_submit_verdict,
 )
-from contributor_bot.review_github import Snapshot
-from contributor_bot.review_job import perform_review
-from contributor_bot.review_llm import parse_review_json
-from contributor_bot.reviews import (
+from aria.pr_review.review_github import Snapshot
+from aria.pr_review.review_job import perform_review
+from aria.pr_review.review_llm import parse_review_json
+from aria.pr_review.reviews import (
     DEFAULT_REVIEW_BOTS,
     MAX_REVIEW_BULLETS,
     VERDICT_BELOW_STANDARDS,
@@ -47,7 +47,7 @@ from contributor_bot.reviews import (
     scan_patch_added_comments,
     scan_patch_inline_imports,
 )
-from contributor_bot.store import Store
+from aria.core.store import Store
 
 ROOT = Path(__file__).resolve().parents[1]
 HEAD = "ab" * 20
@@ -444,8 +444,8 @@ class OutputFormatTests(unittest.TestCase):
             combined_state=None,
         )
         ctx = ReviewContext(config=config, store=store, number=55200, thread_id="900")
-        with mock.patch("contributor_bot.review_agent.gather_snapshot", return_value=snapshot), \
-                mock.patch("contributor_bot.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post:
+        with mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=snapshot), \
+                mock.patch("aria.pr_review.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post:
             rejected = json.loads(tool_submit_verdict(ctx, {
                 "verdict": VERDICT_BELOW_STANDARDS,
                 "findings": [
@@ -593,13 +593,13 @@ class PR54805UglyCodeFixtureTests(unittest.TestCase):
             captured["ping_attempt"] = json.loads(tool_ping_maintainer(ctx, {}))
 
         sdk, calls = _fake_sdk(on_run)
-        with mock.patch("contributor_bot.review_agent.gather_snapshot", return_value=self._ugly_snapshot()), \
-                mock.patch("contributor_bot.review_agent.github_get_json", return_value=PR_54805_LIKE_FILES), \
-                mock.patch("contributor_bot.review_agent._load_sdk", return_value=sdk), \
-                mock.patch("contributor_bot.review_job.fetch_recent_messages", return_value=[]), \
-                mock.patch("contributor_bot.review_job.start_public_thread", return_value={"id": "900"}), \
-                mock.patch("contributor_bot.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post, \
-                mock.patch("contributor_bot.api.post_issue_comment", side_effect=AssertionError("github write")):
+        with mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=self._ugly_snapshot()), \
+                mock.patch("aria.pr_review.review_agent.github_get_json", return_value=PR_54805_LIKE_FILES), \
+                mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk), \
+                mock.patch("aria.pr_review.review_job.fetch_recent_messages", return_value=[]), \
+                mock.patch("aria.pr_review.review_job.start_public_thread", return_value={"id": "900"}), \
+                mock.patch("aria.pr_review.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post, \
+                mock.patch("aria.core.api.post_issue_comment", side_effect=AssertionError("github write")):
             result = perform_review(self.config, self.store, 54805, channel_id="321", message_id="654", source="new")
 
         self.assertEqual(result["status"], "posted")
@@ -722,9 +722,9 @@ class StrictRuleChecksTests(unittest.TestCase):
         self.assertTrue(all(item.get("suggestion") for item in md_findings))
 
         ctx = ReviewContext(config=self.config, store=self.store, number=55001, thread_id="900")
-        with mock.patch("contributor_bot.review_agent.gather_snapshot", return_value=self._green_snapshot()), \
-                mock.patch("contributor_bot.review_agent.github_get_json", return_value=files), \
-                mock.patch("contributor_bot.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post:
+        with mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=self._green_snapshot()), \
+                mock.patch("aria.pr_review.review_agent.github_get_json", return_value=files), \
+                mock.patch("aria.pr_review.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post:
             bundle = json.loads(execute_tool(ctx, "review_bundle", {}))
             self.assertEqual(
                 bundle["standards_signals"]["md_files"],
@@ -757,8 +757,8 @@ class StrictRuleChecksTests(unittest.TestCase):
         self.assertEqual(entries[0]["filename"], "SUMMARY.md")
         self.assertEqual(entries[0]["status"], "added")
         ctx = ReviewContext(config=self.config, store=self.store, number=55001, thread_id="900")
-        with mock.patch("contributor_bot.review_agent.gather_snapshot", return_value=self._green_snapshot(diff=diff)), \
-                mock.patch("contributor_bot.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}):
+        with mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=self._green_snapshot(diff=diff)), \
+                mock.patch("aria.pr_review.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}):
             res = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_LOOKS_GOOD, "findings": []}))
         self.assertEqual(res["verdict"], VERDICT_NEEDS_WORK)
         self.assertFalse(res["ready"])
@@ -791,8 +791,8 @@ class StrictRuleChecksTests(unittest.TestCase):
         self.assertEqual(analysis["added_comments"][0]["path"], "litellm/llms/acme/chat/transformation.py")
 
         ctx = ReviewContext(config=self.config, store=self.store, number=55001, thread_id="900")
-        with mock.patch("contributor_bot.review_agent.gather_snapshot", return_value=self._green_snapshot()), \
-                mock.patch("contributor_bot.review_agent.github_get_json", return_value=files):
+        with mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=self._green_snapshot()), \
+                mock.patch("aria.pr_review.review_agent.github_get_json", return_value=files):
             bundle = json.loads(execute_tool(ctx, "review_bundle", {}))
         signals = bundle["standards_signals"]
         self.assertEqual(signals["new_provider_dirs"], ["acme"])
@@ -812,9 +812,9 @@ class StrictRuleChecksTests(unittest.TestCase):
         self.assertEqual(scan_missing_tests(with_tests), [])
 
         ctx = ReviewContext(config=self.config, store=self.store, number=55001, thread_id="900")
-        with mock.patch("contributor_bot.review_agent.gather_snapshot", return_value=self._green_snapshot()), \
-                mock.patch("contributor_bot.review_agent.github_get_json", return_value=code_only), \
-                mock.patch("contributor_bot.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post:
+        with mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=self._green_snapshot()), \
+                mock.patch("aria.pr_review.review_agent.github_get_json", return_value=code_only), \
+                mock.patch("aria.pr_review.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post:
             execute_tool(ctx, "review_bundle", {})
             res = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_LOOKS_GOOD, "findings": []}))
         self.assertEqual(res["verdict"], VERDICT_NEEDS_WORK)
@@ -863,9 +863,9 @@ class StrictRuleChecksTests(unittest.TestCase):
             {"filename": "tests/unit/llms/foo/test_transformation.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+assert True\n"},
         ]
         ctx = ReviewContext(config=self.config, store=self.store, number=55001, thread_id="900")
-        with mock.patch("contributor_bot.review_agent.gather_snapshot", return_value=self._green_snapshot()), \
-                mock.patch("contributor_bot.review_agent.github_get_json", return_value=files), \
-                mock.patch("contributor_bot.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}):
+        with mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=self._green_snapshot()), \
+                mock.patch("aria.pr_review.review_agent.github_get_json", return_value=files), \
+                mock.patch("aria.pr_review.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}):
             bundle = json.loads(execute_tool(ctx, "review_bundle", {}))
             self.assertEqual(len(bundle["standards_signals"]["inline_imports"]), 2)
             res = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_LOOKS_GOOD, "findings": []}))
@@ -982,7 +982,7 @@ class RootCauseAnalysisTests(unittest.TestCase):
             raise AssertionError(url)
 
         ctx = ReviewContext(config=self.config, store=self.store, number=55110, thread_id="900")
-        with mock.patch("contributor_bot.review_agent.github_get_json", side_effect=fake_get):
+        with mock.patch("aria.pr_review.review_agent.github_get_json", side_effect=fake_get):
             first = json.loads(execute_tool(ctx, "get_issue", {"number": 49102}))
             second = json.loads(execute_tool(ctx, "get_issue", {"number": 49102}))
             bad = json.loads(execute_tool(ctx, "get_issue", {"number": -5}))
@@ -1108,13 +1108,13 @@ class RootCauseAnalysisTests(unittest.TestCase):
             captured["ctx"] = ctx
 
         sdk, calls = _fake_sdk(on_run)
-        with mock.patch("contributor_bot.review_agent.gather_snapshot", return_value=snapshot), \
-                mock.patch("contributor_bot.review_agent.github_get_json", side_effect=fake_get), \
-                mock.patch("contributor_bot.review_agent._load_sdk", return_value=sdk), \
-                mock.patch("contributor_bot.review_job.fetch_recent_messages", return_value=[]), \
-                mock.patch("contributor_bot.review_job.start_public_thread", return_value={"id": "900"}), \
-                mock.patch("contributor_bot.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post, \
-                mock.patch("contributor_bot.api.post_issue_comment", side_effect=AssertionError("github write")):
+        with mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=snapshot), \
+                mock.patch("aria.pr_review.review_agent.github_get_json", side_effect=fake_get), \
+                mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk), \
+                mock.patch("aria.pr_review.review_job.fetch_recent_messages", return_value=[]), \
+                mock.patch("aria.pr_review.review_job.start_public_thread", return_value={"id": "900"}), \
+                mock.patch("aria.pr_review.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post, \
+                mock.patch("aria.core.api.post_issue_comment", side_effect=AssertionError("github write")):
             result = perform_review(self.config, self.store, 55110, channel_id="321", message_id="654", source="new")
 
         self.assertEqual(result["status"], "posted")

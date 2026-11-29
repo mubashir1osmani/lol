@@ -11,7 +11,7 @@ Read `AGENTS.md` before making changes in this repo.
 
 ## Checks
 ```bash
-python3 -I -m compileall -q bot.py contributor_bot
+python3 -I -m compileall -q bot.py aria
 python3 -E -s -m unittest discover -v
 ruff check .
 git diff --check

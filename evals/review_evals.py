@@ -25,7 +25,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from contributor_bot.reviews import (
+from aria.pr_review.reviews import (
     SEVERITY_BLOCKER,
     SEVERITY_BUG,
     deterministic_risk_map,
@@ -472,9 +472,9 @@ def _live_prereq_error() -> str | None:
 def _run_live_case(case: EvalCase) -> dict:
     from dataclasses import replace
 
-    from contributor_bot.config import get_config
-    from contributor_bot.review_agent import run_review_session
-    from contributor_bot.store import Store
+    from aria.core.config import get_config
+    from aria.pr_review.review_agent import run_review_session
+    from aria.core.store import Store
 
     config = replace(get_config(), github_repository=case.repository)
     with tempfile.TemporaryDirectory(prefix=f"aria-eval-{case.pr_number}-") as tmpdir:

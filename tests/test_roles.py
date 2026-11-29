@@ -3,15 +3,15 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from contributor_bot import backfill
-from contributor_bot.api import fetch_merged_numbers, wait_for_github_budget
-from contributor_bot.config import get_config
-from contributor_bot.present import announcement_text, my_prs_text, review_status
-from contributor_bot.rewards import apply_roles, assign_role
-from contributor_bot.roles import MergedPull, earned_role_keys
-from contributor_bot.schedule import parse_time
-from contributor_bot.state import load_state, save_state
-from contributor_bot.store import Store
+from aria.engagement import backfill
+from aria.core.api import fetch_merged_numbers, wait_for_github_budget
+from aria.core.config import get_config
+from aria.engagement.present import announcement_text, my_prs_text, review_status
+from aria.engagement.rewards import apply_roles, assign_role
+from aria.engagement.roles import MergedPull, earned_role_keys
+from aria.core.schedule import parse_time
+from aria.core.state import load_state, save_state
+from aria.core.store import Store
 from tests.test_weekly import THURSDAY, FRIDAY
 
 
@@ -264,26 +264,26 @@ class GrantTests(unittest.TestCase):
                 repository="BerriAI/litellm", number=7, github_user_id=5, github_login="octocat",
                 merged_at="2026-11-02T03:04:05+00:00", title="docs", labels=[], files=["docs/readme.md"],
             )
-            with mock.patch("contributor_bot.rewards.add_member_role", side_effect=RuntimeError("discord.com returned HTTP 403")) as add, mock.patch("contributor_bot.rewards.post_message") as post, self.assertLogs(level="ERROR") as logs:
+            with mock.patch("aria.engagement.rewards.add_member_role", side_effect=RuntimeError("discord.com returned HTTP 403")) as add, mock.patch("aria.engagement.rewards.post_message") as post, self.assertLogs(level="ERROR") as logs:
                 apply_roles(config, store, "111", 5, pr_number=7, shoutout=True)
             add.assert_called_once()
             post.assert_not_called()
             self.assertEqual(store.grant_keys("111"), set())
             self.assertIn("Manage Roles", "\n".join(logs.output))
             self.assertIn("above", "\n".join(logs.output))
-            with mock.patch("contributor_bot.rewards.add_member_role") as add, mock.patch("contributor_bot.rewards.post_message", return_value={"id": "1", "channel_id": "789"}) as post:
+            with mock.patch("aria.engagement.rewards.add_member_role") as add, mock.patch("aria.engagement.rewards.post_message", return_value={"id": "1", "channel_id": "789"}) as post:
                 apply_roles(config, store, "111", 5, pr_number=7, shoutout=True)
             self.assertEqual(add.call_args.args[2], "1001")
             self.assertIn("just shipped #7 and became a contributor", post.call_args.args[2]["content"])
             self.assertEqual(post.call_args.args[2]["allowed_mentions"]["users"], ["111"])
-            with mock.patch("contributor_bot.rewards.post_message") as post:
+            with mock.patch("aria.engagement.rewards.post_message") as post:
                 apply_roles(config, store, "111", 5, pr_number=7, shoutout=True)
             post.assert_not_called()
 
     def test_assign_role_reports_unknown_member(self):
         with tempfile.TemporaryDirectory() as directory:
             config = get_config(roles_env(directory))
-            with mock.patch("contributor_bot.rewards.add_member_role", side_effect=RuntimeError("discord.com returned HTTP 404")), self.assertLogs(level="ERROR") as logs:
+            with mock.patch("aria.engagement.rewards.add_member_role", side_effect=RuntimeError("discord.com returned HTTP 404")), self.assertLogs(level="ERROR") as logs:
                 self.assertFalse(assign_role(config, "111", "contributor"))
             self.assertIn("404", "\n".join(logs.output))
 
@@ -309,7 +309,7 @@ class BackfillTests(unittest.TestCase):
                         "title": "docs", "user": {"login": "octocat", "id": 5, "type": "User"},
                         "labels": [{"name": "docs"}]}
 
-            with mock.patch.object(backfill, "datetime", Frozen), mock.patch.object(backfill, "fetch_merged_numbers", return_value={1, 2}) as search, mock.patch.object(backfill, "fetch_pull_request", side_effect=pull_response), mock.patch.object(backfill, "fetch_pull_files", return_value=["docs/readme.md"]), mock.patch.object(backfill.time, "sleep"), mock.patch("contributor_bot.rewards.add_member_role") as add, mock.patch("contributor_bot.rewards.post_message", return_value={"id": "1", "channel_id": "789"}) as post:
+            with mock.patch.object(backfill, "datetime", Frozen), mock.patch.object(backfill, "fetch_merged_numbers", return_value={1, 2}) as search, mock.patch.object(backfill, "fetch_pull_request", side_effect=pull_response), mock.patch.object(backfill, "fetch_pull_files", return_value=["docs/readme.md"]), mock.patch.object(backfill.time, "sleep"), mock.patch("aria.engagement.rewards.add_member_role") as add, mock.patch("aria.engagement.rewards.post_message", return_value={"id": "1", "channel_id": "789"}) as post:
                 backfill.backfill_merged_pulls(config)
                 self.assertEqual(search.call_count, 1)
                 backfill.backfill_merged_pulls(config)
@@ -326,11 +326,11 @@ class BackfillTests(unittest.TestCase):
 
 class SearchPaceTests(unittest.TestCase):
     def test_author_filter_is_rejected_before_the_network_and_low_budget_waits(self):
-        with mock.patch("contributor_bot.api._request_json") as request, self.assertRaises(ValueError):
+        with mock.patch("aria.core.api._request_json") as request, self.assertRaises(ValueError):
             fetch_merged_numbers("BerriAI/litellm", THURSDAY, FRIDAY, "token", author="octo cat")
         request.assert_not_called()
         payload = {"total_count": 0, "incomplete_results": False, "items": []}
-        with mock.patch("contributor_bot.api.time.sleep"), mock.patch("contributor_bot.api._request_json", return_value=payload) as request:
+        with mock.patch("aria.core.api.time.sleep"), mock.patch("aria.core.api._request_json", return_value=payload) as request:
             self.assertEqual(fetch_merged_numbers("BerriAI/litellm", THURSDAY, FRIDAY, "token", author="octocat"), set())
         self.assertIn("author%3Aoctocat", request.call_args.args[0].full_url)
         slept = []

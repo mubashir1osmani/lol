@@ -16,16 +16,10 @@ from types import SimpleNamespace
 from unittest import mock
 from urllib.error import HTTPError, URLError
 
-from contributor_bot import (
-    message_router,
-    pr_review_agent,
-    review_agent,
-    review_examples,
-    review_job,
-    review_recheck,
-)
-from contributor_bot.config import Config
-from contributor_bot.review_examples import (
+from aria.core import message_router
+from aria.pr_review import pr_review_agent, review_agent, review_examples, review_job, review_recheck
+from aria.core.config import Config
+from aria.pr_review.review_examples import (
     DEFAULT_DATASET_ID,
     DEFAULT_TOKEN_BUDGET,
     ExampleQuery,
@@ -43,8 +37,8 @@ from contributor_bot.review_examples import (
     select_similar_examples,
     strip_expected_source_header,
 )
-from contributor_bot.review_github import Snapshot
-from contributor_bot.review_planner import (
+from aria.pr_review.review_github import Snapshot
+from aria.pr_review.review_planner import (
     PRReviewOutcome,
     ReviewPlan,
     _PLAN_SYSTEM_PROMPT,
@@ -53,12 +47,12 @@ from contributor_bot.review_planner import (
     plan_pr_risk_map,
     plan_review_request,
 )
-from contributor_bot.review_recheck import (
+from aria.pr_review.review_recheck import (
     _RECHECK_SYSTEM_PROMPT,
     evaluate_recheck_llm,
     parse_recheck_response,
 )
-from contributor_bot.reviews import (
+from aria.pr_review.reviews import (
     analyze_pr_files,
     is_contributor_instruction,
     is_thanks_or_ack,
@@ -69,7 +63,7 @@ from contributor_bot.reviews import (
     scan_patch_router_bypass_signals,
     thread_message_skip_reason,
 )
-from contributor_bot.store import Store
+from aria.core.store import Store
 
 BOT_ID = "999999999999999999"
 MAINTAINER_ID = "111111111111111111"
@@ -453,7 +447,7 @@ class FailOpenAndCacheTests(unittest.TestCase):
 
     def test_missing_env_fails_open_with_warning(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
-            with self.assertLogs("contributor_bot.review_examples", level=logging.WARNING) as cm:
+            with self.assertLogs("aria.pr_review.review_examples", level=logging.WARNING) as cm:
                 result = build_few_shot_prompt(ExampleQuery(kind=KIND_PR_REVIEW, title="test"))
         self.assertEqual(result, "")
         self.assertTrue(any("LENS_ADMIN_TOKEN" in msg for msg in cm.output))
@@ -464,7 +458,7 @@ class FailOpenAndCacheTests(unittest.TestCase):
         def fail_timeout(_req, timeout=None):
             raise TimeoutError("timed out")
 
-        with self.assertLogs("contributor_bot.review_examples", level=logging.WARNING) as cm_timeout:
+        with self.assertLogs("aria.pr_review.review_examples", level=logging.WARNING) as cm_timeout:
             res_timeout = fetch_lens_dataset(
                 lens_url="https://lens-f7cz.onrender.com",
                 admin_token=secret_token,
@@ -476,7 +470,7 @@ class FailOpenAndCacheTests(unittest.TestCase):
         def fail_http(req, timeout=None):
             raise HTTPError(req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b"down"))
 
-        with self.assertLogs("contributor_bot.review_examples", level=logging.WARNING) as cm_http:
+        with self.assertLogs("aria.pr_review.review_examples", level=logging.WARNING) as cm_http:
             res_http = fetch_lens_dataset(
                 lens_url="https://lens-f7cz.onrender.com",
                 admin_token=secret_token,
@@ -489,7 +483,7 @@ class FailOpenAndCacheTests(unittest.TestCase):
         def fail_url(_req, timeout=None):
             raise URLError("connection refused")
 
-        with self.assertLogs("contributor_bot.review_examples", level=logging.WARNING):
+        with self.assertLogs("aria.pr_review.review_examples", level=logging.WARNING):
             res_url = fetch_lens_dataset(
                 lens_url="https://lens-f7cz.onrender.com",
                 admin_token=secret_token,
@@ -554,7 +548,7 @@ class FailOpenAndCacheTests(unittest.TestCase):
                 return _FakeHTTPResponse(json.dumps(dataset))
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
-        with self.assertLogs("contributor_bot.review_examples", level=logging.WARNING):
+        with self.assertLogs("aria.pr_review.review_examples", level=logging.WARNING):
             loaded = fetch_lens_dataset(
                 lens_url="https://lens-f7cz.onrender.com",
                 admin_token="tok-abc",

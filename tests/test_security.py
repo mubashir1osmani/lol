@@ -7,9 +7,9 @@ from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request
 
-from contributor_bot import api
-from contributor_bot.config import Config
-from contributor_bot.state import load_state, save_state
+from aria.core import api
+from aria.core.config import Config
+from aria.core.state import load_state, save_state
 
 
 class NetworkBoundaryTests(unittest.TestCase):

@@ -5,16 +5,16 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from contributor_bot.api import TransientAPIError, fetch_author_merged_count
-from contributor_bot.config import get_config
-from contributor_bot.gateway import commands_for_guild
-from contributor_bot.interactions import (
+from aria.core.api import TransientAPIError, fetch_author_merged_count
+from aria.core.config import get_config
+from aria.core.gateway import commands_for_guild
+from aria.core.interactions import (
     ROLES_BACKFILL_SLASH_COMMANDS,
     handle_interaction,
     role_slash_commands,
 )
-from contributor_bot.matcher import DiscordMemberInfo
-from contributor_bot.roles_sync import (
+from aria.engagement.matcher import DiscordMemberInfo
+from aria.engagement.roles_sync import (
     RolesPollResult,
     format_backfill_result,
     has_pending_backfill,
@@ -26,8 +26,8 @@ from contributor_bot.roles_sync import (
     run_roles_backfill,
     should_run_boot_backfill,
 )
-from contributor_bot.schedule import UTC
-from contributor_bot.store import Store
+from aria.core.schedule import UTC
+from aria.core.store import Store
 
 
 def minimal_roles_env(directory: str, **extra: str) -> dict[str, str]:
@@ -147,9 +147,9 @@ class ZeroOAuthConfigAndCommandsTests(unittest.TestCase):
                     target(*args)
             return Started()
 
-        with mock.patch("contributor_bot.interactions.threading.Thread", inline_thread), \
-             mock.patch("contributor_bot.roles_sync.run_roles_backfill", return_value=None) as run_bf, \
-             mock.patch("contributor_bot.interactions.edit_original_interaction", side_effect=lambda *a: edits.append(a)):
+        with mock.patch("aria.core.interactions.threading.Thread", inline_thread), \
+             mock.patch("aria.engagement.roles_sync.run_roles_backfill", return_value=None) as run_bf, \
+             mock.patch("aria.core.interactions.edit_original_interaction", side_effect=lambda *a: edits.append(a)):
             mod_resp = handle_interaction(
                 self.config,
                 self.store,
@@ -188,9 +188,9 @@ class ZeroOAuthConfigAndCommandsTests(unittest.TestCase):
                     target(*args)
             return Started()
 
-        with mock.patch("contributor_bot.interactions.threading.Thread", inline_thread), \
-             mock.patch("contributor_bot.interactions.fetch_open_pulls_for_author", return_value=([], 0)), \
-             mock.patch("contributor_bot.interactions.edit_original_interaction", side_effect=lambda *a: edits.append(a)):
+        with mock.patch("aria.core.interactions.threading.Thread", inline_thread), \
+             mock.patch("aria.core.interactions.fetch_open_pulls_for_author", return_value=([], 0)), \
+             mock.patch("aria.core.interactions.edit_original_interaction", side_effect=lambda *a: edits.append(a)):
             resp = handle_interaction(
                 self.config,
                 self.store,
@@ -275,8 +275,8 @@ class AutoRolesPollerTests(unittest.TestCase):
             return []
 
         now = datetime(2026, 11, 27, 15, 0, tzinfo=UTC)
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role, \
-             mock.patch("contributor_bot.rewards.post_message", return_value={"id": "900"}) as post_msg:
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role, \
+             mock.patch("aria.engagement.rewards.post_message", return_value={"id": "900"}) as post_msg:
             res = poll_merged_prs_for_roles(
                 self.config,
                 self.store,
@@ -320,8 +320,8 @@ class AutoRolesPollerTests(unittest.TestCase):
         add_role.reset_mock()
         post_msg.reset_mock()
         fetch_calls = []
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role2, \
-             mock.patch("contributor_bot.rewards.post_message") as post_msg2:
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role2, \
+             mock.patch("aria.engagement.rewards.post_message") as post_msg2:
             res2 = poll_merged_prs_for_roles(
                 self.config,
                 self.store,
@@ -382,8 +382,8 @@ class AutoRolesPollerTests(unittest.TestCase):
             "user": {"login": "veteran-dev", "id": 701, "type": "User"},
             "author_association": "CONTRIBUTOR", "labels": [],
         }
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role, \
-             mock.patch("contributor_bot.rewards.post_message", return_value={"id": "901"}):
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role, \
+             mock.patch("aria.engagement.rewards.post_message", return_value={"id": "901"}):
             res1 = poll_merged_prs_for_roles(
                 self.config,
                 self.store,
@@ -417,8 +417,8 @@ class AutoRolesPollerTests(unittest.TestCase):
             "user": {"login": "veteran-dev", "id": 701, "type": "User"},
             "author_association": "CONTRIBUTOR", "labels": [],
         }
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role2, \
-             mock.patch("contributor_bot.rewards.post_message", return_value={"id": "902"}) as post_msg2:
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role2, \
+             mock.patch("aria.engagement.rewards.post_message", return_value={"id": "902"}) as post_msg2:
             res2 = poll_merged_prs_for_roles(
                 self.config,
                 self.store,
@@ -439,8 +439,8 @@ class AutoRolesPollerTests(unittest.TestCase):
         self.assertEqual(post_msg2.call_args.args[2]["content"], "<@4001> just became an oss champion 🎉")
 
     def test_fetch_author_merged_count_search_query_and_validation(self):
-        with mock.patch("contributor_bot.api._pace_github_search"), \
-             mock.patch("contributor_bot.api._request_json", return_value={"total_count": 14, "incomplete_results": False, "items": []}) as req:
+        with mock.patch("aria.core.api._pace_github_search"), \
+             mock.patch("aria.core.api._request_json", return_value={"total_count": 14, "incomplete_results": False, "items": []}) as req:
             count = fetch_author_merged_count("BerriAI/litellm", "octocat", "tok")
         self.assertEqual(count, 14)
         url = req.call_args.args[0].full_url
@@ -482,9 +482,9 @@ class AutoRolesBackfillTests(unittest.TestCase):
             },
         }
         now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role, \
-             mock.patch("contributor_bot.rewards.post_message") as reward_post, \
-             mock.patch("contributor_bot.roles_sync.post_message", return_value={"id": "999"}) as summary_post:
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role, \
+             mock.patch("aria.engagement.rewards.post_message") as reward_post, \
+             mock.patch("aria.engagement.roles_sync.post_message", return_value={"id": "999"}) as summary_post:
             res = run_roles_backfill(
                 self.config,
                 self.store,
@@ -537,8 +537,8 @@ class AutoRolesBackfillTests(unittest.TestCase):
             "author_association": "FIRST_TIME_CONTRIBUTOR", "labels": [],
         }
         now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role, \
-             mock.patch("contributor_bot.roles_sync.post_message", return_value={"id": "999"}) as summary_post:
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role, \
+             mock.patch("aria.engagement.roles_sync.post_message", return_value={"id": "999"}) as summary_post:
             res = run_roles_backfill(
                 cfg,
                 self.store,
@@ -562,7 +562,7 @@ class AutoRolesBackfillTests(unittest.TestCase):
         self.assertEqual(summary_post.call_count, 1)
 
     def test_main_run_loop_runs_daily_roles_after_summary_and_independently_on_summary_failure(self):
-        from contributor_bot.main import _run_loop
+        from aria.main import _run_loop
 
         stop_event = threading.Event()
         events = []
@@ -590,11 +590,11 @@ class AutoRolesBackfillTests(unittest.TestCase):
             MERGED_WEEKLY_ENABLED="true",
             ROLES_BACKFILL_ON_BOOT="true",
         ))
-        with mock.patch("contributor_bot.main.log_weekly_boot_status"), \
-             mock.patch("contributor_bot.main.post_weekly_if_due", side_effect=failing_weekly), \
-             mock.patch("contributor_bot.main.run_daily_roles_if_due", side_effect=fake_daily_roles), \
-             mock.patch("contributor_bot.main._run_boot_backfill", side_effect=fake_boot), \
-             mock.patch("contributor_bot.main.threading.Thread", inline_thread):
+        with mock.patch("aria.main.log_weekly_boot_status"), \
+             mock.patch("aria.main.post_weekly_if_due", side_effect=failing_weekly), \
+             mock.patch("aria.main.run_daily_roles_if_due", side_effect=fake_daily_roles), \
+             mock.patch("aria.main._run_boot_backfill", side_effect=fake_boot), \
+             mock.patch("aria.main.threading.Thread", inline_thread):
             _run_loop(cfg, stop_event, store=self.store, gateway=None)
 
         self.assertEqual(events, ["weekly_summary_failed", "boot_backfill", "daily_roles"])
@@ -756,8 +756,8 @@ class DailyRolesSchedulerTests(unittest.TestCase):
 
         # 1) All 3 contributors fit in ONE batched message instead of 3 separate messages!
         posted = []
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role, \
-             mock.patch("contributor_bot.rewards.post_message", side_effect=lambda ch, tok, body: (posted.append(body), {"id": "1"})[1]):
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role, \
+             mock.patch("aria.engagement.rewards.post_message", side_effect=lambda ch, tok, body: (posted.append(body), {"id": "1"})[1]):
             res = run_daily_roles_if_due(
                 self.config,
                 self.store,
@@ -785,8 +785,8 @@ class DailyRolesSchedulerTests(unittest.TestCase):
 
         # 2) Next day with zero new grants (no new PRs) posts NOTHING and marks the day complete!
         day2 = datetime(2026, 11, 28, 15, 0, tzinfo=UTC)
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role_zero, \
-             mock.patch("contributor_bot.rewards.post_message") as post_zero, \
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role_zero, \
+             mock.patch("aria.engagement.rewards.post_message") as post_zero, \
              self.assertLogs(level="INFO") as zero_logs:
             res_zero = run_daily_roles_if_due(
                 self.config,
@@ -810,8 +810,8 @@ class DailyRolesSchedulerTests(unittest.TestCase):
         self.addCleanup(chunk_store.close)
         reset_roles_daily_scheduler_state()
         chunked_posts = []
-        with mock.patch("contributor_bot.rewards.add_member_role"), \
-             mock.patch("contributor_bot.rewards.post_message", side_effect=lambda ch, tok, body: (chunked_posts.append(body), {"id": "2"})[1]):
+        with mock.patch("aria.engagement.rewards.add_member_role"), \
+             mock.patch("aria.engagement.rewards.post_message", side_effect=lambda ch, tok, body: (chunked_posts.append(body), {"id": "2"})[1]):
             run_daily_roles_if_due(
                 self.config,
                 chunk_store,
@@ -867,8 +867,8 @@ class DailyRolesSchedulerTests(unittest.TestCase):
             return {901}
 
         now1 = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role1, \
-             mock.patch("contributor_bot.roles_sync.post_message", return_value={"id": "1"}):
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role1, \
+             mock.patch("aria.engagement.roles_sync.post_message", return_value={"id": "1"}):
             r1 = run_roles_backfill(
                 cfg,
                 self.store,
@@ -897,8 +897,8 @@ class DailyRolesSchedulerTests(unittest.TestCase):
         seen_windows.clear()
         stop_after["n"] = 1
         now2 = datetime(2026, 11, 20, 14, 0, tzinfo=UTC)
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role2, \
-             mock.patch("contributor_bot.roles_sync.post_message", return_value={"id": "2"}):
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role2, \
+             mock.patch("aria.engagement.roles_sync.post_message", return_value={"id": "2"}):
             r2 = run_roles_backfill(
                 cfg,
                 self.store,
@@ -921,8 +921,8 @@ class DailyRolesSchedulerTests(unittest.TestCase):
         # A daily run in between MUST NOT touch historical backfill windows (7-day rolling window only).
         daily_windows = []
         daily_day = datetime(2026, 11, 21, 15, 0, tzinfo=UTC)
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role_daily, \
-             mock.patch("contributor_bot.rewards.post_message") as post_daily:
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role_daily, \
+             mock.patch("aria.engagement.rewards.post_message") as post_daily:
             run_daily_roles_if_due(
                 cfg,
                 self.store,
@@ -942,8 +942,8 @@ class DailyRolesSchedulerTests(unittest.TestCase):
         # Run 3: Mod runs /roles-backfill again to finish the final Sep window until completed=True!
         seen_windows.clear()
         stop_after["n"] = 10
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role3, \
-             mock.patch("contributor_bot.roles_sync.post_message", return_value={"id": "3"}):
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role3, \
+             mock.patch("aria.engagement.roles_sync.post_message", return_value={"id": "3"}):
             r3 = run_roles_backfill(
                 cfg,
                 self.store,
@@ -1008,8 +1008,8 @@ class DailyRolesSchedulerTests(unittest.TestCase):
             search_windows.append((start, end))
             return {1402, 1403}
 
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role, \
-             mock.patch("contributor_bot.rewards.post_message", return_value={"id": "99"}):
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role, \
+             mock.patch("aria.engagement.rewards.post_message", return_value={"id": "99"}):
             res = run_daily_roles_if_due(
                 self.config,
                 self.store,
@@ -1031,8 +1031,8 @@ class DailyRolesSchedulerTests(unittest.TestCase):
         self.assertEqual(granted_users, {"7101", "7105"})
 
     def test_weekly_summary_matches_are_persisted_and_reused_without_llm_by_daily_roles(self):
-        from contributor_bot.matcher import MatchDetail
-        from contributor_bot.weekly import WEEKLY_HEADER, WeeklyReport, post_weekly_if_due, reset_weekly_scheduler_state
+        from aria.engagement.matcher import MatchDetail
+        from aria.engagement.weekly import WEEKLY_HEADER, WeeklyReport, post_weekly_if_due, reset_weekly_scheduler_state
 
         reset_weekly_scheduler_state()
         fri_ten = datetime(2026, 11, 27, 15, 0, tzinfo=UTC)
@@ -1054,7 +1054,7 @@ class DailyRolesSchedulerTests(unittest.TestCase):
                 ),
             ),
         )
-        with mock.patch("contributor_bot.weekly.build_weekly_report", return_value=fake_report):
+        with mock.patch("aria.engagement.weekly.build_weekly_report", return_value=fake_report):
             post_weekly_if_due(
                 self.config,
                 self.store,
@@ -1072,9 +1072,9 @@ class DailyRolesSchedulerTests(unittest.TestCase):
         # Daily roles run immediately after: even with 0 newly polled PRs and NO LLM/member access,
         # grants Contributor directly from github_discord_matches and announces once!
         posted = []
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role, \
-             mock.patch("contributor_bot.rewards.post_message", side_effect=lambda ch, tok, body: (posted.append(body), {"id": "2"})[1]), \
-             mock.patch("contributor_bot.roles_sync.match_community_contributors_with_diagnostics", side_effect=AssertionError("must reuse stored match without LLM")):
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role, \
+             mock.patch("aria.engagement.rewards.post_message", side_effect=lambda ch, tok, body: (posted.append(body), {"id": "2"})[1]), \
+             mock.patch("aria.engagement.roles_sync.match_community_contributors_with_diagnostics", side_effect=AssertionError("must reuse stored match without LLM")):
             res = run_daily_roles_if_due(
                 self.config,
                 self.store,
@@ -1129,8 +1129,8 @@ class DailyRolesSchedulerTests(unittest.TestCase):
                 raise TransientAPIError("rate limit")
             return []
 
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role1, \
-             mock.patch("contributor_bot.roles_sync.post_message", return_value={"id": "1"}):
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role1, \
+             mock.patch("aria.engagement.roles_sync.post_message", return_value={"id": "1"}):
             r1 = run_roles_backfill(
                 cfg,
                 self.store,
@@ -1170,8 +1170,8 @@ class DailyRolesSchedulerTests(unittest.TestCase):
                 return []
             raise AssertionError(f"unexpected re-fetch: {url}")
 
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role2, \
-             mock.patch("contributor_bot.roles_sync.post_message", return_value={"id": "2"}):
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role2, \
+             mock.patch("aria.engagement.roles_sync.post_message", return_value={"id": "2"}):
             r2 = run_roles_backfill(
                 cfg,
                 self.store,
@@ -1191,7 +1191,7 @@ class DailyRolesSchedulerTests(unittest.TestCase):
 
     def test_priority_pool_matches_seven_day_joiners_before_full_fallback(self):
         from types import SimpleNamespace
-        from contributor_bot.matcher import (
+        from aria.engagement.matcher import (
             match_community_contributors_with_diagnostics,
             member_from_raw,
             reset_guild_members_cache,

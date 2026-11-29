@@ -17,19 +17,22 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from contributor_bot import engagement_agent, message_router, pr_review_agent, support_agent
-from contributor_bot.config import Config, get_config
-from contributor_bot.matcher import DiscordMemberInfo
-from contributor_bot.review_agent import execute_tool
-from contributor_bot.schedule import UTC
-from contributor_bot.store import Store
-from contributor_bot.support_agent import (
+from aria.core import message_router
+from aria.engagement import engagement_agent
+from aria.pr_review import pr_review_agent
+from aria.support import support_agent
+from aria.core.config import Config, get_config
+from aria.engagement.matcher import DiscordMemberInfo
+from aria.pr_review.review_agent import execute_tool
+from aria.core.schedule import UTC
+from aria.core.store import Store
+from aria.support.support_agent import (
     LiteLLMKnowledgeBase,
     answer_support_question,
     format_support_reply,
     reset_support_cooldowns,
 )
-from contributor_bot.tracing import (
+from aria.core.tracing import (
     AGENT_ENGAGEMENT,
     AGENT_PR_REVIEW,
     AGENT_SUPPORT,
@@ -321,10 +324,10 @@ class ThreeAgentsArchitectureTests(unittest.TestCase):
             function_tool=lambda fn=None, **kw: fn if callable(fn) else (lambda f: f),
             set_tracing_disabled=lambda _flag: None,
         )
-        with mock.patch("contributor_bot.review_agent._load_sdk", return_value=sdk), \
-             mock.patch("contributor_bot.review_agent._post_text"), \
-             mock.patch("contributor_bot.review_agent.tool_lookup_contributor", return_value='{"github_login":"octocat"}'), \
-             mock.patch.dict("contributor_bot.review_agent._HANDLERS", {"lookup_contributor": lambda _ctx, _args: '{"github_login":"octocat"}'}):
+        with mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk), \
+             mock.patch("aria.pr_review.review_agent._post_text"), \
+             mock.patch("aria.pr_review.review_agent.tool_lookup_contributor", return_value='{"github_login":"octocat"}'), \
+             mock.patch.dict("aria.pr_review.review_agent._HANDLERS", {"lookup_contributor": lambda _ctx, _args: '{"github_login":"octocat"}'}):
             pr_review_agent.run_review(config, self.store, 1234, "999888777", mode="review")
 
         # 2. support_agent: routed support question with mocked KB
@@ -426,8 +429,8 @@ class MessageRouterTests(unittest.TestCase):
             "author": {"id": "710000000000000001", "bot": False},
             "content": "can you review https://github.com/BerriAI/litellm/pull/9999?",
         }
-        with mock.patch("contributor_bot.review_job._spawn_review") as spawn, \
-             mock.patch("contributor_bot.review_job.acknowledge_message"):
+        with mock.patch("aria.pr_review.review_job._spawn_review") as spawn, \
+             mock.patch("aria.pr_review.review_job.acknowledge_message"):
             decision = message_router.route_and_dispatch_message(
                 config, self.store, "333333333333333333", msg
             )
@@ -820,9 +823,9 @@ class LensObservabilityParityTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_engagement_agent_role_match_and_grant_spans_attributes_events_and_nested_llm(self) -> None:
-        from contributor_bot.matcher import _compute_attempt_signature, score_author_against_members, GitHubAuthorProfile
-        from contributor_bot.roles_sync import poll_merged_prs_for_roles
-        from contributor_bot.tracing import OPENINFERENCE_INPUT_VALUE_ATTR, OPENINFERENCE_OUTPUT_VALUE_ATTR, child_span
+        from aria.engagement.matcher import _compute_attempt_signature, score_author_against_members, GitHubAuthorProfile
+        from aria.engagement.roles_sync import poll_merged_prs_for_roles
+        from aria.core.tracing import OPENINFERENCE_INPUT_VALUE_ATTR, OPENINFERENCE_OUTPUT_VALUE_ATTR, child_span
 
         config = _base_config(
             self.db_path,
@@ -1042,7 +1045,7 @@ class LensObservabilityParityTests(unittest.TestCase):
         with (
             mock.patch.dict(sys.modules, {"litellm": fake_litellm}),
             mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}),
-            mock.patch("contributor_bot.rewards.add_member_role", side_effect=lambda _g, uid, rid, _t, **_kw: role_api_calls.append((uid, rid))),
+            mock.patch("aria.engagement.rewards.add_member_role", side_effect=lambda _g, uid, rid, _t, **_kw: role_api_calls.append((uid, rid))),
         ):
             summary = poll_merged_prs_for_roles(
                 config,
@@ -1203,9 +1206,9 @@ class LensObservabilityParityTests(unittest.TestCase):
         self.assertIn("roles_granted_silent", root_event_names)
 
     def test_pr_review_agent_observability_decision_verdict_findings_and_skips(self) -> None:
-        from contributor_bot import review_job
-        from contributor_bot.review_agent import AgentResult, ReviewContext, tool_submit_verdict
-        from contributor_bot.tracing import OPENINFERENCE_INPUT_VALUE_ATTR, OPENINFERENCE_OUTPUT_VALUE_ATTR
+        from aria.pr_review import review_job
+        from aria.pr_review.review_agent import AgentResult, ReviewContext, tool_submit_verdict
+        from aria.core.tracing import OPENINFERENCE_INPUT_VALUE_ATTR, OPENINFERENCE_OUTPUT_VALUE_ATTR
 
         config = _base_config(
             self.db_path,
@@ -1261,7 +1264,7 @@ class LensObservabilityParityTests(unittest.TestCase):
                 diff="",
             )
             ctx.files = []
-            with mock.patch("contributor_bot.review_agent.post_message", return_value={"id": "999888777"}):
+            with mock.patch("aria.pr_review.review_agent.post_message", return_value={"id": "999888777"}):
                 tool_submit_verdict(
                     ctx,
                     {
@@ -1282,9 +1285,9 @@ class LensObservabilityParityTests(unittest.TestCase):
                 )
             return AgentResult("posted verdict", steps=2)
 
-        with mock.patch("contributor_bot.review_job._ensure_thread", return_value="700000000000000012"):
-            with mock.patch("contributor_bot.review_job.fetch_recent_messages", return_value=[]):
-                with mock.patch("contributor_bot.review_agent._run_sdk_session", side_effect=fake_run_sdk):
+        with mock.patch("aria.pr_review.review_job._ensure_thread", return_value="700000000000000012"):
+            with mock.patch("aria.pr_review.review_job.fetch_recent_messages", return_value=[]):
+                with mock.patch("aria.pr_review.review_agent._run_sdk_session", side_effect=fake_run_sdk):
                     res_ok = review_job.perform_review(
                         config,
                         self.store,
@@ -1351,7 +1354,7 @@ class LensObservabilityParityTests(unittest.TestCase):
         self.assertIn("review_skipped", dict(_span_events(agent_spans[3])))
 
     def test_support_agent_observability_detection_kb_retrieval_answer_and_skips(self) -> None:
-        from contributor_bot.tracing import OPENINFERENCE_INPUT_VALUE_ATTR, OPENINFERENCE_OUTPUT_VALUE_ATTR
+        from aria.core.tracing import OPENINFERENCE_INPUT_VALUE_ATTR, OPENINFERENCE_OUTPUT_VALUE_ATTR
 
         config = _base_config(
             self.db_path,
@@ -1361,7 +1364,7 @@ class LensObservabilityParityTests(unittest.TestCase):
         kb.refresh()
 
         # 1. Answered question with KB retrieval, support_answer CHAIN + multi-step litellm.responses (fetch_doc_page -> previous_response_id -> submit_support_decision).
-        from contributor_bot.tracing import child_span as _child_span
+        from aria.core.tracing import child_span as _child_span
 
         support_responses_calls: list[dict] = []
 
@@ -1513,8 +1516,8 @@ class LensObservabilityParityTests(unittest.TestCase):
         self.assertIn("support_skipped", dict(_span_events(agent_spans[2])))
 
     def test_root_agent_spans_set_lens_source_attributes(self) -> None:
-        from contributor_bot import review_job
-        from contributor_bot.tracing import (
+        from aria.pr_review import review_job
+        from aria.core.tracing import (
             AGENT_SOURCE_TITLE_ATTR,
             AGENT_SOURCE_TYPE_ATTR,
             AGENT_SOURCE_URL_ATTR,
@@ -1669,8 +1672,8 @@ class LensObservabilityParityTests(unittest.TestCase):
             self.assertNotIn(AGENT_SOURCE_TITLE_ATTR, cattrs)
 
     def test_responses_pipeline_chains_previous_response_id_and_falls_back_when_stateless(self) -> None:
-        from contributor_bot.tracing import child_span
-        from contributor_bot.weekly import summarize_pr_titles
+        from aria.core.tracing import child_span
+        from aria.engagement.weekly import summarize_pr_titles
 
         config = _base_config(self.db_path)
         calls: list[dict] = []
@@ -1750,7 +1753,7 @@ class PRReviewThreadRehydrationAndRecheckTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_recover_pending_reviews_rehydrates_review_threads_when_skipping_existing_bot_review(self) -> None:
-        from contributor_bot import review_job
+        from aria.pr_review import review_job
 
         config = _base_config(
             self.db_path,
@@ -1811,7 +1814,7 @@ class PRReviewThreadRehydrationAndRecheckTests(unittest.TestCase):
         self.assertEqual(rec_54852["last_reviewed_at"], "2026-11-28T13:20:00+00:00")
 
     def test_handle_thread_message_rehydrates_from_starter_and_handles_aria_mention(self) -> None:
-        from contributor_bot import review_job
+        from aria.pr_review import review_job
 
         config = _base_config(
             self.db_path,
@@ -1872,7 +1875,7 @@ class PRReviewThreadRehydrationAndRecheckTests(unittest.TestCase):
         self.assertEqual(reviewed, [(54805, "recheck")])
 
     def test_handle_thread_message_rehydrates_from_bot_messages_when_starter_unavailable_and_logs_unknown_skip(self) -> None:
-        from contributor_bot import review_job
+        from aria.pr_review import review_job
 
         config = _base_config(
             self.db_path,
@@ -1942,7 +1945,7 @@ class PRReviewThreadRehydrationAndRecheckTests(unittest.TestCase):
         self.assertTrue(any(unknown_thread_id in line and "Skipping" in line for line in cm.output))
 
     def test_wants_recheck_matches_review_again_and_rereview_variants(self) -> None:
-        from contributor_bot.reviews import wants_recheck
+        from aria.pr_review.reviews import wants_recheck
 
         for phrase in (
             "review again",

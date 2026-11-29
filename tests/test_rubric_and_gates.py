@@ -15,14 +15,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from contributor_bot import api, review_agent, triggers
-from contributor_bot.config import Config
-from contributor_bot.difftool import (
+from aria.core import api
+from aria.pr_review import review_agent, triggers
+from aria.core.config import Config
+from aria.pr_review.difftool import (
     compute_lint_delta,
     extract_call_sites_and_counterparts,
     parse_lint_counts,
 )
-from contributor_bot.review_agent import (
+from aria.pr_review.review_agent import (
     STEP_SAFETY_CEILING,
     SYSTEM_PROMPT,
     AgentResult,
@@ -39,9 +40,9 @@ from contributor_bot.review_agent import (
     tool_sibling_layout,
     tool_submit_verdict,
 )
-from contributor_bot.review_github import Snapshot
-from contributor_bot.review_planner import plan_pr_risk_map
-from contributor_bot.reviews import (
+from aria.pr_review.review_github import Snapshot
+from aria.pr_review.review_planner import plan_pr_risk_map
+from aria.pr_review.reviews import (
     SEVERITY_NIT,
     VERDICT_BELOW_STANDARDS,
     VERDICT_LOOKS_GOOD,
@@ -57,7 +58,7 @@ from contributor_bot.reviews import (
     summarize_ci,
     verify_findings,
 )
-from contributor_bot.store import Store
+from aria.core.store import Store
 from evals.review_evals import (
     EVAL_CASES,
     EVAL_CASES_BY_PR,
@@ -401,8 +402,8 @@ class TriggerPermissionCircuitBreakerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             store = Store(Path(tmpdir) / "state.json")
             with (
-                mock.patch("contributor_bot.triggers.gather_snapshot", return_value=snap),
-                mock.patch("contributor_bot.triggers.post_issue_comment", side_effect=fake_post),
+                mock.patch("aria.pr_review.triggers.gather_snapshot", return_value=snap),
+                mock.patch("aria.pr_review.triggers.post_issue_comment", side_effect=fake_post),
                 self.assertLogs(level=logging.INFO) as captured,
             ):
                 triggered_1 = triggers.apply_triggers(cfg, store, 50744, notes.append)
@@ -430,8 +431,8 @@ class TriggerPermissionCircuitBreakerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             store = Store(Path(tmpdir) / "state.json")
             with (
-                mock.patch("contributor_bot.triggers.gather_snapshot", return_value=snap),
-                mock.patch("contributor_bot.triggers.post_issue_comment") as post_mock,
+                mock.patch("aria.pr_review.triggers.gather_snapshot", return_value=snap),
+                mock.patch("aria.pr_review.triggers.post_issue_comment") as post_mock,
             ):
                 triggered = triggers.apply_triggers(cfg, store, 50744, lambda _msg: None)
 
@@ -526,8 +527,8 @@ class DifftoolAndNewToolsTests(unittest.TestCase):
                 ]
             }
             with (
-                mock.patch("contributor_bot.review_agent._github_get_with_accept", return_value=gh_payload),
-                mock.patch("contributor_bot.review_agent._raw_file_text", return_value=(endpoints_src, None)),
+                mock.patch("aria.pr_review.review_agent._github_get_with_accept", return_value=gh_payload),
+                mock.patch("aria.pr_review.review_agent._raw_file_text", return_value=(endpoints_src, None)),
             ):
                 res_gh = json.loads(tool_find_callers(ctx_gh, {"symbol": "mask_sensitive_values"}))
             self.assertEqual(res_gh["source"], "github_code_search")
@@ -544,7 +545,7 @@ class DifftoolAndNewToolsTests(unittest.TestCase):
                     return ("LIT006 = 'cast() requires # cast-ok: <reason>'\n", None)
                 return (None, "not found")
 
-            with mock.patch("contributor_bot.review_agent._raw_file_text", side_effect=fake_raw):
+            with mock.patch("aria.pr_review.review_agent._raw_file_text", side_effect=fake_raw):
                 res = json.loads(tool_repo_rules(ctx, {"topic": "LIT006"}))
             self.assertEqual(res["topic"], "LIT006")
             self.assertTrue(any("cast-ok" in r["lines"] for r in res["excerpts"]))
@@ -577,7 +578,7 @@ class DifftoolAndNewToolsTests(unittest.TestCase):
                     return (base_src, None)
                 return (head_same_src, None)
 
-            with mock.patch("contributor_bot.review_agent._raw_file_text", side_effect=fake_raw_same):
+            with mock.patch("aria.pr_review.review_agent._raw_file_text", side_effect=fake_raw_same):
                 res_same = json.loads(
                     tool_lint_delta(ctx, {"path": "litellm/litellm_core_utils/litellm_logging.py", "checker": "type_discipline"})
                 )
@@ -594,7 +595,7 @@ class DifftoolAndNewToolsTests(unittest.TestCase):
                     return (base_src, None)
                 return (head_worse_src, None)
 
-            with mock.patch("contributor_bot.review_agent._raw_file_text", side_effect=fake_raw_worse):
+            with mock.patch("aria.pr_review.review_agent._raw_file_text", side_effect=fake_raw_worse):
                 res_worse = json.loads(
                     tool_lint_delta(ctx2, {"path": "litellm/litellm_core_utils/litellm_logging.py", "checker": "type_discipline"})
                 )
@@ -625,8 +626,8 @@ class DifftoolAndNewToolsTests(unittest.TestCase):
                 return (None, "not found")
 
             with (
-                mock.patch("contributor_bot.review_agent.github_get_json", side_effect=fake_get),
-                mock.patch("contributor_bot.review_agent._raw_file_text", side_effect=fake_raw),
+                mock.patch("aria.pr_review.review_agent.github_get_json", side_effect=fake_get),
+                mock.patch("aria.pr_review.review_agent._raw_file_text", side_effect=fake_raw),
             ):
                 res = json.loads(tool_sibling_layout(ctx, {"endpoint": "batches"}))
             self.assertEqual(res["endpoint"], "batches")
@@ -842,8 +843,8 @@ class LiveEvalAndForcedFinalTurnTests(unittest.TestCase):
             return fake_result
 
         with (
-            mock.patch("contributor_bot.config.get_config", return_value=_test_config(github_repository="other/repo")) as get_cfg,
-            mock.patch("contributor_bot.review_agent.run_review_session", side_effect=fake_session),
+            mock.patch("aria.core.config.get_config", return_value=_test_config(github_repository="other/repo")) as get_cfg,
+            mock.patch("aria.pr_review.review_agent.run_review_session", side_effect=fake_session),
         ):
             out = _run_live_case(case)
 
@@ -962,7 +963,7 @@ class LiveEvalAndForcedFinalTurnTests(unittest.TestCase):
                 context.verdict_ready = False
                 raise MaxTurnsExceeded()
 
-            with mock.patch("contributor_bot.review_agent._load_sdk", return_value=make_sdk(run_case_a)):
+            with mock.patch("aria.pr_review.review_agent._load_sdk", return_value=make_sdk(run_case_a)):
                 res_a = _run_sdk_session(ctx, "review #50744", cfg)
 
             self.assertIsNone(res_a.exhausted)
@@ -994,7 +995,7 @@ class LiveEvalAndForcedFinalTurnTests(unittest.TestCase):
                 context.verdict_ready = False
                 return SimpleNamespace(final_output="verdict submitted")
 
-            with mock.patch("contributor_bot.review_agent._load_sdk", return_value=make_sdk(run_case_b)):
+            with mock.patch("aria.pr_review.review_agent._load_sdk", return_value=make_sdk(run_case_b)):
                 res_b = _run_sdk_session(ctx, "review #36837", cfg)
 
             self.assertIsNone(res_b.exhausted)
@@ -1020,7 +1021,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
     """Verify warm maintainer tone and all 4 live-eval fixes from 1228f1b."""
 
     def test_maintainer_tone_with_md_file_and_two_findings(self) -> None:
-        from contributor_bot.reviews import analyze_pr_files, format_finding_bullet, render_review, resolve_verdict
+        from aria.pr_review.reviews import analyze_pr_files, format_finding_bullet, render_review, resolve_verdict
 
         gate = assess_gate(
             bots=(),
@@ -1081,7 +1082,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertNotIn("—", rendered)
 
     def test_maintainer_tone_md_only_and_clean(self) -> None:
-        from contributor_bot.reviews import render_review
+        from aria.pr_review.reviews import render_review
 
         md_only = render_review(
             VERDICT_NEEDS_WORK,
@@ -1098,7 +1099,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertEqual(len(clean.splitlines()), 1)
 
     def test_note_finding_and_forced_submit_never_drop_discovered_findings(self) -> None:
-        from contributor_bot.review_agent import (
+        from aria.pr_review.review_agent import (
             _WRAP_UP_NOTICE,
             _build_recovery_prompt,
             _usage_hooks,
@@ -1154,7 +1155,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
             self.assertIn("Found TeamNotFoundError on UI_TEAM_ID", rec)
 
     def test_hot_path_regex_scanner_flags_48213_style_per_request_regex(self) -> None:
-        from contributor_bot.reviews import analyze_pr_files, scan_patch_hot_path_regex
+        from aria.pr_review.reviews import analyze_pr_files, scan_patch_hot_path_regex
 
         patch = (
             "@@ -10,2 +10,8 @@ def sanitize_body(body: str) -> str:\n"
@@ -1178,7 +1179,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertTrue(signals["hot_path_regex_signals"])
 
     def test_openai_agents_tracing_disabled_unconditionally_at_startup(self) -> None:
-        from contributor_bot.tracing import configure_litellm_tracing, disable_openai_agents_tracing
+        from aria.core.tracing import configure_litellm_tracing, disable_openai_agents_tracing
 
         recorded: list[bool] = []
         fake_agents = SimpleNamespace(set_tracing_disabled=lambda flag: recorded.append(bool(flag)))
@@ -1189,8 +1190,8 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertEqual(recorded, [True, True])
 
     def test_workflow_runs_count_single_source_of_truth_for_50744(self) -> None:
-        from contributor_bot.review_agent import tool_review_bundle
-        from contributor_bot.reviews import summarize_workflow_runs
+        from aria.pr_review.review_agent import tool_review_bundle
+        from aria.pr_review.reviews import summarize_workflow_runs
 
         # 12 raw workflow runs where "Tests" appears twice -> 11 unique workflows waiting approval.
         raw_runs = [{"name": f"wf-{i}", "status": "action_required", "conclusion": "action_required"} for i in range(10)]
@@ -1238,7 +1239,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertEqual(kept[1]["severity"], "suggestion")
 
     def test_contributor_comment_filters_internal_status_lines_and_omits_actions_approval_promise(self) -> None:
-        from contributor_bot.reviews import render_review
+        from aria.pr_review.reviews import render_review
 
         # Internal status lines and Actions approval never leak into contributor bullets,
         # and Aria never promises "I'll approve the CI workflows so they can run."
@@ -1263,7 +1264,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
             self.assertNotIn(leaked, low)
 
     def test_contributor_comment_moves_praise_out_of_do_better_and_uses_warm_approval_when_no_findings(self) -> None:
-        from contributor_bot.reviews import render_review
+        from aria.pr_review.reviews import render_review
 
         # Praise ("The root-cause fix looks right to me.") never goes into a "do better" list,
         # and when no actionable findings remain (even with internal status lines), uses the warm approval form.
@@ -1313,7 +1314,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertIn("litellm/integrations/telemetry.py:42:", bullet_lines[0])
 
     def test_contributor_comment_never_truncates_bullets_mid_sentence(self) -> None:
-        from contributor_bot.reviews import _truncate_words, clean_review_text, render_review
+        from aria.pr_review.reviews import _truncate_words, clean_review_text, render_review
 
         # Rule 4: Long multi-sentence text trims at a sentence boundary with no "..." and no dangling fragment.
         long_text = (
@@ -1347,7 +1348,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertTrue(bullet_lines[0].endswith("."))
 
     def test_team_auth_signal_surfaces_sentinel_team_ids_for_36837(self) -> None:
-        from contributor_bot.reviews import analyze_pr_files, scan_patch_team_auth_signals
+        from aria.pr_review.reviews import analyze_pr_files, scan_patch_team_auth_signals
 
         patch = (
             "@@ -110,4 +110,8 @@ async def _check_team(team_id: str, prisma_client):\n"
@@ -1373,7 +1374,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         )
 
     def test_hot_path_regex_signal_demands_concrete_worst_case_analysis_for_48213(self) -> None:
-        from contributor_bot.reviews import scan_patch_hot_path_regex
+        from aria.pr_review.reviews import scan_patch_hot_path_regex
 
         patch = (
             "@@ -161,4 +162,8 @@ def _has_int_outside_orjson_range(body: bytes) -> bool:\n"
@@ -1391,7 +1392,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertIn("note_finding", combined)
 
     def test_reviewer_notes_and_tool_failure_caveats_stay_maintainer_only_and_clean_pr_gets_warm_approval(self) -> None:
-        from contributor_bot.reviews import render_review
+        from aria.pr_review.reviews import render_review
 
         # Case 1: Clean PR (#55001) where the ONLY items submitted are reviewer_notes (tagged by kind and/or tool error).
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1467,7 +1468,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertEqual(len(ver["reviewer_notes"]), 2)
 
     def test_praise_lead_in_stripped_from_defect_and_summary_used_only_for_one_line_praise(self) -> None:
-        from contributor_bot.reviews import render_review
+        from aria.pr_review.reviews import render_review
 
         with tempfile.TemporaryDirectory() as tmpdir:
             store = Store(Path(tmpdir) / "state.json")
@@ -1504,7 +1505,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertIn("update_credential still overwrites nested masked secrets", bullet_lines[0])
 
     def test_sdk_router_signal_flags_38113_non_proxy_llm_router_access(self) -> None:
-        from contributor_bot.reviews import analyze_pr_files, scan_patch_sdk_router_signals
+        from aria.pr_review.reviews import analyze_pr_files, scan_patch_sdk_router_signals
 
         patch = (
             "@@ -338,4 +340,9 @@ async def async_pre_call_deployment_hook(\n"

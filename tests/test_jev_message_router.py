@@ -7,15 +7,15 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from contributor_bot import message_router
-from contributor_bot.config import Config
-from contributor_bot.routing import TierClassifier
-from contributor_bot.store import Store
-from contributor_bot.support_agent import (
+from aria.core import message_router
+from aria.core.config import Config
+from aria.core.routing import TierClassifier
+from aria.core.store import Store
+from aria.support.support_agent import (
     LiteLLMKnowledgeBase,
     reset_support_cooldowns,
 )
-from contributor_bot.tracing import (
+from aria.core.tracing import (
     AGENT_PR_REVIEW,
     AGENT_SUPPORT,
     OPENINFERENCE_AGENT_NAME_ATTR,
@@ -326,8 +326,8 @@ class JevMessageRouterTests(unittest.TestCase):
             "content": "hey aria could you review https://github.com/BerriAI/litellm/pull/4567?",
         }
 
-        with mock.patch("contributor_bot.review_job._spawn_review") as spawn, \
-             mock.patch("contributor_bot.review_job.acknowledge_message"):
+        with mock.patch("aria.pr_review.review_job._spawn_review") as spawn, \
+             mock.patch("aria.pr_review.review_job.acknowledge_message"):
             decision = message_router.route_and_dispatch_message(
                 cfg,
                 self.store,

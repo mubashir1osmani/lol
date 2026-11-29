@@ -6,17 +6,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from contributor_bot.api import search_guild_messages
-from contributor_bot.config import Config, get_config
-from contributor_bot.interactions import handle_interaction
-from contributor_bot.links_backfill import (
+from aria.core.api import search_guild_messages
+from aria.core.config import Config, get_config
+from aria.core.interactions import handle_interaction
+from aria.engagement.links_backfill import (
     GUILD_SEARCH_MAX_OFFSET,
     backfill_pr_link_posters_from_review_threads,
     extract_pr_links_from_text,
     record_pr_links_from_message,
     run_links_backfill,
 )
-from contributor_bot.matcher import (
+from aria.engagement.matcher import (
     DEFAULT_MATCH_MODEL,
     MAX_CANDIDATES_PER_AUTHOR,
     PROFILE_README_MAX_BYTES,
@@ -30,9 +30,9 @@ from contributor_bot.matcher import (
     match_community_contributors_with_diagnostics,
     score_author_against_members,
 )
-from contributor_bot.roles_sync import _search_merged_numbers_per_day
-from contributor_bot.store import Store
-from contributor_bot.weekly import _search_merged_pages
+from aria.engagement.roles_sync import _search_merged_numbers_per_day
+from aria.core.store import Store
+from aria.engagement.weekly import _search_merged_pages
 
 
 class TestCompletePRFetch(unittest.TestCase):
@@ -103,7 +103,7 @@ class TestCompletePRFetch(unittest.TestCase):
                 }
             return {"total_count": 0, "items": []}
 
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_github), \
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_github), \
                 self.assertLogs(level="WARNING") as logs:
             rows, rate_limited = _search_merged_pages(
                 "BerriAI/litellm", since, "gh-tok", until=until
@@ -141,7 +141,7 @@ class TestCompletePRFetch(unittest.TestCase):
                 ],
             }
 
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_github):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_github):
             rows, _rl = _search_merged_pages("BerriAI/litellm", since, "tok", until=until)
 
         self.assertEqual([r["number"] for r in rows], [2, 3])
@@ -167,7 +167,7 @@ class TestCompletePRFetch(unittest.TestCase):
                 ],
             }
 
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_github), \
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_github), \
                 self.assertLogs(level="WARNING") as logs:
             nums = _search_merged_numbers_per_day("BerriAI/litellm", since, until, "tok")
 
@@ -297,7 +297,7 @@ class TestPRLinkPosterSignal(unittest.TestCase):
         ]
         sleeps = []
 
-        with mock.patch("contributor_bot.api._open_request", side_effect=responses):
+        with mock.patch("aria.core.api._open_request", side_effect=responses):
             payload = search_guild_messages(
                 "333", "github.com/BerriAI/litellm/pull", "tok", offset=0, sleep_fn=sleeps.append
             )
@@ -338,8 +338,8 @@ class TestPRLinkPosterSignal(unittest.TestCase):
             done_evt.set()
             return None
 
-        with mock.patch("contributor_bot.links_backfill.run_links_backfill", side_effect=_fake_bf) as mocked_bf, \
-                mock.patch("contributor_bot.interactions.edit_original_interaction"):
+        with mock.patch("aria.engagement.links_backfill.run_links_backfill", side_effect=_fake_bf) as mocked_bf, \
+                mock.patch("aria.core.interactions.edit_original_interaction"):
             mod_reply = handle_interaction(cfg, self.store, mod_interaction)
             self.assertTrue(done_evt.wait(timeout=2.0))
         self.assertEqual(mod_reply["type"], 5)
@@ -367,7 +367,7 @@ class TestPRLinkPosterSignal(unittest.TestCase):
         # Jump right near the upper cap by overriding GUILD_SEARCH_MAX_OFFSET in a quick test
         # AND verify the constant itself is 9975.
         self.assertEqual(GUILD_SEARCH_MAX_OFFSET, 9975)
-        with mock.patch("contributor_bot.links_backfill.GUILD_SEARCH_MAX_OFFSET", 50):
+        with mock.patch("aria.engagement.links_backfill.GUILD_SEARCH_MAX_OFFSET", 50):
             res = run_links_backfill(cfg, self.store, search_fn=fake_search, sleep_fn=lambda _: None)
 
         self.assertIsNotNone(res)

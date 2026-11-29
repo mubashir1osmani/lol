@@ -12,11 +12,12 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
-from contributor_bot import pr_review_agent, review_agent, review_job, tracing
-from contributor_bot.config import Config, get_config
-from contributor_bot.poller import extract_pr_numbers_ordered
-from contributor_bot.review_agent import AgentResult, ReviewContext, _run_sdk_session
-from contributor_bot.review_planner import (
+from aria.core import tracing
+from aria.pr_review import pr_review_agent, review_agent, review_job
+from aria.core.config import Config, get_config
+from aria.engagement.poller import extract_pr_numbers_ordered
+from aria.pr_review.review_agent import AgentResult, ReviewContext, _run_sdk_session
+from aria.pr_review.review_planner import (
     PRReviewOutcome,
     ReviewPlan,
     compose_consolidated_review,
@@ -24,8 +25,8 @@ from contributor_bot.review_planner import (
     scrub_ai_tells,
     split_review_chunks,
 )
-from contributor_bot.reviews import VERDICT_LOOKS_GOOD, VERDICT_NEEDS_WORK, discord_length
-from contributor_bot.routing import (
+from aria.pr_review.reviews import VERDICT_LOOKS_GOOD, VERDICT_NEEDS_WORK, discord_length
+from aria.core.routing import (
     FALLBACK_REVIEW_MODEL,
     FAST_MODEL,
     STRONG_REVIEW_MODEL,
@@ -34,7 +35,7 @@ from contributor_bot.routing import (
     select_review_model,
     supports_custom_temperature,
 )
-from contributor_bot.store import Store
+from aria.core.store import Store
 
 try:
     from opentelemetry.sdk.trace import TracerProvider as SdkTracerProvider
@@ -239,7 +240,7 @@ class AutorouterModelSelectionTests(unittest.TestCase):
             set_tracing_disabled=lambda _d: None,
         )
         ctx = ReviewContext(config=cfg, store=None, number=54805, thread_id="900", post_to_discord=False)
-        with mock.patch("contributor_bot.review_agent._load_sdk", return_value=sdk):
+        with mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk):
             result = _run_sdk_session(ctx, "review #54805", cfg)
 
         self.assertEqual(seen_models, [STRONG_REVIEW_MODEL, FALLBACK_REVIEW_MODEL])
@@ -764,7 +765,7 @@ class EndToEndMultiPrPlanExecuteComposeTests(unittest.TestCase):
         """Default config must NOT run boot recovery or REST polling when the gateway is configured
         (even while gateway.connected is False during boot or transient disconnects)."""
         import threading
-        from contributor_bot import main as bot_main
+        from aria import main as bot_main
 
         cfg = replace(self.config, pr_review_enabled=True, review_boot_recovery=False, announcements_enabled=False)
         fake_gateway = SimpleNamespace(connected=threading.Event())  # NOT connected!
@@ -779,7 +780,7 @@ class EndToEndMultiPrPlanExecuteComposeTests(unittest.TestCase):
         with (
             mock.patch.object(bot_main, "recover_pending_reviews") as mock_recover,
             mock.patch.object(bot_main, "poll_review_channels") as mock_poll,
-            mock.patch("contributor_bot.pr_review_agent.poll_review_thread_lifecycle"),
+            mock.patch("aria.pr_review.pr_review_agent.poll_review_thread_lifecycle"),
             mock.patch.object(stop_event, "wait", side_effect=stop_after_one),
         ):
             bot_main._run_loop(cfg, stop_event, store=self.store, gateway=fake_gateway)
@@ -793,7 +794,7 @@ class EndToEndMultiPrPlanExecuteComposeTests(unittest.TestCase):
         with (
             mock.patch.object(bot_main, "recover_pending_reviews") as mock_recover_2,
             mock.patch.object(bot_main, "poll_review_channels") as mock_poll_2,
-            mock.patch("contributor_bot.pr_review_agent.poll_review_thread_lifecycle"),
+            mock.patch("aria.pr_review.pr_review_agent.poll_review_thread_lifecycle"),
             mock.patch.object(stop_event_2, "wait", side_effect=lambda _s: (stop_event_2.set(), True)[1]),
         ):
             bot_main._run_loop(
@@ -815,7 +816,7 @@ class FullRealOtelLensTraceTests(unittest.TestCase):
         review_job.reset_plan_dedupe_for_tests()
 
     def tearDown(self) -> None:
-        from contributor_bot import async_loop
+        from aria.core import async_loop
 
         async_loop.shutdown_shared_loop()
         tracing._reset_tracing_state()
@@ -837,8 +838,8 @@ class FullRealOtelLensTraceTests(unittest.TestCase):
         if not HAS_OTEL_SDK:
             self.skipTest("opentelemetry-sdk not installed")
 
-        from contributor_bot.review_github import Snapshot
-        from contributor_bot.tracing import (
+        from aria.pr_review.review_github import Snapshot
+        from aria.core.tracing import (
             OPENINFERENCE_AGENT_NAME_ATTR,
             OPENINFERENCE_INPUT_VALUE_ATTR,
             OPENINFERENCE_OUTPUT_VALUE_ATTR,

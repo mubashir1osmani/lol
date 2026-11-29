@@ -8,10 +8,10 @@ from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request
 
-from contributor_bot import api
-from contributor_bot.config import Config, get_config
-from contributor_bot.poller import extract_pr_numbers
-from contributor_bot.state import load_state, save_state
+from aria.core import api
+from aria.core.config import Config, get_config
+from aria.engagement.poller import extract_pr_numbers
+from aria.core.state import load_state, save_state
 
 
 def message(message_id, user_id="111", numbers=(1,), **extra):

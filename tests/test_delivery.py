@@ -8,9 +8,9 @@ import time
 import unittest
 from unittest import mock
 
-from contributor_bot import api
-from contributor_bot import main as bot_main
-from contributor_bot.config import Config, get_config
+from aria.core import api
+from aria import main as bot_main
+from aria.core.config import Config, get_config
 
 
 class DeliveryTestTests(unittest.TestCase):

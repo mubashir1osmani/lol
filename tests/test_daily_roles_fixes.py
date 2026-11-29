@@ -11,10 +11,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from contributor_bot.config import get_config
-from contributor_bot.matcher import DiscordMemberInfo, match_community_contributors_with_diagnostics
-from contributor_bot.rewards import apply_roles
-from contributor_bot.roles_sync import (
+from aria.core.config import get_config
+from aria.engagement.matcher import DiscordMemberInfo, match_community_contributors_with_diagnostics
+from aria.engagement.rewards import apply_roles
+from aria.engagement.roles_sync import (
     POLL_INITIAL_LOOKBACK_HOURS,
     POLL_OVERLAP_MINUTES,
     poll_merged_prs_for_roles,
@@ -23,8 +23,8 @@ from contributor_bot.roles_sync import (
     revalidate_all_grants_on_boot,
     run_daily_roles_if_due,
 )
-from contributor_bot.store import Store
-from contributor_bot.tracing import (
+from aria.core.store import Store
+from aria.core.tracing import (
     AGENT_ENGAGEMENT,
     OPENINFERENCE_LLM_MODEL_ATTR,
     OPENINFERENCE_SPAN_KIND_AGENT,
@@ -233,9 +233,9 @@ class DailyRolesTracingAndReliabilityTests(unittest.TestCase):
             "bob-dev": _gql_user("bob-dev", name="Bob"),
         })
 
-        with mock.patch("contributor_bot.roles_sync.time.monotonic", side_effect=advancing_clock), \
-             mock.patch("contributor_bot.rewards.add_member_role"), \
-             mock.patch("contributor_bot.rewards.post_message", return_value={"id": "msg1"}):
+        with mock.patch("aria.engagement.roles_sync.time.monotonic", side_effect=advancing_clock), \
+             mock.patch("aria.engagement.rewards.add_member_role"), \
+             mock.patch("aria.engagement.rewards.post_message", return_value={"id": "msg1"}):
             result = run_daily_roles_if_due(
                 self.config,
                 self.store,
@@ -371,7 +371,7 @@ class DailyRolesTracingAndReliabilityTests(unittest.TestCase):
         def fake_responses(**kwargs):
             raw = str(kwargs.get("input") or "")
             uid = "200000000000000001" if "maya-litellm" in raw else "200000000000000002"
-            from contributor_bot.tracing import llm_span
+            from aria.core.tracing import llm_span
 
             with llm_span("litellm_request", model=kwargs.get("model")):
                 return {
@@ -397,8 +397,8 @@ class DailyRolesTracingAndReliabilityTests(unittest.TestCase):
 
         with mock.patch.dict(sys.modules, {"litellm": fake_litellm}), \
              mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}), \
-             mock.patch("contributor_bot.rewards.add_member_role"), \
-             mock.patch("contributor_bot.rewards.post_message", return_value={"id": "m1"}):
+             mock.patch("aria.engagement.rewards.add_member_role"), \
+             mock.patch("aria.engagement.rewards.post_message", return_value={"id": "m1"}):
             result = run_daily_roles_if_due(
                 self.config,
                 self.store,
@@ -477,7 +477,7 @@ class DailyRolesTracingAndReliabilityTests(unittest.TestCase):
         gql = _stub_gql({"nina-oss": _gql_user("nina-oss", name="Nina Patel", bio="litellm")})
 
         def fake_responses(**kwargs):
-            from contributor_bot.tracing import llm_span
+            from aria.core.tracing import llm_span
 
             with llm_span("litellm_request", model=kwargs.get("model")):
                 return {
@@ -503,8 +503,8 @@ class DailyRolesTracingAndReliabilityTests(unittest.TestCase):
 
         with mock.patch.dict(sys.modules, {"litellm": fake_litellm}), \
              mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}), \
-             mock.patch("contributor_bot.rewards.add_member_role"), \
-             mock.patch("contributor_bot.rewards.post_message", return_value={"id": "m1"}):
+             mock.patch("aria.engagement.rewards.add_member_role"), \
+             mock.patch("aria.engagement.rewards.post_message", return_value={"id": "m1"}):
             result = run_daily_roles_if_due(
                 self.config,
                 self.store,
@@ -675,10 +675,10 @@ class DailyRolesTracingAndReliabilityTests(unittest.TestCase):
             "Bytechoreographer": _gql_user("Bytechoreographer", name="Bytechoreographer"),
         })
         with mock.patch(
-            "contributor_bot.rewards.add_member_role",
+            "aria.engagement.rewards.add_member_role",
             side_effect=lambda _g, user_id, role_id, _t, **_kw: api_calls.append((user_id, role_id)),
         ), mock.patch(
-            "contributor_bot.rewards.post_message",
+            "aria.engagement.rewards.post_message",
             side_effect=lambda _ch, text, _t: (posts.append(text), {"id": "p1"})[1],
         ):
             result = poll_merged_prs_for_roles(
@@ -723,7 +723,7 @@ class DailyRolesTracingAndReliabilityTests(unittest.TestCase):
         )
         direct_calls: list[str] = []
         with mock.patch(
-            "contributor_bot.rewards.add_member_role",
+            "aria.engagement.rewards.add_member_role",
             side_effect=lambda _g, _uid, role_id, _t, **_kw: direct_calls.append(role_id),
         ):
             granted = apply_roles(
@@ -777,8 +777,8 @@ class DailyRolesTracingAndReliabilityTests(unittest.TestCase):
             ]
         )
 
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role, \
-             mock.patch("contributor_bot.rewards.remove_member_role") as remove_role:
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role, \
+             mock.patch("aria.engagement.rewards.remove_member_role") as remove_role:
             res = rehydrate_grants_from_discord(self.config, self.store, guild=fake_guild, now=self.now)
 
         self.assertIsNotNone(res)
@@ -859,7 +859,7 @@ class DailyRolesTracingAndReliabilityTests(unittest.TestCase):
 
         # Existing roles are NEVER revoked on boot revalidation.
         self.store.record_grant("600000000000000099", "contributor", "Contributor", self.now.isoformat())
-        with mock.patch("contributor_bot.rewards.remove_member_role") as remove_role:
+        with mock.patch("aria.engagement.rewards.remove_member_role") as remove_role:
             rev = revalidate_all_grants_on_boot(
                 self.config,
                 self.store,
