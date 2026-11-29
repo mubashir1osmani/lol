@@ -16,7 +16,12 @@ from datetime import datetime
 from .config import Config
 from .schedule import UTC
 from .store import Store
-from .tracing import AGENT_ENGAGEMENT, agent_span
+from .tracing import (
+    AGENT_ENGAGEMENT,
+    agent_span,
+    engagement_source_url,
+    make_run_session_id,
+)
 
 AGENT_NAME = AGENT_ENGAGEMENT
 
@@ -67,11 +72,14 @@ def run_role_matching(
     repo = getattr(config, "github_repository", "") or "repo"
     with agent_span(
         AGENT_NAME,
-        session_id=f"{AGENT_NAME}:role_matcher:{repo}:{moment.date().isoformat()}",
+        session_id=make_run_session_id(f"{AGENT_NAME}:role_matcher:{repo}:{moment.date().isoformat()}"),
         input_value={"task": "role_matching", "repository": repo, "contributor_count": len(groups)},
         attributes={"engagement.task": "role_matching", "engagement.repository": repo},
         source_type="discord",
+        source_url=engagement_source_url(config),
         source_title="Daily contributor role match",
+        metadata={"task": "role_matching", "repository": repo, "contributor_count": len(groups)},
+        tags=["task:role_matching", f"repo:{repo}"],
     ) as span:
         result = match_community_contributors_with_diagnostics(groups, config, store, **kwargs)
         diagnostics = result[3]
@@ -94,13 +102,17 @@ def summarize_weekly_prs(config: Config, groups: list[dict], **kwargs) -> dict[i
     from .weekly import summarize_pr_titles
 
     pr_count = sum(len(g.get("pulls") or ()) for g in groups)
+    repo = getattr(config, "github_repository", "") or "repo"
     with agent_span(
         AGENT_NAME,
-        session_id=f"{AGENT_NAME}:weekly_summary:{pr_count}prs",
+        session_id=make_run_session_id(f"{AGENT_NAME}:weekly_summary:{pr_count}prs"),
         input_value={"task": "weekly_summary", "pr_count": pr_count},
         attributes={"engagement.task": "weekly_summary", "weekly.pr_count": pr_count},
         source_type="discord",
+        source_url=engagement_source_url(config),
         source_title="Weekly contributor summary",
+        metadata={"task": "weekly_summary", "repository": repo, "pr_count": pr_count},
+        tags=["task:weekly_summary", f"repo:{repo}"],
     ) as span:
         summaries = summarize_pr_titles(config, groups, **kwargs)
         span.set_output({"summarized_count": len(summaries)})
@@ -136,11 +148,14 @@ def run_roles_backfill(config: Config, store: Store, **kwargs):
     repo = getattr(config, "github_repository", "") or "repo"
     with agent_span(
         AGENT_NAME,
-        session_id=f"{AGENT_NAME}:roles_backfill:{repo}:{moment.date().isoformat()}",
+        session_id=make_run_session_id(f"{AGENT_NAME}:roles_backfill:{repo}:{moment.date().isoformat()}"),
         input_value={"task": "roles_backfill", "repository": repo},
         attributes={"engagement.task": "roles_backfill", "engagement.repository": repo},
         source_type="discord",
+        source_url=engagement_source_url(config),
         source_title="Contributor roles backfill",
+        metadata={"task": "roles_backfill", "repository": repo},
+        tags=["task:roles_backfill", f"repo:{repo}"],
     ) as span:
         result = _run_roles_backfill(config, store, **kwargs)
         span.set_output({"ran": result is not None})

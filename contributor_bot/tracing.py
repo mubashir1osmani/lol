@@ -28,10 +28,11 @@ import contextvars
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from urllib.parse import urlsplit, urlunsplit
 
@@ -45,6 +46,10 @@ OPENINFERENCE_AGENT_NAME_ATTR = "agent.name"
 OPENINFERENCE_TOOL_NAME_ATTR = "tool.name"
 OPENINFERENCE_LLM_MODEL_ATTR = "llm.model_name"
 OPENINFERENCE_SESSION_ID_ATTR = "session.id"
+OPENINFERENCE_USER_ID_ATTR = "user.id"
+OPENINFERENCE_METADATA_ATTR = "metadata"
+OPENINFERENCE_TAGS_ATTR = "tag.tags"
+OPENINFERENCE_CONVERSATION_ID_ATTR = "conversation.id"
 OPENINFERENCE_INPUT_VALUE_ATTR = "input.value"
 OPENINFERENCE_INPUT_MIME_ATTR = "input.mime_type"
 OPENINFERENCE_OUTPUT_VALUE_ATTR = "output.value"
@@ -60,6 +65,20 @@ TOP_LEVEL_AGENTS = frozenset({AGENT_PR_REVIEW, AGENT_SUPPORT, AGENT_ENGAGEMENT})
 
 _MAX_SPAN_VALUE_CHARS = 4000
 _MAX_SOURCE_TITLE_CHARS = 80
+_MODEL_DATE_SUFFIX_RE = re.compile(r"-(?:20\d{6}|20\d{2}-\d{2}-\d{2})$")
+_LLM_SPAN_NAMES = frozenset({
+    "completion",
+    "acompletion",
+    "responses",
+    "aresponses",
+    "litellm_request",
+    "litellm.completion",
+    "litellm.acompletion",
+    "litellm.responses",
+    "litellm.aresponses",
+    "llm",
+    "chat",
+})
 
 
 def _is_snowflake(value: object) -> bool:
@@ -102,6 +121,56 @@ def truncate_source_title(
     if len(cleaned) <= max_len:
         return cleaned
     return cleaned[: max_len - 3].rstrip() + "..."
+
+
+def normalize_model_name(model: object) -> str:
+    """Canonicalize model IDs for consistent Lens grouping (e.g. ``anthropic/claude-opus-5-5``)."""
+    raw = str(model or "").strip()
+    if not raw:
+        return ""
+    if raw.lower().startswith("litellm/"):
+        raw = raw[len("litellm/"):].strip()
+    if "/" in raw:
+        provider, rest = raw.split("/", 1)
+        provider = provider.strip().lower()
+        rest = _MODEL_DATE_SUFFIX_RE.sub("", rest.strip())
+        return f"{provider}/{rest}" if provider and rest else raw
+    base = _MODEL_DATE_SUFFIX_RE.sub("", raw)
+    low = base.lower()
+    if low.startswith("claude-"):
+        return f"anthropic/{base}"
+    if low.startswith(("gpt-", "o1-", "o3-", "o4-")):
+        return f"openai/{base}"
+    if low.startswith("gemini-"):
+        return f"gemini/{base}"
+    return base
+
+
+def make_run_session_id(prefix: str, *parts: object) -> str:
+    """Build a unique per-run session ID so each execution maps to one Lens trace."""
+    cleaned = [str(p).strip() for p in (prefix, *parts) if p is not None and str(p).strip()]
+    base = ":".join(cleaned) if cleaned else "run"
+    return f"{base}:{uuid.uuid4().hex[:8]}"
+
+
+def engagement_source_url(config: object, *, channel_id: object = None) -> str:
+    """Build a consistent ``agent.source.url`` for engagement_agent roots."""
+    guild_id = getattr(config, "discord_guild_id", None)
+    target_channel = (
+        channel_id
+        or getattr(config, "role_announcements_channel_id", None)
+        or getattr(config, "announcements_channel_id", None)
+        or getattr(config, "contributions_channel_id", None)
+    )
+    url = discord_source_url(guild_id, target_channel)
+    if url:
+        return url
+    repo = str(getattr(config, "github_repository", "") or "").strip()
+    if repo and "/" in repo:
+        return f"https://github.com/{repo}"
+    return ""
+
+
 _DEFAULT_SERVICE_NAME = "aria-litellm-discord"
 _OTLP_EXPORT_TIMEOUT_SECONDS = 30
 _OTLP_BATCH_MAX_SIZE = 16
@@ -123,6 +192,15 @@ _ACTIVE_AGENT_SPAN_HANDLE: contextvars.ContextVar[_SpanHandle | None] = contextv
 _ACTIVE_SPAN_HANDLE: contextvars.ContextVar[_SpanHandle | None] = contextvars.ContextVar(
     "contributor_bot_active_span_handle", default=None
 )
+_ACTIVE_SESSION_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "contributor_bot_active_session_id", default=""
+)
+_ACTIVE_USER_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "contributor_bot_active_user_id", default=""
+)
+_ACTIVE_LLM_MODEL: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "contributor_bot_active_llm_model", default=""
+)
 
 
 def current_agent_name() -> str | None:
@@ -140,6 +218,70 @@ def current_span() -> _SpanHandle:
     """Return the innermost active span handle, or a no-op handle when tracing is off."""
     handle = _ACTIVE_SPAN_HANDLE.get()
     return handle if handle is not None else _NOOP_SPAN
+
+
+def current_session_id() -> str:
+    """Return the active agent's ``session.id`` in the current context, or ``""``."""
+    sid = _ACTIVE_SESSION_ID.get()
+    if sid:
+        return sid
+    agent_handle = _ACTIVE_AGENT_SPAN_HANDLE.get()
+    if agent_handle is not None and agent_handle.session_id:
+        return agent_handle.session_id
+    handle = _ACTIVE_SPAN_HANDLE.get()
+    if handle is not None and handle.session_id:
+        return handle.session_id
+    return ""
+
+
+def current_user_id() -> str:
+    """Return the active root ``user.id`` in the current context, or ``""``."""
+    return _ACTIVE_USER_ID.get()
+
+
+@contextmanager
+def llm_model_context(model: str | None) -> Iterator[str]:
+    """Bind normalized ``llm.model_name`` for the duration of an LLM invocation."""
+    normalized = normalize_model_name(model)
+    if not normalized:
+        yield ""
+        return
+    token = _ACTIVE_LLM_MODEL.set(normalized)
+    try:
+        yield normalized
+    finally:
+        _ACTIVE_LLM_MODEL.reset(token)
+
+
+class _SessionPropagationSpanProcessor:
+    """Stamp active ``session.id`` (and normalized ``llm.model_name`` on LLM spans) at span start."""
+
+    def on_start(self, span, parent_context=None) -> None:
+        if span is None:
+            return
+        sid = current_session_id()
+        if sid:
+            try:
+                span.set_attribute(OPENINFERENCE_SESSION_ID_ATTR, sid)
+            except Exception:
+                pass
+        model = _ACTIVE_LLM_MODEL.get()
+        if model:
+            span_name = str(getattr(span, "name", "") or "").strip().lower()
+            if span_name in _LLM_SPAN_NAMES:
+                try:
+                    span.set_attribute(OPENINFERENCE_LLM_MODEL_ATTR, model)
+                except Exception:
+                    pass
+
+    def on_end(self, span) -> None:
+        pass
+
+    def shutdown(self) -> None:
+        pass
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return True
 
 
 def _endpoint_with_source(env: Mapping[str, str] | None = None) -> tuple[str, str]:
@@ -326,10 +468,20 @@ def _instrument_litellm(LiteLLMInstrumentor, provider) -> None:
     instrumentor.instrument(tracer_provider=provider)
 
 
+def _attach_session_processor(provider) -> None:
+    add_proc = getattr(provider, "add_span_processor", None)
+    if callable(add_proc):
+        try:
+            add_proc(_SessionPropagationSpanProcessor())
+        except Exception:
+            pass
+
+
 def install_tracer_provider(provider, *, instrument_litellm: bool = False) -> None:
     """Install a custom TracerProvider (e.g. with InMemorySpanExporter in tests)."""
     global _configured, _tracer_provider, _tracer
     with _guard:
+        _attach_session_processor(provider)
         if instrument_litellm:
             from openinference.instrumentation.litellm import LiteLLMInstrumentor
             _instrument_litellm(LiteLLMInstrumentor, provider)
@@ -378,6 +530,7 @@ def configure_litellm_tracing(env: Mapping[str, str] | None = None) -> bool:
 
         resource = Resource.create({"service.name": service_name})
         provider = TracerProvider(resource=resource)
+        _attach_session_processor(provider)
         exporter = _build_otlp_exporter(OTLPSpanExporter, otlp_endpoint, headers)
         provider.add_span_processor(_build_batch_processor(BatchSpanProcessor, exporter))
         trace.set_tracer_provider(provider)
@@ -555,14 +708,42 @@ def log_decision(
     handle.add_event(event_name, payload)
 
 
-def _using_session_cm(session_id: str):
+@contextmanager
+def _using_session_cm(session_id: str) -> Iterator[str]:
     if not session_id:
-        return nullcontext()
+        yield ""
+        return
+    token = _ACTIVE_SESSION_ID.set(session_id)
+    oi_cm = nullcontext()
     try:
         from openinference.instrumentation import using_session
-        return using_session(session_id)
+        oi_cm = using_session(session_id)
     except Exception:
-        return nullcontext()
+        oi_cm = nullcontext()
+    try:
+        with oi_cm:
+            yield session_id
+    finally:
+        _ACTIVE_SESSION_ID.reset(token)
+
+
+def using_session_context(session_id: str | None = None):
+    """Context manager attaching ``session.id`` to OpenInference context (defaults to active agent's session)."""
+    sid = (str(session_id).strip() if session_id is not None else "") or current_session_id()
+    return _using_session_cm(sid)
+
+
+def _clean_tags(tags: Sequence[str] | None) -> list[str]:
+    if not tags:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        text = str(raw or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            out.append(text[:120])
+    return out
 
 
 def _set_span_status(span, *, ok: bool, description: str = "") -> None:
@@ -597,7 +778,9 @@ def child_span(
 ) -> Iterator[_SpanHandle]:
     """Open a child span (``CHAIN``, ``TOOL``, ``RETRIEVER``) without setting ``agent.name``.
 
-    Completely a zero-import no-op when tracing is not configured.
+    Completely a zero-import no-op when tracing is not configured. Stamps the
+    active agent's ``session.id`` on every child span so Lens groups the entire
+    run into one trace.
     """
     tracer = _resolve_tracer()
     if tracer is None:
@@ -606,10 +789,13 @@ def child_span(
 
     span_name = (name or "step").strip() or "step"
     span_kind = (kind or OPENINFERENCE_SPAN_KIND_CHAIN).strip() or OPENINFERENCE_SPAN_KIND_CHAIN
+    active_sid = current_session_id()
     with tracer.start_as_current_span(span_name) as span:
-        handle = _SpanHandle(span, "")
+        handle = _SpanHandle(span, active_sid)
         handle_token = _ACTIVE_SPAN_HANDLE.set(handle)
         span.set_attribute(OPENINFERENCE_SPAN_KIND_ATTR, span_kind)
+        if active_sid:
+            span.set_attribute(OPENINFERENCE_SESSION_ID_ATTR, active_sid)
         if input_value is not None:
             handle.set_input(input_value)
         if attributes:
@@ -663,7 +849,9 @@ def llm_span(
     """Open an OpenInference ``LLM`` child span."""
     merged: dict[str, object] = {}
     if model:
-        merged[OPENINFERENCE_LLM_MODEL_ATTR] = str(model).strip()
+        norm = normalize_model_name(model)
+        if norm:
+            merged[OPENINFERENCE_LLM_MODEL_ATTR] = norm
     if attributes:
         merged.update(attributes)
     with child_span(
@@ -694,6 +882,9 @@ def agent_span(
     source_type: str | None = "discord",
     source_url: str | None = None,
     source_title: str | None = None,
+    user_id: str | None = None,
+    metadata: Mapping[str, object] | None = None,
+    tags: Sequence[str] | None = None,
 ) -> Iterator[_SpanHandle]:
     """Wrap one logical bot agent run in a top-level OpenInference ``AGENT`` span.
 
@@ -720,7 +911,9 @@ def agent_span(
         return
 
     sid = (str(session_id).strip() if session_id is not None else "") or f"{agent_name}:{uuid.uuid4().hex[:12]}"
+    clean_uid = str(user_id or "").strip()
     token = _ACTIVE_AGENT.set(agent_name)
+    uid_token = _ACTIVE_USER_ID.set(clean_uid)
     try:
         with tracer.start_as_current_span(agent_name) as span:
             handle = _SpanHandle(span, sid)
@@ -730,6 +923,13 @@ def agent_span(
                 span.set_attribute(OPENINFERENCE_SPAN_KIND_ATTR, OPENINFERENCE_SPAN_KIND_AGENT)
                 span.set_attribute(OPENINFERENCE_AGENT_NAME_ATTR, agent_name)
                 span.set_attribute(OPENINFERENCE_SESSION_ID_ATTR, sid)
+                if clean_uid:
+                    _set_safe_attribute(span, OPENINFERENCE_USER_ID_ATTR, clean_uid)
+                if metadata:
+                    _set_safe_attribute(span, OPENINFERENCE_METADATA_ATTR, dict(metadata))
+                clean_tags = _clean_tags(tags)
+                if clean_tags:
+                    span.set_attribute(OPENINFERENCE_TAGS_ATTR, clean_tags)
                 if source_type:
                     _set_safe_attribute(span, AGENT_SOURCE_TYPE_ATTR, str(source_type).strip())
                 if source_url and str(source_url).strip().startswith("https://"):
@@ -761,19 +961,22 @@ def agent_span(
                 _ACTIVE_SPAN_HANDLE.reset(handle_token)
                 _ACTIVE_AGENT_SPAN_HANDLE.reset(agent_handle_token)
     finally:
+        _ACTIVE_USER_ID.reset(uid_token)
         _ACTIVE_AGENT.reset(token)
         if not flush_tracing(_AGENT_FLUSH_TIMEOUT_MS):
             flush_tracing(_AGENT_FLUSH_TIMEOUT_MS)
 
 
 def submit_with_context(pool, fn, *args, **kwargs):
-    """Submit ``fn`` to a ThreadPoolExecutor while preserving OTel and contextvar state."""
+    """Submit ``fn`` to a ThreadPoolExecutor while preserving OTel, session.id, and contextvar state."""
     ctx = contextvars.copy_context()
     otel_ctx = capture_otel_context()
+    active_sid = current_session_id()
 
     def _run_with_otel(*run_args, **run_kwargs):
         with ensure_otel_context(otel_ctx, force=True):
-            return fn(*run_args, **run_kwargs)
+            with _using_session_cm(active_sid):
+                return fn(*run_args, **run_kwargs)
 
     return pool.submit(ctx.run, _run_with_otel, *args, **kwargs)
 
@@ -823,6 +1026,9 @@ def detached_trace_context() -> Iterator[None]:
     agent_tok = _ACTIVE_AGENT.set(None)
     agent_handle_tok = _ACTIVE_AGENT_SPAN_HANDLE.set(None)
     span_handle_tok = _ACTIVE_SPAN_HANDLE.set(None)
+    sid_tok = _ACTIVE_SESSION_ID.set("")
+    uid_tok = _ACTIVE_USER_ID.set("")
+    model_tok = _ACTIVE_LLM_MODEL.set("")
     otel_ctx = sys.modules.get("opentelemetry.context")
     otel_tok = None
     if otel_ctx is not None:
@@ -834,6 +1040,9 @@ def detached_trace_context() -> Iterator[None]:
     finally:
         if otel_ctx is not None and otel_tok is not None:
             otel_ctx.detach(otel_tok)
+        _ACTIVE_LLM_MODEL.reset(model_tok)
+        _ACTIVE_USER_ID.reset(uid_tok)
+        _ACTIVE_SESSION_ID.reset(sid_tok)
         _ACTIVE_SPAN_HANDLE.reset(span_handle_tok)
         _ACTIVE_AGENT_SPAN_HANDLE.reset(agent_handle_tok)
         _ACTIVE_AGENT.reset(agent_tok)
@@ -843,15 +1052,24 @@ def build_trace_metadata(
     agent: str,
     *,
     session_id: str | None = None,
+    user_id: str | None = None,
+    tags: Sequence[str] | None = None,
     extra: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Build LiteLLM ``metadata`` dict for grouping traces by agent and session."""
     feature = (agent or current_agent_name() or "bot").strip() or "bot"
-    sid = (str(session_id).strip() if session_id is not None else "") or f"{feature}:{uuid.uuid4().hex[:12]}"
+    sid = (
+        (str(session_id).strip() if session_id is not None else "")
+        or current_session_id()
+        or f"{feature}:{uuid.uuid4().hex[:12]}"
+    )
+    uid = (str(user_id).strip() if user_id is not None else "") or current_user_id()
     requester: dict[str, str] = {
         "agent_name": feature,
         "session_id": sid,
     }
+    if uid:
+        requester["user_id"] = uid
     if extra:
         for key, value in extra.items():
             if value is None:
@@ -859,29 +1077,41 @@ def build_trace_metadata(
             text = str(value).strip()
             if text:
                 requester[str(key)] = text
-    return {
+    all_tags = _clean_tags([feature, *(tags or ())])
+    meta: dict[str, object] = {
         "generation_name": feature,
         "agent_name": feature,
         "session_id": sid,
-        "tags": [feature],
+        "tags": all_tags,
         "requester_metadata": requester,
     }
+    if uid:
+        meta["trace_user_id"] = uid
+    return meta
 
 
 def build_sdk_trace_metadata(
     agent: str,
     *,
     session_id: str | None = None,
+    user_id: str | None = None,
     extra: Mapping[str, object] | None = None,
 ) -> dict[str, str]:
     """Flat string-only metadata dict for OpenAI Agents SDK ``ModelSettings.metadata``."""
     feature = (agent or current_agent_name() or "bot").strip() or "bot"
-    sid = (str(session_id).strip() if session_id is not None else "") or f"{feature}:{uuid.uuid4().hex[:12]}"
+    sid = (
+        (str(session_id).strip() if session_id is not None else "")
+        or current_session_id()
+        or f"{feature}:{uuid.uuid4().hex[:12]}"
+    )
+    uid = (str(user_id).strip() if user_id is not None else "") or current_user_id()
     metadata: dict[str, str] = {
         "generation_name": feature,
         "agent_name": feature,
         "session_id": sid,
     }
+    if uid:
+        metadata["user_id"] = uid
     if extra:
         for key, value in extra.items():
             if value is None:
