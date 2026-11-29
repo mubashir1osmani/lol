@@ -462,7 +462,7 @@ def complete_with_tools(
         raise RuntimeError("litellm is not installed") from error
     from aria.pr_review.review_llm import active_cost_tracker, inject_anthropic_cache_control
     from aria.core.routing import supports_custom_temperature
-    from aria.core.tracing import configure_litellm_tracing
+    from aria.core.tracing import attach_litellm_parent_span, configure_litellm_tracing
 
     configure_litellm_tracing()
     prepared_messages = (
@@ -490,6 +490,7 @@ def complete_with_tools(
         kwargs["temperature"] = 0.2
     if metadata:
         kwargs["metadata"] = metadata
+    attach_litellm_parent_span(kwargs, metadata=metadata)
     response = litellm.completion(**kwargs)
     completion = completion_from_response(response, model=model)
     tracker = active_cost_tracker()
@@ -2987,9 +2988,11 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
     from aria.core.routing import FAST_MODEL
     from aria.core.tracing import (
         AGENT_PR_REVIEW,
+        build_litellm_parent_metadata,
         build_sdk_trace_metadata,
         capture_otel_context,
         configure_litellm_tracing,
+        current_otel_span,
         current_session_id,
         current_span,
         ensure_otel_context,
@@ -3000,6 +3003,8 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
     _configure_tracing(sdk, config)
     otel_ctx = ctx.otel_context if ctx.otel_context is not None else capture_otel_context()
     ctx.otel_context = otel_ctx
+    with ensure_otel_context(otel_ctx, force=True):
+        parent_otel_span = current_otel_span()
     ctx.dedupe_repeated_tool_outputs = True
     ctx.strict_rubric_verifier = True
     ctx.budget_usd = float(getattr(config, "review_max_cost_usd", 1.0) or 0.0)
@@ -3040,10 +3045,14 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
         }
         if supports_custom_temperature(model_name):
             settings_kwargs["temperature"] = 0.2
+        extra_args: dict[str, object] = {}
         if is_anthropic_model(model_name):
-            settings_kwargs["extra_args"] = {
-                "cache_control_injection_points": anthropic_cache_injection_points(model_name),
-            }
+            extra_args["cache_control_injection_points"] = anthropic_cache_injection_points(model_name)
+        parent_meta = build_litellm_parent_metadata(trace_metadata, parent_span=parent_otel_span)
+        if parent_meta is not None:
+            extra_args["litellm_metadata"] = parent_meta
+        if extra_args:
+            settings_kwargs["extra_args"] = extra_args
         if force_submit_only:
             settings_kwargs["tool_choice"] = "submit_verdict"
         try:
@@ -3086,7 +3095,7 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
             can_degrade=can_degrade,
             max_turns=run_turns,
         )
-        with ensure_otel_context(otel_ctx):
+        with ensure_otel_context(otel_ctx, force=True):
             run = sdk.Runner.run(agent_obj, run_prompt, context=ctx, max_turns=run_turns, hooks=hooks)
             if timeout > 0:
                 return await asyncio.wait_for(run, timeout)

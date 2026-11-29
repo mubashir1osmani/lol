@@ -420,15 +420,18 @@ class RealSDKAndOtelEndToEndSmokeTests(unittest.TestCase):
 
         self.assertTrue(self.provider.force_flush())
         self.assertEqual(len(acompletion_calls), 3)
-        for call_kwargs in acompletion_calls:
-            self.assertIn("cache_control_injection_points", call_kwargs)
-
         spans = self.exporter.get_finished_spans()
         roots = [s for s in spans if s.parent is None]
         self.assertEqual([r.name for r in roots], [tracing.AGENT_PR_REVIEW])
         root_attrs = dict(roots[0].attributes or {})
         session_span = next(s for s in spans if s.name == "pr_review_session")
         session_attrs = dict(session_span.attributes or {})
+        for call_kwargs in acompletion_calls:
+            self.assertIn("cache_control_injection_points", call_kwargs)
+            parent_span = (call_kwargs.get("litellm_metadata") or {}).get("litellm_parent_otel_span")
+            self.assertIsNotNone(parent_span)
+            self.assertEqual(parent_span.get_span_context().trace_id, roots[0].context.trace_id)
+            self.assertEqual(parent_span.get_span_context().span_id, session_span.context.span_id)
 
         # Session span sums all 3 Agents SDK turns: 10000 + 2000 + 500 = 12500
         self.assertEqual(session_attrs["review.cache_creation_tokens"], 12_500)

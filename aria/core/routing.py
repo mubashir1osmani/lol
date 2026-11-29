@@ -648,13 +648,19 @@ def capable_model(config) -> str:
 def complete_auto(config, messages: list, *, session_id: str, tier: str, agent: str = "auto_router") -> str:
     """One Autorouter completion. The classifier reads ``tier`` and does not call Jev."""
     from aria.core.async_loop import run_coro_sync
-    from aria.core.tracing import build_trace_metadata
+    from aria.core.tracing import attach_litellm_parent_span, build_trace_metadata
     router = build_router(config)
     metadata = build_trace_metadata(agent, session_id=str(session_id), extra={"decision_tier": tier})
     metadata["decision_tier"] = tier
+    call_kwargs: dict[str, object] = {
+        "model": "auto",
+        "messages": messages,
+        "metadata": metadata,
+    }
+    attach_litellm_parent_span(call_kwargs, metadata=metadata)
 
     async def call():
-        return await router.acompletion(model="auto", messages=messages, metadata=metadata)
+        return await router.acompletion(**call_kwargs)
 
     response = run_coro_sync(call())
     selected = getattr(response, "model", "") or tier

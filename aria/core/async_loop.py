@@ -78,9 +78,12 @@ def _ensure_loop() -> asyncio.AbstractEventLoop:
 
 
 def run_coro_sync(coro: Coroutine[Any, Any, T], *, timeout: float | None = None) -> T:
-    """Run ``coro`` on the shared persistent loop, preserving caller contextvars."""
+    """Run ``coro`` on the shared persistent loop, preserving caller contextvars and OTel context."""
+    from aria.core.tracing import capture_otel_context, ensure_otel_context
+
     loop = _ensure_loop()
     caller_ctx = contextvars.copy_context()
+    otel_ctx = capture_otel_context()
     result_future: concurrent.futures.Future[T] = concurrent.futures.Future()
     task_holder: list[asyncio.Task[T] | None] = [None]
 
@@ -88,9 +91,16 @@ def run_coro_sync(coro: Coroutine[Any, Any, T], *, timeout: float | None = None)
         if result_future.cancelled():
             coro.close()
             return
+
+        async def _run_in_context() -> T:
+            with ensure_otel_context(otel_ctx, force=True):
+                return await coro
+
+        wrapped = _run_in_context()
         try:
-            task: asyncio.Task[T] = caller_ctx.run(loop.create_task, coro)
+            task: asyncio.Task[T] = caller_ctx.run(loop.create_task, wrapped)
         except Exception as exc:
+            wrapped.close()
             coro.close()
             if not result_future.done():
                 result_future.set_exception(exc)

@@ -536,6 +536,10 @@ class _SpanHandle:
     def active(self) -> bool:
         return self._span is not None
 
+    @property
+    def raw_span(self):
+        return self._span
+
     def set_attribute(self, key: str, value: object) -> None:
         _set_safe_attribute(self._span, key, value)
 
@@ -926,6 +930,44 @@ def capture_otel_context():
     return get_current() if callable(get_current) else None
 
 
+def _is_valid_otel_span(span) -> bool:
+    if span is None:
+        return False
+    get_ctx = getattr(span, "get_span_context", None)
+    if callable(get_ctx):
+        try:
+            span_ctx = get_ctx()
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            logging.debug("Failed to inspect OTel span context", exc_info=True)
+            return False
+        if span_ctx is None:
+            return False
+        if hasattr(span_ctx, "is_valid"):
+            return bool(span_ctx.is_valid)
+        if hasattr(span_ctx, "trace_id"):
+            return bool(span_ctx.trace_id)
+    return True
+
+
+def current_otel_span():
+    """Return the active raw OTel span (or active span handle's underlying span), else None."""
+    otel_trace = sys.modules.get("opentelemetry.trace")
+    if otel_trace is not None:
+        get_current_span = getattr(otel_trace, "get_current_span", None)
+        if callable(get_current_span):
+            try:
+                cur_span = get_current_span()
+                if _is_valid_otel_span(cur_span):
+                    return cur_span
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                logging.debug("Failed to read current OTel span", exc_info=True)
+    for handle_var in (_ACTIVE_SPAN_HANDLE, _ACTIVE_AGENT_SPAN_HANDLE):
+        handle = handle_var.get()
+        if handle is not None and _is_valid_otel_span(handle.raw_span):
+            return handle.raw_span
+    return None
+
+
 @contextmanager
 def ensure_otel_context(captured_context, *, force: bool = False) -> Iterator[None]:
     """Attach ``captured_context`` if the current thread/task lost its active OTel span (or when ``force`` is True)."""
@@ -953,7 +995,10 @@ def ensure_otel_context(captured_context, *, force: bool = False) -> Iterator[No
     try:
         yield
     finally:
-        otel_ctx.detach(token)
+        try:
+            otel_ctx.detach(token)
+        except ValueError:
+            logging.debug("Skipping OTel context detach after context switch", exc_info=True)
 
 
 @contextmanager
@@ -1064,3 +1109,44 @@ def build_sdk_trace_metadata(
             if text:
                 metadata[str(key)] = text
     return metadata
+
+
+def build_litellm_parent_metadata(
+    metadata: Mapping[str, object] | None = None,
+    *,
+    parent_span=None,
+) -> dict[str, object] | None:
+    """Build a ``litellm_metadata`` dict pinning ``litellm_parent_otel_span`` to the active span.
+
+    LiteLLM's ``OpenTelemetry._get_span_context`` checks ``litellm_params["litellm_metadata"]``
+    (Priority 1) before falling back to ambient ``trace.get_current_span()``, keeping LLM spans
+    under the active ``trace_agent`` trace even when callbacks run on background threads or
+    executors that do not inherit ``contextvars``. Keeping the live span in ``litellm_metadata``
+    also leaves ``metadata`` JSON-serializable for providers such as OpenAI Responses.
+    """
+    span = parent_span if _is_valid_otel_span(parent_span) else current_otel_span()
+    if span is None:
+        return None
+    merged: dict[str, object] = dict(metadata) if isinstance(metadata, Mapping) else {}
+    merged.setdefault("litellm_parent_otel_span", span)
+    return merged
+
+
+def attach_litellm_parent_span(
+    kwargs: dict[str, object],
+    *,
+    metadata: Mapping[str, object] | None = None,
+    parent_span=None,
+) -> dict[str, object]:
+    """Attach ``litellm_metadata`` carrying ``litellm_parent_otel_span`` onto LiteLLM call kwargs."""
+    existing = kwargs.get("litellm_metadata")
+    base: dict[str, object] = {}
+    raw_meta = metadata if isinstance(metadata, Mapping) else kwargs.get("metadata")
+    if isinstance(raw_meta, Mapping):
+        base.update(raw_meta)
+    if isinstance(existing, Mapping):
+        base.update(existing)
+    parent_meta = build_litellm_parent_metadata(base, parent_span=parent_span)
+    if parent_meta is not None:
+        kwargs["litellm_metadata"] = parent_meta
+    return kwargs
