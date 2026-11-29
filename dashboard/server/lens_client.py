@@ -33,6 +33,7 @@ _SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 _PR_HASH_RE = re.compile(r"#([1-9][0-9]*)\b")
 _PR_WORD_RE = re.compile(r"(?i)\b(?:pr|pull\s+request)\s*#?([1-9][0-9]*)\b")
 _FB_CASE_ID_RE = re.compile(r"^fb-([1-9][0-9]*)-(pr_review|recheck|followup|planner)-([0-9a-f]{8,})$")
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _SOURCE_HEADER_RE = re.compile(r"^\s*\[source\s*:([^\]]*)\]\s*", re.IGNORECASE)
 _FEEDBACK_HEADER_RE = re.compile(r"^\s*\[source\s*:\s*maintainer-feedback\b", re.IGNORECASE)
 _SECRET_TOKEN_RE = re.compile(
@@ -432,6 +433,93 @@ def _normalize_kind(raw: object) -> str:
     return mapping.get(low, "other")
 
 
+def short_case_id(case_id: str) -> str:
+    """Shorten long UUID or feedback hash IDs for compact display."""
+    cid = str(case_id or "").strip()
+    if not cid:
+        return "case"
+    if _UUID_RE.match(cid):
+        return cid[:8]
+    fb_match = _FB_CASE_ID_RE.match(cid)
+    if fb_match:
+        return f"fb-{fb_match.group(1)}-{fb_match.group(3)[:6]}"
+    if len(cid) > 12:
+        return cid[:10]
+    return cid
+
+
+def _try_parse_json_dict(raw: str) -> dict[str, object] | None:
+    stripped = raw.strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _extract_messages_text(messages: object) -> str:
+    if not isinstance(messages, list):
+        return ""
+    fallback = ""
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        content = msg.get("content")
+        if isinstance(content, list):
+            parts = [
+                str(block.get("text") or "").strip()
+                for block in content
+                if isinstance(block, dict) and block.get("text")
+            ]
+            text = "\n".join(p for p in parts if p).strip()
+        else:
+            text = str(content or "").strip()
+        if not text:
+            continue
+        if role == "user":
+            return text
+        if not fallback and role != "system":
+            fallback = text
+    return fallback
+
+
+def _extract_case_content(case: Mapping[str, object]) -> tuple[str, dict[str, object] | None]:
+    """Return ``(text, structured_dict_or_none)`` across input/messages/request shapes."""
+    structured: dict[str, object] | None = None
+    text_parts: list[str] = []
+
+    raw_input = case.get("input")
+    if isinstance(raw_input, dict) and raw_input:
+        structured = raw_input
+        msg_text = _extract_messages_text(raw_input.get("messages"))
+        if msg_text:
+            text_parts.append(msg_text)
+            parsed = _try_parse_json_dict(msg_text)
+            if parsed is not None:
+                structured = parsed
+    elif isinstance(raw_input, str) and raw_input.strip():
+        text_parts.append(raw_input.strip())
+        parsed = _try_parse_json_dict(raw_input)
+        if parsed is not None:
+            structured = parsed
+
+    if not text_parts:
+        msg_text = _extract_messages_text(case.get("messages"))
+        if not msg_text and isinstance(case.get("request"), dict):
+            msg_text = _extract_messages_text(case["request"].get("messages"))
+        if msg_text:
+            text_parts.append(msg_text)
+            if structured is None:
+                parsed = _try_parse_json_dict(msg_text)
+                if parsed is not None:
+                    structured = parsed
+
+    return "\n".join(text_parts).strip(), structured
+
+
 def _infer_dataset_case_kind(case: Mapping[str, object]) -> str:
     for key in ("kind", "category", "type"):
         val = case.get(key)
@@ -442,27 +530,26 @@ def _infer_dataset_case_kind(case: Mapping[str, object]) -> str:
     id_match = _FB_CASE_ID_RE.match(case_id)
     if id_match:
         return _normalize_kind(id_match.group(2))
-    raw_input = case.get("input")
-    if isinstance(raw_input, dict):
-        norm = _normalize_kind(raw_input.get("kind") or raw_input.get("mode"))
+    text, structured = _extract_case_content(case)
+    if isinstance(structured, dict):
+        norm = _normalize_kind(structured.get("kind") or structured.get("mode"))
         if norm != "other":
             return norm
-        if "extracted_pr_numbers" in raw_input:
+        if "extracted_pr_numbers" in structured:
             return "planner"
-        if "new_head_sha" in raw_input or "reviewed_sha" in raw_input:
+        if "new_head_sha" in structured or "reviewed_sha" in structured or "raised_issues" in structured:
             return "recheck"
-        if "thread_history" in raw_input and "user_message" in raw_input:
+        if "thread_history" in structured and "user_message" in structured:
             return "followup"
-        if "pr_number" in raw_input or "files" in raw_input:
+        if "pr_number" in structured or "files" in structured:
             return "pr_review"
-    elif isinstance(raw_input, str):
-        low = raw_input.lower()
-        if "new commits" in low or "recheck" in low:
-            return "recheck"
-        if "follow-up" in low or "thread history" in low:
-            return "followup"
-        if "pr #" in low or "pull request" in low:
-            return "pr_review"
+    low = text.lower()
+    if "new commits" in low or "recheck" in low or "raised_issues" in low:
+        return "recheck"
+    if "follow-up" in low or "thread history" in low:
+        return "followup"
+    if "pr #" in low or "pull request" in low:
+        return "pr_review"
     return "other"
 
 
@@ -471,21 +558,21 @@ def _extract_case_pr_number(case: Mapping[str, object]) -> int | None:
     id_match = _FB_CASE_ID_RE.match(case_id)
     if id_match:
         return int(id_match.group(1))
-    raw_input = case.get("input")
-    if isinstance(raw_input, dict):
+    text, structured = _extract_case_content(case)
+    if isinstance(structured, dict):
         for key in ("pr_number", "number"):
-            val = _to_int(raw_input.get(key), 0)
+            val = _to_int(structured.get(key), 0)
             if val > 0:
                 return val
         for key in ("thread_pr_numbers", "extracted_pr_numbers"):
-            vals = raw_input.get(key)
+            vals = structured.get(key)
             if isinstance(vals, list):
                 for item in vals:
                     val = _to_int(item, 0)
                     if val > 0:
                         return val
-    text = raw_input if isinstance(raw_input, str) else json.dumps(raw_input or "", default=str)
-    match = _PR_WORD_RE.search(text) or _PR_HASH_RE.search(text)
+    search_blob = text or (json.dumps(structured, default=str) if structured else "")
+    match = _PR_WORD_RE.search(search_blob) or _PR_HASH_RE.search(search_blob)
     if match:
         num = int(match.group(1))
         if num > 0:
@@ -529,22 +616,52 @@ def _classify_feedback_polarity(case: Mapping[str, object], source_header: str, 
     return "unlabeled"
 
 
-def _case_summary(case: Mapping[str, object], pr_number: int | None) -> str:
-    raw_input = case.get("input")
-    text = ""
-    if isinstance(raw_input, dict):
-        title = str(raw_input.get("title") or "").strip()
-        msg = str(raw_input.get("message") or raw_input.get("user_message") or "").strip()
-        if title:
-            text = f"PR #{pr_number}: {title}" if pr_number else title
-        elif msg:
-            text = msg
-    elif isinstance(raw_input, str):
-        first_line = next((line.strip() for line in raw_input.splitlines() if line.strip()), "")
-        text = first_line
-    if not text:
-        text = f"PR #{pr_number}" if pr_number else str(case.get("id") or "dataset case")
-    cleaned = sanitize_error_text(text)
+def _case_summary(
+    case: Mapping[str, object],
+    pr_number: int | None,
+    *,
+    kind: str = "other",
+    expected_preview: str = "",
+) -> str:
+    text, structured = _extract_case_content(case)
+    summary = ""
+    if isinstance(structured, dict):
+        for key in ("title", "pr_title", "subject", "summary", "user_message", "message", "question", "prompt"):
+            val = str(structured.get(key) or "").strip()
+            if val:
+                summary = val
+                break
+        if not summary:
+            files = structured.get("files") or structured.get("changed_files")
+            if isinstance(files, list) and files:
+                first = files[0]
+                first_path = (
+                    first.get("filename") or first.get("path")
+                    if isinstance(first, dict)
+                    else str(first)
+                )
+                first_path = str(first_path or "").strip()
+                if first_path:
+                    extra = f" (+{len(files) - 1} more)" if len(files) > 1 else ""
+                    summary = f"{first_path}{extra}"
+    if not summary and text:
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line in {"{", "}", "[", "]"}:
+                continue
+            if line.startswith("{") and _try_parse_json_dict(text) is not None:
+                continue
+            summary = line
+            break
+    if not summary:
+        kind_label = kind.replace("_", " ") if kind and kind != "other" else "review"
+        if pr_number is not None:
+            summary = f"{kind_label.capitalize()} case"
+        elif expected_preview:
+            summary = expected_preview
+        else:
+            summary = f"{kind_label.capitalize()} case"
+    cleaned = sanitize_error_text(summary)
     return cleaned[:137] + "..." if len(cleaned) > 140 else cleaned
 
 
@@ -597,15 +714,17 @@ def summarize_dataset_payload(
             else:
                 unlabeled_count += 1
 
+        case_id = str(case.get("id") or f"case-{idx + 1}")
         parsed_cases.append({
-            "case_id": str(case.get("id") or f"case-{idx + 1}"),
+            "case_id": case_id,
+            "short_id": short_case_id(case_id),
             "pr_number": pr_number,
             "pr_url": _pr_url(github_repository, pr_number),
             "kind": kind,
             "source": sanitize_error_text(source_header)[:80],
             "is_feedback": is_fb,
             "polarity": polarity,
-            "summary": _case_summary(case, pr_number),
+            "summary": _case_summary(case, pr_number, kind=kind, expected_preview=expected_preview),
             "expected_preview": expected_preview,
         })
 

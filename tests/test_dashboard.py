@@ -280,6 +280,43 @@ class DashboardLensLogicTests(unittest.TestCase):
         self.assertEqual(summary["kind_counts"]["recheck"], 1)
         self.assertEqual(summary["recent_cases"][0]["pr_number"], 54724)
         self.assertEqual(summary["recent_cases"][0]["polarity"], "negative")
+        self.assertEqual(summary["recent_cases"][0]["short_id"], "fb-54724-abcdef")
+
+    def test_dataset_cases_use_short_id_and_never_duplicate_long_uuid(self) -> None:
+        long_uuid_1 = "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc"
+        long_uuid_2 = "9a12b34c-5d6e-4f78-9012-abcdef123456"
+        payload = {
+            "id": long_uuid_1,
+            "name": "aria-pr-review-cases",
+            "revision": 2,
+            "cases": [
+                {
+                    "id": long_uuid_1,
+                    "messages": [
+                        {"role": "system", "content": "Review this PR."},
+                        {"role": "user", "content": "PR #55012: Support native Lens callback\nChanged files: litellm/lens.py"},
+                    ],
+                    "expected": "looks good",
+                },
+                {
+                    "id": long_uuid_2,
+                    "input": {},
+                    "expected": "needs work\n- litellm/router.py:42 - missing retry guard",
+                },
+            ],
+        }
+        summary = lens_client.summarize_dataset_payload(payload)
+        cases = summary["recent_cases"]
+        # Reversed order: long_uuid_2 first, long_uuid_1 second
+        self.assertEqual(cases[0]["short_id"], "9a12b34c")
+        self.assertNotEqual(cases[0]["summary"], long_uuid_2)
+        self.assertNotIn(long_uuid_2, cases[0]["summary"])
+        self.assertIn("needs work", cases[0]["summary"])
+
+        self.assertEqual(cases[1]["short_id"], "3cf7148e")
+        self.assertEqual(cases[1]["pr_number"], 55012)
+        self.assertIn("Support native Lens callback", cases[1]["summary"])
+        self.assertNotIn(long_uuid_1, cases[1]["summary"])
 
     def test_lens_client_sends_bearer_token_and_falls_back_on_dataset_404(self) -> None:
         calls: list[tuple[str, str, str | None]] = []

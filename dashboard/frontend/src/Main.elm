@@ -113,6 +113,7 @@ type alias KindCounts =
 
 type alias DatasetCase =
     { caseId : String
+    , shortId : String
     , prNumber : Maybe Int
     , prUrl : String
     , kind : String
@@ -565,6 +566,12 @@ datasetCaseDecoder : Decoder DatasetCase
 datasetCaseDecoder =
     Decode.succeed DatasetCase
         |> andMap (Decode.field "case_id" Decode.string)
+        |> andMap
+            (Decode.oneOf
+                [ Decode.field "short_id" Decode.string
+                , Decode.field "case_id" (Decode.map shortCaseId Decode.string)
+                ]
+            )
         |> andMap (Decode.field "pr_number" (Decode.nullable Decode.int))
         |> andMap (Decode.field "pr_url" Decode.string)
         |> andMap (Decode.field "kind" Decode.string)
@@ -1470,31 +1477,66 @@ viewDatasetCase item =
 
                 _ ->
                     span [ class "pill pill-neutral" ] [ text "feedback" ]
+
+        displayShortId =
+            if String.isEmpty (String.trim item.shortId) then
+                shortCaseId item.caseId
+
+            else
+                item.shortId
+
+        cleanSummary =
+            let
+                trimmed =
+                    String.trim item.summary
+            in
+            if String.isEmpty trimmed || trimmed == item.caseId || trimmed == displayShortId then
+                ""
+
+            else
+                trimmed
     in
     div [ class "case-item" ]
         [ div [ class "case-top" ]
-            [ div []
-                [ case item.prNumber of
+            [ div [ class "case-ident" ]
+                [ span [ class "case-id-chip" ] [ text displayShortId ]
+                , case item.prNumber of
                     Just num ->
                         a [ href item.prUrl, target "_blank", rel "noopener noreferrer" ]
                             [ text ("PR #" ++ String.fromInt num) ]
 
                     Nothing ->
-                        span [ class "mono muted" ] [ text item.caseId ]
-                , span [ class "muted" ] [ text " · " ]
-                , span [ class "case-title" ] [ text item.summary ]
+                        text ""
+                , if not (String.isEmpty cleanSummary) then
+                    span [ class "case-title" ] [ text cleanSummary ]
+
+                  else
+                    text ""
                 ]
             , div [ class "controls" ]
                 [ span [ class "pill pill-neutral" ] [ text item.kind ]
                 , polarityBadge
                 ]
             ]
-        , if not (String.isEmpty item.expectedPreview) then
+        , if not (String.isEmpty item.expectedPreview) && item.expectedPreview /= cleanSummary then
             p [ class "case-preview" ] [ text item.expectedPreview ]
 
           else
             text ""
         ]
+
+
+shortCaseId : String -> String
+shortCaseId rawId =
+    let
+        trimmed =
+            String.trim rawId
+    in
+    if String.length trimmed > 12 then
+        String.left 8 trimmed
+
+    else
+        trimmed
 
 
 
