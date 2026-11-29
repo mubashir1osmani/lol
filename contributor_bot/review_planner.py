@@ -28,7 +28,10 @@ from .reviews import (
     asks_for_review,
     clean_review_text,
     discord_safe,
+    mentions_bot_in_text,
     normalize_verdict,
+    replies_to_bot,
+    thread_message_skip_reason,
     wants_recheck,
 )
 from .routing import complete_with_fallback, select_review_model
@@ -75,9 +78,10 @@ _PLAN_SYSTEM_PROMPT = (
     '"reason": "short phrase"}\n'
     "Rules:\n"
     '- "review": user wants one or more PRs reviewed or shared PR link(s) for review.\n'
-    '- "re_review": user pushed fixes or asks to recheck / review again.\n'
-    '- "question": user asks a question about a prior review, finding, or PR.\n'
-    '- "other": thanks, merge announcements, chatter, jokes, or unrelated talk.\n'
+    '- "re_review": user pushed fixes or asks Aria to recheck / review again (e.g. "is it fixed?", "re-check").\n'
+    '- "question": user directly asks Aria a question about a prior review, finding, or PR.\n'
+    '- "other": thanks, merge announcements, chatter, jokes, unrelated talk, OR messages addressed to another user '
+    'or maintainer instructions telling the contributor to fix/address issues (e.g. "@contributor please address these").\n'
     '- Keep pr_numbers in order of appearance, deduplicated. Include every PR from the message.\n'
     '- specific_asks: up to 3 concise user asks (e.g. "check retry backoff", "verify streaming error path"), or [] if none.'
 )
@@ -237,6 +241,9 @@ def _heuristic_plan(
     asks = _heuristic_specific_asks(text)
 
     if in_thread:
+        skip_reason = thread_message_skip_reason(config, message)
+        if skip_reason:
+            return "other", (), (), skip_reason
         if wants_recheck(text):
             if url_prs or hash_prs:
                 explicit = _dedupe_ints([*url_prs, *hash_prs])
@@ -246,10 +253,15 @@ def _heuristic_plan(
             return "re_review", targets, asks, "thread_recheck_request"
         if url_prs and asks_for_review(text):
             return "review", _dedupe_ints([*url_prs, *hash_prs]), asks, "thread_new_pr_review"
-        if _QUESTION_HINT_RE.search(text) or text.strip():
+        if _QUESTION_HINT_RE.search(text):
             targets = _dedupe_ints([*url_prs, *hash_prs]) or thread_pr_numbers[:1]
             return "question", targets, asks, "thread_followup_question"
-        return "other", (), (), "empty_thread_message"
+        if (mentions_bot_in_text(config, message) or replies_to_bot(config, message)) and text.strip():
+            targets = _dedupe_ints([*url_prs, *hash_prs]) or thread_pr_numbers[:1]
+            return "question", targets, asks, "thread_direct_address"
+        if not text.strip():
+            return "other", (), (), "empty_thread_message"
+        return "other", (), (), "thread_not_addressed_to_bot"
 
     # Channel message.
     if url_prs:
@@ -337,7 +349,8 @@ def plan_review_request(
         source = "heuristic"
         model_used = "heuristic"
 
-        should_call_llm = (
+        deterministic_thread_skip = in_thread and bool(thread_message_skip_reason(config, message))
+        should_call_llm = not deterministic_thread_skip and (
             complete_fn is not None
             or (
                 bool(getattr(config, "review_classify", False))

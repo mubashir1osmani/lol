@@ -140,10 +140,19 @@ def handle_thread_followup(config: Config, store: Store, message: dict) -> None:
     """Entry point for a follow-up or recheck message inside an existing review thread."""
     from .review_job import handle_thread_message, rehydrate_review_thread
     from .review_llm import cost_tracking_scope
+    from .reviews import thread_message_skip_reason
 
     channel_id = str(message.get("channel_id") or "")
     author = message.get("author") or {}
     if not config.pr_review_enabled or author.get("bot") or message.get("webhook_id"):
+        return
+    skip_reason = thread_message_skip_reason(config, message)
+    if skip_reason:
+        logging.info(
+            "Skipping message in thread %s (%s)",
+            channel_id or "unknown",
+            skip_reason,
+        )
         return
     records = [
         rec for rec in (store.review_threads_by_discord(channel_id) if is_discord_id(channel_id) else [])
@@ -472,6 +481,8 @@ def poll_review_thread_lifecycle(
     return summary
 
 
+from .review_recheck import poll_review_thread_commits, recheck_pr_issues
+
 __all__ = [
     "AGENT_NAME",
     "PROMPT",
@@ -480,7 +491,9 @@ __all__ = [
     "build_prompt",
     "handle_routed_message",
     "handle_thread_followup",
+    "poll_review_thread_commits",
     "poll_review_thread_lifecycle",
+    "recheck_pr_issues",
     "run_review",
     "sync_board",
 ]

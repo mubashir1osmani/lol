@@ -141,6 +141,7 @@ class Config:
     support_agent_model: str = ""
     support_kb_refresh_hours: int = 12
     review_lifecycle_poll_seconds: int = 600
+    review_commit_poll_seconds: int = 180
 
     @property
     def github_oauth_enabled(self) -> bool:
@@ -252,6 +253,7 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         raise ValueError("SUPPORT_AGENT_MODEL must be a LiteLLM model name, like anthropic/claude-haiku-4-5")
     support_kb_refresh_hours = _bounded_int(values, "SUPPORT_KB_REFRESH_HOURS", 12, 1, 168)
     review_lifecycle_poll_seconds = _bounded_int(values, "REVIEW_LIFECYCLE_POLL_SECONDS", 600, 60, 86400)
+    review_commit_poll_seconds = _bounded_int(values, "REVIEW_COMMIT_POLL_SECONDS", 180, 60, 86400)
 
     return Config(
         discord_token=token,
@@ -340,6 +342,7 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         support_agent_model=support_model,
         support_kb_refresh_hours=support_kb_refresh_hours,
         review_lifecycle_poll_seconds=review_lifecycle_poll_seconds,
+        review_commit_poll_seconds=review_commit_poll_seconds,
     )
 
 

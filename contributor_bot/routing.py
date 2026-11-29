@@ -118,21 +118,30 @@ def _questions() -> dict:
             "type": "noul",
             "instructions": (
                 "Is this Discord guild message a PR review request or a LiteLLM support "
-                "question the bot should act on, rather than chatter, a human-to-human side "
-                "discussion, an announcement, or a maintainer-only decision?"
+                "question addressed to Aria (the bot), rather than chatter, a human-to-human "
+                "discussion, a message mentioning another user, a maintainer telling a contributor "
+                "to address/fix review issues (for example '@contributor please address these'), "
+                "an announcement, or a maintainer-only decision?"
             ),
             "criteria": {
-                "true": "A genuine PR review ask or LiteLLM support/troubleshooting question for the bot",
-                "false": "Chit-chat, thanks, announcements, human-to-human discussion, or a maintainer-only decision",
+                "true": (
+                    "A genuine PR review ask, re-check ask, or LiteLLM support/troubleshooting "
+                    "question directly addressed to the bot or asking a question"
+                ),
+                "false": (
+                    "Chit-chat, thanks, announcements, human-to-human discussion, messages "
+                    "addressed to another user, maintainer instructions telling a contributor "
+                    "to fix issues, or a maintainer-only decision"
+                ),
             },
         },
         "route": {
             "type": "choice",
             "instructions": "Which route should handle this Discord message?",
             "criteria": {
-                "pr_review": "A request to review, re-review, or check LiteLLM pull request(s) (not merely mentioning a PR)",
+                "pr_review": "A request to review, re-review, or check LiteLLM pull request(s) (not merely mentioning a PR or telling a contributor to fix review comments)",
                 "support_question": "A LiteLLM usage, config, proxy, SDK, bug report, or troubleshooting question",
-                "none": "Chit-chat, thanks, announcements, human-to-human discussion, or a maintainer-only call",
+                "none": "Chit-chat, thanks, announcements, human-to-human discussion, messages addressed to another user, maintainer instructions to a contributor, or a maintainer-only call",
             },
         },
         "complexity": {
@@ -312,7 +321,10 @@ def _haiku_decision(
                         "content": (
                             'Reply with JSON only: {"reply": true|false, '
                             '"route": "pr_review|support_question|none", '
-                            '"confidence": 0.0, "reason": "short"}'
+                            '"confidence": 0.0, "reason": "short"}. '
+                            "Set reply=false and route=none for human-to-human messages, messages "
+                            "mentioning another non-bot user (and not Aria), or maintainer instructions "
+                            "telling a contributor to fix review issues (e.g. '@contributor please address these')."
                         ),
                     },
                     {"role": "user", "content": user_content},

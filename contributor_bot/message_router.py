@@ -38,7 +38,14 @@ from dataclasses import dataclass
 from .config import Config, is_discord_id
 from .poller import extract_pr_numbers
 from .review_agent import redact
-from .reviews import asks_for_review, discord_safe, wants_recheck
+from .reviews import (
+    asks_for_review,
+    discord_safe,
+    mentions_bot_in_text,
+    mentions_other_non_bot_user,
+    thread_message_skip_reason,
+    wants_recheck,
+)
 from .routing import (
     Decision,
     decide,
@@ -320,6 +327,11 @@ def _prefilter_message(
     if not review_allowed and not support_allowed:
         return RouteDecision(ROUTE_NONE, "channel_not_allowed", source="prefilter")
 
+    if _is_thread_message(message):
+        thread_skip = thread_message_skip_reason(config, message)
+        if thread_skip:
+            return RouteDecision(ROUTE_NONE, thread_skip, source="prefilter")
+
     if obvious_skip(text) and not (
         review_allowed and (wants_recheck(text) or extract_pr_numbers(message, config.github_repository))
     ):
@@ -353,6 +365,8 @@ def _build_router_input(
         "is_thread": _is_thread_message(message),
         "is_reply": _is_reply_message(message),
         "reply_to_other_human": is_reply_to_other_human(message),
+        "mentions_other_human": mentions_other_non_bot_user(config, message),
+        "mentions_bot": mentions_bot_in_text(config, message),
         "review_channel_allowed": is_review_channel_allowed(config, channel_id),
         "support_channel_allowed": is_support_channel_allowed(config, channel_id, parent_id=parent_id),
         "pr_numbers": list(pr_numbers),
@@ -368,6 +382,8 @@ def _format_jev_context(router_input: dict[str, object]) -> str:
         "is_thread": bool(router_input.get("is_thread")),
         "is_reply": bool(router_input.get("is_reply")),
         "reply_to_other_human": bool(router_input.get("reply_to_other_human")),
+        "mentions_other_human": bool(router_input.get("mentions_other_human")),
+        "mentions_bot": bool(router_input.get("mentions_bot")),
         "review_channel_allowed": bool(router_input.get("review_channel_allowed")),
         "support_channel_allowed": bool(router_input.get("support_channel_allowed")),
         "pr_numbers": router_input.get("pr_numbers") or [],

@@ -164,6 +164,7 @@ def _github_request_allowed(method: str, path: str) -> bool:
     pull = rf"/repos/{_OWNER_REPO}/pulls/{_PR_NUMBER}"
     issue = rf"/repos/{_OWNER_REPO}/issues/{_PR_NUMBER}"
     commit = rf"/repos/{_OWNER_REPO}/commits/[0-9a-fA-F]{{40}}"
+    compare = rf"/repos/{_OWNER_REPO}/compare/[0-9a-fA-F]{{40}}\.\.\.[0-9a-fA-F]{{40}}"
     check_run = rf"/repos/{_OWNER_REPO}/check-runs/{_PR_NUMBER}"
     if method == "GET" and (
         re.fullmatch(pull, path)
@@ -175,6 +176,7 @@ def _github_request_allowed(method: str, path: str) -> bool:
         or re.fullmatch(issue + r"/comments", path)
         or re.fullmatch(commit + r"/check-runs", path)
         or re.fullmatch(commit + r"/status", path)
+        or re.fullmatch(compare, path)
         or re.fullmatch(check_run, path)
         or re.fullmatch(check_run + r"/annotations", path)
         or re.fullmatch(rf"/repos/{_OWNER_REPO}/contents(?:/[^/]+)+", path)
@@ -680,6 +682,48 @@ def fetch_pull_files(repository: str, number: int, token: str | None) -> list[st
             return files
         page += 1
     raise RuntimeError("Pull request file list is too large")
+
+
+def fetch_pull_files_detail(repository: str, number: int, token: str | None) -> list[dict[str, Any]]:
+    """Changed file objects (with patches and counts) for a pull request, read-only."""
+    files: list[dict[str, Any]] = []
+    page = 1
+    while page <= 5:
+        payload = github_get_json(
+            f"{GITHUB_API}/repos/{repository}/pulls/{number}/files?per_page=100&page={page}",
+            token,
+            pace=True,
+        )
+        if not isinstance(payload, list):
+            raise RuntimeError("GitHub returned an unexpected files response")
+        for item in payload:
+            if isinstance(item, dict):
+                files.append(item)
+        if len(payload) < 100:
+            return files
+        page += 1
+    return files
+
+
+def fetch_commit_compare(
+    repository: str,
+    base_sha: str,
+    head_sha: str,
+    token: str | None,
+) -> dict[str, Any]:
+    """Compare two 40-char commit SHAs on GitHub (read-only GET)."""
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", base_sha or "") or not re.fullmatch(
+        r"[0-9a-fA-F]{40}", head_sha or ""
+    ):
+        raise ValueError("Compare requires 40-character commit SHAs")
+    payload = github_get_json(
+        f"{GITHUB_API}/repos/{repository}/compare/{base_sha}...{head_sha}",
+        token,
+        pace=True,
+    )
+    if not isinstance(payload, dict):
+        raise RuntimeError("GitHub returned an unexpected compare response")
+    return payload
 
 
 def fetch_pull_diff(repository: str, number: int, token: str | None) -> str:
