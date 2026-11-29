@@ -311,26 +311,52 @@ def _haiku_decision(
         user_content = f"Context:\n{context[:700]}\n\nMessage:\n{user_content}"
     if complete is None:
         try:
+            import litellm  # noqa: F401
+        except ImportError:
+            return Decision(False, "none", "COMPLEX", "classifier unavailable", "", "haiku")
+        try:
+            from contextlib import nullcontext
             from .review_llm import complete_litellm
-            from .tracing import AGENT_SUPPORT, build_trace_metadata, current_agent_name
-            raw = complete_litellm(
-                model,
-                [
-                    {
-                        "role": "system",
-                        "content": (
-                            'Reply with JSON only: {"reply": true|false, '
-                            '"route": "pr_review|support_question|none", '
-                            '"confidence": 0.0, "reason": "short"}. '
-                            "Set reply=false and route=none for human-to-human messages, messages "
-                            "mentioning another non-bot user (and not Aria), or maintainer instructions "
-                            "telling a contributor to fix review issues (e.g. '@contributor please address these')."
-                        ),
-                    },
-                    {"role": "user", "content": user_content},
-                ],
-                metadata=build_trace_metadata(current_agent_name() or AGENT_SUPPORT),
+            from .tracing import (
+                AGENT_ROUTER,
+                agent_span,
+                build_trace_metadata,
+                current_agent_name,
+                make_run_session_id,
             )
+
+            active_agent = current_agent_name()
+            trace_agent_cm = (
+                agent_span(
+                    AGENT_ROUTER,
+                    session_id=make_run_session_id(AGENT_ROUTER, "haiku"),
+                    input_value=user_content[:500],
+                    attributes={"router.source": "haiku", "router.model": model},
+                )
+                if active_agent is None
+                else nullcontext()
+            )
+            with trace_agent_cm as span:
+                raw = complete_litellm(
+                    model,
+                    [
+                        {
+                            "role": "system",
+                            "content": (
+                                'Reply with JSON only: {"reply": true|false, '
+                                '"route": "pr_review|support_question|none", '
+                                '"confidence": 0.0, "reason": "short"}. '
+                                "Set reply=false and route=none for human-to-human messages, messages "
+                                "mentioning another non-bot user (and not Aria), or maintainer instructions "
+                                "telling a contributor to fix review issues (e.g. '@contributor please address these')."
+                            ),
+                        },
+                        {"role": "user", "content": user_content},
+                    ],
+                    metadata=build_trace_metadata(active_agent or AGENT_ROUTER),
+                )
+                if span is not None:
+                    span.set_output(raw[:500])
         except Exception as error:
             logging.warning("Haiku decision fallback failed: %s", error)
             return Decision(False, "none", "COMPLEX", "classifier unavailable", "", "haiku")

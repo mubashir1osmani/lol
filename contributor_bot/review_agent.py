@@ -378,12 +378,7 @@ def complete_with_tools(
         raise RuntimeError("litellm is not installed") from error
     from .review_llm import active_cost_tracker, inject_anthropic_cache_control
     from .routing import supports_custom_temperature
-    from .tracing import (
-        configure_litellm_tracing,
-        current_session_id,
-        llm_model_context,
-        using_session_context,
-    )
+    from .tracing import configure_litellm_tracing
 
     configure_litellm_tracing()
     prepared_messages = (
@@ -403,14 +398,7 @@ def complete_with_tools(
         kwargs["temperature"] = 0.2
     if metadata:
         kwargs["metadata"] = metadata
-    session_id = (
-        str(metadata.get("session_id") or "").strip()
-        if isinstance(metadata, dict)
-        else ""
-    ) or current_session_id()
-    with using_session_context(session_id):
-        with llm_model_context(model):
-            response = litellm.completion(**kwargs)
+    response = litellm.completion(**kwargs)
     completion = completion_from_response(response, model=model)
     tracker = active_cost_tracker()
     if tracker is not None:
@@ -1638,117 +1626,6 @@ def _usage_hooks(
     return _Hooks()
 
 
-def _wrap_sdk_model(
-    base_model,
-    *,
-    model_name: str,
-    otel_ctx,
-    session_id: str,
-    model_base: type | None = None,
-):
-    """Wrap an Agents SDK LitellmModel so every model call carries OTel context, session.id,
-    normalized llm.model_name, and Anthropic prompt-caching metadata."""
-    get_response = getattr(base_model, "get_response", None)
-    if not callable(get_response):
-        return base_model
-
-    from .review_llm import anthropic_cache_injection_points, is_anthropic_model
-    from .tracing import (
-        ensure_otel_context,
-        llm_model_context,
-        normalize_model_name,
-        using_session_context,
-    )
-
-    if model_base is None:
-        try:
-            from agents import Model as _SDKModel
-            model_base = _SDKModel if isinstance(_SDKModel, type) else object
-        except ImportError:
-            model_base = object
-
-    norm_model = normalize_model_name(model_name)
-    cache_points = anthropic_cache_injection_points(model_name) if is_anthropic_model(model_name) else None
-
-    def _with_cache_settings(args: tuple, kwargs: dict) -> tuple[tuple, dict]:
-        if not cache_points:
-            return args, kwargs
-        ms = kwargs.get("model_settings")
-        if ms is None and len(args) >= 3:
-            ms = args[2]
-        if ms is not None and hasattr(ms, "extra_args"):
-            extra = dict(getattr(ms, "extra_args", None) or {})
-            if "cache_control_injection_points" not in extra:
-                extra["cache_control_injection_points"] = list(cache_points)
-                try:
-                    ms.extra_args = extra
-                except Exception:
-                    pass
-        return args, kwargs
-
-    class _TracedSDKModel(model_base):
-        def __init__(self, inner):
-            self._inner = inner
-            self.model = getattr(inner, "model", model_name)
-
-        def __getattr__(self, item):
-            return getattr(self._inner, item)
-
-        def get_default_model_settings(self):
-            fn = getattr(self._inner, "get_default_model_settings", None)
-            if callable(fn):
-                return fn()
-            return None
-
-        def _get_request_settings(self, settings, **kwargs):
-            fn = getattr(self._inner, "_get_request_settings", None)
-            if callable(fn):
-                return fn(settings, **kwargs)
-            return settings
-
-        async def _cleanup_on_run_end(self, owner):
-            fn = getattr(self._inner, "_cleanup_on_run_end", None)
-            if callable(fn):
-                return await fn(owner)
-            return None
-
-        async def close(self):
-            fn = getattr(self._inner, "close", None)
-            if callable(fn):
-                return await fn()
-            return None
-
-        def get_retry_advice(self, request):
-            fn = getattr(self._inner, "get_retry_advice", None)
-            if callable(fn):
-                return fn(request)
-            return None
-
-        async def get_response(self, *args, **kwargs):
-            args, kwargs = _with_cache_settings(args, kwargs)
-            with ensure_otel_context(otel_ctx):
-                with using_session_context(session_id):
-                    with llm_model_context(norm_model):
-                        return await self._inner.get_response(*args, **kwargs)
-
-        def stream_response(self, *args, **kwargs):
-            args, kwargs = _with_cache_settings(args, kwargs)
-            stream_fn = getattr(self._inner, "stream_response", None)
-            if not callable(stream_fn):
-                raise AttributeError("stream_response")
-
-            async def _gen():
-                with ensure_otel_context(otel_ctx):
-                    with using_session_context(session_id):
-                        with llm_model_context(norm_model):
-                            async for event in stream_fn(*args, **kwargs):
-                                yield event
-
-            return _gen()
-
-    return _TracedSDKModel(base_model)
-
-
 def _is_tool_call(item) -> bool:
     kind = item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
     return kind in {"function_call", "tool_call"}
@@ -1949,9 +1826,7 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
         current_session_id,
         current_span,
         ensure_otel_context,
-        llm_model_context,
         normalize_model_name,
-        using_session_context,
     )
     configure_litellm_tracing()
     sdk = _load_sdk()
@@ -2006,18 +1881,11 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
         except TypeError:
             settings_kwargs.pop("extra_args", None)
             model_settings = sdk.ModelSettings(**settings_kwargs)
-        wrapped_model = _wrap_sdk_model(
-            sdk.LitellmModel(model=model_name),
-            model_name=model_name,
-            otel_ctx=otel_ctx,
-            session_id=active_sid,
-            model_base=getattr(sdk, "Model", None),
-        )
         return sdk.Agent(
             name="litellm-review",
             instructions=build_system_prompt(),
             tools=_sdk_tools(sdk),
-            model=wrapped_model,
+            model=sdk.LitellmModel(model=model_name),
             model_settings=model_settings,
         )
 
@@ -2039,12 +1907,10 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
             can_degrade=can_degrade,
         )
         with ensure_otel_context(otel_ctx):
-            with using_session_context(active_sid):
-                with llm_model_context(active_model):
-                    run = sdk.Runner.run(agent_obj, run_prompt, context=ctx, max_turns=run_turns, hooks=hooks)
-                    if timeout > 0:
-                        return await asyncio.wait_for(run, timeout)
-                    return await run
+            run = sdk.Runner.run(agent_obj, run_prompt, context=ctx, max_turns=run_turns, hooks=hooks)
+            if timeout > 0:
+                return await asyncio.wait_for(run, timeout)
+            return await run
 
     def _execute_with_model(
         model_name: str,

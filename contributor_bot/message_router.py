@@ -16,13 +16,14 @@ Uses TypeSafe Jev (``POST https://api.typesafe.ai/v1/systemone``, model
    conservative heuristic fallback if Haiku is also unavailable).
 
 Tracing invariant:
-- Routing is NEVER emitted as its own top-level ``AGENT`` span.
 - When routing to ``pr_review_agent`` or ``support_agent``, the target agent
-  opens its top-level ``AGENT`` span and records ``route_message`` as a
-  ``CHAIN`` child span with the Jev decision and ``source=jev|fallback``.
+  opens its top-level ``litellm.trace_agent(...)`` span (``aria-pr-review`` or
+  ``aria-support``) and records ``route_message`` as a ``CHAIN`` child span
+  with the Jev decision and ``source=jev|fallback``.
 - When the router decides ``none`` (or below threshold), a lightweight sampled
-  root ``CHAIN`` span ``route_message`` is emitted so Lens stays observable
-  without flooding. Prefilter drops emit zero spans.
+  ``aria-router`` agent trace (with a ``route_message`` ``CHAIN`` child span)
+  is emitted so Lens stays observable without flooding. Prefilter drops emit
+  zero spans.
 """
 
 from __future__ import annotations
@@ -64,9 +65,13 @@ from .support_agent import (
 )
 from .tracing import (
     AGENT_PR_REVIEW,
+    AGENT_ROUTER,
     AGENT_SUPPORT,
     OPENINFERENCE_SPAN_KIND_CHAIN,
+    agent_span,
     child_span,
+    discord_source_url,
+    make_run_session_id,
 )
 
 ROUTE_PR_REVIEW = AGENT_PR_REVIEW
@@ -87,7 +92,7 @@ _RECENT_CHANNEL_MESSAGES: dict[str, deque[dict[str, object]]] = {}
 
 @dataclass(frozen=True)
 class RouteDecision:
-    target: str  # "pr_review_agent" | "support_agent" | "none"
+    target: str  # "aria-pr-review" | "aria-support" | "none"
     reason: str
     pr_numbers: tuple[int, ...] = ()
     asking_for_review: bool = False
@@ -601,9 +606,10 @@ def _emit_none_route_span(
     message: dict,
     decision: RouteDecision,
     *,
+    guild_id: str | None = None,
     sample_rate: float | None = None,
 ) -> bool:
-    """Emit a lightweight sampled root ``CHAIN`` span for Jev/Haiku ``none`` decisions."""
+    """Emit a lightweight sampled ``aria-router`` trace for Jev/Haiku ``none`` decisions."""
     if decision.source == "prefilter" or decision.fallback_detail == "heuristic":
         return False
     rate = _none_trace_sample_rate(sample_rate)
@@ -616,25 +622,39 @@ def _emit_none_route_span(
         "message_text": redact(discord_safe(text))[:500],
     }
     route_output = {k: v for k, v in decision.to_trace_dict().items() if k != "router_input"}
-    with child_span(
-        "route_message",
-        kind=OPENINFERENCE_SPAN_KIND_CHAIN,
+    route_attrs = {
+        "router.target": ROUTE_NONE,
+        "router.intent": decision.intent,
+        "router.jev_route": decision.jev_route,
+        "router.should_reply": decision.should_reply,
+        "router.confidence": decision.confidence,
+        "router.complexity_score": decision.complexity_score,
+        "router.tier": decision.tier,
+        "router.reason": decision.reason,
+        "router.source": decision.source,
+        "router.model": decision.model or "",
+        "router.sampled": True,
+    }
+    author_id = str((message.get("author") or {}).get("id") or "").strip()
+    source_url = discord_source_url(guild_id, channel_id, message_id) or None
+    with agent_span(
+        AGENT_ROUTER,
+        session_id=make_run_session_id(AGENT_ROUTER, str(channel_id)),
+        user_id=author_id or None,
+        source_type="discord",
+        source_url=source_url,
+        source_title=redact(discord_safe(text))[:80] or None,
         input_value=route_input,
-        attributes={
-            "router.target": ROUTE_NONE,
-            "router.intent": decision.intent,
-            "router.jev_route": decision.jev_route,
-            "router.should_reply": decision.should_reply,
-            "router.confidence": decision.confidence,
-            "router.complexity_score": decision.complexity_score,
-            "router.tier": decision.tier,
-            "router.reason": decision.reason,
-            "router.source": decision.source,
-            "router.model": decision.model or "",
-            "router.sampled": True,
-        },
-    ) as span:
-        span.set_output(route_output)
+        attributes=route_attrs,
+    ) as root_span:
+        with child_span(
+            "route_message",
+            kind=OPENINFERENCE_SPAN_KIND_CHAIN,
+            input_value=route_input,
+            attributes=route_attrs,
+        ) as span:
+            span.set_output(route_output)
+        root_span.set_output(route_output)
     return True
 
 
@@ -773,6 +793,7 @@ def route_and_dispatch_message(
         str(channel_id),
         message,
         decision,
+        guild_id=getattr(config, "discord_guild_id", None),
         sample_rate=none_trace_sample_rate,
     )
     return decision

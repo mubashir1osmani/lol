@@ -23,11 +23,8 @@ from .tracing import (
     build_trace_metadata,
     configure_litellm_tracing,
     current_agent_name,
-    current_session_id,
-    llm_model_context,
     normalize_model_name,
     tool_span,
-    using_session_context,
 )
 
 DIFF_CHUNK_CHARS = 20_000
@@ -547,14 +544,7 @@ def complete_litellm(
         kwargs["temperature"] = temperature
     if metadata:
         kwargs["metadata"] = metadata
-    session_id = (
-        str(metadata.get("session_id") or "").strip()
-        if isinstance(metadata, dict)
-        else ""
-    ) or current_session_id()
-    with using_session_context(session_id):
-        with llm_model_context(model):
-            response = litellm.completion(**kwargs)
+    response = litellm.completion(**kwargs)
     tracker = active_cost_tracker()
     if tracker is not None:
         toks = extract_usage_tokens(response)
@@ -759,14 +749,7 @@ def responses_litellm(
         kwargs["previous_response_id"] = previous_response_id
     if metadata:
         kwargs["metadata"] = metadata
-    session_id = (
-        str(metadata.get("session_id") or "").strip()
-        if isinstance(metadata, dict)
-        else ""
-    ) or current_session_id()
-    with using_session_context(session_id):
-        with llm_model_context(model):
-            response = litellm.responses(**kwargs)
+    response = litellm.responses(**kwargs)
     tracker = active_cost_tracker()
     if tracker is not None:
         toks = extract_usage_tokens(response)

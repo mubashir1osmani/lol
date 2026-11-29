@@ -1,24 +1,19 @@
-"""Optional OpenTelemetry + OpenInference tracing for LiteLLM Lens.
+"""Native LiteLLM Lens tracing (``litellm.callbacks = ["lens"]`` + ``litellm.trace_agent``).
 
 Tracing stays completely off (zero third-party imports, no-op spans) unless
-``OTEL_ENDPOINT`` or ``OTEL_EXPORTER_OTLP_ENDPOINT`` (or
-``OTEL_EXPORTER_OTLP_TRACES_ENDPOINT``) is set in the environment (or a
-TracerProvider is installed explicitly in tests).
+both ``LENS_URL`` and ``LENS_TRACING_KEY`` are set in the environment (or a
+test ``TracerProvider`` is installed explicitly via ``install_tracer_provider``).
 
-When configured, builds an OpenTelemetry ``TracerProvider`` backed by a
-gzip-compressed OTLP HTTP span exporter and instruments LiteLLM via
-``openinference.instrumentation.litellm.LiteLLMInstrumentor`` (without adding
-``"otel"`` to ``litellm.callbacks``, which Lens v0.6.0 hides from its run list).
+When configured, enables LiteLLM's built-in ``"lens"`` callback and wraps each
+logical unit of work in ``litellm.trace_agent(...)`` under one of four clear
+agent names:
+  - ``aria-pr-review``
+  - ``aria-support``
+  - ``aria-router``
+  - ``aria-engagement``
 
-Every LLM call in the Aria bot runs inside exactly one of three top-level
-OpenInference ``AGENT`` spans:
-  - ``pr_review_agent``
-  - ``support_agent``
-  - ``engagement_agent``
-
-Sub-tasks (message routing, classification, KB retrieval, tool calls,
-role matching, weekly summary) are emitted as child spans (``CHAIN`` / ``TOOL``
-/ ``RETRIEVER``) without ``agent.name`` so Lens displays exactly three agents.
+If ``litellm`` is not installed or lacks ``trace_agent`` / ``"lens"`` callback
+support, tracing degrades cleanly to a no-op so the bot still starts.
 """
 
 from __future__ import annotations
@@ -33,7 +28,7 @@ import sys
 import threading
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from urllib.parse import urlsplit, urlunsplit
 
 OPENINFERENCE_SPAN_KIND_ATTR = "openinference.span.kind"
@@ -43,6 +38,7 @@ OPENINFERENCE_SPAN_KIND_TOOL = "TOOL"
 OPENINFERENCE_SPAN_KIND_RETRIEVER = "RETRIEVER"
 OPENINFERENCE_SPAN_KIND_LLM = "LLM"
 OPENINFERENCE_AGENT_NAME_ATTR = "agent.name"
+GEN_AI_AGENT_NAME_ATTR = "gen_ai.agent.name"
 OPENINFERENCE_TOOL_NAME_ATTR = "tool.name"
 OPENINFERENCE_LLM_MODEL_ATTR = "llm.model_name"
 OPENINFERENCE_SESSION_ID_ATTR = "session.id"
@@ -58,27 +54,45 @@ AGENT_SOURCE_TYPE_ATTR = "agent.source.type"
 AGENT_SOURCE_URL_ATTR = "agent.source.url"
 AGENT_SOURCE_TITLE_ATTR = "agent.source.title"
 
-AGENT_PR_REVIEW = "pr_review_agent"
-AGENT_SUPPORT = "support_agent"
-AGENT_ENGAGEMENT = "engagement_agent"
-TOP_LEVEL_AGENTS = frozenset({AGENT_PR_REVIEW, AGENT_SUPPORT, AGENT_ENGAGEMENT})
+AGENT_PR_REVIEW = "aria-pr-review"
+AGENT_SUPPORT = "aria-support"
+AGENT_ROUTER = "aria-router"
+AGENT_ENGAGEMENT = "aria-engagement"
+TOP_LEVEL_AGENTS = frozenset({
+    AGENT_PR_REVIEW,
+    AGENT_SUPPORT,
+    AGENT_ROUTER,
+    AGENT_ENGAGEMENT,
+})
 
+_DEFAULT_SERVICE_NAME = "aria-litellm-discord"
 _MAX_SPAN_VALUE_CHARS = 4000
 _MAX_SOURCE_TITLE_CHARS = 80
+_AGENT_FLUSH_TIMEOUT_MS = 30_000
 _MODEL_DATE_SUFFIX_RE = re.compile(r"-(?:20\d{6}|20\d{2}-\d{2}-\d{2})$")
-_LLM_SPAN_NAMES = frozenset({
-    "completion",
-    "acompletion",
-    "responses",
-    "aresponses",
-    "litellm_request",
-    "litellm.completion",
-    "litellm.acompletion",
-    "litellm.responses",
-    "litellm.aresponses",
-    "llm",
-    "chat",
-})
+
+_guard = threading.Lock()
+_configured = False
+_native_lens_enabled = False
+_tracer_provider = None
+_tracer = None
+_atexit_registered = False
+
+_ACTIVE_AGENT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "contributor_bot_active_agent", default=None
+)
+_ACTIVE_AGENT_SPAN_HANDLE: contextvars.ContextVar[_SpanHandle | None] = contextvars.ContextVar(
+    "contributor_bot_active_agent_span_handle", default=None
+)
+_ACTIVE_SPAN_HANDLE: contextvars.ContextVar[_SpanHandle | None] = contextvars.ContextVar(
+    "contributor_bot_active_span_handle", default=None
+)
+_ACTIVE_SESSION_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "contributor_bot_active_session_id", default=""
+)
+_ACTIVE_USER_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "contributor_bot_active_user_id", default=""
+)
 
 
 def _is_snowflake(value: object) -> bool:
@@ -154,7 +168,7 @@ def make_run_session_id(prefix: str, *parts: object) -> str:
 
 
 def engagement_source_url(config: object, *, channel_id: object = None) -> str:
-    """Build a consistent ``agent.source.url`` for engagement_agent roots."""
+    """Build a consistent ``agent.source.url`` for engagement agent roots."""
     guild_id = getattr(config, "discord_guild_id", None)
     target_channel = (
         channel_id
@@ -169,38 +183,6 @@ def engagement_source_url(config: object, *, channel_id: object = None) -> str:
     if repo and "/" in repo:
         return f"https://github.com/{repo}"
     return ""
-
-
-_DEFAULT_SERVICE_NAME = "aria-litellm-discord"
-_OTLP_EXPORT_TIMEOUT_SECONDS = 30
-_OTLP_BATCH_MAX_SIZE = 16
-_OTLP_EXPORT_TIMEOUT_MS = 30_000
-_AGENT_FLUSH_TIMEOUT_MS = 30_000
-
-_guard = threading.Lock()
-_configured = False
-_tracer_provider = None
-_tracer = None
-_atexit_registered = False
-
-_ACTIVE_AGENT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
-    "contributor_bot_active_agent", default=None
-)
-_ACTIVE_AGENT_SPAN_HANDLE: contextvars.ContextVar[_SpanHandle | None] = contextvars.ContextVar(
-    "contributor_bot_active_agent_span_handle", default=None
-)
-_ACTIVE_SPAN_HANDLE: contextvars.ContextVar[_SpanHandle | None] = contextvars.ContextVar(
-    "contributor_bot_active_span_handle", default=None
-)
-_ACTIVE_SESSION_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
-    "contributor_bot_active_session_id", default=""
-)
-_ACTIVE_USER_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
-    "contributor_bot_active_user_id", default=""
-)
-_ACTIVE_LLM_MODEL: contextvars.ContextVar[str] = contextvars.ContextVar(
-    "contributor_bot_active_llm_model", default=""
-)
 
 
 def current_agent_name() -> str | None:
@@ -239,127 +221,18 @@ def current_user_id() -> str:
     return _ACTIVE_USER_ID.get()
 
 
-@contextmanager
-def llm_model_context(model: str | None) -> Iterator[str]:
-    """Bind normalized ``llm.model_name`` for the duration of an LLM invocation."""
-    normalized = normalize_model_name(model)
-    if not normalized:
-        yield ""
-        return
-    token = _ACTIVE_LLM_MODEL.set(normalized)
-    try:
-        yield normalized
-    finally:
-        _ACTIVE_LLM_MODEL.reset(token)
-
-
-class _SessionPropagationSpanProcessor:
-    """Stamp active ``session.id`` (and normalized ``llm.model_name`` on LLM spans) at span start."""
-
-    def on_start(self, span, parent_context=None) -> None:
-        if span is None:
-            return
-        sid = current_session_id()
-        if sid:
-            try:
-                span.set_attribute(OPENINFERENCE_SESSION_ID_ATTR, sid)
-            except Exception:
-                pass
-        model = _ACTIVE_LLM_MODEL.get()
-        if model:
-            span_name = str(getattr(span, "name", "") or "").strip().lower()
-            if span_name in _LLM_SPAN_NAMES:
-                try:
-                    span.set_attribute(OPENINFERENCE_LLM_MODEL_ATTR, model)
-                except Exception:
-                    pass
-
-    def _on_ending(self, span) -> None:
-        pass
-
-    def on_end(self, span) -> None:
-        pass
-
-    def shutdown(self) -> None:
-        pass
-
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        return True
-
-
-def _make_session_span_processor() -> _SessionPropagationSpanProcessor:
-    """Return a session-propagation processor subclassing OTel ``SpanProcessor`` when installed."""
-    try:
-        from opentelemetry.sdk.trace import SpanProcessor
-    except ImportError:
-        return _SessionPropagationSpanProcessor()
-    if not isinstance(SpanProcessor, type):
-        return _SessionPropagationSpanProcessor()
-
-    class _OtelSessionPropagationSpanProcessor(_SessionPropagationSpanProcessor, SpanProcessor):
-        pass
-
-    return _OtelSessionPropagationSpanProcessor()
-
-
-def _endpoint_with_source(env: Mapping[str, str] | None = None) -> tuple[str, str]:
+def lens_config(env: Mapping[str, str] | None = None) -> tuple[str, str]:
+    """Return ``(LENS_URL, LENS_TRACING_KEY)`` stripped from ``env`` (or ``os.environ``)."""
     source = os.environ if env is None else env
-    for key in ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_ENDPOINT"):
-        value = (source.get(key) or "").strip()
-        if value:
-            return value, key
-    return "", ""
+    url = (source.get("LENS_URL") or "").strip()
+    key = (source.get("LENS_TRACING_KEY") or "").strip()
+    return url, key
 
 
-def tracing_endpoint(env: Mapping[str, str] | None = None) -> str:
-    """Return the configured OTLP traces endpoint, or ``""`` when tracing is off.
-
-    Precedence: ``OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`` >
-    ``OTEL_EXPORTER_OTLP_ENDPOINT`` > ``OTEL_ENDPOINT``.
-    """
-    endpoint, _ = _endpoint_with_source(env)
-    return endpoint
-
-
-def normalize_otlp_traces_endpoint(endpoint: str, *, exact: bool = False) -> str:
-    """Ensure OTLP HTTP base URLs end with ``/v1/traces`` without double-appending."""
-    cleaned = (endpoint or "").strip()
-    if not cleaned or exact:
-        return cleaned
-    try:
-        parsed = urlsplit(cleaned)
-    except ValueError:
-        return cleaned
-    if not parsed.scheme or not parsed.netloc:
-        return cleaned
-    path = parsed.path.rstrip("/")
-    if path.endswith("/v1/traces"):
-        return cleaned
-    return urlunsplit((parsed.scheme, parsed.netloc, f"{path}/v1/traces", parsed.query, parsed.fragment))
-
-
-def parse_otel_headers(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Parse ``OTEL_HEADERS`` (or ``OTEL_EXPORTER_OTLP_HEADERS``) as ``k=v,k2=v2`` with literal values.
-
-    Splits on commas and then on the first ``=`` without URL-decoding so literal
-    spaces and ``=`` padding inside bearer tokens or API keys are preserved intact.
-    """
-    source = os.environ if env is None else env
-    raw = (source.get("OTEL_HEADERS") or "").strip()
-    if not raw:
-        raw = (source.get("OTEL_EXPORTER_OTLP_HEADERS") or "").strip()
-    if not raw:
-        return {}
-    headers: dict[str, str] = {}
-    for entry in raw.split(","):
-        if "=" not in entry:
-            continue
-        key, value = entry.split("=", 1)
-        clean_key = key.strip()
-        clean_val = value.strip()
-        if clean_key:
-            headers[clean_key] = clean_val
-    return headers
+def lens_tracing_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """True when both ``LENS_URL`` and ``LENS_TRACING_KEY`` are non-empty."""
+    url, key = lens_config(env)
+    return bool(url and key)
 
 
 def _safe_endpoint_for_log(endpoint: str) -> str:
@@ -375,9 +248,46 @@ def _safe_endpoint_for_log(endpoint: str) -> str:
     return urlunsplit((parsed.scheme, host, parsed.path, "", ""))
 
 
+def _litellm_supports_native_lens(litellm_mod) -> bool:
+    """Return True when the loaded ``litellm`` module exposes ``trace_agent`` and ``"lens"``."""
+    if not callable(getattr(litellm_mod, "trace_agent", None)):
+        return False
+    known = getattr(litellm_mod, "_known_custom_logger_compatible_callbacks", None)
+    if known is not None and "lens" not in known:
+        return False
+    return True
+
+
+def _resolve_lens_logger():
+    """Return the cached LiteLLM ``LensLogger`` instance if initialized, else ``None``."""
+    if not _native_lens_enabled:
+        return None
+    logging_mod = sys.modules.get("litellm.litellm_core_utils.litellm_logging")
+    if logging_mod is None:
+        return None
+    getter = getattr(logging_mod, "get_custom_logger_compatible_class", None)
+    if callable(getter):
+        try:
+            logger = getter("lens")
+            if logger is not None:
+                return logger
+        except Exception:
+            logging.warning("Could not resolve cached LiteLLM Lens logger", exc_info=True)
+    return None
+
+
+def _active_tracer_provider():
+    if _tracer_provider is not None:
+        return _tracer_provider
+    logger = _resolve_lens_logger()
+    if logger is not None:
+        return getattr(logger, "_tracer_provider", None)
+    return None
+
+
 def flush_tracing(timeout_millis: int = _AGENT_FLUSH_TIMEOUT_MS) -> bool:
-    """Flush buffered spans to the exporter without shutting down the provider."""
-    provider = _tracer_provider
+    """Flush buffered spans on the active test or Lens TracerProvider."""
+    provider = _active_tracer_provider()
     if provider is None:
         return False
     force_flush = getattr(provider, "force_flush", None)
@@ -399,10 +309,11 @@ def flush_tracing(timeout_millis: int = _AGENT_FLUSH_TIMEOUT_MS) -> bool:
 
 def shutdown_tracing() -> None:
     """Flush and shut down the active TracerProvider, if tracing was configured."""
-    global _configured, _tracer_provider, _tracer
+    global _configured, _native_lens_enabled, _tracer_provider, _tracer
+    provider = _active_tracer_provider()
     with _guard:
-        provider = _tracer_provider
         _configured = False
+        _native_lens_enabled = False
         _tracer_provider = None
         _tracer = None
     if provider is None:
@@ -412,159 +323,119 @@ def shutdown_tracing() -> None:
         try:
             force_flush()
         except Exception:
-            pass
+            logging.warning("Tracing force_flush during shutdown failed", exc_info=True)
     shutdown = getattr(provider, "shutdown", None)
     if callable(shutdown):
         try:
             shutdown()
         except Exception:
-            pass
+            logging.warning("Tracing provider shutdown failed", exc_info=True)
 
 
 def _reset_tracing_state() -> None:
     """Reset module-level tracing state (intended for unit tests)."""
-    global _configured, _tracer_provider, _tracer
+    global _configured, _native_lens_enabled, _tracer_provider, _tracer
     with _guard:
         _configured = False
+        _native_lens_enabled = False
         _tracer_provider = None
         _tracer = None
 
 
 def get_tracer():
     """Return the active OTel tracer when tracing is configured, else ``None``."""
-    return _tracer
+    if _tracer is not None:
+        return _tracer
+    if not _native_lens_enabled:
+        return None
+    logger = _resolve_lens_logger()
+    if logger is not None:
+        tracer = getattr(logger, "tracer", None)
+        if tracer is not None:
+            return tracer
+    agent_tracing_mod = sys.modules.get("litellm.integrations.agent_tracing")
+    if agent_tracing_mod is not None:
+        getter = getattr(agent_tracing_mod, "_get_agent_tracer", None)
+        if callable(getter):
+            try:
+                return getter()
+            except Exception:
+                logging.warning("Could not resolve LiteLLM agent tracer", exc_info=True)
+    return None
 
 
-def _build_otlp_exporter(OTLPSpanExporter, endpoint: str, headers: dict[str, str]):
-    """Build an OTLP HTTP exporter with gzip compression and 30s timeout when supported."""
-    kwargs: dict[str, object] = {
-        "endpoint": endpoint,
-        "headers": headers or None,
-    }
-    compression = None
-    try:
-        from opentelemetry.exporter.otlp.proto.http import Compression
-        compression = Compression.Gzip
-    except Exception:
-        compression = None
-    if compression is not None:
-        kwargs["compression"] = compression
-    kwargs["timeout"] = _OTLP_EXPORT_TIMEOUT_SECONDS
-    try:
-        return OTLPSpanExporter(**kwargs)
-    except TypeError:
-        return OTLPSpanExporter(endpoint=endpoint, headers=headers or None)
-
-
-def _build_batch_processor(BatchSpanProcessor, exporter):
-    """Build a BatchSpanProcessor sized for multi-turn agent traces."""
-    try:
-        return BatchSpanProcessor(
-            exporter,
-            max_export_batch_size=_OTLP_BATCH_MAX_SIZE,
-            export_timeout_millis=_OTLP_EXPORT_TIMEOUT_MS,
-        )
-    except TypeError:
-        return BatchSpanProcessor(exporter)
-
-
-def _instrument_litellm(LiteLLMInstrumentor, provider) -> None:
-    """Instrument LiteLLM with TraceConfig that drops duplicate invocation_parameters bloat."""
-    trace_config = None
-    try:
-        from openinference.instrumentation import TraceConfig
-        trace_config = TraceConfig(hide_llm_invocation_parameters=True)
-    except Exception:
-        trace_config = None
-    instrumentor = LiteLLMInstrumentor()
-    if trace_config is not None:
-        try:
-            instrumentor.instrument(tracer_provider=provider, config=trace_config)
-            return
-        except TypeError:
-            pass
-    instrumentor.instrument(tracer_provider=provider)
-
-
-def _attach_session_processor(provider) -> None:
-    add_proc = getattr(provider, "add_span_processor", None)
-    if callable(add_proc):
-        try:
-            add_proc(_make_session_span_processor())
-        except Exception:
-            logging.warning("Could not attach session propagation span processor", exc_info=True)
-
-
-def install_tracer_provider(provider, *, instrument_litellm: bool = False) -> None:
-    """Install a custom TracerProvider (e.g. with InMemorySpanExporter in tests)."""
-    global _configured, _tracer_provider, _tracer
+def install_tracer_provider(provider) -> None:
+    """Install a custom TracerProvider (e.g. with an in-memory span recorder in tests)."""
+    global _configured, _native_lens_enabled, _tracer_provider, _tracer
     with _guard:
-        _attach_session_processor(provider)
-        if instrument_litellm:
-            from openinference.instrumentation.litellm import LiteLLMInstrumentor
-            _instrument_litellm(LiteLLMInstrumentor, provider)
         _tracer_provider = provider
         _tracer = provider.get_tracer("contributor_bot")
+        _native_lens_enabled = False
         _configured = True
 
 
 def configure_litellm_tracing(env: Mapping[str, str] | None = None) -> bool:
-    """Enable OpenTelemetry + OpenInference LiteLLM tracing iff an OTLP endpoint is set.
+    """Enable LiteLLM's native Lens callback iff ``LENS_URL`` and ``LENS_TRACING_KEY`` are set.
 
-    No-op (does not import ``litellm``, ``opentelemetry``, or ``openinference``)
-    when no OTLP endpoint env var is configured. Idempotent across repeated calls.
-    Explicitly does NOT add ``"otel"`` to ``litellm.callbacks``.
+    No-op (does not import ``litellm`` or ``opentelemetry``) when either env var
+    is unset or blank. Guards missing ``litellm`` or missing native Lens symbols
+    so the bot starts cleanly even on older ``litellm`` builds. Idempotent.
     """
-    global _configured, _tracer_provider, _tracer, _atexit_registered
+    global _configured, _native_lens_enabled, _atexit_registered
 
-    raw_endpoint, source_key = _endpoint_with_source(env)
-    if not raw_endpoint:
+    url, key = lens_config(env)
+    if not (url and key):
         return False
 
     with _guard:
         if _configured:
             return True
         try:
-            from opentelemetry import trace
-            from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-            from opentelemetry.sdk.resources import Resource
-            from opentelemetry.sdk.trace import TracerProvider
-            from opentelemetry.sdk.trace.export import BatchSpanProcessor
-            from openinference.instrumentation.litellm import LiteLLMInstrumentor
+            import litellm
         except ImportError as error:
             logging.warning(
-                "OTEL endpoint is set, but OpenTelemetry/OpenInference packages are not installed (%s); tracing disabled",
+                "LENS_URL and LENS_TRACING_KEY are set, but litellm is not installed (%s); tracing disabled",
                 error,
             )
             return False
 
-        source = os.environ if env is None else env
-        service_name = (source.get("OTEL_SERVICE_NAME") or _DEFAULT_SERVICE_NAME).strip() or _DEFAULT_SERVICE_NAME
-        otlp_endpoint = normalize_otlp_traces_endpoint(
-            raw_endpoint,
-            exact=(source_key == "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"),
-        )
-        headers = parse_otel_headers(source)
+        if not _litellm_supports_native_lens(litellm):
+            logging.warning(
+                "LENS_URL and LENS_TRACING_KEY are set, but installed litellm lacks native "
+                "'lens' callback / trace_agent support; tracing disabled"
+            )
+            return False
 
-        resource = Resource.create({"service.name": service_name})
-        provider = TracerProvider(resource=resource)
-        _attach_session_processor(provider)
-        exporter = _build_otlp_exporter(OTLPSpanExporter, otlp_endpoint, headers)
-        provider.add_span_processor(_build_batch_processor(BatchSpanProcessor, exporter))
-        trace.set_tracer_provider(provider)
-        _instrument_litellm(LiteLLMInstrumentor, provider)
+        if env is None:
+            os.environ.setdefault("OTEL_SERVICE_NAME", _DEFAULT_SERVICE_NAME)
 
-        _tracer_provider = provider
-        _tracer = provider.get_tracer("contributor_bot")
+        existing = getattr(litellm, "callbacks", None)
+        if not existing:
+            litellm.callbacks = ["lens"]
+        elif isinstance(existing, list):
+            if "lens" not in existing:
+                litellm.callbacks = [*existing, "lens"]
+        else:
+            callbacks_list = list(existing)
+            if "lens" not in callbacks_list:
+                callbacks_list.append("lens")
+            litellm.callbacks = callbacks_list
+
+        _native_lens_enabled = True
         _configured = True
         if not _atexit_registered:
             atexit.register(shutdown_tracing)
             _atexit_registered = True
+
+        source = os.environ if env is None else env
+        service_name = (
+            (source.get("OTEL_SERVICE_NAME") or _DEFAULT_SERVICE_NAME).strip()
+            or _DEFAULT_SERVICE_NAME
+        )
         logging.info(
-            "LiteLLM OpenInference tracing enabled (service=%s, endpoint=%s, headers=%d)",
+            "LiteLLM native Lens tracing enabled (service=%s, endpoint=%s)",
             service_name,
-            _safe_endpoint_for_log(otlp_endpoint),
-            len(headers),
+            _safe_endpoint_for_log(url),
         )
         return True
 
@@ -708,7 +579,7 @@ def log_decision(
     attributes: Mapping[str, object] | None = None,
     level: int = logging.INFO,
 ) -> None:
-    """Log a decision AND mirror it onto the active OTel span (log -> span parity)."""
+    """Log a decision AND mirror it onto the active span (log -> span parity)."""
     logging.log(level, message, *args)
     handle = _ACTIVE_SPAN_HANDLE.get()
     if handle is None or not handle.active:
@@ -724,31 +595,6 @@ def log_decision(
     if attributes:
         payload.update(attributes)
     handle.add_event(event_name, payload)
-
-
-@contextmanager
-def _using_session_cm(session_id: str) -> Iterator[str]:
-    if not session_id:
-        yield ""
-        return
-    token = _ACTIVE_SESSION_ID.set(session_id)
-    oi_cm = nullcontext()
-    try:
-        from openinference.instrumentation import using_session
-        oi_cm = using_session(session_id)
-    except Exception:
-        oi_cm = nullcontext()
-    try:
-        with oi_cm:
-            yield session_id
-    finally:
-        _ACTIVE_SESSION_ID.reset(token)
-
-
-def using_session_context(session_id: str | None = None):
-    """Context manager attaching ``session.id`` to OpenInference context (defaults to active agent's session)."""
-    sid = (str(session_id).strip() if session_id is not None else "") or current_session_id()
-    return _using_session_cm(sid)
 
 
 def _clean_tags(tags: Sequence[str] | None) -> list[str]:
@@ -776,14 +622,31 @@ def _set_span_status(span, *, ok: bool, description: str = "") -> None:
         pass
 
 
+def _ensure_tracing_ready() -> bool:
+    if _tracer is not None or _native_lens_enabled:
+        return True
+    if not lens_tracing_enabled():
+        return False
+    return configure_litellm_tracing()
+
+
 def _resolve_tracer():
-    tracer = _tracer
-    if tracer is not None:
-        return tracer
-    if not tracing_endpoint():
+    if _tracer is not None:
+        return _tracer
+    if not _ensure_tracing_ready():
         return None
-    configure_litellm_tracing()
-    return _tracer
+    return get_tracer()
+
+
+def _resolve_trace_agent():
+    """Return ``litellm.trace_agent`` when native Lens tracing is enabled, else ``None``."""
+    if not _native_lens_enabled:
+        return None
+    litellm_mod = sys.modules.get("litellm")
+    if litellm_mod is None:
+        return None
+    trace_agent_fn = getattr(litellm_mod, "trace_agent", None)
+    return trace_agent_fn if callable(trace_agent_fn) else None
 
 
 @contextmanager
@@ -794,11 +657,9 @@ def child_span(
     input_value: object = None,
     attributes: Mapping[str, object] | None = None,
 ) -> Iterator[_SpanHandle]:
-    """Open a child span (``CHAIN``, ``TOOL``, ``RETRIEVER``) without setting ``agent.name``.
+    """Open a child span (``CHAIN``, ``TOOL``, ``RETRIEVER``) on the active tracer.
 
-    Completely a zero-import no-op when tracing is not configured. Stamps the
-    active agent's ``session.id`` on every child span so Lens groups the entire
-    run into one trace.
+    Completely a zero-import no-op when tracing is not configured.
     """
     tracer = _resolve_tracer()
     if tracer is None:
@@ -881,13 +742,44 @@ def llm_span(
         yield handle
 
 
-def litellm_responses_is_instrumented() -> bool:
-    """Return True when ``litellm.responses`` is wrapped by ``LiteLLMInstrumentor``."""
-    litellm_mod = sys.modules.get("litellm")
-    if litellm_mod is None:
-        return False
-    responses_fn = getattr(litellm_mod, "responses", None)
-    return bool(getattr(responses_fn, "is_wrapper", False))
+def _stamp_agent_attributes(
+    span,
+    handle: _SpanHandle,
+    *,
+    agent_name: str,
+    session_id: str,
+    user_id: str,
+    metadata: Mapping[str, object] | None,
+    tags: Sequence[str] | None,
+    source_type: str | None,
+    source_url: str | None,
+    source_title: str | None,
+    input_value: object,
+    attributes: Mapping[str, object] | None,
+) -> None:
+    span.set_attribute(OPENINFERENCE_SPAN_KIND_ATTR, OPENINFERENCE_SPAN_KIND_AGENT)
+    span.set_attribute(OPENINFERENCE_AGENT_NAME_ATTR, agent_name)
+    span.set_attribute(GEN_AI_AGENT_NAME_ATTR, agent_name)
+    span.set_attribute(OPENINFERENCE_SESSION_ID_ATTR, session_id)
+    if user_id:
+        _set_safe_attribute(span, OPENINFERENCE_USER_ID_ATTR, user_id)
+    if metadata:
+        _set_safe_attribute(span, OPENINFERENCE_METADATA_ATTR, dict(metadata))
+    clean_tags = _clean_tags(tags)
+    if clean_tags:
+        span.set_attribute(OPENINFERENCE_TAGS_ATTR, clean_tags)
+    if source_type:
+        _set_safe_attribute(span, AGENT_SOURCE_TYPE_ATTR, str(source_type).strip())
+    if source_url and str(source_url).strip().startswith("https://"):
+        _set_safe_attribute(span, AGENT_SOURCE_URL_ATTR, str(source_url).strip())
+    if source_title:
+        clean_title = truncate_source_title(source_title)
+        if clean_title:
+            _set_safe_attribute(span, AGENT_SOURCE_TITLE_ATTR, clean_title)
+    if input_value is not None:
+        handle.set_input(input_value)
+    if attributes:
+        handle.set_attributes(attributes)
 
 
 @contextmanager
@@ -904,16 +796,13 @@ def agent_span(
     metadata: Mapping[str, object] | None = None,
     tags: Sequence[str] | None = None,
 ) -> Iterator[_SpanHandle]:
-    """Wrap one logical bot agent run in a top-level OpenInference ``AGENT`` span.
+    """Wrap one unit of work in ``litellm.trace_agent(name)`` (or the test provider).
 
     Completely a zero-import no-op when tracing is not configured.
-    When called while already inside an active ``AGENT`` span, opens a ``CHAIN``
-    child span (without ``agent.name``) so Lens always shows only the top-level
-    agent. Flushes the active TracerProvider when a root ``AGENT`` span exits so
-    multi-turn runs are not dropped on batch delay or shutdown.
+    When called while already inside an active agent span, opens a ``CHAIN``
+    child span so each PR review / support reply / engagement run stays one trace.
     """
-    tracer = _resolve_tracer()
-    if tracer is None:
+    if not _ensure_tracing_ready():
         yield _NOOP_SPAN
         return
 
@@ -928,42 +817,48 @@ def agent_span(
             yield handle
         return
 
-    sid = (str(session_id).strip() if session_id is not None else "") or f"{agent_name}:{uuid.uuid4().hex[:12]}"
+    use_native = _tracer is None
+    if use_native:
+        trace_agent_fn = _resolve_trace_agent()
+        if trace_agent_fn is None:
+            yield _NOOP_SPAN
+            return
+        root_cm = trace_agent_fn(agent_name)
+    else:
+        root_cm = _tracer.start_as_current_span(agent_name)
+
+    sid = (
+        (str(session_id).strip() if session_id is not None else "")
+        or f"{agent_name}:{uuid.uuid4().hex[:12]}"
+    )
     clean_uid = str(user_id or "").strip()
     token = _ACTIVE_AGENT.set(agent_name)
+    sid_token = _ACTIVE_SESSION_ID.set(sid)
     uid_token = _ACTIVE_USER_ID.set(clean_uid)
     try:
-        with tracer.start_as_current_span(agent_name) as span:
+        with root_cm as span:
             handle = _SpanHandle(span, sid)
             agent_handle_token = _ACTIVE_AGENT_SPAN_HANDLE.set(handle)
             handle_token = _ACTIVE_SPAN_HANDLE.set(handle)
             try:
-                span.set_attribute(OPENINFERENCE_SPAN_KIND_ATTR, OPENINFERENCE_SPAN_KIND_AGENT)
-                span.set_attribute(OPENINFERENCE_AGENT_NAME_ATTR, agent_name)
-                span.set_attribute(OPENINFERENCE_SESSION_ID_ATTR, sid)
-                if clean_uid:
-                    _set_safe_attribute(span, OPENINFERENCE_USER_ID_ATTR, clean_uid)
-                if metadata:
-                    _set_safe_attribute(span, OPENINFERENCE_METADATA_ATTR, dict(metadata))
-                clean_tags = _clean_tags(tags)
-                if clean_tags:
-                    span.set_attribute(OPENINFERENCE_TAGS_ATTR, clean_tags)
-                if source_type:
-                    _set_safe_attribute(span, AGENT_SOURCE_TYPE_ATTR, str(source_type).strip())
-                if source_url and str(source_url).strip().startswith("https://"):
-                    _set_safe_attribute(span, AGENT_SOURCE_URL_ATTR, str(source_url).strip())
-                if source_title:
-                    clean_title = truncate_source_title(source_title)
-                    if clean_title:
-                        _set_safe_attribute(span, AGENT_SOURCE_TITLE_ATTR, clean_title)
-                if input_value is not None:
-                    handle.set_input(input_value)
-                if attributes:
-                    handle.set_attributes(attributes)
-                with _using_session_cm(sid):
-                    try:
-                        yield handle
-                    except BaseException as exc:
+                _stamp_agent_attributes(
+                    span,
+                    handle,
+                    agent_name=agent_name,
+                    session_id=sid,
+                    user_id=clean_uid,
+                    metadata=metadata,
+                    tags=tags,
+                    source_type=source_type,
+                    source_url=source_url,
+                    source_title=source_title,
+                    input_value=input_value,
+                    attributes=attributes,
+                )
+                try:
+                    yield handle
+                except BaseException as exc:
+                    if not use_native:
                         if isinstance(exc, Exception):
                             record_exc = getattr(span, "record_exception", None)
                             if callable(record_exc):
@@ -972,29 +867,28 @@ def agent_span(
                                 except Exception:
                                     pass
                         _set_span_status(span, ok=False, description=str(exc) or type(exc).__name__)
-                        raise
-                    else:
-                        _set_span_status(span, ok=True)
+                    raise
+                else:
+                    _set_span_status(span, ok=True)
             finally:
                 _ACTIVE_SPAN_HANDLE.reset(handle_token)
                 _ACTIVE_AGENT_SPAN_HANDLE.reset(agent_handle_token)
     finally:
         _ACTIVE_USER_ID.reset(uid_token)
+        _ACTIVE_SESSION_ID.reset(sid_token)
         _ACTIVE_AGENT.reset(token)
         if not flush_tracing(_AGENT_FLUSH_TIMEOUT_MS):
             flush_tracing(_AGENT_FLUSH_TIMEOUT_MS)
 
 
 def submit_with_context(pool, fn, *args, **kwargs):
-    """Submit ``fn`` to a ThreadPoolExecutor while preserving OTel, session.id, and contextvar state."""
+    """Submit ``fn`` to a ThreadPoolExecutor while preserving OTel and contextvar state."""
     ctx = contextvars.copy_context()
     otel_ctx = capture_otel_context()
-    active_sid = current_session_id()
 
     def _run_with_otel(*run_args, **run_kwargs):
         with ensure_otel_context(otel_ctx, force=True):
-            with _using_session_cm(active_sid):
-                return fn(*run_args, **run_kwargs)
+            return fn(*run_args, **run_kwargs)
 
     return pool.submit(ctx.run, _run_with_otel, *args, **kwargs)
 
@@ -1040,13 +934,20 @@ def ensure_otel_context(captured_context, *, force: bool = False) -> Iterator[No
 
 @contextmanager
 def detached_trace_context() -> Iterator[None]:
-    """Run inside a clean trace context detached from any parent/ended AGENT span."""
+    """Run inside a clean trace context detached from any parent/ended agent span."""
     agent_tok = _ACTIVE_AGENT.set(None)
     agent_handle_tok = _ACTIVE_AGENT_SPAN_HANDLE.set(None)
     span_handle_tok = _ACTIVE_SPAN_HANDLE.set(None)
     sid_tok = _ACTIVE_SESSION_ID.set("")
     uid_tok = _ACTIVE_USER_ID.set("")
-    model_tok = _ACTIVE_LLM_MODEL.set("")
+    litellm_scope_var = None
+    litellm_scope_tok = None
+    agent_tracing_mod = sys.modules.get("litellm.integrations.agent_tracing")
+    if agent_tracing_mod is not None:
+        scope_var = getattr(agent_tracing_mod, "_agent_scope", None)
+        if isinstance(scope_var, contextvars.ContextVar):
+            litellm_scope_var = scope_var
+            litellm_scope_tok = scope_var.set(False)
     otel_ctx = sys.modules.get("opentelemetry.context")
     otel_tok = None
     if otel_ctx is not None:
@@ -1058,7 +959,8 @@ def detached_trace_context() -> Iterator[None]:
     finally:
         if otel_ctx is not None and otel_tok is not None:
             otel_ctx.detach(otel_tok)
-        _ACTIVE_LLM_MODEL.reset(model_tok)
+        if litellm_scope_var is not None and litellm_scope_tok is not None:
+            litellm_scope_var.reset(litellm_scope_tok)
         _ACTIVE_USER_ID.reset(uid_tok)
         _ACTIVE_SESSION_ID.reset(sid_tok)
         _ACTIVE_SPAN_HANDLE.reset(span_handle_tok)
