@@ -594,8 +594,9 @@ On the bot worker, tracing via LiteLLM's native Lens integration
 
 | Environment variable | Value / notes |
 | --- | --- |
-| `LENS_URL` | Base Lens URL (for example `https://lens-f7cz.onrender.com`; LiteLLM posts OTLP HTTP spans to `/v1/traces`). Leaving either `LENS_URL` or `LENS_TRACING_KEY` unset keeps tracing completely off. |
+| `LENS_URL` | Base Lens URL (for example `https://lens-f7cz.onrender.com`; LiteLLM posts OTLP HTTP spans to `/v1/traces`, and review few-shot examples fetch `/lens/admin/datasets/...`). Leaving either `LENS_URL` or `LENS_TRACING_KEY` unset keeps tracing completely off. |
 | `LENS_TRACING_KEY` | Bearer tracing key for LiteLLM Lens (`Authorization: Bearer <key>`). |
+| `LENS_ADMIN_TOKEN` | Optional admin bearer token for `/lens/admin/datasets/...` so Aria can fetch labelled past review cases (`aria-pr-review-cases`, cached 1h in memory) as few-shot reference examples at review time. Fails open (reviews proceed with no examples) when unset or when Lens is unavailable. |
 | `OTEL_SERVICE_NAME` | Optional; defaults to `aria-litellm-discord`. |
 
 ### Temporary Render build note (git-pinned `litellm`)

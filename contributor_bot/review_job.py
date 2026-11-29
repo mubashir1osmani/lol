@@ -1860,7 +1860,7 @@ def _handle_thread_message_body(
         asks_for_review(text)
         or bool(matched)
         or bool(_LOOK_AT_RE.search(text))
-        or not _THREAD_QUESTION_RE.search(text)
+        or (not _THREAD_QUESTION_RE.search(text) and not (plan.source == "fast_llm" and plan.intent == "other"))
     )
     is_recheck = recheck_by_phrase or recheck_by_mention or plan.intent in {"re_review", "review"}
     if not is_recheck and (not plan.should_act or plan.intent == "other") and not explicit_bot_mention:
