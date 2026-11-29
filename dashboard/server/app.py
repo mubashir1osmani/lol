@@ -1,0 +1,309 @@
+"""FastAPI web service for the Aria PR Review Dashboard.
+
+Serves the compiled Elm frontend and exposes authenticated JSON endpoints that
+proxy LiteLLM Lens server-side so ``LENS_ADMIN_TOKEN`` never reaches the browser.
+Refuses to serve if ``DASHBOARD_PASSWORD`` is unset.
+"""
+
+import asyncio
+import logging
+import os
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from dashboard.server.auth import (
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    create_session_token,
+    is_authenticated,
+    is_password_configured,
+    verify_password,
+)
+from dashboard.server.lens_client import (
+    LensClient,
+    LensConfigError,
+    LensQueryError,
+    load_lens_settings,
+    resolve_date_range,
+)
+
+log = logging.getLogger(__name__)
+
+DEFAULT_FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+_DISABLED_MESSAGE = "Dashboard disabled: DASHBOARD_PASSWORD is not configured."
+
+
+def _is_https_request(request: Any) -> bool:
+    forwarded = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if forwarded == "https":
+        return True
+    return str(getattr(request.url, "scheme", "")).lower() == "https"
+
+
+def _add_security_headers(response: Any, *, is_api: bool) -> Any:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if is_api:
+        response.headers["Cache-Control"] = "no-store"
+    else:
+        response.headers.setdefault("Cache-Control", "no-cache")
+    return response
+
+
+def create_app(
+    *,
+    env: Mapping[str, str] | None = None,
+    lens_client_factory: Callable[[], LensClient] | None = None,
+    frontend_dir: Path | None = None,
+) -> Any:
+    """Build and configure the FastAPI dashboard application."""
+    from fastapi import FastAPI, Query, Request
+    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+
+    static_root = Path(frontend_dir) if frontend_dir is not None else DEFAULT_FRONTEND_DIR
+
+    def _current_env() -> Mapping[str, str]:
+        return os.environ if env is None else env
+
+    def _get_lens_client() -> LensClient:
+        if lens_client_factory is not None:
+            return lens_client_factory()
+        settings = load_lens_settings(_current_env())
+        return LensClient(settings)
+
+    def _require_password_configured(request: Request) -> JSONResponse | HTMLResponse | None:
+        if is_password_configured(_current_env()):
+            return None
+        if request.url.path.startswith("/api/") or request.url.path == "/healthz":
+            return _add_security_headers(
+                JSONResponse({"detail": _DISABLED_MESSAGE}, status_code=503),
+                is_api=True,
+            )
+        html = (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<title>Aria Dashboard Unavailable</title></head>"
+            "<body style='font-family:system-ui,sans-serif;padding:48px;color:#0b2545;'>"
+            "<h1>Aria Dashboard Unavailable</h1>"
+            "<p>Refusing to serve because <code>DASHBOARD_PASSWORD</code> is not set.</p>"
+            "</body></html>"
+        )
+        return _add_security_headers(HTMLResponse(html, status_code=503), is_api=False)
+
+    def _require_auth(request: Request) -> JSONResponse | None:
+        if not is_password_configured(_current_env()):
+            return _add_security_headers(
+                JSONResponse({"detail": _DISABLED_MESSAGE}, status_code=503),
+                is_api=True,
+            )
+        auth_header = request.headers.get("authorization")
+        session_cookie = request.cookies.get(SESSION_COOKIE_NAME)
+        if is_authenticated(
+            authorization=auth_header,
+            session_cookie=session_cookie,
+            env=_current_env(),
+        ):
+            return None
+        headers: dict[str, str] = {}
+        # Omit WWW-Authenticate for XHR calls from the Elm UI so browsers show the Elm login form
+        # instead of a native Basic Auth popup, while direct API/curl callers still get the challenge.
+        if (request.headers.get("x-requested-with") or "").strip().lower() != "elmdashboard":
+            headers["WWW-Authenticate"] = 'Basic realm="Aria Dashboard"'
+        return _add_security_headers(
+            JSONResponse(
+                {"detail": "Authentication required."},
+                status_code=401,
+                headers=headers,
+            ),
+            is_api=True,
+        )
+
+    app = FastAPI(
+        title="Aria PR Review Dashboard",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+
+    @app.get("/healthz")
+    async def healthz(request: Request) -> Any:
+        disabled = _require_password_configured(request)
+        if disabled is not None:
+            return disabled
+        return _add_security_headers(JSONResponse({"status": "ok"}), is_api=True)
+
+    @app.get("/api/auth/status")
+    async def auth_status(request: Request) -> Any:
+        disabled = _require_password_configured(request)
+        if disabled is not None:
+            return disabled
+        authed = is_authenticated(
+            authorization=request.headers.get("authorization"),
+            session_cookie=request.cookies.get(SESSION_COOKIE_NAME),
+            env=_current_env(),
+        )
+        return _add_security_headers(JSONResponse({"authenticated": authed}), is_api=True)
+
+    @app.post("/api/auth/login")
+    async def auth_login(request: Request) -> Any:
+        disabled = _require_password_configured(request)
+        if disabled is not None:
+            return disabled
+        try:
+            body = await request.json()
+        except ValueError:
+            return _add_security_headers(
+                JSONResponse({"detail": "Expected JSON body."}, status_code=400),
+                is_api=True,
+            )
+        password = body.get("password") if isinstance(body, dict) else None
+        if not verify_password(password, env=_current_env()):
+            return _add_security_headers(
+                JSONResponse({"detail": "Invalid password."}, status_code=401),
+                is_api=True,
+            )
+        token = create_session_token(env=_current_env())
+        response = JSONResponse({"authenticated": True})
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            max_age=SESSION_TTL_SECONDS,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+            path="/",
+        )
+        return _add_security_headers(response, is_api=True)
+
+    @app.post("/api/auth/logout")
+    async def auth_logout(request: Request) -> Any:
+        disabled = _require_password_configured(request)
+        if disabled is not None:
+            return disabled
+        response = JSONResponse({"authenticated": False})
+        response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+        return _add_security_headers(response, is_api=True)
+
+    @app.get("/api/dashboard")
+    async def get_dashboard(
+        request: Request,
+        start: str | None = Query(default=None),
+        end: str | None = Query(default=None),
+    ) -> Any:
+        unauthorized = _require_auth(request)
+        if unauthorized is not None:
+            return unauthorized
+
+        try:
+            start_date, end_date, preset = resolve_date_range(start, end)
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+
+        try:
+            client = _get_lens_client()
+        except LensConfigError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=503),
+                is_api=True,
+            )
+
+        try:
+            payload = await asyncio.to_thread(
+                client.fetch_dashboard,
+                start_date,
+                end_date,
+                preset=preset,
+            )
+        except LensQueryError as err:
+            log.warning("Dashboard Lens query failed: %s", err)
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=502),
+                is_api=True,
+            )
+
+        return _add_security_headers(JSONResponse(payload), is_api=True)
+
+    @app.get("/api/dataset")
+    async def get_dataset(request: Request) -> Any:
+        unauthorized = _require_auth(request)
+        if unauthorized is not None:
+            return unauthorized
+
+        try:
+            client = _get_lens_client()
+        except LensConfigError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=503),
+                is_api=True,
+            )
+
+        try:
+            payload = await asyncio.to_thread(client.fetch_dataset)
+        except LensQueryError as err:
+            log.warning("Dataset Lens query failed: %s", err)
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=502),
+                is_api=True,
+            )
+
+        return _add_security_headers(JSONResponse(payload), is_api=True)
+
+    @app.get("/")
+    async def index(request: Request) -> Any:
+        disabled = _require_password_configured(request)
+        if disabled is not None:
+            return disabled
+        index_file = static_root / "index.html"
+        if not index_file.is_file():
+            return _add_security_headers(
+                PlainTextResponse("Frontend index.html is missing.", status_code=503),
+                is_api=False,
+            )
+        return _add_security_headers(FileResponse(index_file, media_type="text/html; charset=utf-8"), is_api=False)
+
+    @app.get("/main.js")
+    async def frontend_js(request: Request) -> Any:
+        disabled = _require_password_configured(request)
+        if disabled is not None:
+            return disabled
+        js_file = static_root / "main.js"
+        if not js_file.is_file():
+            return _add_security_headers(
+                PlainTextResponse(
+                    "Frontend bundle main.js is not built yet. Run `bash dashboard/render_build.sh`.",
+                    status_code=503,
+                ),
+                is_api=False,
+            )
+        return _add_security_headers(
+            FileResponse(js_file, media_type="application/javascript; charset=utf-8"),
+            is_api=False,
+        )
+
+    @app.get("/styles.css")
+    async def frontend_css(request: Request) -> Any:
+        disabled = _require_password_configured(request)
+        if disabled is not None:
+            return disabled
+        css_file = static_root / "styles.css"
+        if not css_file.is_file():
+            return _add_security_headers(
+                PlainTextResponse("Frontend stylesheet styles.css is missing.", status_code=404),
+                is_api=False,
+            )
+        return _add_security_headers(
+            FileResponse(css_file, media_type="text/css; charset=utf-8"),
+            is_api=False,
+        )
+
+    return app
+
+
+try:
+    app = create_app()
+except ImportError:
+    app = None

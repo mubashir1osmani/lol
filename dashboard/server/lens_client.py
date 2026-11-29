@@ -1,0 +1,1013 @@
+"""Server-side LiteLLM Lens proxy client and PR review analytics aggregator.
+
+Pure stdlib only so unit tests run offline with zero third-party packages.
+All Lens credentials stay server-side and are redacted from any error messages.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+log = logging.getLogger(__name__)
+
+DEFAULT_LENS_URL = "https://lens-f7cz.onrender.com"
+DEFAULT_SERVICE_NAME = "aria-litellm-discord"
+DEFAULT_AGENT_NAME = "aria-pr-review"
+DEFAULT_DATASET_NAME = "aria-pr-review-cases"
+DEFAULT_DATASET_ID = "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc"
+DEFAULT_GITHUB_REPO = "BerriAI/litellm"
+DEFAULT_HTTP_TIMEOUT_SECONDS = 15.0
+MAX_RANGE_DAYS = 366
+
+_USER_AGENT = "aria-dashboard-server"
+_SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+_PR_HASH_RE = re.compile(r"#([1-9][0-9]*)\b")
+_PR_WORD_RE = re.compile(r"(?i)\b(?:pr|pull\s+request)\s*#?([1-9][0-9]*)\b")
+_FB_CASE_ID_RE = re.compile(r"^fb-([1-9][0-9]*)-(pr_review|recheck|followup|planner)-([0-9a-f]{8,})$")
+_SOURCE_HEADER_RE = re.compile(r"^\s*\[source\s*:([^\]]*)\]\s*", re.IGNORECASE)
+_FEEDBACK_HEADER_RE = re.compile(r"^\s*\[source\s*:\s*maintainer-feedback\b", re.IGNORECASE)
+_SECRET_TOKEN_RE = re.compile(
+    r"(?i)(?:bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,})"
+)
+_POSITIVE_MARKERS = frozenset({"positive", "good", "approved", "approve", "reaction_positive", "thumbs_up", "✅"})
+_NEGATIVE_MARKERS = frozenset({
+    "negative",
+    "correction",
+    "rejected",
+    "reject",
+    "reaction_negative",
+    "reaction_negative_reply",
+    "discord_thread_correction",
+    "github_correction",
+    "thumbs_down",
+    "❌",
+})
+_CORRECTION_TEXT_RE = re.compile(
+    r"(?i)(?:\bfalse\s+positive\b|\bcorrection\s*:|\bdisagree\b|\bnot\s+a\s+(?:real\s+)?(?:bug|issue)\b|\bmissed\b|\boverlooked\b)"
+)
+_MODEL_DATE_SUFFIX_RE = re.compile(r"-(?:20\d{6}|20\d{2}-\d{2}-\d{2})$")
+
+
+class _NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        raise RuntimeError("Lens API redirects are disabled")
+
+
+_DEFAULT_OPENER = build_opener(ProxyHandler({}), _NoRedirects()).open
+
+
+class LensConfigError(ValueError):
+    """Raised when required Lens configuration is missing or invalid."""
+
+
+class LensQueryError(RuntimeError):
+    """Raised when an upstream Lens API request fails."""
+
+
+@dataclass(frozen=True)
+class LensSettings:
+    lens_url: str
+    admin_token: str
+    service_name: str = DEFAULT_SERVICE_NAME
+    agent_name: str = DEFAULT_AGENT_NAME
+    dataset_id: str = DEFAULT_DATASET_ID
+    dataset_name: str = DEFAULT_DATASET_NAME
+    github_repository: str = DEFAULT_GITHUB_REPO
+    timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS
+
+
+def valid_lens_base_url(raw_url: str) -> str:
+    """Validate and normalize ``LENS_URL`` (https, or localhost/127.0.0.1 for local dev)."""
+    url = (raw_url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    parts = urlsplit(url)
+    if parts.scheme == "https" and parts.hostname:
+        return url
+    if parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1"}:
+        return url
+    return ""
+
+
+def sanitize_error_text(text: str, *, secrets: tuple[str, ...] = ()) -> str:
+    """Redact tokens and secret values before logging or returning an error message."""
+    cleaned = _SECRET_TOKEN_RE.sub("[redacted]", str(text or ""))
+    for secret in secrets:
+        val = (secret or "").strip()
+        if len(val) >= 6 and val in cleaned:
+            cleaned = cleaned.replace(val, "[redacted]")
+    for env_name in ("LENS_ADMIN_TOKEN", "DASHBOARD_PASSWORD", "DASHBOARD_SESSION_SECRET"):
+        val = (os.environ.get(env_name) or "").strip()
+        if len(val) >= 6 and val in cleaned:
+            cleaned = cleaned.replace(val, "[redacted]")
+    return " ".join(cleaned.split())[:300]
+
+
+def load_lens_settings(env: Mapping[str, str] | None = None) -> LensSettings:
+    """Load Lens settings from environment variables."""
+    source = os.environ if env is None else env
+    raw_url = (source.get("LENS_URL") or DEFAULT_LENS_URL).strip()
+    base_url = valid_lens_base_url(raw_url)
+    if not base_url:
+        raise LensConfigError("LENS_URL must be a valid https:// URL (or http://localhost for local dev).")
+    token = (source.get("LENS_ADMIN_TOKEN") or "").strip()
+    if not token:
+        raise LensConfigError("LENS_ADMIN_TOKEN is not configured on the server.")
+    service_name = (
+        source.get("LENS_SERVICE_NAME")
+        or source.get("OTEL_SERVICE_NAME")
+        or DEFAULT_SERVICE_NAME
+    ).strip() or DEFAULT_SERVICE_NAME
+    if not _SERVICE_NAME_RE.match(service_name):
+        raise LensConfigError("LENS_SERVICE_NAME contains unsupported characters.")
+    dataset_id = (source.get("LENS_REVIEW_DATASET_ID") or DEFAULT_DATASET_ID).strip()
+    dataset_name = (source.get("LENS_REVIEW_DATASET_NAME") or DEFAULT_DATASET_NAME).strip()
+    repo = (source.get("GITHUB_REPOSITORY") or DEFAULT_GITHUB_REPO).strip() or DEFAULT_GITHUB_REPO
+    if "/" not in repo or any(ch.isspace() for ch in repo):
+        repo = DEFAULT_GITHUB_REPO
+    return LensSettings(
+        lens_url=base_url,
+        admin_token=token,
+        service_name=service_name,
+        agent_name=DEFAULT_AGENT_NAME,
+        dataset_id=dataset_id,
+        dataset_name=dataset_name,
+        github_repository=repo,
+    )
+
+
+def resolve_date_range(
+    start_str: str | None = None,
+    end_str: str | None = None,
+    *,
+    today: date | None = None,
+) -> tuple[date, date, str]:
+    """Parse ``(start, end)`` dates, defaulting to month-to-date (UTC)."""
+    ref_today = today or datetime.now(timezone.utc).date()
+    if not start_str and not end_str:
+        return ref_today.replace(day=1), ref_today, "mtd"
+
+    try:
+        end_date = date.fromisoformat(end_str.strip()) if end_str else ref_today
+    except ValueError as err:
+        raise ValueError("Invalid end date; expected YYYY-MM-DD.") from err
+
+    try:
+        start_date = (
+            date.fromisoformat(start_str.strip())
+            if start_str
+            else end_date.replace(day=1)
+        )
+    except ValueError as err:
+        raise ValueError("Invalid start date; expected YYYY-MM-DD.") from err
+
+    if start_date > end_date:
+        raise ValueError("Start date must be on or before end date.")
+    if (end_date - start_date).days > MAX_RANGE_DAYS:
+        raise ValueError(f"Date range cannot exceed {MAX_RANGE_DAYS} days.")
+
+    preset = "custom"
+    if end_date == ref_today:
+        if start_date == ref_today.replace(day=1):
+            preset = "mtd"
+        elif start_date == ref_today - timedelta(days=6):
+            preset = "7d"
+        elif start_date == ref_today - timedelta(days=13):
+            preset = "14d"
+        elif start_date == ref_today - timedelta(days=29):
+            preset = "30d"
+    return start_date, end_date, preset
+
+
+def _sql_literal(value: str) -> str:
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _window_bounds(start_date: date, end_date: date) -> tuple[str, str]:
+    start_ts = f"{start_date.isoformat()} 00:00:00.000000000"
+    end_exclusive = end_date + timedelta(days=1)
+    end_ts = f"{end_exclusive.isoformat()} 00:00:00.000000000"
+    return start_ts, end_ts
+
+
+def build_daily_spend_sql(service_name: str, start_date: date, end_date: date) -> str:
+    """ClickHouse SQL for service-wide daily ``gen_ai.cost.total_cost`` totals."""
+    start_ts, end_ts = _window_bounds(start_date, end_date)
+    svc = _sql_literal(service_name)
+    return (
+        "SELECT "
+        "toString(toDate(Timestamp, 'UTC')) AS day, "
+        "sum(toFloat64OrZero(SpanAttributes['gen_ai.cost.total_cost'])) AS spend_usd, "
+        "countIf(toFloat64OrZero(SpanAttributes['gen_ai.cost.total_cost']) > 0) AS cost_spans "
+        "FROM otel_traces "
+        f"WHERE ServiceName = {svc} "
+        f"AND Timestamp >= toDateTime64({_sql_literal(start_ts)}, 9, 'UTC') "
+        f"AND Timestamp < toDateTime64({_sql_literal(end_ts)}, 9, 'UTC') "
+        "GROUP BY day "
+        "ORDER BY day ASC"
+    )
+
+
+def build_review_roots_sql(
+    service_name: str,
+    start_date: date,
+    end_date: date,
+    *,
+    agent_name: str = DEFAULT_AGENT_NAME,
+    limit: int = 1000,
+) -> str:
+    """ClickHouse SQL for ``aria-pr-review`` root spans in the selected window."""
+    start_ts, end_ts = _window_bounds(start_date, end_date)
+    svc = _sql_literal(service_name)
+    agent = _sql_literal(agent_name)
+    safe_limit = max(1, min(int(limit), 5000))
+    return (
+        "SELECT "
+        "TraceId AS trace_id, "
+        "SpanId AS span_id, "
+        "toString(Timestamp) AS timestamp, "
+        "Duration AS duration_ns, "
+        "StatusCode AS status_code, "
+        "StatusMessage AS status_message, "
+        "Model AS model, "
+        "SpanAttributes['pr.number'] AS pr_number, "
+        "SpanAttributes['session.id'] AS session_id, "
+        "SpanAttributes['agent.source.title'] AS source_title, "
+        "SpanAttributes['metadata'] AS metadata, "
+        "SpanAttributes['review.status'] AS review_status, "
+        "SpanAttributes['review.verdict'] AS review_verdict, "
+        "SpanAttributes['review.exhausted'] AS review_exhausted, "
+        "SpanAttributes['llm.model_name'] AS llm_model_name, "
+        "toFloat64OrZero(SpanAttributes['gen_ai.cost.total_cost']) AS root_cost_usd "
+        "FROM otel_traces "
+        f"WHERE ServiceName = {svc} "
+        f"AND SpanAttributes['agent.name'] = {agent} "
+        f"AND Timestamp >= toDateTime64({_sql_literal(start_ts)}, 9, 'UTC') "
+        f"AND Timestamp < toDateTime64({_sql_literal(end_ts)}, 9, 'UTC') "
+        "ORDER BY Timestamp DESC "
+        f"LIMIT {safe_limit}"
+    )
+
+
+def build_trace_costs_sql(service_name: str, start_date: date, end_date: date) -> str:
+    """ClickHouse SQL for per-TraceId cost and model attribution."""
+    start_ts, end_ts = _window_bounds(start_date, end_date)
+    svc = _sql_literal(service_name)
+    return (
+        "SELECT "
+        "TraceId AS trace_id, "
+        "sum(toFloat64OrZero(SpanAttributes['gen_ai.cost.total_cost'])) AS trace_cost_usd, "
+        "groupUniqArrayIf("
+        "if(SpanAttributes['gen_ai.request.model'] != '', SpanAttributes['gen_ai.request.model'], "
+        "if(SpanAttributes['llm.model_name'] != '', SpanAttributes['llm.model_name'], Model)), "
+        "SpanAttributes['gen_ai.request.model'] != '' "
+        "OR SpanAttributes['llm.model_name'] != '' "
+        "OR Model != ''"
+        ") AS models, "
+        "countIf(toFloat64OrZero(SpanAttributes['gen_ai.cost.total_cost']) > 0) AS cost_spans "
+        "FROM otel_traces "
+        f"WHERE ServiceName = {svc} "
+        f"AND Timestamp >= toDateTime64({_sql_literal(start_ts)}, 9, 'UTC') "
+        f"AND Timestamp < toDateTime64({_sql_literal(end_ts)}, 9, 'UTC') "
+        "AND ("
+        "toFloat64OrZero(SpanAttributes['gen_ai.cost.total_cost']) > 0 "
+        "OR SpanAttributes['gen_ai.request.model'] != '' "
+        "OR SpanAttributes['llm.model_name'] != '' "
+        "OR Model != ''"
+        ") "
+        "GROUP BY TraceId "
+        "LIMIT 5000"
+    )
+
+
+def _extract_rows(payload: object) -> list[dict[str, object]]:
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        for key in ("data", "rows", "results"):
+            rows = payload.get(key)
+            if isinstance(rows, list):
+                return [row for row in rows if isinstance(row, dict)]
+    return []
+
+
+def _to_float(value: object, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if parsed != parsed:  # NaN check
+        return default
+    return parsed
+
+
+def _to_int(value: object, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_model(raw: object) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.lower().startswith("litellm/"):
+        text = text[len("litellm/"):].strip()
+    if "/" in text:
+        provider, rest = text.split("/", 1)
+        rest = _MODEL_DATE_SUFFIX_RE.sub("", rest.strip())
+        return f"{provider.strip().lower()}/{rest}" if provider.strip() and rest else text
+    return _MODEL_DATE_SUFFIX_RE.sub("", text)
+
+
+def _normalize_timestamp(raw: object) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if " " in text and "T" not in text:
+        text = text.replace(" ", "T", 1)
+    if "." in text:
+        head, tail = text.split(".", 1)
+        tz = "Z" if tail.endswith("Z") else ""
+        text = f"{head}{tz}"
+    if not text.endswith("Z") and "+" not in text[10:]:
+        text = f"{text}Z"
+    return text
+
+
+def _extract_day(timestamp_iso: str) -> str:
+    if len(timestamp_iso) >= 10 and timestamp_iso[4] == "-" and timestamp_iso[7] == "-":
+        return timestamp_iso[:10]
+    return ""
+
+
+def extract_pr_number_from_span(row: Mapping[str, object]) -> int | None:
+    """Extract a positive GitHub PR number from review root span fields."""
+    raw_pr = row.get("pr_number")
+    if raw_pr is not None and str(raw_pr).strip().isdigit():
+        num = int(str(raw_pr).strip())
+        if num > 0:
+            return num
+
+    metadata_raw = row.get("metadata")
+    if isinstance(metadata_raw, str) and metadata_raw.strip().startswith("{"):
+        try:
+            meta = json.loads(metadata_raw)
+        except ValueError:
+            meta = None
+        if isinstance(meta, dict):
+            for key in ("pr_number", "number"):
+                val = _to_int(meta.get(key), 0)
+                if val > 0:
+                    return val
+            pr_nums = meta.get("pr_numbers")
+            if isinstance(pr_nums, list):
+                for item in pr_nums:
+                    val = _to_int(item, 0)
+                    if val > 0:
+                        return val
+
+    for field in ("session_id", "source_title"):
+        text = str(row.get(field) or "")
+        match = _PR_HASH_RE.search(text) or _PR_WORD_RE.search(text)
+        if match:
+            num = int(match.group(1))
+            if num > 0:
+                return num
+    return None
+
+
+def _is_error_span(row: Mapping[str, object]) -> bool:
+    status_code = str(row.get("status_code") or "").strip().lower()
+    if "error" in status_code or status_code == "2":
+        return True
+    review_status = str(row.get("review_status") or "").strip().lower()
+    if review_status in {"error", "failed"}:
+        return True
+    exhausted = str(row.get("review_exhausted") or "").strip().lower()
+    return exhausted == "error"
+
+
+def _pr_url(repo: str, pr_number: int | None) -> str:
+    if pr_number is None or pr_number <= 0:
+        return ""
+    return f"https://github.com/{repo}/pull/{pr_number}"
+
+
+def _normalize_kind(raw: object) -> str:
+    if not isinstance(raw, str):
+        return "other"
+    low = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    mapping = {
+        "pr_review": "pr_review",
+        "review": "pr_review",
+        "aria_pr_review": "pr_review",
+        "compose": "pr_review",
+        "recheck": "recheck",
+        "pr_recheck": "recheck",
+        "aria_pr_recheck": "recheck",
+        "re_review": "recheck",
+        "followup": "followup",
+        "follow_up": "followup",
+        "thread_followup": "followup",
+        "pr_review_followup": "followup",
+        "planner": "planner",
+        "plan": "planner",
+        "pr_review_plan": "planner",
+    }
+    return mapping.get(low, "other")
+
+
+def _infer_dataset_case_kind(case: Mapping[str, object]) -> str:
+    for key in ("kind", "category", "type"):
+        val = case.get(key)
+        norm = _normalize_kind(val)
+        if norm != "other":
+            return norm
+    case_id = str(case.get("id") or "")
+    id_match = _FB_CASE_ID_RE.match(case_id)
+    if id_match:
+        return _normalize_kind(id_match.group(2))
+    raw_input = case.get("input")
+    if isinstance(raw_input, dict):
+        norm = _normalize_kind(raw_input.get("kind") or raw_input.get("mode"))
+        if norm != "other":
+            return norm
+        if "extracted_pr_numbers" in raw_input:
+            return "planner"
+        if "new_head_sha" in raw_input or "reviewed_sha" in raw_input:
+            return "recheck"
+        if "thread_history" in raw_input and "user_message" in raw_input:
+            return "followup"
+        if "pr_number" in raw_input or "files" in raw_input:
+            return "pr_review"
+    elif isinstance(raw_input, str):
+        low = raw_input.lower()
+        if "new commits" in low or "recheck" in low:
+            return "recheck"
+        if "follow-up" in low or "thread history" in low:
+            return "followup"
+        if "pr #" in low or "pull request" in low:
+            return "pr_review"
+    return "other"
+
+
+def _extract_case_pr_number(case: Mapping[str, object]) -> int | None:
+    case_id = str(case.get("id") or "")
+    id_match = _FB_CASE_ID_RE.match(case_id)
+    if id_match:
+        return int(id_match.group(1))
+    raw_input = case.get("input")
+    if isinstance(raw_input, dict):
+        for key in ("pr_number", "number"):
+            val = _to_int(raw_input.get(key), 0)
+            if val > 0:
+                return val
+        for key in ("thread_pr_numbers", "extracted_pr_numbers"):
+            vals = raw_input.get(key)
+            if isinstance(vals, list):
+                for item in vals:
+                    val = _to_int(item, 0)
+                    if val > 0:
+                        return val
+    text = raw_input if isinstance(raw_input, str) else json.dumps(raw_input or "", default=str)
+    match = _PR_WORD_RE.search(text) or _PR_HASH_RE.search(text)
+    if match:
+        num = int(match.group(1))
+        if num > 0:
+            return num
+    return None
+
+
+def _is_feedback_case(case: Mapping[str, object]) -> bool:
+    case_id = str(case.get("id") or "")
+    if case_id.startswith("fb-"):
+        return True
+    expected = str(case.get("expected") or "")
+    return _FEEDBACK_HEADER_RE.match(expected) is not None
+
+
+def _classify_feedback_polarity(case: Mapping[str, object], source_header: str, expected_body: str) -> str:
+    """Return ``positive``, ``negative``, or ``unlabeled`` for a maintainer feedback case."""
+    candidates: list[str] = []
+    for key in ("polarity", "feedback", "rating", "label", "outcome", "source"):
+        val = case.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip().lower())
+    meta = case.get("metadata")
+    if isinstance(meta, dict):
+        for key in ("polarity", "feedback", "rating", "label", "outcome", "source", "verdict"):
+            val = meta.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val.strip().lower())
+    if source_header:
+        candidates.append(source_header.lower())
+
+    for cand in candidates:
+        tokens = set(re.split(r"[\s,|()/:-]+", cand)) | {cand}
+        if tokens & _NEGATIVE_MARKERS:
+            return "negative"
+        if tokens & _POSITIVE_MARKERS:
+            return "positive"
+
+    if expected_body and _CORRECTION_TEXT_RE.search(expected_body):
+        return "negative"
+    return "unlabeled"
+
+
+def _case_summary(case: Mapping[str, object], pr_number: int | None) -> str:
+    raw_input = case.get("input")
+    text = ""
+    if isinstance(raw_input, dict):
+        title = str(raw_input.get("title") or "").strip()
+        msg = str(raw_input.get("message") or raw_input.get("user_message") or "").strip()
+        if title:
+            text = f"PR #{pr_number}: {title}" if pr_number else title
+        elif msg:
+            text = msg
+    elif isinstance(raw_input, str):
+        first_line = next((line.strip() for line in raw_input.splitlines() if line.strip()), "")
+        text = first_line
+    if not text:
+        text = f"PR #{pr_number}" if pr_number else str(case.get("id") or "dataset case")
+    cleaned = sanitize_error_text(text)
+    return cleaned[:137] + "..." if len(cleaned) > 140 else cleaned
+
+
+def summarize_dataset_payload(
+    payload: Mapping[str, object],
+    *,
+    dataset_id: str = DEFAULT_DATASET_ID,
+    dataset_name: str = DEFAULT_DATASET_NAME,
+    github_repository: str = DEFAULT_GITHUB_REPO,
+    recent_limit: int = 12,
+) -> dict[str, object]:
+    """Build structured feedback/dataset metrics from a Lens dataset JSON payload."""
+    raw_cases = payload.get("cases")
+    cases = [c for c in raw_cases if isinstance(c, dict)] if isinstance(raw_cases, list) else []
+
+    kind_counts = {
+        "pr_review": 0,
+        "recheck": 0,
+        "followup": 0,
+        "planner": 0,
+        "other": 0,
+    }
+    feedback_count = 0
+    positive_count = 0
+    negative_count = 0
+    unlabeled_count = 0
+    parsed_cases: list[dict[str, object]] = []
+
+    for idx, case in enumerate(cases):
+        kind = _infer_dataset_case_kind(case)
+        kind_counts[kind] = kind_counts.get(kind, 0) + 1
+        pr_number = _extract_case_pr_number(case)
+        is_fb = _is_feedback_case(case)
+
+        raw_expected = str(case.get("expected") or "")
+        source_match = _SOURCE_HEADER_RE.match(raw_expected)
+        source_header = source_match.group(1).strip() if source_match else ("maintainer-feedback" if is_fb else "seed")
+        expected_body = raw_expected[source_match.end():].strip() if source_match else raw_expected.strip()
+        expected_clean = sanitize_error_text(expected_body)
+        expected_preview = expected_clean[:177] + "..." if len(expected_clean) > 180 else expected_clean
+
+        polarity = "seed"
+        if is_fb:
+            feedback_count += 1
+            polarity = _classify_feedback_polarity(case, source_header, expected_body)
+            if polarity == "positive":
+                positive_count += 1
+            elif polarity == "negative":
+                negative_count += 1
+            else:
+                unlabeled_count += 1
+
+        parsed_cases.append({
+            "case_id": str(case.get("id") or f"case-{idx + 1}"),
+            "pr_number": pr_number,
+            "pr_url": _pr_url(github_repository, pr_number),
+            "kind": kind,
+            "source": sanitize_error_text(source_header)[:80],
+            "is_feedback": is_fb,
+            "polarity": polarity,
+            "summary": _case_summary(case, pr_number),
+            "expected_preview": expected_preview,
+        })
+
+    labeled_total = positive_count + negative_count
+    approval_rate = round((positive_count / labeled_total) * 100.0, 1) if labeled_total > 0 else None
+
+    recent = list(reversed(parsed_cases[-max(1, int(recent_limit)):]))
+    revision = payload.get("revision")
+    rev_int = int(revision) if isinstance(revision, int) and not isinstance(revision, bool) else 0
+
+    return {
+        "available": True,
+        "error": "",
+        "dataset_id": str(payload.get("id") or dataset_id),
+        "dataset_name": str(payload.get("name") or dataset_name),
+        "revision": rev_int,
+        "case_count": len(cases),
+        "feedback_case_count": feedback_count,
+        "seed_case_count": len(cases) - feedback_count,
+        "positive_feedback_count": positive_count,
+        "negative_feedback_count": negative_count,
+        "unlabeled_feedback_count": unlabeled_count,
+        "approval_rate_pct": approval_rate,
+        "kind_counts": kind_counts,
+        "recent_cases": recent,
+    }
+
+
+def unavailable_dataset_payload(
+    error_message: str,
+    *,
+    dataset_id: str = DEFAULT_DATASET_ID,
+    dataset_name: str = DEFAULT_DATASET_NAME,
+) -> dict[str, object]:
+    """Return a safe fallback dataset payload when Lens dataset fetch fails."""
+    return {
+        "available": False,
+        "error": sanitize_error_text(error_message),
+        "dataset_id": dataset_id,
+        "dataset_name": dataset_name,
+        "revision": 0,
+        "case_count": 0,
+        "feedback_case_count": 0,
+        "seed_case_count": 0,
+        "positive_feedback_count": 0,
+        "negative_feedback_count": 0,
+        "unlabeled_feedback_count": 0,
+        "approval_rate_pct": None,
+        "kind_counts": {
+            "pr_review": 0,
+            "recheck": 0,
+            "followup": 0,
+            "planner": 0,
+            "other": 0,
+        },
+        "recent_cases": [],
+    }
+
+
+def aggregate_dashboard_data(
+    *,
+    daily_spend_rows: list[dict[str, object]],
+    review_root_rows: list[dict[str, object]],
+    trace_cost_rows: list[dict[str, object]],
+    start_date: date,
+    end_date: date,
+    preset: str,
+    service_name: str = DEFAULT_SERVICE_NAME,
+    github_repository: str = DEFAULT_GITHUB_REPO,
+    dataset_summary: dict[str, object] | None = None,
+    recent_limit: int = 50,
+) -> dict[str, object]:
+    """Aggregate raw Lens ClickHouse rows into the dashboard JSON contract."""
+    trace_info: dict[str, tuple[float, list[str]]] = {}
+    for row in trace_cost_rows:
+        tid = str(row.get("trace_id") or "").strip()
+        if not tid:
+            continue
+        cost = max(0.0, _to_float(row.get("trace_cost_usd"), 0.0))
+        raw_models = row.get("models")
+        models: list[str] = []
+        if isinstance(raw_models, list):
+            for item in raw_models:
+                norm = _normalize_model(item)
+                if norm and norm not in models:
+                    models.append(norm)
+        elif isinstance(raw_models, str) and raw_models.strip():
+            norm = _normalize_model(raw_models)
+            if norm:
+                models.append(norm)
+        trace_info[tid] = (cost, models)
+
+    daily_spend_map: dict[str, tuple[float, int]] = {}
+    for row in daily_spend_rows:
+        day_str = str(row.get("day") or "").strip()[:10]
+        if not day_str:
+            continue
+        spend = max(0.0, _to_float(row.get("spend_usd"), 0.0))
+        cost_spans = max(0, _to_int(row.get("cost_spans"), 0))
+        prev_spend, prev_spans = daily_spend_map.get(day_str, (0.0, 0))
+        daily_spend_map[day_str] = (prev_spend + spend, prev_spans + cost_spans)
+
+    seen_spans: set[tuple[str, str]] = set()
+    recent_reviews: list[dict[str, object]] = []
+    daily_review_counts: dict[str, int] = {}
+    pr_buckets: dict[int, dict[str, object]] = {}
+    unique_prs: set[int] = set()
+
+    total_reviews = 0
+    error_count = 0
+    duration_sum_ms = 0.0
+    attributed_spend_total = 0.0
+    attributed_trace_ids: set[str] = set()
+
+    for row in review_root_rows:
+        tid = str(row.get("trace_id") or "").strip()
+        sid = str(row.get("span_id") or "").strip()
+        dedupe_key = (tid, sid)
+        if tid and sid and dedupe_key in seen_spans:
+            continue
+        if tid and sid:
+            seen_spans.add(dedupe_key)
+
+        total_reviews += 1
+        timestamp = _normalize_timestamp(row.get("timestamp"))
+        day_key = _extract_day(timestamp)
+        if day_key:
+            daily_review_counts[day_key] = daily_review_counts.get(day_key, 0) + 1
+
+        duration_ns = max(0, _to_int(row.get("duration_ns"), 0))
+        duration_ms = round(duration_ns / 1_000_000.0, 1)
+        duration_sum_ms += duration_ms
+
+        is_err = _is_error_span(row)
+        if is_err:
+            error_count += 1
+
+        pr_number = extract_pr_number_from_span(row)
+        if pr_number is not None:
+            unique_prs.add(pr_number)
+
+        trace_cost, trace_models = trace_info.get(tid, (0.0, []))
+        root_cost = max(0.0, _to_float(row.get("root_cost_usd"), 0.0))
+        matched_cost = trace_cost if trace_cost > 0.0 else root_cost
+        cost_attributed = matched_cost > 0.0
+        if cost_attributed and tid and tid not in attributed_trace_ids:
+            attributed_trace_ids.add(tid)
+            attributed_spend_total += matched_cost
+        elif cost_attributed and not tid:
+            attributed_spend_total += matched_cost
+
+        model = trace_models[0] if trace_models else _normalize_model(
+            row.get("llm_model_name") or row.get("model")
+        )
+        verdict = str(row.get("review_verdict") or "").strip()
+        if not verdict and is_err:
+            verdict = "error"
+        error_msg = sanitize_error_text(str(row.get("status_message") or "")) if is_err else ""
+
+        review_entry = {
+            "trace_id": tid,
+            "pr_number": pr_number,
+            "pr_url": _pr_url(github_repository, pr_number),
+            "timestamp": timestamp,
+            "cost_usd": round(matched_cost, 6) if cost_attributed else None,
+            "cost_attributed": cost_attributed,
+            "model": model,
+            "duration_ms": duration_ms,
+            "status": "error" if is_err else "ok",
+            "verdict": verdict,
+            "error_message": error_msg,
+        }
+        recent_reviews.append(review_entry)
+
+        if pr_number is not None:
+            bucket = pr_buckets.get(pr_number)
+            if bucket is None:
+                bucket = {
+                    "pr_number": pr_number,
+                    "pr_url": _pr_url(github_repository, pr_number),
+                    "review_count": 0,
+                    "attributed_cost_usd": 0.0,
+                    "attributed_reviews": 0,
+                    "error_count": 0,
+                    "models": [],
+                    "last_reviewed_at": timestamp,
+                }
+                pr_buckets[pr_number] = bucket
+            bucket["review_count"] = int(bucket["review_count"]) + 1
+            if cost_attributed:
+                bucket["attributed_cost_usd"] = round(
+                    float(bucket["attributed_cost_usd"]) + matched_cost, 6
+                )
+                bucket["attributed_reviews"] = int(bucket["attributed_reviews"]) + 1
+            if is_err:
+                bucket["error_count"] = int(bucket["error_count"]) + 1
+            if model and model not in bucket["models"]:
+                bucket["models"].append(model)
+            if timestamp and (not bucket["last_reviewed_at"] or timestamp > str(bucket["last_reviewed_at"])):
+                bucket["last_reviewed_at"] = timestamp
+
+    daily_spend: list[dict[str, object]] = []
+    total_spend_usd = 0.0
+    cursor = start_date
+    while cursor <= end_date:
+        day_str = cursor.isoformat()
+        day_spend, cost_spans = daily_spend_map.get(day_str, (0.0, 0))
+        total_spend_usd += day_spend
+        daily_spend.append({
+            "date": day_str,
+            "spend_usd": round(day_spend, 6),
+            "review_count": daily_review_counts.get(day_str, 0),
+            "cost_spans": cost_spans,
+        })
+        cursor += timedelta(days=1)
+
+    total_spend_usd = round(total_spend_usd, 6)
+    attributed_spend_total = round(min(attributed_spend_total, total_spend_usd) if total_spend_usd > 0 else attributed_spend_total, 6)
+    unattributed_spend_usd = round(max(0.0, total_spend_usd - attributed_spend_total), 6)
+
+    success_count = max(0, total_reviews - error_count)
+    error_rate_pct = round((error_count / total_reviews) * 100.0, 1) if total_reviews > 0 else 0.0
+    success_rate_pct = round((success_count / total_reviews) * 100.0, 1) if total_reviews > 0 else 0.0
+    avg_cost = round(total_spend_usd / total_reviews, 6) if total_reviews > 0 else 0.0
+    avg_duration_ms = round(duration_sum_ms / total_reviews, 1) if total_reviews > 0 else 0.0
+
+    cost_per_pr = sorted(
+        pr_buckets.values(),
+        key=lambda item: (
+            -float(item["attributed_cost_usd"]),
+            -int(item["review_count"]),
+            str(item["last_reviewed_at"]),
+        ),
+    )
+
+    recent_reviews.sort(key=lambda item: str(item["timestamp"]), reverse=True)
+
+    return {
+        "range": {
+            "start": start_date.isoformat(),
+            "end": end_date.isoformat(),
+            "preset": preset,
+        },
+        "repository": github_repository,
+        "service_name": service_name,
+        "summary": {
+            "total_spend_usd": total_spend_usd,
+            "attributed_spend_usd": attributed_spend_total,
+            "unattributed_spend_usd": unattributed_spend_usd,
+            "review_count": total_reviews,
+            "unique_prs_reviewed": len(unique_prs),
+            "avg_cost_per_review_usd": avg_cost,
+            "success_count": success_count,
+            "error_count": error_count,
+            "success_rate_pct": success_rate_pct,
+            "error_rate_pct": error_rate_pct,
+            "avg_duration_ms": avg_duration_ms,
+        },
+        "daily_spend": daily_spend,
+        "cost_per_pr": cost_per_pr,
+        "recent_reviews": recent_reviews[: max(1, int(recent_limit))],
+        "dataset": dataset_summary or unavailable_dataset_payload("Dataset not requested."),
+    }
+
+
+class LensClient:
+    """Server-side HTTP proxy client for LiteLLM Lens."""
+
+    def __init__(
+        self,
+        settings: LensSettings,
+        *,
+        opener: Callable[..., object] | None = None,
+    ) -> None:
+        self.settings = settings
+        self._opener = opener or _DEFAULT_OPENER
+
+    def _request_json(self, method: str, path: str, *, body: dict | None = None) -> object:
+        url = f"{self.settings.lens_url}{path}"
+        headers = {
+            "Authorization": f"Bearer {self.settings.admin_token}",
+            "Accept": "application/json",
+            "User-Agent": _USER_AGENT,
+        }
+        data: bytes | None = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = Request(url, data=data, method=method, headers=headers)
+        try:
+            with self._opener(req, timeout=self.settings.timeout_seconds) as resp:
+                raw_bytes = resp.read()
+        except HTTPError as err:
+            detail = ""
+            try:
+                detail = err.read(400).decode("utf-8", errors="replace")
+            except OSError:
+                detail = ""
+            safe_detail = sanitize_error_text(detail, secrets=(self.settings.admin_token,))
+            raise LensQueryError(
+                f"Lens returned HTTP {err.code}" + (f": {safe_detail}" if safe_detail else "")
+            ) from err
+        except (URLError, TimeoutError, OSError, RuntimeError) as err:
+            safe_msg = sanitize_error_text(str(err), secrets=(self.settings.admin_token,))
+            raise LensQueryError(f"Lens request failed: {safe_msg}") from err
+
+        text = (
+            raw_bytes.decode("utf-8", errors="replace")
+            if isinstance(raw_bytes, (bytes, bytearray))
+            else str(raw_bytes)
+        )
+        if not text.strip():
+            return {}
+        try:
+            return json.loads(text)
+        except ValueError as err:
+            raise LensQueryError("Lens returned invalid JSON.") from err
+
+    def query_traces(self, sql: str) -> list[dict[str, object]]:
+        """Execute a read-only ClickHouse SQL query via ``POST /v1/traces/query``."""
+        payload = self._request_json("POST", "/v1/traces/query", body={"sql": sql})
+        return _extract_rows(payload)
+
+    def fetch_dataset(self) -> dict[str, object]:
+        """Fetch and summarize the ``aria-pr-review-cases`` dataset from Lens."""
+        ds_id = self.settings.dataset_id
+        ds_name = self.settings.dataset_name
+        payload: object | None = None
+
+        if ds_id:
+            try:
+                payload = self._request_json("GET", f"/lens/admin/datasets/{quote(ds_id, safe='')}")
+            except LensQueryError as err:
+                if "HTTP 404" in str(err) and ds_name:
+                    payload = None
+                else:
+                    raise
+
+        if payload is None and ds_name:
+            summaries = self._request_json("GET", "/lens/admin/datasets")
+            if not isinstance(summaries, list):
+                raise LensQueryError("Lens dataset list returned an unexpected payload.")
+            matched_id = ""
+            for entry in summaries:
+                if isinstance(entry, dict) and str(entry.get("name") or "").strip() == ds_name:
+                    matched_id = str(entry.get("id") or "").strip()
+                    break
+            if not matched_id:
+                raise LensQueryError(f"Lens dataset {ds_name!r} was not found.")
+            payload = self._request_json("GET", f"/lens/admin/datasets/{quote(matched_id, safe='')}")
+
+        if not isinstance(payload, dict) or not isinstance(payload.get("cases"), list):
+            raise LensQueryError("Lens dataset response is missing a cases list.")
+
+        return summarize_dataset_payload(
+            payload,
+            dataset_id=ds_id,
+            dataset_name=ds_name,
+            github_repository=self.settings.github_repository,
+        )
+
+    def fetch_dashboard(
+        self,
+        start_date: date,
+        end_date: date,
+        *,
+        preset: str = "mtd",
+    ) -> dict[str, object]:
+        """Fetch trace analytics and dataset stats for the selected date range."""
+        daily_rows = self.query_traces(
+            build_daily_spend_sql(self.settings.service_name, start_date, end_date)
+        )
+        review_rows = self.query_traces(
+            build_review_roots_sql(
+                self.settings.service_name,
+                start_date,
+                end_date,
+                agent_name=self.settings.agent_name,
+            )
+        )
+        trace_cost_rows = self.query_traces(
+            build_trace_costs_sql(self.settings.service_name, start_date, end_date)
+        )
+
+        try:
+            dataset_summary = self.fetch_dataset()
+        except LensQueryError as err:
+            log.warning("Lens dataset fetch failed; returning trace metrics without dataset (%s)", err)
+            dataset_summary = unavailable_dataset_payload(
+                str(err),
+                dataset_id=self.settings.dataset_id,
+                dataset_name=self.settings.dataset_name,
+            )
+
+        return aggregate_dashboard_data(
+            daily_spend_rows=daily_rows,
+            review_root_rows=review_rows,
+            trace_cost_rows=trace_cost_rows,
+            start_date=start_date,
+            end_date=end_date,
+            preset=preset,
+            service_name=self.settings.service_name,
+            github_repository=self.settings.github_repository,
+            dataset_summary=dataset_summary,
+        )
