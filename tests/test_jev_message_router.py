@@ -435,14 +435,19 @@ class JevMessageRouterTests(unittest.TestCase):
         )
         self.assertEqual(decision_none.target, message_router.ROUTE_NONE)
         self.assertEqual(decision_none.source, "jev")
-        self.assertEqual(len(provider.spans), 1)
-        span = provider.spans[0]
-        self.assertEqual(span.name, "route_message")
-        self.assertEqual(span.attributes.get(OPENINFERENCE_SPAN_KIND_ATTR), OPENINFERENCE_SPAN_KIND_CHAIN)
-        self.assertEqual(span.attributes.get("router.source"), "jev")
-        self.assertEqual(span.attributes.get("router.target"), message_router.ROUTE_NONE)
-        self.assertNotIn(OPENINFERENCE_AGENT_NAME_ATTR, span.attributes)
-        self.assertIsNone(span.parent)
+        self.assertEqual(len(provider.spans), 2)
+        root_span = next(
+            s for s in provider.spans
+            if s.attributes.get(OPENINFERENCE_SPAN_KIND_ATTR) == OPENINFERENCE_SPAN_KIND_AGENT
+        )
+        route_span = next(s for s in provider.spans if s.name == "route_message")
+        self.assertEqual(root_span.name, "aria-router")
+        self.assertEqual(root_span.attributes.get(OPENINFERENCE_AGENT_NAME_ATTR), "aria-router")
+        self.assertIsNone(root_span.parent)
+        self.assertEqual(route_span.attributes.get(OPENINFERENCE_SPAN_KIND_ATTR), OPENINFERENCE_SPAN_KIND_CHAIN)
+        self.assertEqual(route_span.attributes.get("router.source"), "jev")
+        self.assertEqual(route_span.attributes.get("router.target"), message_router.ROUTE_NONE)
+        self.assertEqual(_parent_name(route_span, provider.spans), "aria-router")
 
         # Below DECISION_REPLY_THRESHOLD -> silent; sample_rate=0.0 emits zero spans.
         provider.spans.clear()

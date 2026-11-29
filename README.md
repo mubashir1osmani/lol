@@ -567,7 +567,7 @@ for unchanged PRs, and updates `Status` when a PR changes state. Moderators can
 run `/pr-board` in Discord for an ephemeral reply with the board link and PR
 counts per status.
 
-## LiteLLM Lens tracing (OpenTelemetry)
+## LiteLLM Lens tracing
 
 The repo root includes a Render Blueprint (`render.yaml`) that deploys
 [LiteLLM Lens](https://github.com/BerriAI/lens) in `standalone` mode (`lens`
@@ -576,43 +576,39 @@ web service on port `4318` + `lens-clickhouse` private service) inside the
 **only** declares Lens resources and does **not** define the existing `lol`
 background worker, so syncing the Blueprint never modifies the bot service.
 
-On the bot worker, tracing via OpenTelemetry + OpenInference
-(`openinference-instrumentation-litellm`) stays **off** (full no-op, zero
-third-party imports) until `OTEL_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) is
-set. When set, the bot configures an OTel `TracerProvider` with an OTLP HTTP
-span exporter, calls `LiteLLMInstrumentor().instrument(tracer_provider=provider)`
-(without adding `"otel"` to `litellm.callbacks`, which Lens v0.6.0 hides as
-gateway-internal), and emits exactly three top-level OpenInference `AGENT`
-spans: `pr_review_agent` (multi-turn tool loop on the OpenAI Agents SDK with
-`LitellmModel`), `engagement_agent` (code-orchestrated pipeline of
-`litellm.responses()` calls with structured decision/lookup tools and
-`previous_response_id` chaining, wrapped in per-step child `CHAIN` spans:
-`role_matcher` / `match_contributor`, `grant_roles`, `announcement_decision`,
-`run_summary`, and `weekly_summary`), and `support_agent` (on by default in
-every readable guild text channel and thread without any env var — optionally
-narrowed with `SUPPORT_AGENT_CHANNEL_IDS` or excluded with
-`SUPPORT_AGENT_EXCLUDE_CHANNEL_IDS`, never responding in DMs — running KB
-retrieval + `support_answer` `CHAIN` span via `litellm.responses()` with
-structured decision output and optional `fetch_doc_page` lookup via
-`previous_response_id`). Each root `AGENT` span carries `agent.source.*`
-attributes linking runs back to Discord.
+On the bot worker, tracing via LiteLLM's native Lens integration
+(`litellm.callbacks = ["lens"]` + `litellm.trace_agent(...)`) stays **off**
+(full no-op, zero third-party imports) until both `LENS_URL` and
+`LENS_TRACING_KEY` are set. When set, the bot enables LiteLLM's built-in
+`"lens"` callback and wraps each logical unit of work in
+`litellm.trace_agent(...)` under five clear agent names:
+
+- `aria-pr-review` — PR review sessions (OpenAI Agents SDK `LitellmModel` ->
+  `litellm.acompletion`)
+- `aria-pr-recheck` — incremental commit re-checks (`contributor_bot/review_recheck.py`)
+- `aria-support` — Discord support replies (`litellm.responses()` + KB tools)
+- `aria-router` — sampled `none` routing decisions and Haiku router fallbacks
+- `aria-engagement` — scheduled role matching, daily roles, and weekly summaries
 
 ### Bot environment variables
 
-`contributor_bot/tracing.py` reads the following variables
-(`OTEL_EXPORTER_OTLP_*` aliases take precedence if both are set):
-
 | Environment variable | Value / notes |
 | --- | --- |
-| `OTEL_ENDPOINT` | `https://<lens-host>/v1/traces` (or base URL `https://<lens-host>`, auto-normalized to `/v1/traces`; alias: `OTEL_EXPORTER_OTLP_ENDPOINT`). Leaving both unset keeps tracing completely off. |
-| `OTEL_HEADERS` | `Authorization=Bearer <tracing-key>` (comma-separated `k=v,k2=v2` with literal values; alias: `OTEL_EXPORTER_OTLP_HEADERS`). |
-| `OTEL_SERVICE_NAME` | `litellm-contributor-bot` (optional; defaults to `litellm-contributor-bot`). |
+| `LENS_URL` | Base Lens URL (for example `https://lens-f7cz.onrender.com`; LiteLLM posts OTLP HTTP spans to `/v1/traces`). Leaving either `LENS_URL` or `LENS_TRACING_KEY` unset keeps tracing completely off. |
+| `LENS_TRACING_KEY` | Bearer tracing key for LiteLLM Lens (`Authorization: Bearer <key>`). |
+| `OTEL_SERVICE_NAME` | Optional; defaults to `aria-litellm-discord`. |
 
-**Header formatting note:** `parse_otel_headers()` splits `OTEL_HEADERS` on `,`
-and then on the first `=` **without** URL-decoding. Set the value literally as
-`Authorization=Bearer <tracing-key>` (using `=` and a literal space; do **not**
-use `Authorization: Bearer ...` and do **not** percent-encode the space as
-`%20`).
+### Temporary Render build note (git-pinned `litellm`)
+
+Until `litellm` publishes a PyPI release containing `"lens"` and
+`litellm.trace_agent` (BerriAI/litellm PR #55012), `requirements.txt` installs
+`litellm` from GitHub pinned to commit `501367e4c8c445f9c82987731c6f6383018b31f9`.
+Building `litellm` from source invokes Maturin/Cargo on its Rust bridge crate
+(`edition = "2024"`, Rust >= 1.88). Use `bash scripts/render_build.sh` as the
+Render Build Command while the git pin is in place (it installs Rust 1.98.0
+into Render's writable cache directory if needed and sets
+`MATURIN_PEP517_ARGS="--profile ci"` to avoid fat-LTO OOM), then switch back to
+`pip install -r requirements.txt` once switched back to PyPI.
 
 ## Checks
 

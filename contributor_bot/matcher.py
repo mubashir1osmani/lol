@@ -34,7 +34,6 @@ import json
 import logging
 import os
 import re
-import sys
 import threading
 import time
 import unicodedata
@@ -65,9 +64,6 @@ from .tracing import (
     configure_litellm_tracing,
     current_agent_name,
     ensure_otel_context,
-    get_tracer,
-    litellm_responses_is_instrumented,
-    llm_span,
     log_decision,
     submit_with_context,
 )
@@ -2648,11 +2644,7 @@ def _select_with_llm(
                 except ValueError:
                     parsed = {}
     else:
-        from .tracing import (
-            current_session_id,
-            llm_model_context,
-            using_session_context,
-        )
+        from .tracing import current_session_id
 
         otel_ctx = parent_otel_context if parent_otel_context is not None else capture_otel_context()
         active_sid = current_session_id() or f"{AGENT_ENGAGEMENT}:role_matcher:{profile.login}"
@@ -2687,43 +2679,24 @@ def _select_with_llm(
 
         def _traced_responses(call_model, call_input, **call_kwargs):
             with ensure_otel_context(otel_ctx, force=True):
-                with using_session_context(active_sid):
-                    with llm_model_context(call_model):
-                        configure_litellm_tracing()
-                        litellm_mod = sys.modules.get("litellm")
-                        need_fallback_span = (
-                            get_tracer() is not None
-                            and not litellm_responses_is_instrumented()
-                            and bool(getattr(litellm_mod, "__file__", None))
-                        )
-                        if need_fallback_span:
-                            with llm_span(
-                                "responses",
-                                model=call_model,
-                                input_value=call_input,
-                                attributes={"contributor.github_login": profile.login},
-                            ) as fallback_llm:
-                                res = responses_litellm(call_model, call_input, **call_kwargs)
-                                fallback_llm.set_output({"id": res.id, "tool_calls": [tc.name for tc in res.tool_calls]})
-                                return res
-                        return responses_litellm(call_model, call_input, **call_kwargs)
+                configure_litellm_tracing()
+                return responses_litellm(call_model, call_input, **call_kwargs)
 
         with ensure_otel_context(otel_ctx, force=True):
-            with using_session_context(active_sid):
-                decision_dict, _raw_text, response_id, response_call_id = run_responses_pipeline(
-                    model,
-                    instructions=_MATCH_INSTRUCTIONS,
-                    user_input=user_json,
-                    tools=tools,
-                    decision_tool_name=_MATCH_DECISION_TOOL_NAME,
-                    lookup_handlers=lookup_handlers,
-                    previous_response_id=previous_response_id,
-                    previous_call_id=previous_call_id,
-                    timeout=timeout,
-                    metadata=metadata,
-                    max_lookup_rounds=1,
-                    responses_fn=_traced_responses,
-                )
+            decision_dict, _raw_text, response_id, response_call_id = run_responses_pipeline(
+                model,
+                instructions=_MATCH_INSTRUCTIONS,
+                user_input=user_json,
+                tools=tools,
+                decision_tool_name=_MATCH_DECISION_TOOL_NAME,
+                lookup_handlers=lookup_handlers,
+                previous_response_id=previous_response_id,
+                previous_call_id=previous_call_id,
+                timeout=timeout,
+                metadata=metadata,
+                max_lookup_rounds=1,
+                responses_fn=_traced_responses,
+            )
         if isinstance(decision_dict, dict):
             parsed = decision_dict
 

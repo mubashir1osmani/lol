@@ -371,22 +371,25 @@ class DailyRolesTracingAndReliabilityTests(unittest.TestCase):
         def fake_responses(**kwargs):
             raw = str(kwargs.get("input") or "")
             uid = "200000000000000001" if "maya-litellm" in raw else "200000000000000002"
-            return {
-                "id": f"resp_{uid}",
-                "output": [
-                    {
-                        "type": "function_call",
-                        "call_id": f"call_{uid}",
-                        "name": "submit_match_decision",
-                        "arguments": json.dumps({
-                            "discord_id": uid,
-                            "confidence": 0.93,
-                            "reason": "Full name and Discord message evidence match",
-                            "evidence": ["full_name match", "message_evidence confirms PR"],
-                        }),
-                    }
-                ],
-            }
+            from contributor_bot.tracing import llm_span
+
+            with llm_span("litellm_request", model=kwargs.get("model")):
+                return {
+                    "id": f"resp_{uid}",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": f"call_{uid}",
+                            "name": "submit_match_decision",
+                            "arguments": json.dumps({
+                                "discord_id": uid,
+                                "confidence": 0.93,
+                                "reason": "Full name and Discord message evidence match",
+                                "evidence": ["full_name match", "message_evidence confirms PR"],
+                            }),
+                        }
+                    ],
+                }
 
         fake_litellm = types.ModuleType("litellm")
         fake_litellm.__file__ = "/opt/site-packages/litellm/__init__.py"
@@ -474,22 +477,25 @@ class DailyRolesTracingAndReliabilityTests(unittest.TestCase):
         gql = _stub_gql({"nina-oss": _gql_user("nina-oss", name="Nina Patel", bio="litellm")})
 
         def fake_responses(**kwargs):
-            return {
-                "id": "resp_nina",
-                "output": [
-                    {
-                        "type": "function_call",
-                        "call_id": "call_nina",
-                        "name": "submit_match_decision",
-                        "arguments": json.dumps({
-                            "discord_id": "300000000000000001",
-                            "confidence": 0.94,
-                            "reason": "Full name and message evidence match",
-                            "evidence": ["full_name", "message_evidence"],
-                        }),
-                    }
-                ],
-            }
+            from contributor_bot.tracing import llm_span
+
+            with llm_span("litellm_request", model=kwargs.get("model")):
+                return {
+                    "id": "resp_nina",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call_nina",
+                            "name": "submit_match_decision",
+                            "arguments": json.dumps({
+                                "discord_id": "300000000000000001",
+                                "confidence": 0.94,
+                                "reason": "Full name and message evidence match",
+                                "evidence": ["full_name", "message_evidence"],
+                            }),
+                        }
+                    ],
+                }
 
         fake_litellm = types.ModuleType("litellm")
         fake_litellm.__file__ = "/opt/site-packages/litellm/__init__.py"
