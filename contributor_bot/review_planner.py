@@ -119,12 +119,13 @@ _COMPOSE_SYSTEM_PROMPT = (
     "a bullet mid-sentence or end with '...'. Use conversational first person ('I'd...'), preserve every `file:line` "
     "pointer and concrete fix, and ask a question when unsure instead of asserting.\n"
     "- NEVER include internal bot/GitHub status lines ('couldn't read review-thread resolution from github', "
-    "'already merged', raw 'github actions awaiting maintainer approval' / 'action_required'), praise or 'no defects found' "
-    "items inside the bullets list, severity tags ([blocker]/[bug]/[suggestion]/[nit]), verdict labels, rubric jargon, "
+    "'already merged', raw 'github actions awaiting maintainer approval' / 'action_required'), reviewer tool-failure "
+    "caveats ('I couldn't run search_code...'), praise or 'no defects found' items inside the bullets list, "
+    "promises to approve CI workflows, severity tags ([blocker]/[bug]/[suggestion]/[nit]), verdict labels, rubric jargon, "
     "all-caps, harsh wording, bot-speak ('Great question', 'I hope this helps', 'Overall,', 'In summary,'), "
     "emoji, markdown headings (# / ## / ###), or em-dashes (—).\n"
-    "- If there are no actionable findings, use a short warm approval instead of a 'do better' list (and if CI workflows "
-    "need approval, add a simple closing like \"I'll approve the CI workflows so they can run.\").\n"
+    "- If there are no actionable findings, use a short warm approval instead of a 'do better' list (never promise to "
+    "approve CI workflows, since Aria cannot approve GitHub Actions).\n"
     "- Do NOT invent new findings or drop real findings. Preserve any failure or cooldown status accurately.\n"
     "- End with a warm closing like 'Happy to take another look once these are in!' (or a warm short approval if clean).\n"
     "- Output ONLY the final message text."
@@ -169,6 +170,7 @@ class PRReviewOutcome:
     ready: bool | None = None
     bullets: tuple[str, ...] = ()
     findings: list[dict] = field(default_factory=list)
+    praise: str = ""
     head_sha: str = ""
     author_id: int | None = None
     error_detail: str = ""
@@ -651,7 +653,7 @@ def _format_single_pr_section(outcome: PRReviewOutcome, *, include_header: bool)
         return f"{prefix}already reviewed in this thread."
 
     verdict = normalize_verdict(outcome.verdict) or VERDICT_NEEDS_WORK
-    rendered = render_review(verdict, outcome.bullets, max_bullets=MAX_REVIEW_BULLETS)
+    rendered = render_review(verdict, outcome.bullets, max_bullets=MAX_REVIEW_BULLETS, praise=outcome.praise)
     if include_header:
         return f"**PR #{outcome.number}**\n{rendered}"
     return rendered

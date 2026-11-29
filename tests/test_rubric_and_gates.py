@@ -1237,10 +1237,11 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertIn("llm_router", kept[0]["text"])
         self.assertEqual(kept[1]["severity"], "suggestion")
 
-    def test_contributor_comment_filters_internal_status_lines_and_handles_actions_approval(self) -> None:
+    def test_contributor_comment_filters_internal_status_lines_and_omits_actions_approval_promise(self) -> None:
         from contributor_bot.reviews import render_review
 
-        # Rule 1: Internal status lines never leak into contributor bullets; Actions approval becomes warm closing line.
+        # Internal status lines and Actions approval never leak into contributor bullets,
+        # and Aria never promises "I'll approve the CI workflows so they can run."
         bullets_with_finding = [
             "litellm/proxy/auth/auth_checks.py:142: UI_TEAM_ID has no DB row so team lookup 404s every UI request. I'd exempt UI_TEAM_ID before calling get_team_object.",
             "couldn't read review-thread resolution from github",
@@ -1250,7 +1251,6 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         ]
         rendered = render_review(VERDICT_NEEDS_WORK, bullets_with_finding)
         self.assertIn("litellm/proxy/auth/auth_checks.py:142:", rendered)
-        self.assertIn("I'll approve the CI workflows so they can run.", rendered)
         low = rendered.lower()
         for leaked in (
             "couldn't read review-thread resolution",
@@ -1258,13 +1258,14 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
             "action_required",
             "github actions awaiting maintainer approval",
             "has not reviewed this pr",
+            "approve the ci workflows",
         ):
             self.assertNotIn(leaked, low)
 
     def test_contributor_comment_moves_praise_out_of_do_better_and_uses_warm_approval_when_no_findings(self) -> None:
         from contributor_bot.reviews import render_review
 
-        # Rule 2 & Rule 3: Praise ("The root-cause fix looks right to me.") never goes into a "do better" list,
+        # Praise ("The root-cause fix looks right to me.") never goes into a "do better" list,
         # and when no actionable findings remain (even with internal status lines), uses the warm approval form.
         rendered_praise_only = render_review(
             VERDICT_NEEDS_WORK,
@@ -1279,7 +1280,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertNotIn("\n- ", rendered_praise_only)
         self.assertNotIn("already merged", rendered_praise_only.lower())
 
-        # With Actions approval and no actionable findings: warm approval + maintainer CI workflow line.
+        # With Actions approval and no actionable findings: warm approval, NO promise to approve CI workflows.
         rendered_actions_only = render_review(
             VERDICT_NEEDS_WORK,
             [
@@ -1288,8 +1289,8 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
             ],
         )
         self.assertTrue(rendered_actions_only.startswith("Thank you for the PR!"))
-        self.assertIn("Everything looks good on my end.", rendered_actions_only)
-        self.assertIn("I'll approve the CI workflows so they can run.", rendered_actions_only)
+        self.assertIn("Everything looks good on my end", rendered_actions_only)
+        self.assertNotIn("approve the ci workflows", rendered_actions_only.lower())
         self.assertNotIn("do better", rendered_actions_only.lower())
         self.assertNotIn("found no code defects", rendered_actions_only.lower())
         self.assertNotIn("action_required", rendered_actions_only.lower())
@@ -1388,6 +1389,144 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertIn("backtracking", combined)
         self.assertIn("escape-heavy", combined)
         self.assertIn("note_finding", combined)
+
+    def test_reviewer_notes_and_tool_failure_caveats_stay_maintainer_only_and_clean_pr_gets_warm_approval(self) -> None:
+        from contributor_bot.reviews import render_review
+
+        # Case 1: Clean PR (#55001) where the ONLY items submitted are reviewer_notes (tagged by kind and/or tool error).
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = Store(Path(tmpdir) / "state.json")
+            ctx = ReviewContext(
+                config=_test_config(review_bot_logins=()),
+                store=store,
+                number=55001,
+                thread_id="1",
+                post_to_discord=False,
+                strict_rubric_verifier=False,
+            )
+            ctx.snapshot = _make_snapshot(
+                check_runs=[{"name": "unit", "status": "completed", "conclusion": "success"}],
+                combined_state="success",
+                workflow_runs=[{"name": "unit", "status": "completed", "conclusion": "success"}],
+            )
+            ctx.files = []
+            res = json.loads(tool_submit_verdict(ctx, {
+                "verdict": VERDICT_NEEDS_WORK,
+                "findings": [
+                    {
+                        "kind": "reviewer_note",
+                        "path": "",
+                        "text": "I couldn't search the backend health-check code because search_code errored.",
+                    },
+                    {
+                        "severity": "suggestion",
+                        "path": "litellm/proxy/health_endpoints.py",
+                        "line": 10,
+                        "text": "I couldn't run search_code (the tool errored) to verify all callers.",
+                    },
+                ],
+                "reviewer_notes": ["File diff was truncated at 4500 chars."],
+                "summary": "I couldn't run search_code on the health-check module.",
+            }))
+
+        self.assertEqual(res["verdict"], VERDICT_LOOKS_GOOD)
+        self.assertTrue(res["ready"])
+        self.assertEqual(ctx.verdict_findings, [])
+        self.assertGreaterEqual(len(ctx.verdict_reviewer_notes), 3)
+        rendered = render_review(ctx.verdict, ctx.verdict_bullets, praise=ctx.verdict_praise)
+        self.assertEqual(
+            rendered,
+            "Thank you for the PR! Everything looks good on my end, happy to pass this along to a maintainer.",
+        )
+        self.assertNotIn("search_code", rendered)
+        self.assertNotIn("couldn't", rendered.lower())
+        self.assertNotIn("do better", rendered.lower())
+
+        # Case 2: PR with a real defect AND a tool-failure reviewer_note -> only the defect appears to contributor.
+        ver = verify_findings([
+            {
+                "severity": "blocker",
+                "path": "litellm/proxy/auth/auth_checks.py",
+                "line": 142,
+                "text": "UI_TEAM_ID has no DB row so lookup raises TeamNotFoundError. I'd exempt UI_TEAM_ID first.",
+            },
+            {
+                "kind": "reviewer_note",
+                "path": "litellm/proxy/auth/auth_checks.py",
+                "line": 1,
+                "text": "I couldn't run search_code (the tool errored) to verify secondary endpoints.",
+            },
+            {
+                "severity": "suggestion",
+                "path": "general",
+                "text": "Unanchored observation without a concrete file path.",
+            },
+        ])
+        self.assertEqual(len(ver["kept"]), 1)
+        self.assertEqual(ver["kept"][0]["path"], "litellm/proxy/auth/auth_checks.py")
+        self.assertEqual(len(ver["reviewer_notes"]), 2)
+
+    def test_praise_lead_in_stripped_from_defect_and_summary_used_only_for_one_line_praise(self) -> None:
+        from contributor_bot.reviews import render_review
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = Store(Path(tmpdir) / "state.json")
+            ctx = ReviewContext(
+                config=_test_config(),
+                store=store,
+                number=50744,
+                thread_id="1",
+                post_to_discord=False,
+                strict_rubric_verifier=False,
+            )
+            ctx.snapshot = _make_snapshot()
+            ctx.files = []
+            res = json.loads(tool_submit_verdict(ctx, {
+                "verdict": VERDICT_NEEDS_WORK,
+                "findings": [
+                    {
+                        "severity": "blocker",
+                        "path": "litellm/proxy/credential_endpoints/endpoints.py",
+                        "line": 977,
+                        "text": "The Reco change looks fine: update_credential still overwrites nested masked secrets with literal stars. I'd recursively restore nested fields before saving.",
+                    },
+                ],
+                "summary": "The Reco cleanup looks solid. Extra second sentence should not appear.",
+            }))
+
+        self.assertEqual(res["verdict"], VERDICT_BELOW_STANDARDS)
+        rendered = render_review(ctx.verdict, ctx.verdict_bullets, praise=ctx.verdict_praise)
+        self.assertTrue(rendered.startswith("Thank you for the PR! The Reco cleanup looks solid. Here's one thing"))
+        self.assertNotIn("Extra second sentence", rendered)
+        bullet_lines = [ln for ln in rendered.splitlines() if ln.startswith("- ")]
+        self.assertEqual(len(bullet_lines), 1)
+        self.assertNotIn("The Reco change looks fine", bullet_lines[0])
+        self.assertIn("update_credential still overwrites nested masked secrets", bullet_lines[0])
+
+    def test_sdk_router_signal_flags_38113_non_proxy_llm_router_access(self) -> None:
+        from contributor_bot.reviews import analyze_pr_files, scan_patch_sdk_router_signals
+
+        patch = (
+            "@@ -338,4 +340,9 @@ async def async_pre_call_deployment_hook(\n"
+            "+        if self.search_tool_name:\n"
+            "+            from litellm.proxy.proxy_server import llm_router\n"
+            "+            self._select_search_tool_from_router(llm_router=llm_router)\n"
+        )
+        hits = scan_patch_sdk_router_signals("litellm/integrations/websearch_interception/handler.py", patch)
+        self.assertGreaterEqual(len(hits), 1)
+        self.assertIn("llm_router is None", hits[0]["note"])
+        self.assertIn("note_finding", hits[0]["note"])
+
+        signals = analyze_pr_files([
+            {"filename": "litellm/integrations/websearch_interception/handler.py", "status": "modified", "patch": patch},
+        ])
+        self.assertTrue(signals["sdk_router_signals"])
+
+        # Proxy-only files under litellm/proxy/ should not trigger the standalone-SDK signal.
+        self.assertEqual(
+            scan_patch_sdk_router_signals("litellm/proxy/proxy_server.py", patch),
+            [],
+        )
 
 
 if __name__ == "__main__":

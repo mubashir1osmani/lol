@@ -27,6 +27,8 @@ SEVERITY_BUG = "bug"
 SEVERITY_SUGGESTION = "suggestion"
 SEVERITY_NIT = "nit"
 VALID_SEVERITIES = (SEVERITY_BLOCKER, SEVERITY_BUG, SEVERITY_SUGGESTION, SEVERITY_NIT)
+KIND_DEFECT = "defect"
+KIND_REVIEWER_NOTE = "reviewer_note"
 SEVERITY_RANK = {
     SEVERITY_BLOCKER: 0,
     SEVERITY_BUG: 1,
@@ -172,6 +174,19 @@ def _trim_at_sentence_boundary(text: str, limit: int) -> str:
     return trimmed
 
 
+_LEADING_PRAISE_CLAUSE_RE = re.compile(
+    r"(?i)^(?:the\s+(?:[\w./-]+\s+){1,5}(?:change|fix|part|patch|update|refactor|pr|implementation|logic)\s+"
+    r"(?:looks?|seems?|is)\s+(?:fine|good|clean|solid|right|correct|reasonable|okay|ok)\s*"
+    r"(?::\s*|;\s*|,\s*(?:but|however|though)\s+|\.\s+(?:however,?\s*|but\s+)?))"
+)
+
+
+def _strip_leading_praise_clause(text: str) -> str:
+    """Strip a praise lead-in like 'The Reco change looks fine: ' when a real defect follows."""
+    stripped = _LEADING_PRAISE_CLAUSE_RE.sub("", text or "").strip()
+    return stripped if stripped else (text or "").strip()
+
+
 def clean_review_text(text: str, *, limit: int = MAX_BULLET_CHARS) -> str:
     """Strip emojis, em-dashes, markdown headings, and praise padding."""
     cleaned = discord_safe(text or "")
@@ -183,6 +198,7 @@ def clean_review_text(text: str, *, limit: int = MAX_BULLET_CHARS) -> str:
         prev = cleaned
         cleaned = _HEADING_PREFIX_RE.sub("", cleaned)
         cleaned = _PRAISE_PREFIX_RE.sub("", cleaned)
+        cleaned = _strip_leading_praise_clause(cleaned)
         cleaned = re.sub(r"^\s*[-*•]+\s*", "", cleaned)
         if cleaned == prev:
             break
@@ -232,6 +248,8 @@ def findings_missing_suggestions(verdict: object, findings: list | tuple | None)
     missing: list[int] = []
     for index, item in enumerate(items):
         if isinstance(item, dict):
+            if str(item.get("kind") or "").strip().lower() == KIND_REVIEWER_NOTE:
+                continue
             text = clean_review_text(str(item.get("text") or ""), limit=MAX_BULLET_CHARS)
             if text:
                 continue
@@ -657,6 +675,57 @@ def scan_patch_team_auth_signals(path: str, patch: str, *, max_per_file: int = 4
     return signals
 
 
+_SDK_ROUTER_CODE_RE = re.compile(
+    r"\b(?:llm_router|from\s+litellm\.proxy\.proxy_server\s+import|proxy_server\.llm_router|user_api_key_dict)\b"
+)
+
+
+def scan_patch_sdk_router_signals(path: str, patch: str, *, max_per_file: int = 4) -> list[dict]:
+    """Detect non-proxy / SDK-reachable code that accesses llm_router or proxy_server globals.
+
+    Advisory signal prompting evaluation of standalone SDK callers where ``llm_router`` is None
+    or proxy globals are uninitialized (a ``bug`` per rubric if unguarded or raising).
+    """
+    if not path.lower().endswith(".py") or _is_test_path(path) or not isinstance(patch, str) or not patch.strip():
+        return []
+    # Proxy-only endpoints under litellm/proxy/ already run with proxy_server initialized.
+    if path.startswith("litellm/proxy/"):
+        return []
+    if not _SDK_ROUTER_CODE_RE.search(patch):
+        return []
+    signals: list[dict] = []
+    new_line = 0
+    for raw in patch.splitlines():
+        header = _HUNK_HEADER_RE.match(raw)
+        if header:
+            new_line = int(header.group(1))
+            continue
+        if raw.startswith(("---", "+++", "\\")):
+            continue
+        if raw.startswith("-"):
+            continue
+        is_added = raw.startswith("+")
+        code = raw[1:] if raw.startswith(("+", " ")) else raw
+        stripped = code.strip()
+        if is_added and stripped and not stripped.startswith("#") and _SDK_ROUTER_CODE_RE.search(stripped):
+            signals.append({
+                "path": path,
+                "line": new_line if new_line > 0 else None,
+                "snippet": plain(stripped, 140),
+                "note": (
+                    "SDK-reachable code outside litellm/proxy/ reads llm_router or proxy_server globals. "
+                    "Trace standalone SDK callers where llm_router is None or proxy_server is uninitialized "
+                    "(including whether called helpers raise instead of falling back cleanly). "
+                    "Breaking standalone SDK callers when llm_router is None is a bug: call "
+                    "note_finding(severity='bug', ...) immediately if unguarded."
+                ),
+            })
+            if len(signals) >= max_per_file:
+                break
+        new_line += 1
+    return signals
+
+
 def analyze_pr_files(files: list[dict]) -> dict:
     """Run deterministic standards checks and collect review signals on PR files."""
     md_findings = scan_md_files(files)
@@ -664,6 +733,7 @@ def analyze_pr_files(files: list[dict]) -> dict:
     added_comments: list[dict] = []
     hot_path_regex_signals: list[dict] = []
     team_auth_signals: list[dict] = []
+    sdk_router_signals: list[dict] = []
     shared_paths_touched: list[str] = []
     new_provider_dirs: list[str] = []
     touches_openai_like_providers_json = False
@@ -689,6 +759,8 @@ def analyze_pr_files(files: list[dict]) -> dict:
                 hot_path_regex_signals.extend(scan_patch_hot_path_regex(path, patch))
             if len(team_auth_signals) < 8:
                 team_auth_signals.extend(scan_patch_team_auth_signals(path, patch))
+            if len(sdk_router_signals) < 8:
+                sdk_router_signals.extend(scan_patch_sdk_router_signals(path, patch))
             if len(added_comments) < 10:
                 remaining = 10 - len(added_comments)
                 added_comments.extend(scan_patch_added_comments(path, patch, max_per_file=min(5, remaining)))
@@ -708,6 +780,7 @@ def analyze_pr_files(files: list[dict]) -> dict:
         ],
         "hot_path_regex_signals": hot_path_regex_signals[:8],
         "team_auth_signals": team_auth_signals[:8],
+        "sdk_router_signals": sdk_router_signals[:8],
         "added_comments": added_comments,
         "shared_paths_touched": shared_paths_touched,
         "new_provider_dirs": new_provider_dirs,
@@ -1033,6 +1106,63 @@ def _is_md_house_rule_item(item: dict) -> bool:
     return path.endswith(".md") or rule == "no_md_files" or "no .md files" in text
 
 
+_NON_FILE_PATH_TOKENS = frozenset({
+    "",
+    "summary",
+    "general",
+    "pr",
+    "n/a",
+    "na",
+    "none",
+    "null",
+    "unknown",
+    "notes",
+    "note",
+    "review",
+    "reviewer_note",
+})
+_TOOL_NAME_OR_ERROR_RE = re.compile(
+    r"(?i)(?:\b(?:search_code|find_callers|read_file|read_file_diff|pr_hunks|lint_delta|"
+    r"repo_rules|sibling_layout|get_ci|get_issue|review_bundle)\b.*\b(?:error(?:ed)?|fail(?:ed)?|"
+    r"unavailable|timed\s+out|couldn['’]t|could\s+not|unable)\b"
+    r"|\b(?:couldn['’]t|could\s+not|unable\s+to)\s+(?:run|call|use)\s+(?:search_code|find_callers|"
+    r"read_file|pr_hunks|lint_delta|repo_rules|sibling_layout|get_ci|get_issue)\b"
+    r"|\bthe\s+tool\s+(?:errored|failed|timed\s+out)\b"
+    r"|^\s*(?:note:\s*)?i\s+(?:couldn['’]t|could\s+not|was\s+unable\s+to)\s+(?:run|search|read|fetch|verify|check|inspect)\b)"
+)
+
+
+def _is_valid_code_path(path: str) -> bool:
+    cleaned = (path or "").strip()
+    if cleaned.lower() in _NON_FILE_PATH_TOKENS:
+        return False
+    return "/" in cleaned or "." in cleaned
+
+
+def is_reviewer_note_text(text: str) -> bool:
+    """True when text is a reviewer tool-failure or self-uncertainty caveat, not a PR defect."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    return bool(_TOOL_NAME_OR_ERROR_RE.search(cleaned))
+
+
+def _is_reviewer_note_item(item: dict, combined_text: str) -> bool:
+    """Structural check identifying maintainer-only reviewer notes vs concrete PR defects."""
+    kind = str(item.get("kind") or "").strip().lower()
+    scope = str(item.get("scope") or "").strip().lower()
+    if kind == KIND_REVIEWER_NOTE or scope == KIND_REVIEWER_NOTE:
+        return True
+    if scope == "summary":
+        return False
+    path = str(item.get("path") or item.get("file") or "").strip()
+    if not _is_valid_code_path(path):
+        return True
+    if is_reviewer_note_text(combined_text):
+        return True
+    return False
+
+
 def verify_findings(
     findings: list | tuple | None,
     *,
@@ -1046,9 +1176,10 @@ def verify_findings(
 ) -> dict:
     """Deterministic verifier (RUBRIC §4d) run in submit_verdict before resolve_verdict.
 
-    Drops never-flag items, unverified rule/lint claims, and bad anchors; moves
-    non-code findings (PR body, CI, Actions, bot gate) to summary_items; ranks
-    by severity and enforces the <=5 findings / <=1 nit / 2+ blockers caps.
+    Drops never-flag items, unverified rule/lint claims, and bad anchors; routes
+    reviewer_note items (tool failures / uncertainty / unanchored caveats) to
+    ``reviewer_notes`` (maintainer-only); moves non-code gate findings to
+    ``summary_items``; ranks concrete defects by severity and enforces caps.
     """
     diff_map: dict[str, set[int]] = {}
     for entry in diff_files or ():
@@ -1062,20 +1193,21 @@ def verify_findings(
     delta_map = lint_deltas or {}
     kept_raw: list[tuple[int, dict]] = []
     summary_items: list[str] = []
+    reviewer_notes: list[str] = []
     dropped: list[dict] = []
     word_count_issues: list[dict] = []
 
     for idx, item in enumerate(findings or ()):
         if not isinstance(item, dict):
             continue
-        path = str(item.get("path") or "").strip()
+        path = str(item.get("path") or item.get("file") or "").strip()
         raw_line = item.get("line")
         line = int(raw_line) if isinstance(raw_line, int) and raw_line > 0 else (
             int(raw_line) if isinstance(raw_line, str) and raw_line.isdigit() else None
         )
         severity = normalize_severity(item.get("severity"))
-        text_field = str(item.get("text") or "").strip()
-        reason_field = str(item.get("reason") or item.get("message") or "").strip()
+        text_field = _strip_leading_praise_clause(str(item.get("text") or "").strip())
+        reason_field = _strip_leading_praise_clause(str(item.get("reason") or item.get("message") or item.get("issue") or "").strip())
         suggestion_field = str(item.get("suggestion") or item.get("fix") or "").strip()
         combined_text = text_field or _combine_reason_and_suggestion(reason_field, suggestion_field)
         evidence = item.get("evidence") if isinstance(item.get("evidence"), dict) else {}
@@ -1089,6 +1221,13 @@ def verify_findings(
             if normalize_severity(normalized_md.get("severity")) is None:
                 normalized_md["severity"] = SEVERITY_BLOCKER
             kept_raw.append((idx, normalized_md))
+            continue
+
+        # 0. Structural reviewer-note partition (tool failures / uncertainty / unanchored notes).
+        if _is_reviewer_note_item(item, combined_text):
+            cleaned_note = clean_review_text(combined_text, limit=MAX_BULLET_CHARS)
+            if cleaned_note and cleaned_note not in reviewer_notes:
+                reviewer_notes.append(cleaned_note)
             continue
 
         # 1. Never-flag checks.
@@ -1170,8 +1309,12 @@ def verify_findings(
                 dropped.append({"index": idx, "path": path, "reason": f"anchor mismatch: {path}:{line} is not in the PR diff"})
                 continue
 
-        # 6. Word-count check for rubric-format `text` findings (15-25 words).
+        # 6. Word-count check for rubric-format `text` findings (15-40 words).
         normalized_item = dict(item)
+        if text_field:
+            normalized_item["text"] = text_field
+        elif reason_field and item.get("reason"):
+            normalized_item["reason"] = reason_field
         # Rubric calibration: breaking standalone SDK callers when llm_router is None is a bug, not a suggestion.
         if (
             severity == SEVERITY_SUGGESTION
@@ -1249,6 +1392,7 @@ def verify_findings(
     return {
         "kept": final_kept,
         "summary_items": summary_items,
+        "reviewer_notes": reviewer_notes,
         "dropped": dropped,
         "word_count_issues": word_count_issues,
     }
@@ -1392,12 +1536,30 @@ def _classify_praise_or_summary(text: str) -> tuple[bool, str | None]:
     return False, None
 
 
+def extract_praise_sentence(text: str) -> str | None:
+    """Extract an optional one-line positive acknowledgement from the separate `summary` field.
+
+    Returns None if the text is empty, a tool-failure/reviewer note, an internal status line,
+    a 'no defects found' bot statement, or contains a defect/actionable ask.
+    """
+    cleaned = clean_review_text(str(text or ""), limit=220)
+    if not cleaned:
+        return None
+    if is_reviewer_note_text(cleaned) or _is_internal_status_bullet(cleaned) or _is_actions_approval_bullet(cleaned):
+        return None
+    if _NO_DEFECT_SUMMARY_RE.search(cleaned):
+        return None
+    if _ACTIONABLE_PIVOT_RE.search(cleaned):
+        return None
+    return _first_sentence(cleaned)
+
+
 def is_actionable_summary_item(text: str) -> bool:
     """True only when a summary note represents a real actionable item for the contributor."""
     cleaned = clean_review_text(str(text or ""), limit=MAX_BULLET_CHARS)
     if not cleaned:
         return False
-    if _is_internal_status_bullet(cleaned) or _is_actions_approval_bullet(cleaned):
+    if is_reviewer_note_text(cleaned) or _is_internal_status_bullet(cleaned) or _is_actions_approval_bullet(cleaned):
         return False
     is_non_actionable, _praise = _classify_praise_or_summary(cleaned)
     return not is_non_actionable
@@ -1527,20 +1689,21 @@ def render_review(
     bullets: list[str] | tuple[str, ...] = (),
     *,
     max_bullets: int = MAX_REVIEW_BULLETS,
+    praise: str = "",
 ) -> str:
     """Render contributor-facing feedback in a friendly, experienced LiteLLM maintainer voice.
 
     Internal verdict labels (looks good / needs work / doesn't meet our standards),
-    severity tags, and internal bot/GitHub status lines stay out of contributor-facing
-    bullets. Praise/summary statements never appear in the "do better" list; at most
-    one concise positive sentence follows the thank-you opening. When no actionable
-    findings remain, renders the warm approval form.
+    severity tags, internal bot/GitHub/CI status lines, and reviewer tool-failure
+    caveats stay out of contributor-facing bullets. Praise/summary statements never
+    appear in the "do better" list; at most one concise positive sentence (from the
+    optional ``praise`` argument or a pure-praise line) follows the thank-you opening.
+    When no actionable findings remain, renders the warm approval form.
     """
     _ = normalize_verdict(verdict)
     md_paths: list[str] = []
     other_bullets: list[str] = []
-    praise_note: str | None = None
-    needs_actions_approval = False
+    praise_note: str | None = extract_praise_sentence(praise) if praise else None
     seen: set[str] = set()
 
     for raw in bullets:
@@ -1552,10 +1715,7 @@ def render_review(
             if md_path not in md_paths:
                 md_paths.append(md_path)
             continue
-        if _is_actions_approval_bullet(bullet):
-            needs_actions_approval = True
-            continue
-        if _is_internal_status_bullet(bullet):
+        if _is_actions_approval_bullet(bullet) or _is_internal_status_bullet(bullet) or is_reviewer_note_text(bullet):
             continue
         is_non_actionable, maybe_praise = _classify_praise_or_summary(bullet)
         if is_non_actionable:
@@ -1570,13 +1730,8 @@ def render_review(
             other_bullets.append(bullet)
 
     praise_prefix = f" {praise_note}" if praise_note else ""
-    actions_closer = " I'll approve the CI workflows so they can run." if needs_actions_approval else ""
 
     if not md_paths and not other_bullets:
-        if needs_actions_approval:
-            if praise_note:
-                return f"Thank you for the PR!{praise_prefix}{actions_closer}"
-            return "Thank you for the PR! Everything looks good on my end. I'll approve the CI workflows so they can run."
         if praise_note:
             if "looks good" in praise_note.lower():
                 return f"Thank you for the PR!{praise_prefix} Happy to pass this along to a maintainer."
@@ -1588,7 +1743,7 @@ def render_review(
         return (
             f"Thank you for the PR!{praise_prefix} It looks like you have some .md files{md_names} which seem unnecessary, "
             "since we generally keep markdown changes out of contributor PRs. I'd remove those before we merge.\n\n"
-            f"Happy to take another look once that's cleaned up!{actions_closer}"
+            "Happy to take another look once that's cleaned up!"
         )
 
     if md_paths:
@@ -1602,14 +1757,14 @@ def render_review(
             f"Thank you for the PR!{praise_prefix} It looks like you have some .md files{md_names} which seem unnecessary, "
             f"since we generally keep markdown changes out of contributor PRs. {lead_in}"
         )
-        closer = f"Happy to take another look once these are in!{actions_closer}"
+        closer = "Happy to take another look once these are in!"
     else:
         if len(other_bullets) == 1:
             opener = f"Thank you for the PR!{praise_prefix} Here's one thing I'd want this PR to do better:"
-            closer = f"Happy to take another look once this is updated!{actions_closer}"
+            closer = "Happy to take another look once this is updated!"
         else:
             opener = f"Thank you for the PR!{praise_prefix} Here are a couple things I'd want this PR to do better:"
-            closer = f"Happy to take another look once these are in!{actions_closer}"
+            closer = "Happy to take another look once these are in!"
 
     bullet_block = "\n".join(f"- {b}" for b in other_bullets)
     return f"{opener}\n\n{bullet_block}\n\n{closer}"

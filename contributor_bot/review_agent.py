@@ -25,6 +25,8 @@ from urllib.parse import quote, urlencode
 from .api import GITHUB_API, edit_message, github_get_json, post_message
 from .review_github import gather_snapshot
 from .reviews import (
+    KIND_DEFECT,
+    KIND_REVIEWER_NOTE,
     SEVERITY_BLOCKER,
     SEVERITY_BUG,
     SEVERITY_NIT,
@@ -37,8 +39,10 @@ from .reviews import (
     discord_length,
     discord_safe,
     extract_linked_issue_numbers,
+    extract_praise_sentence,
     files_from_unified_diff,
     findings_missing_suggestions,
+    is_reviewer_note_text,
     load_review_standards,
     plain,
     render_review,
@@ -74,10 +78,10 @@ _BASE_SYSTEM_PROMPT = (
     "If masked or transformed data overwrites real data, that is a blocker. Never recommend narrowing a security fix in a way that reopens a leak it closed.\n"
     "   - provider_layout: call sibling_layout(endpoint) and compare against two siblings (transformation.py/handler.py, @client, HTTPHandler.post/get, _is_async, get_provider_*_config).\n"
     "   - lifetime: find who holds the resource beyond one request (guardrail __init__, closures, module globals) and check whether it survives eviction/close.\n"
-    "   - auth_identities / team_auth_signals: whenever standards_signals.team_auth_signals is non-empty (or auth/team lookup changes), check special/sentinel team IDs FIRST within your first 5 tool calls — specifically UI_TEAM_ID ('litellm-dashboard') and default/empty team IDs — and verify whether they have DB rows in LiteLLM_TeamTable. If get_team_object or a team-table query runs without exempting UI_TEAM_ID and raises TeamNotFoundError (404) on UI requests, call note_finding(severity='blocker', ...) immediately.\n"
-    "   - sdk_without_proxy: breaking standalone SDK callers when llm_router is None is a bug (not a suggestion) even if proxy works.\n"
-    "   - hot_path / hot_path_regex_signals: whenever standards_signals.hot_path_regex_signals is non-empty (or a request/streaming hot path changes), do NOT casually dismiss a regex after glancing at it. Compute the concrete worst-case cost: input size (multi-MB request body) x per-request call frequency, backtracking and per-match/string memory allocations on escape-heavy input (e.g. long JSON strings with many escaped quotes), and whether scanning runs unconditionally on every request instead of only on parse failure or behind a fast byte pre-check. If worst-case CPU or memory is unbounded or costly, call note_finding(severity='blocker', ...) immediately.\n"
-    "   - live_proof_in_body: check PR body for live-call proof on LLM translation PRs (AGENTS.md:49); put missing proof in summary only.\n"
+    "   - auth_identities / team_auth_signals: when standards_signals.team_auth_signals is non-empty (or auth/team lookup changes), check UI_TEAM_ID ('litellm-dashboard') and default/empty team IDs first for DB rows in LiteLLM_TeamTable; if unguarded lookup raises TeamNotFoundError (404), call note_finding(severity='blocker', ...) immediately.\n"
+    "   - sdk_without_proxy / sdk_router_signals: when standards_signals.sdk_router_signals is non-empty (or non-proxy code reads llm_router / proxy_server), trace standalone SDK callers where llm_router is None; breaking SDK-only callers or raising when llm_router is None is a bug (not a suggestion) even if proxy works — call note_finding(severity='bug', ...) immediately.\n"
+    "   - hot_path / hot_path_regex_signals: when standards_signals.hot_path_regex_signals is non-empty (or a hot path changes), estimate worst-case cost (multi-MB body x per-request calls, backtracking/allocations on escape-heavy input, unconditional vs fallback scanning); if unbounded or costly, call note_finding(severity='blocker', ...) immediately.\n"
+    "   - live_proof_in_body: check PR body for live-call proof on LLM translation PRs (AGENTS.md:49); put missing proof in reviewer_notes, never inline.\n"
     "   - If the PR patches around the root cause, mark that finding root_cause=true so it ranks first and name the exact file and function where the real fix belongs.\n"
     "   - Call note_finding(...) EARLY — immediately the moment you verify a blocker or bug (do not wait until the end of your investigation or turn ceiling; record your first confirmed defect as soon as you prove it).\n"
     "3. Evidence rules (strict):\n"
@@ -96,14 +100,10 @@ _BASE_SYSTEM_PROMPT = (
     f"(any blocker -> \"{VERDICT_BELOW_STANDARDS}\"; any bug or red/pending/action_required gate -> \"{VERDICT_NEEDS_WORK}\"; "
     f"\"{VERDICT_LOOKS_GOOD}\" requires zero blocker/bug findings plus a green gate with empty findings). "
     "Max 5 inline findings, max 1 nit; if 2+ blockers exist, drop nits and suggestions.\n"
-    "   - Write each finding's text as 1-2 complete, concise sentences (roughly 15-35 words, never cut off mid-sentence) the way an experienced, friendly LiteLLM maintainer writes on GitHub: "
-    "use conversational first person ('I'd...'), be direct about what blocks merge, briefly explain why, suggest a concrete fix (with code pointers or short snippets when useful), "
-    "and ask a question when unsure instead of asserting.\n"
-    "   - NEVER put verdict labels ('doesn't meet our standards', 'needs work', 'rejected'), severity tags ([blocker]/[bug]), rubric jargon, bot-speak, harsh wording, all-caps, no headings, no emojis, and no em-dashes, internal GitHub/CI status lines ('already merged', 'couldn't read review-thread resolution', raw 'action_required'), or praise/'no defects found' lines into findings or summary.\n"
-    "   - Anchor only to real lines in the diff (or verified broken caller lines with verbatim evidence.quote). "
-    "Leave summary empty unless there is a specific contributor-facing non-code ask (like missing live-call proof on a new provider).\n"
-    "6. Call submit_verdict once with verdict, findings, and optional summary (leave empty if no non-code contributor ask; never put praise or internal status in summary). "
-    "If a check could not be completed (tool error, file too large), say so in summary instead of guessing.\n"
+    "   - Every item in findings MUST be ONE concrete PR defect with a real file path, line number, and concrete fix (1-2 concise sentences, roughly 15-35 words, never cut off mid-sentence), written like a friendly LiteLLM maintainer ('I'd...', direct, concrete fix, ask a question when unsure). NEVER start a defect bullet with praise (like 'The X change looks fine: ...') or pack multiple topics into one bullet.\n"
+    "   - NEVER put verdict labels ('doesn't meet our standards', 'needs work', 'rejected'), severity tags ([blocker]/[bug]), rubric jargon, bot-speak, harsh wording, all-caps, no headings, no emojis, and no em-dashes, internal GitHub/CI/Actions status lines, or tool-failure caveats into findings or summary.\n"
+    "   - Put ANY tool-failure caveat, search error, file-too-large limit, or reviewer uncertainty in reviewer_notes (or tag an item kind='reviewer_note') — NEVER as a defect in findings and NEVER in summary. Reviewer notes go to maintainer-only status and are never shown to the contributor.\n"
+    "6. Call submit_verdict once with verdict, findings (concrete PR defects only), optional summary (at most ONE short positive sentence for after 'Thank you for the PR!', or empty), and optional reviewer_notes (maintainer-only caveats such as tool errors or incomplete checks). "
     "   - For a new third-party provider, note plainly that we do not have credentials to test it and ask for e2e proof.\n"
     "   - For a follow-up question in the thread, answer concisely with post_message. Call submit_verdict on a follow-up only when asked to recheck.\n"
     "   - Never ping the maintainer role yourself. ping_maintainer refuses unless submit_verdict marked the PR looks good.\n\n"
@@ -641,10 +641,12 @@ TOOLS = [
     _tool(
         "submit_verdict",
         "Post the review verdict. verdict must be one of: looks good, needs work, doesn't meet our standards. "
-        "findings is a list of at most 5 inline findings (max 1 nit; drop nit/suggestions if 2+ blockers). "
-        "Each finding has severity (blocker|bug|suggestion|nit), path, line, text (15-35 words, 1-2 complete concise sentences: problem then fix) "
-        "(or legacy reason+suggestion), evidence ({quote, rule, callers, lint_delta, sibling}), and root_cause. "
-        "Non-code findings (PR body, CI, Actions approval, bot gate) belong in summary, never inline. "
+        "findings is a list of at most 5 concrete PR defects (max 1 nit; drop nit/suggestions if 2+ blockers). "
+        "Each defect has kind ('defect' default, or 'reviewer_note' for tool-failure/uncertainty caveats which stay maintainer-only), "
+        "severity (blocker|bug|suggestion|nit), path, line, text (15-35 words, 1-2 complete concise sentences: one concrete defect + fix, no praise lead-in), "
+        "evidence ({quote, rule, callers, lint_delta, sibling}), and root_cause. "
+        "summary is OPTIONAL one-line positive praise ONLY (placed after 'Thank you for the PR!'). "
+        "reviewer_notes is an OPTIONAL list of maintainer-only caveats (tool failures, search errors, unverified checks) never shown to the contributor. "
         "The tool runs a deterministic verifier and enforces the CI/Actions/bot/mergeability gate.",
         {
             "verdict": {
@@ -656,6 +658,10 @@ TOOLS = [
                 "items": {
                     "type": "object",
                     "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": [KIND_DEFECT, KIND_REVIEWER_NOTE],
+                        },
                         "severity": {
                             "type": "string",
                             "enum": [SEVERITY_BLOCKER, SEVERITY_BUG, SEVERITY_SUGGESTION, SEVERITY_NIT],
@@ -681,6 +687,7 @@ TOOLS = [
                 },
             },
             "summary": {"type": "string"},
+            "reviewer_notes": {"type": "array", "items": {"type": "string"}},
             "blocking": {"type": "array", "items": {"type": "object"}},
         },
         ["verdict"],
@@ -705,6 +712,8 @@ class ReviewContext:
     verdict_findings: list = field(default_factory=list)
     verdict_bullets: list = field(default_factory=list)
     verdict_summary: str = ""
+    verdict_praise: str = ""
+    verdict_reviewer_notes: list = field(default_factory=list)
     verdict_resubmits: int = 0
     strict_rubric_verifier: bool = False
     pinged: bool = False
@@ -1976,19 +1985,45 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
 
     kept_findings = verified["kept"]
     summary_items = list(verified["summary_items"])
+    reviewer_notes: list[str] = list(verified.get("reviewer_notes") or ())
+    raw_notes = args.get("reviewer_notes")
+    if isinstance(raw_notes, str) and raw_notes.strip():
+        raw_notes = [raw_notes.strip()]
+    if isinstance(raw_notes, list):
+        for note in raw_notes:
+            note_text = str(note or "").strip()
+            if note_text and note_text not in reviewer_notes:
+                reviewer_notes.append(note_text)
+
     raw_summary = str(args.get("summary") or "").strip()
+    praise_line = ""
     if raw_summary:
-        summary_items.insert(0, raw_summary)
+        if is_reviewer_note_text(raw_summary):
+            if raw_summary not in reviewer_notes:
+                reviewer_notes.append(raw_summary)
+        else:
+            praise_line = extract_praise_sentence(raw_summary) or ""
 
     deterministic = analyze_pr_files(files_for_checks)["deterministic_findings"] if files_for_checks else []
+    # If the model only submitted maintainer-only reviewer_notes (zero concrete PR defects),
+    # do not let those caveats turn a clean PR into needs_work.
+    effective_requested = requested_verdict
+    if (
+        not kept_findings
+        and not deterministic
+        and reviewer_notes
+        and effective_requested == VERDICT_NEEDS_WORK
+    ):
+        effective_requested = VERDICT_LOOKS_GOOD
+
     verdict, ready, bullets = resolve_verdict(
         gate,
-        requested_verdict=requested_verdict,
+        requested_verdict=effective_requested,
         findings=kept_findings,
         deterministic_findings=deterministic,
         summary_items=summary_items,
     )
-    body = render_review(verdict, bullets)
+    body = render_review(verdict, bullets, praise=praise_line)
     link = ctx.store.link_for_github_user(pull.author_id) if pull.author_id else None
     user_id = link["discord_id"] if link else None
     role_id = ctx.config.review_maintainer_role_id
@@ -2011,6 +2046,8 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
     ctx.verdict_findings = list(kept_findings)
     ctx.verdict_bullets = list(bullets)
     ctx.verdict_summary = raw_summary
+    ctx.verdict_praise = praise_line
+    ctx.verdict_reviewer_notes = list(reviewer_notes)
     ctx.author_id = pull.author_id
     ctx.pr_title = str(getattr(pull, "title", "") or "")
     ctx.pinged = bool(ctx.post_to_discord and ready and role_id)
@@ -2022,6 +2059,7 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
             "review.verdict": verdict,
             "review.ready": bool(ready),
             "review.findings_count": len(kept_findings),
+            "review.reviewer_notes_count": len(reviewer_notes),
             "review.dropped_count": len(verified["dropped"]),
             "review.posted_message_ids": list(ctx.posted_ids),
         },
@@ -2030,6 +2068,7 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         "verdict": verdict,
         "ready": ready,
         "reasons": list(bullets),
+        "reviewer_notes": list(reviewer_notes),
         "dropped": verified["dropped"],
         "posted_message_ids": list(ctx.posted_ids),
     })
@@ -2755,12 +2794,19 @@ def _sdk_tools(sdk) -> list:
         verdict: str = VERDICT_NEEDS_WORK,
         findings_json: str = "",
         summary: str = "",
+        reviewer_notes_json: str = "",
         blocking_json: str = "",
     ):
+        notes = _blocking(reviewer_notes_json)
+        if not notes and isinstance(reviewer_notes_json, str) and reviewer_notes_json.strip():
+            raw_rn = reviewer_notes_json.strip()
+            if not raw_rn.startswith("["):
+                notes = [raw_rn]
         return execute_tool(ctx.context, "submit_verdict", {
             "verdict": verdict,
             "findings": _blocking(findings_json),
             "summary": summary,
+            "reviewer_notes": notes,
             "blocking": _blocking(blocking_json),
         })
 
@@ -2799,9 +2845,11 @@ def _sdk_tools(sdk) -> list:
             submit_verdict,
             "submit_verdict",
             "Post the verdict. verdict must be one of: looks good, needs work, doesn't meet our standards. "
-            "findings_json is a JSON list of at most 5 inline findings (max 1 nit; drop nit/suggestions if 2+ blockers), each with "
-            "{severity, path, line, text (15-35 words, 1-2 complete sentences: problem + fix), evidence: {quote, rule, callers, lint_delta, sibling}, root_cause}. "
-            "Put non-code items (PR body, CI, Actions approval, bot gate) in summary, never inline. "
+            "findings_json is a JSON list of at most 5 concrete PR defects (max 1 nit; drop nit/suggestions if 2+ blockers), each with "
+            "{kind ('defect'|'reviewer_note'), severity, path, line, text (15-35 words, 1-2 complete sentences: one concrete defect + fix, no praise lead-in), "
+            "evidence: {quote, rule, callers, lint_delta, sibling}, root_cause}. "
+            "summary is OPTIONAL one-line positive praise ONLY (shown after 'Thank you for the PR!'). "
+            "reviewer_notes_json is an OPTIONAL JSON list of maintainer-only caveats (tool failures, search errors, unverified checks) never shown to the contributor. "
             "The tool runs the deterministic verifier and enforces the CI/Actions/bot/mergeability gate.",
         ),
         (ping_maintainer, "ping_maintainer", "Ping the maintainer role. Refuses unless submit_verdict already marked the PR looks good."),
