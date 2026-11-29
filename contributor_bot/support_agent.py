@@ -1337,7 +1337,8 @@ def _run_support_question(
     if not bypass_cooldown:
         now = time.monotonic()
         with _support_state_lock:
-            in_cooldown = now - _recent_channel_reply.get(str(channel_id), 0.0) < _CHANNEL_COOLDOWN_SECONDS
+            last_reply = _recent_channel_reply.get(str(channel_id))
+            in_cooldown = last_reply is not None and (now - last_reply) < _CHANNEL_COOLDOWN_SECONDS
             if not in_cooldown:
                 _recent_channel_reply[str(channel_id)] = now
         if in_cooldown:

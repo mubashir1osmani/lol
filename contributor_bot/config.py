@@ -142,6 +142,7 @@ class Config:
     support_kb_refresh_hours: int = 12
     review_lifecycle_poll_seconds: int = 600
     review_commit_poll_seconds: int = 180
+    litellm_mirror_path: str = ""
 
     @property
     def github_oauth_enabled(self) -> bool:
@@ -343,6 +344,7 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         support_kb_refresh_hours=support_kb_refresh_hours,
         review_lifecycle_poll_seconds=review_lifecycle_poll_seconds,
         review_commit_poll_seconds=review_commit_poll_seconds,
+        litellm_mirror_path=values.get("LITELLM_MIRROR_PATH", "").strip(),
     )
 
 

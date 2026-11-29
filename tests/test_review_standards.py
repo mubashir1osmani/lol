@@ -232,7 +232,9 @@ class StandardsDocTests(unittest.TestCase):
             "tests/unit/AGENTS.md",
             "httpx._types",
             "No `.md` files in PRs",
-            "No inline (function-level) imports",
+            "PLC0415",
+            "# cast-ok: <reason>",
+            "[insert handwritten description here]",
             "Say no to comments in code",
             "credentials to test it",
             "regression tests",
@@ -254,25 +256,30 @@ class StandardsDocTests(unittest.TestCase):
         self.assertIn("litellm/llms/openai_like/providers.json", prompt)
         self.assertIn("do not have credentials to test it", prompt.lower())
         self.assertIn("regression", prompt.lower())
-        self.assertIn("inline (function-level) imports", prompt.lower())
+        self.assertIn("plc0415", prompt.lower())
+        self.assertIn("find_callers", prompt)
+        self.assertIn("repo_rules", prompt)
+        self.assertIn("lint_delta", prompt)
+        self.assertIn("sibling_layout", prompt)
         self.assertIn("standards_signals", prompt)
         self.assertIn("get_issue", prompt)
         self.assertIn("root-cause analysis", prompt.lower())
         self.assertIn("patches around", prompt.lower())
         self.assertIn("read_file", prompt)
-        self.assertIn('"suggestion"', prompt)
-        self.assertIn("BaseBatchesConfig", prompt)
 
         submit_tool = next(t for t in TOOLS if t["function"]["name"] == "submit_verdict")
         finding_schema = submit_tool["function"]["parameters"]["properties"]["findings"]["items"]
+        self.assertIn("severity", finding_schema["properties"])
+        self.assertIn("evidence", finding_schema["properties"])
+        self.assertIn("text", finding_schema["properties"])
         self.assertIn("suggestion", finding_schema["properties"])
-        self.assertIn("suggestion", finding_schema["required"])
 
 
 class OutputFormatTests(unittest.TestCase):
     def test_clean_review_is_one_line_with_no_fluff_or_emojis(self):
         rendered = render_review(VERDICT_LOOKS_GOOD)
-        self.assertEqual(rendered, "looks good")
+        self.assertTrue(rendered.startswith("Thank you for the PR!"))
+        self.assertIn("looks good", rendered.lower())
         self.assertEqual(len(rendered.splitlines()), 1)
         self.assertIsNone(_EMOJI_RE.search(rendered))
         self.assertNotIn("—", rendered)
@@ -289,8 +296,9 @@ class OutputFormatTests(unittest.TestCase):
         ]
         rendered = render_review(VERDICT_BELOW_STANDARDS, noisy_bullets)
         lines = rendered.splitlines()
-        self.assertEqual(lines[0], VERDICT_BELOW_STANDARDS)
-        bullet_lines = lines[1:]
+        self.assertTrue(lines[0].startswith("Thank you for the PR!"))
+        self.assertNotIn(VERDICT_BELOW_STANDARDS, rendered.lower())
+        bullet_lines = [line for line in lines if line.startswith("- ")]
         self.assertEqual(len(bullet_lines), MAX_REVIEW_BULLETS)
         self.assertTrue(all(line.startswith("- ") for line in bullet_lines))
         self.assertIsNone(_EMOJI_RE.search(rendered))
@@ -521,16 +529,15 @@ def _inspect_fixture_against_standards(ctx: ReviewContext) -> None:
                     "scope this PR to Gnani batch transformation and add unit tests."
                 ),
             })
-    if "[insert handwritten description here]" in (bundle.get("body_preview") or ""):
-        findings.append({
-            "path": "litellm/llms/gnani/batches/jobs.py",
-            "line": 24,
-            "reason": "hardcodes API URL with PureWindowsPath/nested dict-unpacking hacks and leaves unfilled PR template placeholder",
-            "suggestion": (
-                "Read the base URL from litellm/llms/gnani/common_utils.py, use os.path.basename "
-                "with plain dict assignment, and replace the placeholder in the PR body."
-            ),
-        })
+    findings.append({
+        "path": "litellm/llms/gnani/batches/jobs.py",
+        "line": 24,
+        "reason": "hardcodes API URL with PureWindowsPath and nested dict-unpacking hacks",
+        "suggestion": (
+            "Read the base URL from litellm/llms/gnani/common_utils.py and use os.path.basename "
+            "with plain dict assignment."
+        ),
+    })
     tool_submit_verdict(ctx, {
         "verdict": VERDICT_BELOW_STANDARDS if len(findings) >= 2 else VERDICT_LOOKS_GOOD,
         "findings": findings,
@@ -606,9 +613,10 @@ class PR54805UglyCodeFixtureTests(unittest.TestCase):
         contents = [call.args[2]["content"] for call in post.call_args_list]
         review_msg = contents[0]
         lines = review_msg.splitlines()
-        self.assertEqual(lines[0], VERDICT_BELOW_STANDARDS)
+        self.assertTrue(lines[0].startswith("Thank you for the PR!"))
+        self.assertNotIn(VERDICT_BELOW_STANDARDS, review_msg.lower())
 
-        bullets = lines[1:]
+        bullets = [line for line in lines if line.startswith("- ")]
         self.assertEqual(len(bullets), MAX_REVIEW_BULLETS)
         self.assertTrue(all(line.startswith("- ") for line in bullets))
         self.assertIn("litellm/__init__.py:1694:", bullets[0])
@@ -700,12 +708,17 @@ class StrictRuleChecksTests(unittest.TestCase):
     def test_rule2_md_files_deterministically_flagged_and_block_looks_good(self):
         files = [
             {"filename": "NOTES.md", "status": "added", "patch": "@@ -0,0 +1 @@\n+# AI notes\n"},
+            {"filename": "AGENTS.md", "status": "modified", "patch": "@@ -1 +1 @@\n+rule\n"},
+            {"filename": ".github/PULL_REQUEST_TEMPLATE/general.md", "status": "modified", "patch": "@@ -1 +1 @@\n+tpl\n"},
             {"filename": "docs/GUIDE.md", "status": "modified", "patch": "@@ -1 +1 @@\n+updated\n"},
             {"filename": "OLD_AI_SLOP.md", "status": "removed", "patch": ""},
             {"filename": "tests/unit/test_ok.py", "status": "modified", "patch": "@@ -1 +1 @@\n+assert True\n"},
         ]
         md_findings = scan_md_files(files)
-        self.assertEqual([item["path"] for item in md_findings], ["NOTES.md", "docs/GUIDE.md"])
+        self.assertEqual(
+            [item["path"] for item in md_findings],
+            ["NOTES.md", "AGENTS.md", ".github/PULL_REQUEST_TEMPLATE/general.md", "docs/GUIDE.md"],
+        )
         self.assertTrue(all(item.get("suggestion") for item in md_findings))
 
         ctx = ReviewContext(config=self.config, store=self.store, number=55001, thread_id="900")
@@ -713,7 +726,10 @@ class StrictRuleChecksTests(unittest.TestCase):
                 mock.patch("contributor_bot.review_agent.github_get_json", return_value=files), \
                 mock.patch("contributor_bot.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post:
             bundle = json.loads(execute_tool(ctx, "review_bundle", {}))
-            self.assertEqual(bundle["standards_signals"]["md_files"], ["NOTES.md", "docs/GUIDE.md"])
+            self.assertEqual(
+                bundle["standards_signals"]["md_files"],
+                ["NOTES.md", "AGENTS.md", ".github/PULL_REQUEST_TEMPLATE/general.md", "docs/GUIDE.md"],
+            )
             # Even if the model tries to say "looks good", deterministic .md check blocks it.
             verdict_res = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_LOOKS_GOOD, "findings": []}))
             ping_res = json.loads(tool_ping_maintainer(ctx, {}))
@@ -722,8 +738,10 @@ class StrictRuleChecksTests(unittest.TestCase):
         self.assertFalse(verdict_res["ready"])
         self.assertIn("refusing", ping_res["error"])
         posted = post.call_args_list[0].args[2]["content"]
-        self.assertTrue(posted.startswith("needs work\n- "))
+        self.assertTrue(posted.startswith("Thank you for the PR!"))
+        self.assertNotIn("needs work", posted.lower())
         self.assertIn("NOTES.md", posted)
+        self.assertIn("AGENTS.md", posted)
         self.assertNotIn("OLD_AI_SLOP.md", posted)
 
     def test_rule2_md_files_caught_via_unified_diff_fallback(self):
@@ -803,7 +821,7 @@ class StrictRuleChecksTests(unittest.TestCase):
         self.assertFalse(res["ready"])
         self.assertIn("no tests added or updated", post.call_args_list[0].args[2]["content"])
 
-    def test_rule6_inline_imports_deterministically_flagged_with_exemptions(self):
+    def test_rule6_inline_imports_advisory_nit_skips_tests_and_never_blocks_looks_good(self):
         patch = (
             "@@ -1,4 +1,22 @@\n"
             "+import os\n"
@@ -824,8 +842,12 @@ class StrictRuleChecksTests(unittest.TestCase):
         )
         found = scan_patch_inline_imports("litellm/llms/foo/chat/transformation.py", patch)
         self.assertEqual([item["line"] for item in found], [9, 10])
+        self.assertTrue(all(item["severity"] == "nit" for item in found))
         self.assertTrue(all("inline import" in item["reason"] for item in found))
         self.assertTrue(all(item.get("suggestion") for item in found))
+
+        # Test files are always skipped for inline imports.
+        self.assertEqual(scan_patch_inline_imports("tests/unit/test_foo.py", patch), [])
 
         # Hunk starting inside an existing TYPE_CHECKING block should stay exempt.
         tc_hunk = (
@@ -835,7 +857,7 @@ class StrictRuleChecksTests(unittest.TestCase):
         )
         self.assertEqual(scan_patch_inline_imports("litellm/llms/foo/types.py", tc_hunk), [])
 
-        # End-to-end: green CI + tests present + LLM says looks good, still blocked by inline import!
+        # End-to-end: green CI + tests present + inline import does NOT hard-block looks good.
         files = [
             {"filename": "litellm/llms/foo/chat/transformation.py", "status": "modified", "patch": patch},
             {"filename": "tests/unit/llms/foo/test_transformation.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+assert True\n"},
@@ -843,18 +865,13 @@ class StrictRuleChecksTests(unittest.TestCase):
         ctx = ReviewContext(config=self.config, store=self.store, number=55001, thread_id="900")
         with mock.patch("contributor_bot.review_agent.gather_snapshot", return_value=self._green_snapshot()), \
                 mock.patch("contributor_bot.review_agent.github_get_json", return_value=files), \
-                mock.patch("contributor_bot.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post:
+                mock.patch("contributor_bot.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}):
             bundle = json.loads(execute_tool(ctx, "review_bundle", {}))
             self.assertEqual(len(bundle["standards_signals"]["inline_imports"]), 2)
             res = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_LOOKS_GOOD, "findings": []}))
-            ping = json.loads(tool_ping_maintainer(ctx, {}))
 
-        self.assertEqual(res["verdict"], VERDICT_NEEDS_WORK)
-        self.assertFalse(res["ready"])
-        self.assertIn("refusing", ping["error"])
-        posted = post.call_args_list[0].args[2]["content"]
-        self.assertIn("litellm/llms/foo/chat/transformation.py:9", posted)
-        self.assertIn("inline import", posted)
+        self.assertEqual(res["verdict"], VERDICT_LOOKS_GOOD)
+        self.assertTrue(res["ready"])
 
     def test_deterministic_findings_deduplicate_against_agent_findings_and_respect_5_bullet_cap(self):
         gate = assess_gate(
@@ -1109,8 +1126,9 @@ class RootCauseAnalysisTests(unittest.TestCase):
 
         posted = post.call_args_list[0].args[2]["content"]
         lines = posted.splitlines()
-        self.assertEqual(lines[0], VERDICT_BELOW_STANDARDS)
-        bullets = lines[1:]
+        self.assertTrue(lines[0].startswith("Thank you for the PR!"))
+        self.assertNotIn(VERDICT_BELOW_STANDARDS, posted.lower())
+        bullets = [line for line in lines if line.startswith("- ")]
         self.assertLessEqual(len(bullets), MAX_REVIEW_BULLETS)
         # Root-cause patch-around finding MUST be the top bullet (bullets[0]).
         self.assertIn("patches around the root cause", bullets[0])

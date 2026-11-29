@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import math
@@ -176,6 +177,7 @@ def _github_request_allowed(method: str, path: str) -> bool:
         or re.fullmatch(issue + r"/comments", path)
         or re.fullmatch(commit + r"/check-runs", path)
         or re.fullmatch(commit + r"/status", path)
+        or re.fullmatch(rf"/repos/{_OWNER_REPO}/actions/runs", path)
         or re.fullmatch(compare, path)
         or re.fullmatch(check_run, path)
         or re.fullmatch(check_run + r"/annotations", path)
@@ -314,6 +316,27 @@ class TransientAPIError(RuntimeError):
 
 _github_rate_lock = threading.Lock()
 _github_rate_state: dict[str, float | int | None] = {"remaining": None, "reset": None}
+_github_token_scopes: dict[str, frozenset[str]] = {}
+
+
+def token_fingerprint(token: str) -> str:
+    """Stable non-secret identifier for a token in process-local caches."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+def github_token_oauth_scopes(token: str | None) -> frozenset[str] | None:
+    """Return observed X-OAuth-Scopes for a classic GitHub token, or None if unknown."""
+    if not token:
+        return None
+    fp = token_fingerprint(token)
+    with _github_rate_lock:
+        return _github_token_scopes.get(fp)
+
+
+def reset_github_token_scopes() -> None:
+    """Test helper."""
+    with _github_rate_lock:
+        _github_token_scopes.clear()
 
 
 def reset_github_rate_limit_state() -> None:
@@ -329,6 +352,26 @@ def github_rate_limit_status() -> tuple[int | None, float | None]:
         rem = _github_rate_state["remaining"]
         rst = _github_rate_state["reset"]
     return (int(rem) if isinstance(rem, int) else None, float(rst) if isinstance(rst, (int, float)) else None)
+
+
+def _record_github_oauth_scopes(request: Request, headers) -> None:
+    if request.host != "api.github.com" or headers is None:
+        return
+    raw_scopes = headers.get("X-OAuth-Scopes")
+    if raw_scopes is None:
+        return
+    auth = request.get_header("Authorization") or ""
+    if not auth.lower().startswith("bearer "):
+        return
+    token = auth[7:].strip()
+    if not token:
+        return
+    scopes = frozenset(part.strip().lower() for part in str(raw_scopes).split(",") if part.strip())
+    fp = token_fingerprint(token)
+    with _github_rate_lock:
+        if len(_github_token_scopes) >= 64 and fp not in _github_token_scopes:
+            _github_token_scopes.clear()
+        _github_token_scopes[fp] = scopes
 
 
 def _record_github_rate_headers(host: str | None, headers) -> None:
@@ -425,14 +468,17 @@ def _http(
                 if len(body) > MAX_RESPONSE_BYTES:
                     raise RuntimeError("API response exceeds the size limit")
                 _record_github_rate_headers(request.host, response.headers)
+                _record_github_oauth_scopes(request, response.headers)
                 return response.status, response.headers, body
         except HTTPError as error:
             if error.code == 304:
                 _record_github_rate_headers(request.host, error.headers)
+                _record_github_oauth_scopes(request, error.headers)
                 error.close()
                 return 304, error.headers, b""
             details = error.read(1024).decode("utf-8", errors="replace")
             _record_github_rate_headers(request.host, error.headers)
+            _record_github_oauth_scopes(request, error.headers)
             error.close()
             has_retry_after = bool(error.headers and error.headers.get("Retry-After"))
             github_rate_limited = error.code == 403 and (
@@ -595,9 +641,9 @@ def fetch_recent_releases(
     return [item for item in data if isinstance(item, dict)]
 
 
-def github_headers(token: str | None) -> dict[str, str]:
+def github_headers(token: str | None, *, accept: str | None = None) -> dict[str, str]:
     headers = {
-        "Accept": "application/vnd.github+json",
+        "Accept": accept or "application/vnd.github+json",
         "User-Agent": "litellm-contributor-discord-bot",
         "X-GitHub-Api-Version": "2022-11-28",
     }
@@ -639,9 +685,10 @@ def github_get_json(
     attempts: int = 2,
     timeout: float = 15.0,
     max_retry_delay: float = 60.0,
+    accept: str | None = None,
 ):
     status, headers, body = _http(
-        Request(url, headers=github_headers(token)),
+        Request(url, headers=github_headers(token, accept=accept)),
         attempts=attempts,
         timeout=timeout,
         max_retry_delay=max_retry_delay,

@@ -6,9 +6,10 @@ instead of posting. ``REVIEW_DRY_RUN`` logs the comment and does not post it.
 """
 
 import logging
+import threading
 from datetime import datetime, timedelta
 
-from .api import post_issue_comment
+from .api import github_token_oauth_scopes, post_issue_comment, token_fingerprint
 from .review_github import gather_snapshot
 from .reviews import assess_gate
 from .schedule import UTC, iso
@@ -25,6 +26,48 @@ _KNOWN = {
     "@greptileai": "greptile-apps[bot]",
     "@greptile": "greptile-apps[bot]",
 }
+_WRITE_COMMENT_SCOPES = frozenset({"repo", "public_repo"})
+_FORBIDDEN_LOCK = threading.Lock()
+_FORBIDDEN_COMMENT_KEYS: set[tuple[str, str]] = set()
+
+
+def reset_trigger_permission_cache() -> None:
+    """Test helper: clear cached 403 comment-permission rejections."""
+    with _FORBIDDEN_LOCK:
+        _FORBIDDEN_COMMENT_KEYS.clear()
+
+
+def _is_permission_error(error: BaseException) -> bool:
+    text = str(error).lower()
+    detail = str(getattr(error, "github_error_detail", "") or "").lower()
+    return (
+        "http 403" in text
+        or "http 401" in text
+        or "resource not accessible by personal access token" in detail
+        or "resource not accessible by integration" in detail
+        or "must have push access" in detail
+    )
+
+
+def _token_cannot_comment(repository: str, token: str) -> bool:
+    key = (repository.lower(), token_fingerprint(token))
+    with _FORBIDDEN_LOCK:
+        if key in _FORBIDDEN_COMMENT_KEYS:
+            return True
+    scopes = github_token_oauth_scopes(token)
+    if scopes is not None and not (scopes & _WRITE_COMMENT_SCOPES):
+        with _FORBIDDEN_LOCK:
+            _FORBIDDEN_COMMENT_KEYS.add(key)
+        return True
+    return False
+
+
+def _mark_token_cannot_comment(repository: str, token: str) -> None:
+    key = (repository.lower(), token_fingerprint(token))
+    with _FORBIDDEN_LOCK:
+        if len(_FORBIDDEN_COMMENT_KEYS) >= 64:
+            _FORBIDDEN_COMMENT_KEYS.clear()
+        _FORBIDDEN_COMMENT_KEYS.add(key)
 
 
 def parse_trigger_comments(raw: str | None) -> tuple[tuple[str, str], ...]:
@@ -115,6 +158,13 @@ def apply_triggers(config, store, number: int, thread_post) -> list[tuple[str, s
     dry = bool(getattr(config, "review_dry_run", False))
     if not token and not dry:
         return []
+    if token and not dry and _token_cannot_comment(config.github_repository, token):
+        logging.debug(
+            "Skipping review trigger comments for %s#%s: GitHub token lacks comment write permission",
+            config.github_repository,
+            number,
+        )
+        return []
     triggers = config.review_trigger_comments or DEFAULT_TRIGGERS
     try:
         snapshot = gather_snapshot(config.github_repository, number, config.effective_github_token)
@@ -136,6 +186,8 @@ def apply_triggers(config, store, number: int, thread_post) -> list[tuple[str, s
         threads=snapshot.threads,
         check_runs=snapshot.check_runs,
         combined_state=snapshot.combined_state,
+        workflow_runs=getattr(snapshot, "workflow_runs", None),
+        equivalent_head_shas=getattr(snapshot, "equivalent_head_shas", ()),
     )
     already = posted_bodies(store, config.github_repository, number, snapshot.head_sha, triggers)
     planned = plan_triggers(gate, triggers, already)
@@ -151,11 +203,25 @@ def apply_triggers(config, store, number: int, thread_post) -> list[tuple[str, s
         logging.info("Review triggers for #%s (%s): %s", number, mode, note.replace("\n", " | "))
         thread_post(note)
         return planned
+    if _token_cannot_comment(config.github_repository, token):
+        logging.debug(
+            "Skipping review trigger comments for %s#%s: GitHub token lacks comment write permission",
+            config.github_repository,
+            number,
+        )
+        return []
     posted = []
     for login, body in planned:
         try:
             post_issue_comment(config.github_repository, number, token, body)
         except Exception as error:
+            if _is_permission_error(error):
+                _mark_token_cannot_comment(config.github_repository, token)
+                logging.info(
+                    "Disabling review trigger comments for %s: GitHub token cannot comment (HTTP 403/401)",
+                    config.github_repository,
+                )
+                break
             logging.warning("Could not comment `%s` on #%s: %s", body, number, error)
             continue
         store.save_trigger(config.github_repository, number, snapshot.head_sha, body, iso(datetime.now(UTC)))
