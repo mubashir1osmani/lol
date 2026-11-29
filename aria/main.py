@@ -24,6 +24,13 @@ from aria.core.interactions import (
 )
 from aria.engagement.poller import poll_once, preview_roundup
 from aria.integrations.pr_board import sync_pr_board
+from aria.pr_review.review_feedback import (
+    DEFAULT_FEEDBACK_POLL_SECONDS,
+    FEEDBACK_SLASH_COMMANDS,
+    flush_feedback_queue,
+    is_lens_feedback_configured,
+    poll_github_maintainer_feedback,
+)
 from aria.pr_review.review_job import poll_review_channels, recover_pending_reviews
 from aria.engagement.roles_sync import (
     log_roles_daily_boot_status,
@@ -236,6 +243,8 @@ def start_contributor_roles(config):
         commands.extend(role_slash_commands(config))
     if config.pr_review_enabled:
         commands.extend(REVIEW_SLASH_COMMANDS)
+        if is_lens_feedback_configured():
+            commands.extend(FEEDBACK_SLASH_COMMANDS)
     if config.merged_weekly_enabled and config.discord_guild_id:
         commands.extend(MERGED_SLASH_COMMANDS)
     if (config.contributor_roles_enabled or config.merged_weekly_enabled) and config.discord_guild_id:
@@ -371,6 +380,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
     next_board_sync = 0.0
     next_lifecycle_poll = 0.0
     next_commit_poll = 0.0
+    next_feedback_poll = 0.0
     next_kb_refresh = 0.0
     boot_backfill_started = False
     grants_rehydrated = False
@@ -398,6 +408,14 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
                 poll_review_thread_commits(config, store)
             except Exception:
                 logging.exception("PR review thread commit recheck poll failed")
+        if reviews and time.monotonic() >= next_feedback_poll:
+            next_feedback_poll = time.monotonic() + float(DEFAULT_FEEDBACK_POLL_SECONDS)
+            try:
+                if is_lens_feedback_configured():
+                    poll_github_maintainer_feedback(config, store)
+                    flush_feedback_queue(store)
+            except Exception:
+                logging.exception("PR review feedback poll/flush failed")
         if support_kb and time.monotonic() >= next_kb_refresh:
             next_kb_refresh = time.monotonic() + 3600.0
             try:

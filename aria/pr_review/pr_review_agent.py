@@ -31,6 +31,8 @@ from aria.pr_review.review_agent import (
     build_system_prompt,
     run_review_session,
 )
+from aria.pr_review.review_feedback import maybe_capture_thread_feedback
+from aria.pr_review.review_recheck import poll_review_thread_commits, recheck_pr_issues
 from aria.core.schedule import UTC, iso, parse_time
 from aria.core.store import Store
 from aria.core.tracing import (
@@ -146,6 +148,10 @@ def handle_thread_followup(config: Config, store: Store, message: dict) -> None:
     author = message.get("author") or {}
     if not config.pr_review_enabled or author.get("bot") or message.get("webhook_id"):
         return
+    try:
+        maybe_capture_thread_feedback(config, store, message)
+    except Exception:
+        logging.debug("Thread feedback capture failed; continuing", exc_info=True)
     skip_reason = thread_message_skip_reason(config, message)
     if skip_reason:
         logging.info(
@@ -480,8 +486,6 @@ def poll_review_thread_lifecycle(
 
     return summary
 
-
-from aria.pr_review.review_recheck import poll_review_thread_commits, recheck_pr_issues
 
 __all__ = [
     "AGENT_NAME",

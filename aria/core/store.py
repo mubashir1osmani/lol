@@ -289,6 +289,24 @@ CREATE TABLE IF NOT EXISTS support_replies (
     posted_message_id TEXT NOT NULL DEFAULT '',
     replied_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS feedback_queue (
+    dedupe_key TEXT PRIMARY KEY,
+    pr_number INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    case_json TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    maintainer TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS feedback_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -2554,6 +2572,154 @@ class Store:
             )
             self._conn.commit()
         return cursor.rowcount > 0
+
+    def enqueue_feedback_case(
+        self,
+        dedupe_key: str,
+        *,
+        pr_number: int,
+        kind: str,
+        case_json: str,
+        source: str = "",
+        maintainer: str = "",
+        created_at: str,
+    ) -> bool:
+        """Persist a pending Lens feedback case idempotently by ``dedupe_key``."""
+        key = str(dedupe_key or "").strip()
+        if not key or not isinstance(pr_number, int) or pr_number <= 0:
+            raise ValueError("Invalid feedback queue entry")
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO feedback_queue (
+                    dedupe_key, pr_number, kind, case_json, source, maintainer, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    key,
+                    pr_number,
+                    str(kind or "pr_review").strip(),
+                    str(case_json or ""),
+                    str(source or "").strip()[:80],
+                    str(maintainer or "").strip()[:80],
+                    str(created_at or ""),
+                ),
+            )
+            self._conn.commit()
+        return cursor.rowcount > 0
+
+    def pending_feedback_cases(self, limit: int = 50) -> list[dict]:
+        """Return oldest queued Lens feedback cases awaiting flush."""
+        cap = max(1, min(int(limit), 500))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT dedupe_key, pr_number, kind, case_json, source, maintainer, created_at, attempts, last_error
+                FROM feedback_queue
+                ORDER BY created_at ASC, dedupe_key ASC
+                LIMIT ?
+                """,
+                (cap,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def delete_feedback_cases(self, dedupe_keys: list[str] | tuple[str, ...]) -> int:
+        keys = [str(k).strip() for k in dedupe_keys if str(k).strip()]
+        if not keys:
+            return 0
+        placeholders = ", ".join("?" for _ in keys)
+        with self._lock:
+            cursor = self._conn.execute(
+                f"DELETE FROM feedback_queue WHERE dedupe_key IN ({placeholders})",
+                tuple(keys),
+            )
+            self._conn.commit()
+        return int(cursor.rowcount)
+
+    def mark_feedback_attempt(
+        self,
+        dedupe_keys: list[str] | tuple[str, ...],
+        *,
+        error: str = "",
+    ) -> None:
+        keys = [str(k).strip() for k in dedupe_keys if str(k).strip()]
+        if not keys:
+            return
+        placeholders = ", ".join("?" for _ in keys)
+        err_text = str(error or "").strip()[:300]
+        with self._lock:
+            self._conn.execute(
+                f"""
+                UPDATE feedback_queue
+                SET attempts = attempts + 1, last_error = ?
+                WHERE dedupe_key IN ({placeholders})
+                """,
+                (err_text, *keys),
+            )
+            self._conn.commit()
+
+    def get_feedback_state(self, key: str) -> str | None:
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM feedback_state WHERE key = ?",
+                (clean_key,),
+            ).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_feedback_state(self, key: str, value: str, updated_at: str) -> None:
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            raise ValueError("feedback_state key must be non-empty")
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO feedback_state (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_key, str(value), str(updated_at)),
+            )
+            self._conn.commit()
+
+    def delete_feedback_state(self, key: str) -> bool:
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            return False
+        with self._lock:
+            cursor = self._conn.execute(
+                "DELETE FROM feedback_state WHERE key = ?",
+                (clean_key,),
+            )
+            self._conn.commit()
+        return cursor.rowcount > 0
+
+    def reviewed_threads_since(
+        self,
+        repository: str,
+        since_iso: str,
+        *,
+        limit: int = 20,
+    ) -> list[dict]:
+        """Return recently reviewed threads with full review metadata, newest first."""
+        cap = max(1, min(int(limit), 100))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM review_threads
+                WHERE lower(repository) = lower(?)
+                  AND last_reviewed_at IS NOT NULL
+                  AND last_reviewed_at >= ?
+                ORDER BY last_reviewed_at DESC, number DESC
+                LIMIT ?
+                """,
+                (repository, str(since_iso), cap),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     @staticmethod
     def _review_key(repository: str, number: int) -> None:
