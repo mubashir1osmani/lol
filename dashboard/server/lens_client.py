@@ -33,10 +33,10 @@ _SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 _PR_HASH_RE = re.compile(r"#([1-9][0-9]*)\b")
 _PR_WORD_RE = re.compile(r"(?i)\b(?:pr|pull\s+request)\s*#?([1-9][0-9]*)\b")
 _GITHUB_PR_URL_RE = re.compile(
-    r"<?https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/([1-9][0-9]*)(?:[^\s)>]*)?>?"
+    r"[<\u2039]?https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/([1-9][0-9]*)(?:[^\s)>\u203a]*)?[>\u203a]?"
 )
-_RAW_URL_RE = re.compile(r"<?https?://[^\s>]+>?")
-_DISCORD_MENTION_RE = re.compile(r"<(?:@[!&]?|#)\d+>")
+_RAW_URL_RE = re.compile(r"[<\u2039]?https?://[^\s>\u203a]+[>\u203a]?")
+_DISCORD_MENTION_RE = re.compile(r"[<\u2039](?:@[!&]?|#)\d+[>\u203a]")
 _FB_CASE_ID_RE = re.compile(r"^fb-([1-9][0-9]*)-(pr_review|recheck|followup|planner)-([0-9a-f]{8,})$")
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _SOURCE_HEADER_RE = re.compile(r"^\s*\[source\s*:([^\]]*)\]\s*", re.IGNORECASE)
@@ -651,6 +651,24 @@ def _norm_compare(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
 
 
+def _truncate_words(text: str, max_chars: int) -> str:
+    """Truncate ``text`` at a word boundary and append ``…`` without exceeding ``max_chars``."""
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 1:
+        return "\u2026"
+    # Reserve 1 char for the trailing ellipsis so the final length stays <= max_chars.
+    limit = max_chars - 1
+    prefix = cleaned[:limit]
+    if len(cleaned) > limit and not cleaned[limit].isspace() and " " in prefix:
+        prefix = prefix.rsplit(" ", 1)[0]
+    trimmed = prefix.rstrip(" ,;:-")
+    if not trimmed:
+        trimmed = cleaned[:limit].rstrip()
+    return f"{trimmed}\u2026"
+
+
 def _case_summary(
     case: Mapping[str, object],
     pr_number: int | None,
@@ -696,7 +714,7 @@ def _case_summary(
             "planner": "Planner case",
         }
         cleaned = kind_labels.get(kind, "Review case")
-    return cleaned[:137] + "..." if len(cleaned) > 140 else cleaned
+    return _truncate_words(cleaned, 140)
 
 
 def summarize_dataset_payload(
@@ -735,7 +753,7 @@ def summarize_dataset_payload(
         source_header = source_match.group(1).strip() if source_match else ("maintainer-feedback" if is_fb else "seed")
         expected_body = raw_expected[source_match.end():].strip() if source_match else raw_expected.strip()
         expected_clean = _clean_case_text(expected_body)
-        expected_preview = expected_clean[:280]
+        expected_preview = _truncate_words(expected_clean, 280)
 
         summary_text = _case_summary(case, pr_number, kind=kind)
         if expected_preview and _norm_compare(expected_preview) == _norm_compare(summary_text):
