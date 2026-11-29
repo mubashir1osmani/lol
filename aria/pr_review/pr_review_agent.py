@@ -31,6 +31,7 @@ from aria.pr_review.review_agent import (
     build_system_prompt,
     run_review_session,
 )
+from aria.pr_review.review_recheck import poll_review_thread_commits, recheck_pr_issues
 from aria.core.schedule import UTC, iso, parse_time
 from aria.core.store import Store
 from aria.core.tracing import (
@@ -480,8 +481,6 @@ def poll_review_thread_lifecycle(
 
     return summary
 
-
-from aria.pr_review.review_recheck import poll_review_thread_commits, recheck_pr_issues
 
 __all__ = [
     "AGENT_NAME",
