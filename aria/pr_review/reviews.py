@@ -609,23 +609,67 @@ def files_from_unified_diff(diff: str) -> list[dict]:
 
 
 _HOT_PATH_RE = re.compile(
-    r"(?i)(?:http_parsing_utils|middleware|pre_call|litellm_logging|cost_calculator|proxy_server|"
-    r"stream_chunk_builder|streaming|base_llm_http_handler|litellm/router\.py)"
+    r"(?i)(?:"
+    r"litellm_core_utils/"
+    r"|litellm/proxy/(?:proxy_server\.py|route_llm_request\.py|common_utils/|pass_through_endpoints/|hooks/|.*endpoints)"
+    r"|litellm/integrations/"
+    r"|litellm/llms/[^/]+/[^/]+/(?:transformation|handler)\.py"
+    r"|http_parsing_utils|response_parsing|json_parsing|safe_json_loads"
+    r"|middleware|pre_call|litellm_logging|custom_logger|logging_callback|cost_calculator"
+    r"|proxy_server|stream_chunk_builder|streaming|stream_wrapper|iterator"
+    r"|base_llm_http_handler|litellm/router\.py"
+    r")"
 )
+_HOT_PATH_REGEX_COMPILE_RE = re.compile(r"\bre\.compile\s*\(")
 _HOT_PATH_REGEX_CALL_RE = re.compile(
-    r"(?:\bre\.(?:compile|search|finditer|findall|match|fullmatch|sub|split)\s*\("
-    r"|\.(?:finditer|findall|search|match|fullmatch|sub)\s*\()"
+    r"(?:\bre\.(?:compile|search|finditer|findall|match|fullmatch|subn?|split)\s*\("
+    r"|\.(?:finditer|findall|search|match|fullmatch|subn?)\s*\()"
+)
+_HOT_PATH_JSON_REPARSE_RE = re.compile(
+    r"(?:\b(?:or|u)?json\.(?:loads|dumps)\s*\(|\bsafe_json_loads\s*\(|\bJSONDecoder\s*\()"
+)
+_HOT_PATH_BODY_VAR = (
+    r"(?:raw_)?(?:request_|response_)?(?:body|payload|content|chunk|text|raw_bytes|decoded)"
+)
+_HOT_PATH_FULL_BODY_SCAN_RE = re.compile(
+    rf"(?:"
+    rf"\bfor\s+[A-Za-z_][A-Za-z0-9_,\s]*\s+in\s+(?:enumerate\s*\(\s*)?{_HOT_PATH_BODY_VAR}\b"
+    rf"|\b(?:range|while\s+[A-Za-z_][A-Za-z0-9_]*\s*<)\s*\(?\s*len\s*\(\s*{_HOT_PATH_BODY_VAR}\b"
+    rf"|\b{_HOT_PATH_BODY_VAR}\.(?:decode|replace|translate|count)\s*\("
+    rf")"
 )
 _HOT_PATH_HIGH_RISK_REGEX_RE = re.compile(
-    r"(?:re\.DOTALL|\.finditer\s*\(|\(\?:[^)]*\*[^)]*\)\*|\.\*|\.\+|\\\.|body\s*:\s*bytes)"
+    r"(?:re\.DOTALL|\.finditer\s*\(|\(\?:[^)]*\*[^)]*\)\*|\.\*|\.\+|\\\.|body\s*:\s*bytes|"
+    rf"\.(?:search|finditer|findall|subn?)\s*\([^)]*\b{_HOT_PATH_BODY_VAR}\b|"
+    rf"\b(?:or|u)?json\.(?:loads|dumps)\s*\([^)]*\b{_HOT_PATH_BODY_VAR}\b)"
 )
+_ONE_TIME_INIT_FUNC_RE = re.compile(
+    r"(?i)^(?:__init__|__post_init__|__init_subclass__|"
+    r"(?:async_)?(?:on_)?startup|lifespan|initialize|init_[a-z0-9_]*|[a-z0-9_]*_init|"
+    r"setup(?:_[a-z0-9_]*)?|configure(?:_[a-z0-9_]*)?|"
+    r"load_(?:[a-z0-9_]*_)?(?:config|settings|env|model_cost|prices|providers)|"
+    r"register_[a-z0-9_]*|build_app|create_app)$"
+)
+_DEF_LINE_RE = re.compile(r"^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_CLASS_LINE_RE = re.compile(r"^class\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+
+
+def _classify_hot_path_perf_line(stripped: str) -> str | None:
+    if _HOT_PATH_REGEX_CALL_RE.search(stripped):
+        return "regex_compile" if _HOT_PATH_REGEX_COMPILE_RE.search(stripped) else "regex_scan"
+    if _HOT_PATH_JSON_REPARSE_RE.search(stripped):
+        return "json_reparse"
+    if _HOT_PATH_FULL_BODY_SCAN_RE.search(stripped):
+        return "full_body_scan"
+    return None
 
 
 def scan_patch_hot_path_regex(path: str, patch: str, *, max_per_file: int = 4) -> list[dict]:
-    """Detect newly added regex compiles/scans in request or streaming hot paths.
+    """Detect newly added regex compiles/scans, JSON re-parses, or full-body scans on hot paths.
 
-    Advisory signal (never a blind hard-blocker) prompting the reviewer to check
-    per-request CPU and memory cost on large escape-heavy payloads.
+    Advisory signal (never a blind hard-blocker) prompting the reviewer to treat per-request
+    or per-chunk O(n) scans as performance defect candidates. Skips module/class-level
+    precompiled regexes and one-time init/startup functions unless invoked per request.
     """
     if not path.lower().endswith(".py") or _is_test_path(path) or not isinstance(patch, str) or not patch.strip():
         return []
@@ -633,10 +677,35 @@ def scan_patch_hot_path_regex(path: str, patch: str, *, max_per_file: int = 4) -
         return []
     signals: list[dict] = []
     new_line = 0
+    triple_quote: str | None = None
+    current_func: str | None = None
+    current_func_indent: int | None = None
+    in_class_body = False
+    class_indent: int | None = None
+
     for raw in patch.splitlines():
         header = _HUNK_HEADER_RE.match(raw)
         if header:
             new_line = int(header.group(1))
+            triple_quote = None
+            header_ctx = header.group(2).strip()
+            def_match = _DEF_LINE_RE.match(header_ctx)
+            class_match = _CLASS_LINE_RE.match(header_ctx)
+            if def_match:
+                current_func = def_match.group(1)
+                current_func_indent = -1
+                in_class_body = False
+                class_indent = None
+            elif class_match:
+                current_func = None
+                current_func_indent = None
+                in_class_body = True
+                class_indent = -1
+            else:
+                current_func = None
+                current_func_indent = None
+                in_class_body = False
+                class_indent = None
             continue
         if raw.startswith(("---", "+++", "\\")):
             continue
@@ -644,31 +713,94 @@ def scan_patch_hot_path_regex(path: str, patch: str, *, max_per_file: int = 4) -
             continue
         is_added = raw.startswith("+")
         code = raw[1:] if raw.startswith(("+", " ")) else raw
-        stripped = code.strip()
-        if is_added and stripped and not stripped.startswith("#") and _HOT_PATH_REGEX_CALL_RE.search(stripped):
-            high_risk = bool(_HOT_PATH_HIGH_RISK_REGEX_RE.search(stripped))
-            signals.append({
-                "path": path,
-                "line": new_line if new_line > 0 else None,
-                "snippet": plain(stripped, 140),
-                "high_risk": high_risk,
-                "required_analysis": (
-                    "Estimate worst-case CPU and memory cost = (input size on a multi-MB request body) "
-                    "x (per-request call frequency) + backtracking / per-match allocations on escape-heavy "
-                    "inputs (e.g., long JSON strings with many escaped quotes or backslashes). "
-                    "Check whether scanning runs unconditionally on every request instead of only on parse "
-                    "failure or behind a fast byte pre-check. If unbounded or expensive, call "
-                    "note_finding(severity='blocker', ...) immediately."
-                ),
-                "note": (
-                    "New regex compile/scan added on a per-request or streaming hot path. Do NOT dismiss "
-                    "without a concrete worst-case analysis: input size (multi-MB body) x per-request calls, "
-                    "backtracking and memory/match-object cost on escape-heavy input, and whether it runs on "
-                    "every request unconditionally. If unbounded or costly, call note_finding(severity='blocker', ...) now."
-                ),
-            })
-            if len(signals) >= max_per_file:
-                break
+        stripped = code.lstrip(" \t")
+        indent = len(code) - len(stripped)
+        body_text = stripped.strip()
+
+        if triple_quote is None and body_text and not body_text.startswith("#"):
+            def_match = _DEF_LINE_RE.match(body_text)
+            class_match = _CLASS_LINE_RE.match(body_text)
+            if def_match:
+                current_func = def_match.group(1)
+                current_func_indent = indent
+                in_class_body = False
+                triple_quote = _update_triple_quote_state(code, triple_quote)
+                new_line += 1
+                continue
+            if class_match:
+                current_func = None
+                current_func_indent = None
+                in_class_body = True
+                class_indent = indent
+                triple_quote = _update_triple_quote_state(code, triple_quote)
+                new_line += 1
+                continue
+            if current_func is not None:
+                exited_hunk_func = current_func_indent == -1 and indent == 0 and not body_text.startswith((")", "]", "}"))
+                exited_local_func = (
+                    current_func_indent is not None and current_func_indent >= 0 and indent <= current_func_indent
+                )
+                if exited_hunk_func or exited_local_func:
+                    current_func = None
+                    current_func_indent = None
+                    if class_indent is not None and (
+                        (class_indent == -1 and indent > 0) or (class_indent >= 0 and indent > class_indent)
+                    ):
+                        in_class_body = True
+                    else:
+                        in_class_body = False
+                        class_indent = None
+            elif in_class_body and class_indent is not None:
+                if (class_indent == -1 and indent == 0) or (class_indent >= 0 and indent <= class_indent):
+                    in_class_body = False
+                    class_indent = None
+
+        in_module_or_class_init = indent == 0 or (in_class_body and current_func is None)
+        in_one_time_init = current_func is not None and bool(_ONE_TIME_INIT_FUNC_RE.match(current_func))
+
+        if (
+            is_added
+            and triple_quote is None
+            and body_text
+            and not body_text.startswith("#")
+            and not in_module_or_class_init
+            and not in_one_time_init
+        ):
+            kind = _classify_hot_path_perf_line(body_text)
+            if kind is not None:
+                high_risk = bool(
+                    kind in {"regex_compile", "full_body_scan"} or _HOT_PATH_HIGH_RISK_REGEX_RE.search(body_text)
+                )
+                signals.append({
+                    "path": path,
+                    "line": new_line if new_line > 0 else None,
+                    "snippet": plain(body_text, 140),
+                    "kind": kind,
+                    "function": current_func,
+                    "high_risk": high_risk,
+                    "required_analysis": (
+                        "Performance defect candidate on a per-request/per-chunk hot path. "
+                        "Do NOT wave away an O(n) scan, regex pre-check, or JSON re-parse as 'cheap', 'linear', "
+                        "or 'off the hot path' without concrete justification (strictly bounded input size, "
+                        "error/fallback-only execution, or measured negligible cost). "
+                        "Estimate worst-case CPU and memory cost = (input size on a multi-MB request/response body) "
+                        "x (per-request/per-chunk call frequency) + backtracking / per-match allocations on escape-heavy "
+                        "inputs (e.g., long JSON strings with many escaped quotes or backslashes). "
+                        "Check whether scanning runs unconditionally on every request/response instead of only on parse "
+                        "failure or behind a fast bounded guard. Unless justified, call "
+                        "note_finding(severity='blocker', ...) (or severity='bug' for bounded perf regressions) immediately."
+                    ),
+                    "note": (
+                        f"Performance defect candidate ({kind}) added on a per-request or streaming hot path. "
+                        "Do NOT dismiss as 'cheap', 'linear', or 'off the hot path' without concrete worst-case "
+                        "analysis: input size (multi-MB body) x per-request calls, backtracking and memory/match-object "
+                        "cost on escape-heavy input, and whether it runs unconditionally on every request/response. "
+                        "If unjustified or costly, call note_finding(severity='blocker', ...) now."
+                    ),
+                })
+                if len(signals) >= max_per_file:
+                    break
+        triple_quote = _update_triple_quote_state(code, triple_quote)
         new_line += 1
     return signals
 

@@ -1529,6 +1529,123 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
             [],
         )
 
+    def test_48213_synthetic_orjson_prescan_patch_surfaces_perf_candidates_and_skips_module_precompile(self) -> None:
+        from aria.pr_review.reviews import analyze_pr_files, scan_patch_hot_path_regex
+
+        patch = (
+            "@@ -155,6 +155,19 @@ import orjson\n"
+            "+_FLOAT_ROUNDING_RE = re.compile(rb'(?:\\d+\\.\\d{15,}|\\d+[eE][+-]?\\d+)')\n"
+            "+\n"
+            "+def _needs_stdlib_json(body: bytes) -> bool:\n"
+            "+    return bool(_FLOAT_ROUNDING_RE.search(body))\n"
+            "+\n"
+            "+def parse_response_body(body: bytes) -> dict:\n"
+            "+    if _needs_stdlib_json(body):\n"
+            "+        return json.loads(body)\n"
+            "+    return orjson.loads(body)\n"
+        )
+        path = "litellm/proxy/common_utils/http_parsing_utils.py"
+        hits = scan_patch_hot_path_regex(path, patch)
+        self.assertGreaterEqual(len(hits), 2)
+        # Module-level precompiled regex definition itself is not flagged.
+        self.assertFalse(any("_FLOAT_ROUNDING_RE = re.compile" in h["snippet"] for h in hits))
+        # Per-request regex scan and JSON re-parse ARE surfaced as performance defect candidates.
+        regex_hits = [h for h in hits if h["kind"] == "regex_scan"]
+        json_hits = [h for h in hits if h["kind"] == "json_reparse"]
+        self.assertEqual(len(regex_hits), 1)
+        self.assertEqual(regex_hits[0]["function"], "_needs_stdlib_json")
+        self.assertTrue(regex_hits[0]["high_risk"])
+        self.assertGreaterEqual(len(json_hits), 1)
+        combined = f"{regex_hits[0]['note']} {regex_hits[0]['required_analysis']}".lower()
+        self.assertIn("performance defect candidate", combined)
+        self.assertIn("cheap", combined)
+        self.assertIn("linear", combined)
+        self.assertIn("off the hot path", combined)
+
+        files = [{"filename": path, "status": "modified", "patch": patch}]
+        signals = analyze_pr_files(files)
+        self.assertTrue(signals["hot_path_regex_signals"])
+        risk = deterministic_risk_map("fix(proxy): avoid orjson float rounding", files)
+        self.assertIn("hot_path", risk["checks_required"])
+
+    def test_hot_path_scanner_covers_streaming_callbacks_and_core_utils_full_body_scans(self) -> None:
+        from aria.pr_review.reviews import scan_patch_hot_path_regex
+
+        streaming_patch = (
+            "@@ -200,3 +200,8 @@ def chunk_parser(self, chunk: bytes) -> dict:\n"
+            "+    decoded = chunk.decode('utf-8')\n"
+            "+    for i in range(len(decoded)):\n"
+            "+        if decoded[i] == '.':\n"
+            "+            return json.loads(decoded)\n"
+        )
+        stream_hits = scan_patch_hot_path_regex("litellm/litellm_core_utils/streaming_handler.py", streaming_patch)
+        kinds = {h["kind"] for h in stream_hits}
+        self.assertIn("full_body_scan", kinds)
+        self.assertIn("json_reparse", kinds)
+
+        callback_patch = (
+            "@@ -90,2 +90,6 @@ async def async_log_success_event(self, payload: dict):\n"
+            "+    raw = json.dumps(payload)\n"
+            "+    return _REDACT_RE.sub('[redacted]', raw)\n"
+        )
+        cb_hits = scan_patch_hot_path_regex("litellm/integrations/datadog/datadog.py", callback_patch)
+        self.assertEqual({h["kind"] for h in cb_hits}, {"json_reparse", "regex_scan"})
+
+        proxy_handler_patch = (
+            "@@ -40,2 +40,6 @@ async def chat_completion(request: Request):\n"
+            "+    body = await request.body()\n"
+            "+    if _SCAN_RE.search(body):\n"
+            "+        return json.loads(body)\n"
+        )
+        proxy_hits = scan_patch_hot_path_regex("litellm/proxy/chat_endpoints.py", proxy_handler_patch)
+        self.assertEqual({h["kind"] for h in proxy_hits}, {"regex_scan", "json_reparse"})
+
+    def test_hot_path_scanner_skips_module_precompiled_regex_used_only_at_startup(self) -> None:
+        from aria.pr_review.reviews import scan_patch_hot_path_regex
+
+        startup_patch = (
+            "@@ -1,2 +1,18 @@\n"
+            "+_CONFIG_KEY_RE = re.compile(r'^[a-z0-9_.-]+$')\n"
+            "+_DEFAULT_MATCH = _CONFIG_KEY_RE.match('default_key')\n"
+            "+\n"
+            "+async def on_startup(app):\n"
+            "+    for route in app.routes:\n"
+            "+        if _CONFIG_KEY_RE.match(route.name):\n"
+            "+            register_route(route)\n"
+            "+\n"
+            "+def load_proxy_config(raw: dict) -> dict:\n"
+            "+    return {k: v for k, v in raw.items() if _CONFIG_KEY_RE.match(k)}\n"
+            "+\n"
+            "+class ProxyConfigLoader:\n"
+            "+    _CLASS_RE = re.compile(r'^v\\d+$')\n"
+            "+\n"
+            "+    def __init__(self, version: str):\n"
+            "+        self.ok = bool(self._CLASS_RE.match(version))\n"
+        )
+        self.assertEqual(scan_patch_hot_path_regex("litellm/proxy/proxy_server.py", startup_patch), [])
+        self.assertEqual(
+            scan_patch_hot_path_regex("litellm/litellm_core_utils/http_parsing_utils.py", startup_patch),
+            [],
+        )
+
+    def test_standards_and_prompt_require_justifying_cheap_linear_hot_path_claims(self) -> None:
+        from aria.pr_review.reviews import render_review
+
+        standards_path = Path(__file__).resolve().parent.parent / "review_standards" / "LITELLM_STANDARDS.md"
+        standards_text = standards_path.read_text(encoding="utf-8")
+        for doc in (SYSTEM_PROMPT, standards_text):
+            low = doc.lower()
+            self.assertIn("cheap", low)
+            self.assertIn("linear", low)
+            self.assertIn("off the hot path", low)
+            self.assertIn("precompiled", low)
+            self.assertIn("one-time", low)
+        rendered = render_review(
+            VERDICT_BELOW_STANDARDS,
+            ["litellm/proxy/common_utils/http_parsing_utils.py:162: regex scan runs on every response body; only fall back on parse error."],
+        )
+        self.assertTrue(rendered.startswith("Thank you for the PR!"))
+
 
 if __name__ == "__main__":
     unittest.main()
