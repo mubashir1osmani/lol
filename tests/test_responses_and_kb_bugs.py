@@ -385,6 +385,157 @@ class KBRankingAndCitationTests(unittest.TestCase):
         self.assertNotIn(".md", posted[0])
         self.assertEqual(posted[0].count("https://docs.litellm.ai/"), 1)
 
+    def test_sparse_real_llms_txt_ranks_fallbacks_and_azure_top_over_many_distractors(self) -> None:
+        """Simulates sparse real 753-doc llms.txt where Reliability and Azure OpenAI have minimal index text."""
+        sparse_llms = """# Proxy Server
+- [Temporary Budget Increase](https://docs.litellm.ai/docs/proxy/temporary_budget_increase.md): Grant temporary budget increase for rate limits and spend caps.
+- [Rate Limiting](https://docs.litellm.ai/docs/proxy/rate_limit.md): Configure RPM and TPM rate limits per key on proxy.
+- [Proxy Rate Limits](https://docs.litellm.ai/docs/proxy/proxy_rate_limits.md): Rate limits for gpt-4o and models on proxy.
+- [Custom Rate Limit](https://docs.litellm.ai/docs/proxy/custom_rate_limit.md): Custom rate limits per model and team.
+- [Rate Limit Errors](https://docs.litellm.ai/docs/proxy/rate_limit_errors.md): Handling rate limit errors on LiteLLM proxy.
+- [Budgets & Rate Limits](https://docs.litellm.ai/docs/proxy/budgets.md): Budgets and rate limits for proxy users.
+- [Redis Entra Auth](https://docs.litellm.ai/docs/proxy/redis_entra_auth.md): Azure Redis Entra 401 auth on LiteLLM proxy.
+- [Proxy Auth 401](https://docs.litellm.ai/docs/proxy/auth_errors.md): Fix 401 unauthorized proxy key errors.
+- [Azure AD SSO on Proxy](https://docs.litellm.ai/docs/proxy/azure_sso.md): Configure Azure AD SSO login for LiteLLM proxy UI.
+- [Reliability](https://docs.litellm.ai/docs/proxy/reliability.md)
+- [Routing](https://docs.litellm.ai/docs/routing.md)
+- [Virtual Keys](https://docs.litellm.ai/docs/proxy/virtual_keys.md)
+- [OpenAI GPT-4o](https://docs.litellm.ai/docs/providers/openai.md): gpt-4o rate limits and parameters.
+
+# Providers
+- [Azure OpenAI](https://docs.litellm.ai/docs/providers/azure.md)
+"""
+        kb = LiteLLMKnowledgeBase(
+            llms_txt_fetcher=lambda: sparse_llms,
+            blog_rss_fetcher=lambda: "",
+            readme_fetcher=lambda: "",
+        )
+        kb.refresh()
+
+        fb_hits = kb.search(
+            "anyone know why my fallbacks arent triggering when gpt-4o rate limits",
+            limit=6,
+            refresh_if_needed=False,
+        )
+        fb_urls = [h.doc.url for h in fb_hits]
+        self.assertIn(
+            fb_urls[0],
+            {"https://docs.litellm.ai/docs/proxy/reliability", "https://docs.litellm.ai/docs/routing"},
+        )
+        self.assertIn("https://docs.litellm.ai/docs/proxy/reliability", fb_urls[:2])
+
+        az_hits = kb.search("getting 401 with azure on proxy, anyone?", limit=6, refresh_if_needed=False)
+        self.assertEqual(az_hits[0].doc.url, "https://docs.litellm.ai/docs/providers/azure")
+
+        vk_hits = kb.search("how do I set a budget per virtual key?", limit=6, refresh_if_needed=False)
+        self.assertEqual(vk_hits[0].doc.url, "https://docs.litellm.ai/docs/proxy/virtual_keys")
+
+    def test_core_docs_fallback_seeds_reliability_and_azure_if_missing_from_llms_txt(self) -> None:
+        truncated_llms = """# Proxy
+- [Rate Limiting](https://docs.litellm.ai/docs/proxy/rate_limit.md): Configure RPM/TPM rate limits.
+"""
+        kb = LiteLLMKnowledgeBase(
+            llms_txt_fetcher=lambda: truncated_llms,
+            blog_rss_fetcher=lambda: "",
+            readme_fetcher=lambda: "",
+        )
+        kb.refresh()
+        urls = {d.url for d in kb.ensure_loaded(refresh_if_needed=False)}
+        self.assertIn("https://docs.litellm.ai/docs/proxy/reliability", urls)
+        self.assertIn("https://docs.litellm.ai/docs/routing", urls)
+        self.assertIn("https://docs.litellm.ai/docs/providers/azure", urls)
+        self.assertIn("https://docs.litellm.ai/docs/proxy/virtual_keys", urls)
+
+    def test_stored_citations_always_match_visible_link_even_when_model_citations_disagree(self) -> None:
+        cfg = _config(self.db_path)
+        posted: list[str] = []
+
+        def fake_responses(model, input_data, **_kwargs) -> ResponsesResult:
+            # Reproduce live Q1 bug: reply links virtual_keys, but model's citations[] had temporary_budget_increase!
+            decision = {
+                "action": "reply",
+                "confidence": 0.91,
+                "reply": (
+                    "Pass `max_budget` on `POST /key/generate` to cap spend per virtual key. "
+                    "https://docs.litellm.ai/docs/proxy/virtual_keys.md"
+                ),
+                "citations": ["https://docs.litellm.ai/docs/proxy/temporary_budget_increase.md"],
+            }
+            return ResponsesResult(
+                id="resp_cit_mismatch",
+                text="",
+                tool_calls=(ResponseToolCall("call_dec", "submit_support_decision", json.dumps(decision), decision),),
+            )
+
+        outcome = answer_support_question(
+            cfg,
+            "444444444444444444",
+            "how do I set a budget per virtual key?",
+            store=self.store,
+            kb=self.kb,
+            responses_fn=fake_responses,
+            poster=lambda _cid, body: posted.append(body),
+            bypass_cooldown=True,
+        )
+        self.assertEqual(outcome.action, "reply")
+        self.assertEqual(len(posted), 1)
+        self.assertIn("https://docs.litellm.ai/docs/proxy/virtual_keys", posted[0])
+        self.assertNotIn("temporary_budget_increase", posted[0])
+        # Stored citations MUST match the exact URL visible in the posted message!
+        self.assertEqual(outcome.citations, ("https://docs.litellm.ai/docs/proxy/virtual_keys",))
+
+    def test_haiku_rerank_promotes_best_doc_into_context_and_prompt_guides_error_pointers(self) -> None:
+        cfg = _config(self.db_path)
+        rerank_prompts: list[str] = []
+        seen_context: list[str] = []
+
+        def fake_rerank(_system: str, user_msg: str) -> str:
+            rerank_prompts.append(user_msg)
+            # Pick whichever line mentions docs/proxy/reliability first.
+            for line in user_msg.splitlines():
+                if "docs/proxy/reliability" in line and ". " in line:
+                    idx = int(line.split(". ", 1)[0].strip())
+                    return json.dumps({"indices": [idx, 1]})
+            return json.dumps({"indices": [1, 2]})
+
+        def fake_responses(model, input_data, **_kwargs) -> ResponsesResult:
+            text = input_data[0]["content"] if isinstance(input_data, list) else str(input_data)
+            seen_context.append(text)
+            decision = {
+                "action": "reply",
+                "confidence": 0.9,
+                "reply": (
+                    "Check `fallbacks` under `router_settings` (or `litellm_settings`) — `RateLimitError` (429) triggers "
+                    "fallbacks, and check `num_retries` / `allowed_fails` if cooldowns aren't firing. "
+                    "https://docs.litellm.ai/docs/proxy/reliability"
+                ),
+                "citations": ["https://docs.litellm.ai/docs/proxy/reliability"],
+            }
+            return ResponsesResult(
+                id="resp_fb",
+                text="",
+                tool_calls=(ResponseToolCall("c_fb", "submit_support_decision", json.dumps(decision), decision),),
+            )
+
+        outcome = answer_support_question(
+            cfg,
+            "444444444444444444",
+            "anyone know why my fallbacks arent triggering when gpt-4o rate limits",
+            store=self.store,
+            kb=self.kb,
+            responses_fn=fake_responses,
+            rerank_fn=fake_rerank,
+            poster=lambda _cid, _body: {"id": "999"},
+            bypass_cooldown=True,
+        )
+        self.assertEqual(len(rerank_prompts), 1)
+        self.assertEqual(outcome.action, "reply")
+        self.assertEqual(outcome.citations, ("https://docs.litellm.ai/docs/proxy/reliability",))
+        self.assertIn("https://docs.litellm.ai/docs/proxy/reliability", seen_context[0])
+        self.assertIn("401", PROMPT)
+        self.assertIn("azure/", PROMPT)
+        self.assertIn("router_settings", PROMPT)
+
 
 if __name__ == "__main__":
     unittest.main()
