@@ -979,7 +979,12 @@ class LensObservabilityParityTests(unittest.TestCase):
                 input_value={"model": model, "previous_response_id": prev_id},
                 attributes={"llm.model_name": model},
             ) as llm_span:
-                if "alex-builds" in input_text and not prev_id:
+                raw_input = kwargs.get("input")
+                has_tool_output = isinstance(raw_input, list) and any(
+                    isinstance(item, dict) and item.get("type") == "function_call_output"
+                    for item in raw_input
+                )
+                if "alex-builds" in input_text and not has_tool_output:
                     # First step for alex-builds: request GitHub profile lookup tool!
                     resp = {
                         "id": "resp_alex_1",
@@ -992,8 +997,8 @@ class LensObservabilityParityTests(unittest.TestCase):
                             }
                         ],
                     }
-                elif prev_id == "resp_alex_1":
-                    # Second step chained via previous_response_id: structured decision tool!
+                elif "alex-builds" in input_text and has_tool_output:
+                    # Second step with full stateless history (user prompt + tool call + tool output): structured decision tool!
                     resp = {
                         "id": "resp_alex_2",
                         "output": [
@@ -1055,11 +1060,16 @@ class LensObservabilityParityTests(unittest.TestCase):
 
         self.assertIsNotNone(summary)
         self.assertEqual(summary.roles_granted, 1)
-        # Verify Responses API calls: alex-builds did lookup_github_profile -> previous_response_id -> submit_match_decision, jordan-other did submit_match_decision.
+        # Verify Responses API calls: alex-builds did lookup_github_profile -> stateless follow-up -> submit_match_decision, jordan-other did submit_match_decision.
         self.assertEqual(len(responses_calls), 3)
-        chained_calls = [c for c in responses_calls if c.get("previous_response_id") == "resp_alex_1"]
-        self.assertEqual(len(chained_calls), 1)
-        self.assertEqual(chained_calls[0]["tool_choice"], {"type": "function", "name": "submit_match_decision"})
+        followup_calls = [
+            c for c in responses_calls
+            if isinstance(c.get("input"), list)
+            and any(isinstance(item, dict) and item.get("type") == "function_call_output" for item in c["input"])
+        ]
+        self.assertEqual(len(followup_calls), 1)
+        self.assertIsNone(followup_calls[0].get("previous_response_id"))
+        self.assertEqual(followup_calls[0]["tool_choice"], {"type": "function", "name": "submit_match_decision"})
         spans = self.exporter.get_finished_spans()
         agent_spans = [s for s in spans if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == OPENINFERENCE_SPAN_KIND_AGENT]
         self.assertEqual(len(agent_spans), 1)
@@ -1357,9 +1367,13 @@ class LensObservabilityParityTests(unittest.TestCase):
 
         def fake_support_responses(**kwargs):
             support_responses_calls.append(kwargs)
-            prev_id = kwargs.get("previous_response_id")
+            raw_input = kwargs.get("input")
+            has_tool_output = isinstance(raw_input, list) and any(
+                isinstance(item, dict) and item.get("type") == "function_call_output"
+                for item in raw_input
+            )
             with _child_span("responses", kind="LLM", attributes={"llm.model_name": kwargs["model"]}):
-                if not prev_id:
+                if not has_tool_output:
                     return {
                         "id": "resp_sup_1",
                         "output": [
@@ -1404,7 +1418,9 @@ class LensObservabilityParityTests(unittest.TestCase):
         self.assertEqual(ans.action, "reply")
         self.assertEqual(ans.posted_message_id, "8880001")
         self.assertEqual(len(support_responses_calls), 2)
-        self.assertEqual(support_responses_calls[1].get("previous_response_id"), "resp_sup_1")
+        self.assertIsNone(support_responses_calls[1].get("previous_response_id"))
+        self.assertEqual(support_responses_calls[1]["input"][0]["role"], "user")
+        self.assertIn("router fallbacks", support_responses_calls[1]["input"][0]["content"])
         self.assertEqual(
             support_responses_calls[1].get("tool_choice"),
             {"type": "function", "name": "submit_support_decision"},

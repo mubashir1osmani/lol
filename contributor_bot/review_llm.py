@@ -319,6 +319,30 @@ def _is_previous_response_id_error(error: BaseException) -> bool:
     )
 
 
+_LOST_CONTEXT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"no\s+(?:user\s+)?(?:message|question|input|prompt|query)\s+(?:was\s+)?(?:received|provided|found|given|present|supplied)"
+    r"|(?:did\s+not|didn['’]?t|have\s+not|haven['’]?t)\s+receive\s+(?:a\s+|any\s+)?(?:user\s+)?(?:message|question|input|prompt)"
+    r"|missing\s+(?:the\s+|a\s+)?(?:user\s+)?(?:message|question|input|prompt)"
+    r"|no\s+(?:user\s+)?(?:message|question)\s+to\s+(?:answer|respond\s+to)"
+    r"|(?:user\s+)?(?:message|question|input)\s+(?:was\s+|is\s+)?(?:missing|empty)"
+    r")\b"
+)
+
+
+def is_lost_context_response(parsed: dict | None, raw_text: str = "") -> bool:
+    """True when the model reports it received no user message/question (broken chain state)."""
+    candidates: list[str] = []
+    if isinstance(parsed, dict):
+        for key in ("reply", "reason", "summary", "error"):
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val)
+    if isinstance(raw_text, str) and raw_text.strip():
+        candidates.append(raw_text)
+    return any(_LOST_CONTEXT_RE.search(text) for text in candidates)
+
+
 def responses_litellm(
     model: str,
     input_data: str | list[dict],
@@ -390,6 +414,8 @@ def run_responses_pipeline(
     initial_tool_choice: str | dict = (
         "required" if handlers else {"type": "function", "name": decision_tool_name}
     )
+    stateless_history: list[dict] = [{"role": "user", "content": user_input}]
+    used_previous_response_id = False
 
     if previous_response_id:
         if previous_call_id:
@@ -416,12 +442,13 @@ def run_responses_pipeline(
                 timeout=timeout,
                 metadata=metadata,
             )
+            used_previous_response_id = True
         except Exception as error:
             if not _is_previous_response_id_error(error):
                 raise
             result = caller(
                 model,
-                user_input,
+                list(stateless_history),
                 instructions=instructions,
                 tools=tools,
                 tool_choice=initial_tool_choice,
@@ -434,7 +461,7 @@ def run_responses_pipeline(
     else:
         result = caller(
             model,
-            user_input,
+            list(stateless_history),
             instructions=instructions,
             tools=tools,
             tool_choice=initial_tool_choice,
@@ -445,23 +472,52 @@ def run_responses_pipeline(
             metadata=metadata,
         )
 
-    stateless_history: list[dict] = [{"role": "user", "content": user_input}]
+    def _extract_decision(res: ResponsesResult) -> tuple[bool, dict | None, str, str | None, str | None]:
+        for tc in res.tool_calls:
+            if tc.name == decision_tool_name:
+                return True, tc.parsed_arguments, tc.arguments, res.id, tc.call_id
+        return False, _extract_json_dict(res.text), res.text, res.id, None
+
+    retried_stateless = False
     rounds = 0
     while True:
-        for tc in result.tool_calls:
-            if tc.name == decision_tool_name:
-                return tc.parsed_arguments, tc.arguments, result.id, tc.call_id
-
+        found_decision, parsed_dec, raw_dec, resp_id, call_id = _extract_decision(result)
         requested_lookups = [tc for tc in result.tool_calls if tc.name in handlers]
-        if not requested_lookups or rounds >= max(0, int(max_lookup_rounds)):
-            return _extract_json_dict(result.text), result.text, result.id, None
+
+        if found_decision or not requested_lookups or rounds >= max(0, int(max_lookup_rounds)):
+            if is_lost_context_response(parsed_dec, raw_dec):
+                if used_previous_response_id and not retried_stateless:
+                    retried_stateless = True
+                    used_previous_response_id = False
+                    retry_choice: str | dict = (
+                        {"type": "function", "name": decision_tool_name}
+                        if rounds >= max(0, int(max_lookup_rounds))
+                        else initial_tool_choice
+                    )
+                    result = caller(
+                        model,
+                        list(stateless_history),
+                        instructions=instructions,
+                        tools=tools,
+                        tool_choice=retry_choice,
+                        previous_response_id=None,
+                        temperature=temperature,
+                        max_output_tokens=max_output_tokens,
+                        timeout=timeout,
+                        metadata=metadata,
+                    )
+                    continue
+                raise RuntimeError("responses_pipeline_lost_context: model reported missing user message")
+            return parsed_dec, raw_dec, resp_id, call_id
 
         rounds += 1
-        call_outputs: list[dict] = []
-        for tc in requested_lookups:
+        if (result.text or "").strip():
+            stateless_history.append({"role": "assistant", "content": result.text})
+        for idx, tc in enumerate(requested_lookups):
+            effective_call_id = tc.call_id or f"call_lookup_{rounds}_{idx}"
             stateless_history.append({
                 "type": "function_call",
-                "call_id": tc.call_id,
+                "call_id": effective_call_id,
                 "name": tc.name,
                 "arguments": tc.arguments or "{}",
             })
@@ -477,37 +533,21 @@ def run_responses_pipeline(
                 except Exception as error:
                     out_str = json.dumps({"error": str(error)[:240]}, ensure_ascii=False)
                 tspan.set_output(out_str[:2000])
-            output_item = {
+            stateless_history.append({
                 "type": "function_call_output",
-                "call_id": tc.call_id,
+                "call_id": effective_call_id,
                 "output": out_str,
-            }
-            call_outputs.append(output_item)
-            stateless_history.append(output_item)
+            })
 
         next_choice: str | dict = (
             {"type": "function", "name": decision_tool_name}
             if rounds >= max_lookup_rounds
             else "required"
         )
-        if result.id:
-            try:
-                result = caller(
-                    model,
-                    call_outputs,
-                    instructions=instructions,
-                    tools=tools,
-                    tool_choice=next_choice,
-                    previous_response_id=result.id,
-                    temperature=temperature,
-                    max_output_tokens=max_output_tokens,
-                    timeout=timeout,
-                    metadata=metadata,
-                )
-                continue
-            except Exception as error:
-                if not _is_previous_response_id_error(error):
-                    raise
+        # Always send full stateless history (user prompt + prior tool calls + tool outputs)
+        # on follow-up turns so non-OpenAI providers (e.g. Anthropic via LiteLLM) never lose
+        # the original user question when chaining after a tool call.
+        used_previous_response_id = False
         result = caller(
             model,
             list(stateless_history),
