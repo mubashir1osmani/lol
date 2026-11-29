@@ -604,11 +604,12 @@ Until `litellm` publishes a PyPI release containing `"lens"` and
 `litellm.trace_agent` (BerriAI/litellm PR #55012), `requirements.txt` installs
 `litellm` from GitHub pinned to commit `501367e4c8c445f9c82987731c6f6383018b31f9`.
 Building `litellm` from source invokes Maturin/Cargo on its Rust bridge crate
-(`edition = "2024"`, Rust >= 1.88). Use `bash scripts/render_build.sh` as the
-Render Build Command while the git pin is in place (it installs Rust 1.98.0
-into Render's writable cache directory if needed and sets
-`MATURIN_PEP517_ARGS="--profile ci"` to avoid fat-LTO OOM), then switch back to
-`pip install -r requirements.txt` once switched back to PyPI.
+(`edition = "2024"`, Rust `1.98.0`). Use `bash scripts/render_build.sh` as the
+Render Build Command while the git pin is in place (it always overrides Render's
+read-only `CARGO_HOME`/`RUSTUP_HOME` to writable paths under
+`${XDG_CACHE_HOME:-/tmp}`, installs the pinned Rust `1.98.0` toolchain there,
+and sets `MATURIN_PEP517_ARGS="--profile ci"` to avoid fat-LTO OOM), then switch
+back to `pip install -r requirements.txt` once switched back to PyPI.
 
 ## Checks
 
