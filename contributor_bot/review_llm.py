@@ -169,6 +169,19 @@ def _int_field(obj: object, *names: str) -> int | None:
     return None
 
 
+def _first_positive_int(obj: object, *names: str) -> int:
+    if obj is None:
+        return 0
+    extra = None if isinstance(obj, dict) else getattr(obj, "model_extra", None)
+    for name in names:
+        val = obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+        if val is None and isinstance(extra, dict):
+            val = extra.get(name)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return 0
+
+
 def extract_usage_tokens(response_or_usage: object) -> dict[str, int]:
     """Extract input, output, cache_read, and cache_creation token counts from a response or usage object."""
     usage = _field(response_or_usage, "usage")
@@ -192,14 +205,12 @@ def extract_usage_tokens(response_or_usage: object) -> dict[str, int]:
 
     prompt_details = _field(usage, "prompt_tokens_details") or _field(usage, "input_tokens_details")
     cache_read = (
-        _int_field(usage, "cache_read_input_tokens")
-        or _int_field(prompt_details, "cached_tokens", "cache_read_tokens")
-        or 0
+        _first_positive_int(usage, "cache_read_input_tokens", "cache_read_tokens", "cached_tokens")
+        or _first_positive_int(prompt_details, "cached_tokens", "cache_read_tokens", "cache_read_input_tokens")
     )
     cache_creation = (
-        _int_field(usage, "cache_creation_input_tokens")
-        or _int_field(prompt_details, "cache_creation_tokens")
-        or 0
+        _first_positive_int(usage, "cache_creation_input_tokens", "cache_creation_tokens", "cache_write_tokens")
+        or _first_positive_int(prompt_details, "cache_creation_tokens", "cache_write_tokens", "cache_creation_input_tokens")
     )
     return {
         "input_tokens": max(0, input_tokens),
@@ -227,6 +238,10 @@ def estimate_cost_usd(
     response: object = None,
 ) -> float:
     """Estimate USD cost for one LLM call, accounting for Anthropic/OpenAI prompt cache discounts."""
+    inp = max(0, int(input_tokens))
+    out = max(0, int(output_tokens))
+    c_read = max(0, int(cache_read_tokens))
+    c_write = max(0, int(cache_creation_tokens))
     if response is not None:
         import sys
         litellm_mod = sys.modules.get("litellm")
@@ -238,11 +253,23 @@ def estimate_cost_usd(
                     return computed
             except Exception:
                 pass
+        if not isinstance(response, dict) and litellm_mod is not None and model:
+            token_cost_fn = getattr(litellm_mod, "cost_per_token", None)
+            if callable(token_cost_fn) and (inp or out or c_read or c_write):
+                try:
+                    prompt_cost, completion_cost = token_cost_fn(
+                        model=normalize_model_name(model),
+                        prompt_tokens=inp,
+                        completion_tokens=out,
+                        cache_read_input_tokens=c_read,
+                        cache_creation_input_tokens=c_write,
+                    )
+                    total = float(prompt_cost) + float(completion_cost)
+                    if total > 0.0:
+                        return total
+                except Exception:
+                    pass
     in_rate, out_rate, read_rate, write_rate = _pricing_for_model(model)
-    inp = max(0, int(input_tokens))
-    out = max(0, int(output_tokens))
-    c_read = max(0, int(cache_read_tokens))
-    c_write = max(0, int(cache_creation_tokens))
     # LiteLLM normalizes prompt_tokens to include cached + cache_creation tokens.
     uncached = max(0, inp - c_read - c_write) if (c_read + c_write) <= inp else inp
     return (

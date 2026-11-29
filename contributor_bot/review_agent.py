@@ -342,7 +342,12 @@ def completion_from_response(response, *, model: str | None = None) -> Completio
             cache_creation_tokens=toks["cache_creation_tokens"],
             response=response,
         )
-        if (toks["input_tokens"] or toks["output_tokens"] or toks["cache_read_tokens"])
+        if (
+            toks["input_tokens"]
+            or toks["output_tokens"]
+            or toks["cache_read_tokens"]
+            or toks["cache_creation_tokens"]
+        )
         else 0.0
     )
     return Completion(
@@ -1362,7 +1367,12 @@ def run_agent_loop(
         total_cache_read += int(getattr(completion, "cache_read_tokens", 0) or 0)
         total_cache_creation += int(getattr(completion, "cache_creation_tokens", 0) or 0)
         turn_cost = float(getattr(completion, "cost_usd", 0.0) or 0.0)
-        if turn_cost <= 0.0 and (completion.input_tokens or completion.output_tokens or completion.cache_read_tokens):
+        if turn_cost <= 0.0 and (
+            completion.input_tokens
+            or completion.output_tokens
+            or completion.cache_read_tokens
+            or completion.cache_creation_tokens
+        ):
             turn_cost = estimate_cost_usd(
                 current_model,
                 input_tokens=completion.input_tokens,
@@ -1468,6 +1478,7 @@ def _load_sdk():
         from agents import (
             Agent,
             MaxTurnsExceeded,
+            Model,
             ModelSettings,
             RunContextWrapper,
             RunHooks,
@@ -1480,6 +1491,7 @@ def _load_sdk():
         raise RuntimeError("openai-agents is not installed") from error
     return SimpleNamespace(
         Agent=Agent,
+        Model=Model,
         Runner=Runner,
         ModelSettings=ModelSettings,
         LitellmModel=LitellmModel,
@@ -1632,6 +1644,7 @@ def _wrap_sdk_model(
     model_name: str,
     otel_ctx,
     session_id: str,
+    model_base: type | None = None,
 ):
     """Wrap an Agents SDK LitellmModel so every model call carries OTel context, session.id,
     normalized llm.model_name, and Anthropic prompt-caching metadata."""
@@ -1646,6 +1659,13 @@ def _wrap_sdk_model(
         normalize_model_name,
         using_session_context,
     )
+
+    if model_base is None:
+        try:
+            from agents import Model as _SDKModel
+            model_base = _SDKModel if isinstance(_SDKModel, type) else object
+        except ImportError:
+            model_base = object
 
     norm_model = normalize_model_name(model_name)
     cache_points = anthropic_cache_injection_points(model_name) if is_anthropic_model(model_name) else None
@@ -1666,13 +1686,43 @@ def _wrap_sdk_model(
                     pass
         return args, kwargs
 
-    class _TracedSDKModel:
+    class _TracedSDKModel(model_base):
         def __init__(self, inner):
             self._inner = inner
             self.model = getattr(inner, "model", model_name)
 
         def __getattr__(self, item):
             return getattr(self._inner, item)
+
+        def get_default_model_settings(self):
+            fn = getattr(self._inner, "get_default_model_settings", None)
+            if callable(fn):
+                return fn()
+            return None
+
+        def _get_request_settings(self, settings, **kwargs):
+            fn = getattr(self._inner, "_get_request_settings", None)
+            if callable(fn):
+                return fn(settings, **kwargs)
+            return settings
+
+        async def _cleanup_on_run_end(self, owner):
+            fn = getattr(self._inner, "_cleanup_on_run_end", None)
+            if callable(fn):
+                return await fn(owner)
+            return None
+
+        async def close(self):
+            fn = getattr(self._inner, "close", None)
+            if callable(fn):
+                return await fn()
+            return None
+
+        def get_retry_advice(self, request):
+            fn = getattr(self._inner, "get_retry_advice", None)
+            if callable(fn):
+                return fn(request)
+            return None
 
         async def get_response(self, *args, **kwargs):
             args, kwargs = _with_cache_settings(args, kwargs)
@@ -1961,6 +2011,7 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
             model_name=model_name,
             otel_ctx=otel_ctx,
             session_id=active_sid,
+            model_base=getattr(sdk, "Model", None),
         )
         return sdk.Agent(
             name="litellm-review",
@@ -2149,7 +2200,12 @@ def _stamp(result: AgentResult, ctx: ReviewContext) -> AgentResult:
         result.verdict = ctx.verdict
         result.ready = ctx.verdict_ready
     cost = float(ctx.cost_usd or 0.0)
-    if cost <= 0.0 and (ctx.input_tokens or ctx.output_tokens or ctx.cache_read_tokens):
+    if cost <= 0.0 and (
+        ctx.input_tokens
+        or ctx.output_tokens
+        or ctx.cache_read_tokens
+        or ctx.cache_creation_tokens
+    ):
         cost = estimate_cost_usd(
             model,
             input_tokens=ctx.input_tokens,
@@ -2336,6 +2392,7 @@ def run_review_session(
                     "steps": result.steps,
                     "cost_usd": round(float(result.cost_usd), 6),
                     "cache_read_tokens": int(result.cache_read_tokens),
+                    "cache_creation_tokens": int(result.cache_creation_tokens),
                     "text": (result.text or "")[:1000],
                 }
                 span.set_attributes(result_attrs)

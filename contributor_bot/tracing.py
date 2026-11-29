@@ -274,6 +274,9 @@ class _SessionPropagationSpanProcessor:
                 except Exception:
                     pass
 
+    def _on_ending(self, span) -> None:
+        pass
+
     def on_end(self, span) -> None:
         pass
 
@@ -282,6 +285,21 @@ class _SessionPropagationSpanProcessor:
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         return True
+
+
+def _make_session_span_processor() -> _SessionPropagationSpanProcessor:
+    """Return a session-propagation processor subclassing OTel ``SpanProcessor`` when installed."""
+    try:
+        from opentelemetry.sdk.trace import SpanProcessor
+    except ImportError:
+        return _SessionPropagationSpanProcessor()
+    if not isinstance(SpanProcessor, type):
+        return _SessionPropagationSpanProcessor()
+
+    class _OtelSessionPropagationSpanProcessor(_SessionPropagationSpanProcessor, SpanProcessor):
+        pass
+
+    return _OtelSessionPropagationSpanProcessor()
 
 
 def _endpoint_with_source(env: Mapping[str, str] | None = None) -> tuple[str, str]:
@@ -472,9 +490,9 @@ def _attach_session_processor(provider) -> None:
     add_proc = getattr(provider, "add_span_processor", None)
     if callable(add_proc):
         try:
-            add_proc(_SessionPropagationSpanProcessor())
+            add_proc(_make_session_span_processor())
         except Exception:
-            pass
+            logging.warning("Could not attach session propagation span processor", exc_info=True)
 
 
 def install_tracer_provider(provider, *, instrument_litellm: bool = False) -> None:
