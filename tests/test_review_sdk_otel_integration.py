@@ -16,16 +16,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from contributor_bot import (
-    pr_review_agent,
-    review_agent,
-    review_job,
-    review_llm,
-    tracing,
-)
-from contributor_bot.config import Config
-from contributor_bot.review_github import Snapshot
-from contributor_bot.store import Store
+from aria.core import tracing
+from aria.pr_review import pr_review_agent, review_agent, review_job, review_llm
+from aria.core.config import Config
+from aria.pr_review.review_github import Snapshot
+from aria.core.store import Store
 
 
 def _has_module(name: str) -> bool:

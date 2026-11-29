@@ -10,8 +10,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from contributor_bot.config import Config  # noqa: E402
-from contributor_bot.routing import decide, reset_decision_cache  # noqa: E402
+from aria.core.config import Config  # noqa: E402
+from aria.core.routing import decide, reset_decision_cache  # noqa: E402
 
 # Mock Jev answers. Heuristic rows never reach the API.
 SAMPLES = [

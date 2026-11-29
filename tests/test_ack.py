@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from contributor_bot.ack import (
+from aria.core.ack import (
     EYES,
     FALLBACK_TY,
     TY_EMOJI_NAMES,
@@ -22,13 +22,13 @@ from contributor_bot.ack import (
     resolve_reactions_for_guild,
     resolve_reactions_for_guild_async,
 )
-from contributor_bot.config import Config, get_config
-from contributor_bot.gateway import _message_payload
-from contributor_bot.interactions import handle_interaction
-from contributor_bot.review_agent import tool_submit_verdict
-from contributor_bot.review_job import handle_channel_message, handle_thread_message
-from contributor_bot.store import Store
-import contributor_bot.review_job as review_job
+from aria.core.config import Config, get_config
+from aria.core.gateway import _message_payload
+from aria.core.interactions import handle_interaction
+from aria.pr_review.review_agent import tool_submit_verdict
+from aria.pr_review.review_job import handle_channel_message, handle_thread_message
+from aria.core.store import Store
+import aria.pr_review.review_job as review_job
 
 
 def _config(**overrides):
@@ -192,7 +192,7 @@ class AckResolutionTests(unittest.TestCase):
         reacted = []
         try:
             with mock.patch(
-                "contributor_bot.ack.add_reaction",
+                "aria.core.ack.add_reaction",
                 side_effect=lambda _c, _m, emoji, _t: reacted.append(emoji),
             ):
                 apply_reactions(_config(), "321", "654", guild=guild, loop=loop)
@@ -219,7 +219,7 @@ class AckResolutionTests(unittest.TestCase):
             if emoji == EYES:
                 raise RuntimeError("discord.com returned HTTP 403")
 
-        with mock.patch("contributor_bot.ack.add_reaction", side_effect=react):
+        with mock.patch("aria.core.ack.add_reaction", side_effect=react):
             apply_reactions(_config(), "321", "654", guild=guild)
         self.assertEqual(seen, [EYES, "ty:111111111111111111"])
 
@@ -284,10 +284,10 @@ class DiscordAckFlowTests(unittest.TestCase):
                 if thread.name == "ack-react":
                     thread.join(timeout=2)
             order.append(("agent", tuple(discord.reactions)))
-            from contributor_bot.review_agent import ReviewContext
+            from aria.pr_review.review_agent import ReviewContext
             ctx = ReviewContext(config=config, store=store, number=number, thread_id=thread_id)
             tool_submit_verdict(ctx, {"verdict": "looks good", "findings": []})
-            from contributor_bot.review_agent import AgentResult
+            from aria.pr_review.review_agent import AgentResult
             return AgentResult("posted", verdict_posted=True, ready=True, verdict="looks good", head_sha="ab" * 20)
 
         message = {
@@ -297,12 +297,12 @@ class DiscordAckFlowTests(unittest.TestCase):
             "author": {"id": "111", "bot": False},
             "content": "please review https://github.com/BerriAI/litellm/pull/12",
         }
-        with mock.patch("contributor_bot.ack.add_reaction", side_effect=add_reaction), \
-                mock.patch("contributor_bot.review_agent.post_message", side_effect=post_message), \
-                mock.patch("contributor_bot.review_job.start_public_thread", side_effect=start_thread), \
-                mock.patch("contributor_bot.review_job.fetch_recent_messages", return_value=[]), \
-                mock.patch("contributor_bot.review_job.run_review_session", side_effect=session), \
-                mock.patch("contributor_bot.review_agent.gather_snapshot", return_value=SimpleNamespace(
+        with mock.patch("aria.core.ack.add_reaction", side_effect=add_reaction), \
+                mock.patch("aria.pr_review.review_agent.post_message", side_effect=post_message), \
+                mock.patch("aria.pr_review.review_job.start_public_thread", side_effect=start_thread), \
+                mock.patch("aria.pr_review.review_job.fetch_recent_messages", return_value=[]), \
+                mock.patch("aria.pr_review.review_job.run_review_session", side_effect=session), \
+                mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=SimpleNamespace(
                     number=12, title="add a timeout", head_sha="ab" * 20, draft=False, merged=False,
                     state="open", mergeable=True, mergeable_state="clean", author_login="octocat",
                     author_id=5, base_sha="cd" * 20, reviews=[], comments=[], threads=[],
@@ -336,8 +336,8 @@ class DiscordAckFlowTests(unittest.TestCase):
             if message_id:
                 order.append("react")
 
-        with mock.patch("contributor_bot.review_job.acknowledge_message", side_effect=note), \
-                mock.patch("contributor_bot.review_job._spawn"):
+        with mock.patch("aria.pr_review.review_job.acknowledge_message", side_effect=note), \
+                mock.patch("aria.pr_review.review_job._spawn"):
             response = handle_interaction(self.config, self.store, {
                 "type": 2,
                 "guild_id": "333",
@@ -350,8 +350,8 @@ class DiscordAckFlowTests(unittest.TestCase):
             })
         self.assertEqual(response["type"], 5)
         self.assertEqual(order, [])
-        with mock.patch("contributor_bot.review_job.acknowledge_message", side_effect=note), \
-                mock.patch("contributor_bot.review_job._spawn"):
+        with mock.patch("aria.pr_review.review_job.acknowledge_message", side_effect=note), \
+                mock.patch("aria.pr_review.review_job._spawn"):
             handle_interaction(self.config, self.store, {
                 "type": 2,
                 "guild_id": "333",
@@ -364,8 +364,8 @@ class DiscordAckFlowTests(unittest.TestCase):
                 "channel": {"id": "900", "type": 11, "parent_id": "777"},
             })
         self.assertEqual(order, ["react"])
-        with mock.patch("contributor_bot.review_job.acknowledge_message", side_effect=note), \
-                mock.patch("contributor_bot.review_job.perform_review", return_value={"status": "posted"}) as review:
+        with mock.patch("aria.pr_review.review_job.acknowledge_message", side_effect=note), \
+                mock.patch("aria.pr_review.review_job.perform_review", return_value={"status": "posted"}) as review:
             handle_thread_message(self.config, self.store, {
                 "id": "8888",
                 "channel_id": "900",
@@ -408,7 +408,7 @@ class AcknowledgeStartsBeforeTheAgentTests(unittest.TestCase):
         reset_ack_cache()
         config = _config()
         guild = _FakeGuild(333, emojis=[SimpleNamespace(name="ty", id=111111111111111111)])
-        with mock.patch("contributor_bot.ack.add_reaction", side_effect=react):
+        with mock.patch("aria.core.ack.add_reaction", side_effect=react):
             acknowledge_message(config, "321", "654", guild=guild)
             self.assertTrue(started.wait(timeout=2))
             release.set()

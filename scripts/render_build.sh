@@ -62,4 +62,4 @@ fi
 
 "${PIP_CMD[@]}" install --upgrade pip
 "${PIP_CMD[@]}" install -r requirements.txt
-python3 -I -m compileall -q bot.py contributor_bot
+python3 -I -m compileall -q bot.py aria

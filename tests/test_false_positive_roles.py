@@ -7,10 +7,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from contributor_bot.api import TransientAPIError, search_guild_messages
-from contributor_bot.config import get_config
-from contributor_bot.interactions import role_slash_commands
-from contributor_bot.matcher import (
+from aria.core.api import TransientAPIError, search_guild_messages
+from aria.core.config import get_config
+from aria.core.interactions import role_slash_commands
+from aria.engagement.matcher import (
     DiscordMemberInfo,
     GitHubAuthorProfile,
     PRLinkPosterEvidence,
@@ -19,15 +19,15 @@ from contributor_bot.matcher import (
     match_community_contributors_with_diagnostics,
     validate_pr_link_poster_match,
 )
-from contributor_bot.rewards import announce_pending_role_grants, apply_roles
-from contributor_bot.roles_sync import (
+from aria.engagement.rewards import announce_pending_role_grants, apply_roles
+from aria.engagement.roles_sync import (
     _grant_roles_for_stored_matches,
     poll_merged_prs_for_roles,
     revalidate_all_grants_on_boot,
     should_run_grants_revalidation,
 )
-from contributor_bot.schedule import UTC, iso
-from contributor_bot.store import Store
+from aria.core.schedule import UTC, iso
+from aria.core.store import Store
 
 
 def _roles_env(directory: str, **extra: str) -> dict[str, str]:
@@ -453,7 +453,7 @@ class NoSkipEnrichmentAndNegativeCacheTests(unittest.TestCase):
                 return {"data": {"u0": _gql_user_node("batch-one-user", name="Batch One")}}
             raise TransientAPIError("403 rate limit exceeded")
 
-        with mock.patch("contributor_bot.matcher.GRAPHQL_PROFILE_BATCH_SIZE", 1):
+        with mock.patch("aria.engagement.matcher.GRAPHQL_PROFILE_BATCH_SIZE", 1):
             matched1, skipped1, _d1, diag1 = match_community_contributors_with_diagnostics(
                 groups,
                 self.config,
@@ -483,7 +483,7 @@ class NoSkipEnrichmentAndNegativeCacheTests(unittest.TestCase):
             called_logins.append(login)
             return {"data": {"u0": _gql_user_node(login, name="Batch Two")}}
 
-        with mock.patch("contributor_bot.matcher.GRAPHQL_PROFILE_BATCH_SIZE", 1):
+        with mock.patch("aria.engagement.matcher.GRAPHQL_PROFILE_BATCH_SIZE", 1):
             matched2, skipped2, _d2, _diag2 = match_community_contributors_with_diagnostics(
                 groups,
                 self.config,
@@ -572,7 +572,7 @@ class OneToOneGuildPresenceAndGitHubTruthTests(unittest.TestCase):
             repository="BerriAI/litellm", number=501, github_user_id=501,
             github_login="departed-dev", merged_at=iso(self.now), title="fix", labels=[], files=[],
         )
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role:
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role:
             granted = apply_roles(
                 self.config,
                 self.store,
@@ -592,7 +592,7 @@ class OneToOneGuildPresenceAndGitHubTruthTests(unittest.TestCase):
             "ghost-author", "500000000000000002", method="exact_login", confidence=0.96,
             matched_at=iso(self.now), github_user_id=502, evidence="exact_identity:ghost-author",
         )
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role_ghost:
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role_ghost:
             granted_ghost, _rl = _grant_roles_for_stored_matches(
                 self.config,
                 self.store,
@@ -610,7 +610,7 @@ class OneToOneGuildPresenceAndGitHubTruthTests(unittest.TestCase):
             repository="BerriAI/litellm", number=503, github_user_id=503,
             github_login="present-dev", merged_at=iso(self.now), title="feat", labels=[], files=[],
         )
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role_ok, \
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role_ok, \
              self.assertLogs(level="INFO") as logs:
             granted_ok = apply_roles(
                 self.config,
@@ -653,8 +653,8 @@ class SilentAnnouncementsLeaseLockAndBootRevalidationTests(unittest.TestCase):
             github_login="quiet-dev", merged_at=iso(self.now), title="fix", labels=[], files=[],
         )
         members = [_member("600000000000000001", "quiet-dev", "Quiet Dev")]
-        with mock.patch("contributor_bot.rewards.add_member_role") as add_role, \
-             mock.patch("contributor_bot.rewards.post_message") as post_msg, \
+        with mock.patch("aria.engagement.rewards.add_member_role") as add_role, \
+             mock.patch("aria.engagement.rewards.post_message") as post_msg, \
              self.assertLogs(level="INFO") as logs:
             res = poll_merged_prs_for_roles(
                 self.config,
@@ -676,7 +676,7 @@ class SilentAnnouncementsLeaseLockAndBootRevalidationTests(unittest.TestCase):
 
         # Turning ROLES_ANNOUNCE_ENABLED=true later must NOT post any backlog!
         cfg_on = get_config(_roles_env(self.temp.name, ROLES_ANNOUNCE_ENABLED="true"))
-        with mock.patch("contributor_bot.rewards.post_message") as post_later:
+        with mock.patch("aria.engagement.rewards.post_message") as post_later:
             chunks = announce_pending_role_grants(cfg_on, self.store, now=self.now)
         self.assertEqual(chunks, 0)
         post_later.assert_not_called()
@@ -779,8 +779,8 @@ class SilentAnnouncementsLeaseLockAndBootRevalidationTests(unittest.TestCase):
         }
         removed_calls: list[tuple] = []
         with mock.patch.dict("os.environ", cleared_env, clear=False), \
-             mock.patch("contributor_bot.rewards.remove_member_role", side_effect=lambda *a: removed_calls.append(a)), \
-             mock.patch("contributor_bot.rewards.post_message") as post_msg:
+             mock.patch("aria.engagement.rewards.remove_member_role", side_effect=lambda *a: removed_calls.append(a)), \
+             mock.patch("aria.engagement.rewards.post_message") as post_msg:
             res = revalidate_all_grants_on_boot(
                 self.config,
                 self.store,
@@ -837,7 +837,7 @@ class MessageEvidenceTests(unittest.TestCase):
             captured.append(request.full_url)
             return 200, {}, b'{"messages": [], "total_results": 0}'
 
-        with mock.patch("contributor_bot.api._http", side_effect=fake_http):
+        with mock.patch("aria.core.api._http", side_effect=fake_http):
             res = search_guild_messages(
                 "333000000000000000",
                 "",
@@ -1380,8 +1380,8 @@ class MessageEvidenceTests(unittest.TestCase):
             for k in ("TYPESAFE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "LITELLM_API_KEY")
         }
         with mock.patch.dict("os.environ", cleared_env, clear=False), \
-             mock.patch("contributor_bot.rewards.remove_member_role"), \
-             mock.patch("contributor_bot.rewards.post_message") as post_msg:
+             mock.patch("aria.engagement.rewards.remove_member_role"), \
+             mock.patch("aria.engagement.rewards.post_message") as post_msg:
             res = revalidate_all_grants_on_boot(
                 self.config,
                 self.store,

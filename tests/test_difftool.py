@@ -1,4 +1,4 @@
-"""Offline stdlib-only tests for contributor_bot.difftool CLI and review agent tools."""
+"""Offline stdlib-only tests for aria.pr_review.difftool CLI and review agent tools."""
 
 from __future__ import annotations
 
@@ -14,9 +14,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from contributor_bot import difftool, review_agent
-from contributor_bot.config import Config
-from contributor_bot.store import Store
+from aria.pr_review import difftool, review_agent
+from aria.core.config import Config
+from aria.core.store import Store
 
 
 def _make_config(tmp_dir: str) -> Config:
@@ -236,9 +236,9 @@ class DifftoolPureTests(unittest.TestCase):
             self.assertEqual(summary["reviewable_files"], 1)
             self.assertEqual(summary["skipped_files"], 1)
 
-            # Subprocess CLI smoke test: python -m contributor_bot.difftool benchmark
+            # Subprocess CLI smoke test: python -m aria.pr_review.difftool benchmark
             proc = subprocess.run(
-                [sys.executable, "-m", "contributor_bot.difftool", "--diff-file", str(diff_path), "benchmark"],
+                [sys.executable, "-m", "aria.pr_review.difftool", "--diff-file", str(diff_path), "benchmark"],
                 capture_output=True,
                 text=True,
                 check=True,

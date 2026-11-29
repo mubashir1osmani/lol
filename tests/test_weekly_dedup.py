@@ -6,9 +6,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from contributor_bot.config import Config
-from contributor_bot.store import Store
-from contributor_bot.weekly import (
+from aria.core.config import Config
+from aria.core.store import Store
+from aria.engagement.weekly import (
     WEEKLY_HEADER,
     _bot_user_id_from_token,
     log_weekly_boot_status,
@@ -104,7 +104,7 @@ class WeeklyRepostPreventionTests(unittest.TestCase):
         posted_chunks = []
 
         def fake_report(*_args, **_kwargs):
-            from contributor_bot.weekly import WeeklyReport
+            from aria.engagement.weekly import WeeklyReport
             return WeeklyReport(
                 chunks=(f"{WEEKLY_HEADER}\n\n- <@999> (`alice`) — fix (#1)",),
                 matched_count=1,
@@ -114,7 +114,7 @@ class WeeklyRepostPreventionTests(unittest.TestCase):
             )
 
         fri_afternoon = datetime(2026, 11, 27, 21, 15, tzinfo=timezone.utc)  # Fri 4:15 PM EST
-        with mock.patch("contributor_bot.weekly.build_weekly_report", side_effect=fake_report):
+        with mock.patch("aria.engagement.weekly.build_weekly_report", side_effect=fake_report):
             result = post_weekly_if_due(
                 self.config,
                 store,
@@ -146,7 +146,7 @@ class WeeklyRepostPreventionTests(unittest.TestCase):
         )
         self.assertNotIn("due now (will catch up)", joined_boot)
 
-        with mock.patch("contributor_bot.weekly.build_weekly_report", side_effect=AssertionError("must not rebuild")):
+        with mock.patch("aria.engagement.weekly.build_weekly_report", side_effect=AssertionError("must not rebuild")):
             again = post_weekly_if_due(
                 self.config,
                 restarted_store,
@@ -240,7 +240,7 @@ class WeeklyRepostPreventionTests(unittest.TestCase):
         self.addCleanup(fresh_store.close)
         reset_weekly_scheduler_state()
         posted = []
-        with mock.patch("contributor_bot.weekly.build_weekly_report", side_effect=AssertionError("must not build report when channel already has post")), \
+        with mock.patch("aria.engagement.weekly.build_weekly_report", side_effect=AssertionError("must not build report when channel already has post")), \
                 self.assertLogs(level="INFO") as catchup_logs:
             res = post_weekly_if_due(
                 self.config,
@@ -259,7 +259,7 @@ class WeeklyRepostPreventionTests(unittest.TestCase):
         )
 
     def test_cli_force_post_marks_week_and_catchup_only_runs_when_unposted(self):
-        from contributor_bot.weekly import WeeklyReport
+        from aria.engagement.weekly import WeeklyReport
 
         def fake_report(*_args, **_kwargs):
             return WeeklyReport(
@@ -274,7 +274,7 @@ class WeeklyRepostPreventionTests(unittest.TestCase):
         self.addCleanup(store.close)
         sent = []
         cli_time = datetime(2026, 11, 27, 21, 0, tzinfo=timezone.utc)
-        with mock.patch("contributor_bot.weekly.build_weekly_report", side_effect=fake_report):
+        with mock.patch("aria.engagement.weekly.build_weekly_report", side_effect=fake_report):
             res = post_weekly_if_due(
                 self.config,
                 store,
@@ -310,7 +310,7 @@ class WeeklyRepostPreventionTests(unittest.TestCase):
         self.addCleanup(empty_store.close)
         reset_weekly_scheduler_state()
         catchup_sent = []
-        with mock.patch("contributor_bot.weekly.build_weekly_report", side_effect=fake_report):
+        with mock.patch("aria.engagement.weekly.build_weekly_report", side_effect=fake_report):
             res2 = post_weekly_if_due(
                 self.config,
                 empty_store,

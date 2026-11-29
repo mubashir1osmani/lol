@@ -1,0 +1,1657 @@
+"""Friday summary of community pull requests merged since the previous Friday post."""
+
+import base64
+import json
+import logging
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
+
+from aria.core.api import (
+    GITHUB_API,
+    TransientAPIError,
+    fetch_guild_channels,
+    fetch_recent_messages,
+    github_get_json,
+    post_message,
+)
+from aria.core.api import fetch_recent_messages as _real_fetch_recent_messages
+from aria.core.api import github_get_json as _real_github_get_json
+from aria.core.config import is_discord_id
+from aria.engagement.matcher import MatchDetail, MatchDiagnostics, match_community_contributors_with_diagnostics
+from aria.core.routing import FAST_MODEL
+from aria.core.schedule import UTC, iso, parse_time
+
+_WEEKDAYS = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+}
+_WEEKDAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+WEEKLY_CHUNK_LIMIT = 1900
+SUPPRESS_EMBEDS_FLAG = 1 << 2  # Discord message flag: SUPPRESS_EMBEDS (4)
+WEEKLY_HEADER = "thank you to this week's contributors 🙏"
+_WEEKLY_HEADER_PREFIX = "thank you to this week's contributors"
+DEFAULT_WEEKLY_CHANNEL_NAME = "announcements"
+_POSTABLE_CHANNEL_TYPES = frozenset({0, 5})  # GUILD_TEXT, GUILD_ANNOUNCEMENT
+WEEKLY_LOOKBACK_MAX_DAYS = 14
+WEEKLY_ZERO_MATCH_RETRY_SECONDS = 900.0
+WEEKLY_BUILD_DEADLINE_SECONDS = 90.0
+
+COMMUNITY_AUTHOR_ASSOCIATIONS = frozenset({"CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"})
+EXCLUDED_AUTHOR_ASSOCIATIONS = frozenset({"MEMBER", "OWNER", "COLLABORATOR"})
+
+ORG_MEMBERS_CACHE_TTL_SECONDS = 3600.0
+_org_cache_lock = threading.Lock()
+_org_members_cache: dict[str, tuple[frozenset[str], float]] = {}
+
+_weekly_post_lock = threading.Lock()
+_weekly_state_lock = threading.Lock()
+_weekly_retry_after: dict[tuple[str, str], float] = {}
+_weekly_last_skip_log: dict[tuple[str, str], str] = {}
+
+_MENTION_ID = re.compile(r"<@([1-9][0-9]{0,19})>")
+_LEADING_BRACKET_TAG = re.compile(r"^\s*\[[^\]]{1,40}\]\s*")
+_TICKET_PREFIX = re.compile(r"^\s*(?:[A-Z]{2,12}-[0-9]+|GH-[0-9]+|#[0-9]+)\s*[:\-–—]?\s*", re.IGNORECASE)
+_CONVENTIONAL_PREFIX = re.compile(
+    r"^\s*(feat|feature|fix|bugfix|bug|chore|docs|doc|refactor|perf|test|tests|ci|build|style|revert)"
+    r"(?:\(([^)]{1,40})\))?\s*!?\s*:\s*",
+    re.IGNORECASE,
+)
+_TRAILING_REF = re.compile(
+    r"(?:\s*\((?:(?:fix(?:es)?|close[sd]?|resolve[sd]?)\s+)?#[0-9]+\)|\s*\[#[0-9]+\]|\s+(?:fix(?:es)?|close[sd]?|resolve[sd]?)\s+#[0-9]+)+\s*$",
+    re.IGNORECASE,
+)
+_INLINE_TICKET = re.compile(r"\b[A-Z]{2,12}-[0-9]+\b")
+_DISALLOWED_MENTIONS = re.compile(r"<@[!&]?[0-9]+>|@(?:everyone|here)", re.IGNORECASE)
+_MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+
+_LEADING_VERBS = frozenset({
+    "add", "allow", "avoid", "bump", "cache", "check", "clean", "cleanup", "close",
+    "convert", "correct", "create", "default", "defer", "delete", "disable", "drop",
+    "emit", "enable", "enforce", "ensure", "expose", "extract", "fall", "fallback",
+    "fetch", "filter", "fix", "format", "forward", "guard", "handle", "ignore",
+    "implement", "improve", "include", "init", "initialize", "inject", "keep",
+    "limit", "load", "log", "make", "map", "merge", "migrate", "move", "normalize",
+    "parse", "pass", "persist", "populate", "preserve", "prevent", "prune", "raise",
+    "read", "record", "reduce", "refactor", "register", "reject", "relay", "release",
+    "remove", "rename", "render", "replace", "report", "require", "reset", "resolve",
+    "respect", "restore", "retry", "return", "rewrite", "route", "run", "sanitize",
+    "save", "send", "set", "show", "simplify", "skip", "sort", "split", "stop",
+    "stream", "strip", "support", "switch", "sync", "tag", "track", "trim", "unify",
+    "update", "upgrade", "use", "validate", "verify", "wire", "wrap", "write", "bill",
+})
+_TRAILING_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "if", "in",
+    "instead", "into", "is", "not", "of", "on", "or", "that", "the", "to", "via",
+    "when", "where", "which", "while", "with", "without",
+})
+_LLM_API_KEY_ENVS = (
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "LITELLM_API_KEY",
+    "GEMINI_API_KEY",
+    "AZURE_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "VERTEXAI_PROJECT",
+)
+
+
+@dataclass(frozen=True)
+class WeeklyReport:
+    chunks: list[str]
+    matched_count: int
+    skipped_count: int
+    since: datetime
+    rate_limited: bool = False
+    match_details: tuple[MatchDetail, ...] = ()
+    issues_url: str = ""
+    diagnostics: MatchDiagnostics | None = None
+
+
+def reset_org_members_cache() -> None:
+    """Test helper."""
+    with _org_cache_lock:
+        _org_members_cache.clear()
+
+
+class WeeklyFetchError(RuntimeError):
+    """GitHub search failed while building the weekly merge summary."""
+
+    def __init__(self, message: str, *, rate_limited: bool = False, retry_after: float | None = None):
+        super().__init__(message)
+        self.rate_limited = rate_limited
+        self.retry_after = retry_after
+
+
+def parse_weekday(value: str) -> int:
+    key = (value or "friday").strip().lower()
+    if key not in _WEEKDAYS:
+        raise ValueError("MERGED_POST_WEEKDAY must be a weekday name")
+    return _WEEKDAYS[key]
+
+
+def _channel_type_int(channel) -> int | None:
+    raw = channel.get("type") if isinstance(channel, dict) else getattr(channel, "type", None)
+    val = getattr(raw, "value", raw)
+    return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _channel_name_matches(channel, target_name: str) -> str | None:
+    name = channel.get("name") if isinstance(channel, dict) else getattr(channel, "name", None)
+    if not isinstance(name, str) or name.strip().lower() != target_name:
+        return None
+    ctype = _channel_type_int(channel)
+    if ctype is not None and ctype not in _POSTABLE_CHANNEL_TYPES:
+        return None
+    cid = channel.get("id") if isinstance(channel, dict) else getattr(channel, "id", None)
+    cid_str = str(cid) if cid is not None else ""
+    return cid_str if is_discord_id(cid_str) else None
+
+
+def resolve_weekly_channel_id(
+    config,
+    *,
+    guild=None,
+    channels_fetcher=None,
+    channel_name: str = DEFAULT_WEEKLY_CHANNEL_NAME,
+) -> str | None:
+    """Resolve the weekly post channel.
+
+    Uses ANNOUNCEMENTS_CHANNEL_ID standalone when set; otherwise falls back to
+    the guild text/announcement channel named 'announcements' (cache, then REST).
+    """
+    announcements_id = str(getattr(config, "announcements_channel_id", "") or "").strip()
+    if is_discord_id(announcements_id):
+        return announcements_id
+
+    target = (channel_name or DEFAULT_WEEKLY_CHANNEL_NAME).strip().lower()
+    if guild is not None:
+        for attr in ("text_channels", "channels"):
+            for channel in getattr(guild, attr, ()) or ():
+                found = _channel_name_matches(channel, target)
+                if found:
+                    return found
+
+    guild_id = getattr(config, "discord_guild_id", None) or (str(getattr(guild, "id", "")) if guild is not None else "")
+    token = getattr(config, "discord_token", None) or ""
+    if is_discord_id(str(guild_id)) and token:
+        fetcher = channels_fetcher or fetch_guild_channels
+        try:
+            for channel in fetcher(str(guild_id), token) or ():
+                found = _channel_name_matches(channel, target)
+                if found:
+                    return found
+        except Exception as error:
+            logging.warning("Could not resolve #%s via guild channels REST lookup: %s", target, error)
+    return None
+
+
+def weekly_lookback_since(store, repository: str, moment: datetime) -> datetime:
+    """Cover the week since the previous Friday post, defaulting to 7 days."""
+    default_since = moment - timedelta(days=7)
+    if store is None or not repository or not hasattr(store, "last_merged_week"):
+        return default_since
+    try:
+        last = store.last_merged_week(repository)
+    except Exception:
+        return default_since
+    if not last or not isinstance(last.get("posted_at"), str):
+        return default_since
+    try:
+        previous = parse_time(last["posted_at"])
+    except Exception:
+        return default_since
+    elapsed = moment - previous
+    if timedelta(hours=1) <= elapsed <= timedelta(days=WEEKLY_LOOKBACK_MAX_DAYS):
+        return previous
+    return default_since
+
+
+def week_key(moment: datetime) -> str:
+    year, week, _day = moment.isocalendar()
+    return f"{year}-W{week:02d}"
+
+
+def weekly_is_due(now: datetime, weekday: int, hhmm: str, timezone: str, last_key: str | None) -> bool:
+    local = now.astimezone(ZoneInfo(timezone))
+    if local.weekday() != weekday:
+        return False
+    hour, minute = (int(part) for part in hhmm.split(":", 1))
+    if (local.hour, local.minute) < (hour, minute):
+        return False
+    return week_key(local) != (last_key or "")
+
+
+def _bot_login(login: str, user_type: str) -> bool:
+    if (user_type or "").lower() == "bot":
+        return True
+    lowered = (login or "").lower()
+    return lowered.endswith(("[bot]", "-bot"))
+
+
+def _org_staff_login(login: str, org: str | None) -> bool:
+    """BerriAI staff accounts often keep org membership private and use -berri handles."""
+    if not org or org.lower() != "berriai":
+        return False
+    lowered = (login or "").lower()
+    return lowered.endswith(("-berri", "-berriai")) or lowered == "berriai"
+
+
+def fetch_org_public_members(
+    org: str,
+    token: str | None,
+    *,
+    ttl_seconds: float = ORG_MEMBERS_CACHE_TTL_SECONDS,
+    clock=time.monotonic,
+) -> frozenset[str]:
+    """Lowercased logins of public GitHub org members, cached with a TTL."""
+    key = (org or "").strip().lower()
+    if not key:
+        return frozenset()
+    now = clock()
+    with _org_cache_lock:
+        cached = _org_members_cache.get(key)
+        if cached is not None and now < cached[1]:
+            return cached[0]
+    members: set[str] = set()
+    page = 1
+    try:
+        while page <= 5:
+            payload = github_get_json(
+                f"{GITHUB_API}/orgs/{org}/public_members?per_page=100&page={page}",
+                token,
+                pace=False,
+            )
+            if not isinstance(payload, list) or not payload:
+                break
+            for item in payload:
+                login = item.get("login") if isinstance(item, dict) else None
+                if isinstance(login, str) and login:
+                    members.add(login.lower())
+            if len(payload) < 100:
+                break
+            page += 1
+    except Exception as error:
+        logging.warning("Could not fetch public members for org %s: %s", org, error)
+        return frozenset()
+    result = frozenset(members)
+    with _org_cache_lock:
+        _org_members_cache[key] = (result, now + ttl_seconds)
+    return result
+
+
+def good_first_issue_url(repository: str, _token: str | None = None) -> str:
+    repo = (repository or "BerriAI/litellm").strip()
+    return f"https://github.com/{repo}/issues"
+
+
+def weekly_footer(issues_url: str) -> str:
+    return f"want to be on next week's list? grab a good first issue: <{issues_url}>"
+
+
+def clean_pr_title(title: str, *, number: int | None = None, max_words: int = 9) -> str:
+    """Deterministic lowercase ~8-word plain-English cleanup of a PR title."""
+    text = (title or "").strip()
+    text = _MARKDOWN_LINK.sub(r"\1", text)
+    text = _DISALLOWED_MENTIONS.sub("", text)
+    text = text.replace("<", "").replace(">", "")
+    text = _TRAILING_REF.sub("", text).strip()
+
+    # Strip leading [TAG] / ticket IDs and conventional-commit prefixes.
+    for _ in range(3):
+        prev = text
+        text = _LEADING_BRACKET_TAG.sub("", text).strip()
+        text = _TICKET_PREFIX.sub("", text).strip()
+        if text == prev:
+            break
+
+    prefix_kind = ""
+    prefix_scope = ""
+    match = _CONVENTIONAL_PREFIX.match(text)
+    if match:
+        prefix_kind = (match.group(1) or "").lower()
+        prefix_scope = (match.group(2) or "").strip().lower()
+        text = text[match.end():].strip()
+        text = _TICKET_PREFIX.sub("", text).strip()
+
+    text = _INLINE_TICKET.sub("", text)
+    text = text.replace("`", "").replace('"', "").strip()
+    text = re.sub(r"\s+", " ", text).strip(" -–—:;.,!?")
+    lowered = text.lower()
+
+    # If a fix(...) title has a noun phrase without a verb, keep "fix" (and scope if omitted).
+    if lowered and prefix_kind in {"fix", "bug", "bugfix"}:
+        first_word = re.sub(r"[^a-z]+", "", lowered.split()[0])
+        if first_word and first_word not in _LEADING_VERBS:
+            if prefix_scope and prefix_scope not in lowered and re.fullmatch(r"[a-z0-9._-]{2,20}", prefix_scope):
+                lowered = f"fix {prefix_scope} {lowered}"
+            else:
+                lowered = f"fix {lowered}"
+
+    words = lowered.split()
+    if len(words) > max_words:
+        words = words[:max_words]
+        while len(words) > 3 and words[-1].rstrip(",;:") in _TRAILING_STOPWORDS:
+            words.pop()
+    result = " ".join(words).rstrip(" ,;:.!?-–—")
+    if not result:
+        return f"pr #{number}" if number else "update"
+    return result
+
+
+def _sanitize_summary(text: str, fallback: str) -> str:
+    cleaned = (text or "").strip().strip("\"'")
+    cleaned = _MARKDOWN_LINK.sub(r"\1", cleaned)
+    cleaned = _DISALLOWED_MENTIONS.sub("", cleaned)
+    cleaned = cleaned.replace("<", "").replace(">", "").replace("\n", " ")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -–—:;.,!?").lower()
+    words = cleaned.split()
+    if not words or len(words) > 14:
+        return fallback
+    return " ".join(words).rstrip(" ,;:.!?-–—") or fallback
+
+
+def _has_llm_credentials() -> bool:
+    return any(os.environ.get(name, "").strip() for name in _LLM_API_KEY_ENVS)
+
+
+_WEEKLY_SUMMARY_TOOL_NAME = "submit_pr_summaries"
+
+_WEEKLY_SUMMARY_INSTRUCTIONS = (
+    "Rewrite each pull request title as a casual, lowercase plain-English summary "
+    "of roughly 6 to 8 words. Drop conventional-commit prefixes (like fix(...): or feat:) "
+    "and ticket/issue IDs. No trailing punctuation, no links, no mentions. "
+    "Call submit_pr_summaries with a JSON object mapping each PR number string to its summary."
+)
+
+_WEEKLY_SUMMARY_TOOLS: list[dict] = [
+    {
+        "type": "function",
+        "name": _WEEKLY_SUMMARY_TOOL_NAME,
+        "description": "Submit the structured mapping of PR number string to casual plain-English summary.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "summaries": {
+                    "type": "object",
+                    "description": "Object mapping each PR number string to its short lowercase plain-English summary.",
+                    "additionalProperties": {"type": "string"},
+                },
+            },
+            "required": ["summaries"],
+            "additionalProperties": False,
+        },
+    }
+]
+
+
+def summarize_pr_titles(
+    config,
+    groups: list[dict],
+    *,
+    summarizer=None,
+    deadline: float | None = None,
+    previous_response_id: str | None = None,
+    previous_call_id: str | None = None,
+) -> dict[int, str]:
+    """Rewrite matched PR titles into short lowercase plain-English summaries (~8 words).
+
+    Uses one batched Responses API call (``litellm.responses``) with structured tool output,
+    optionally chained via ``previous_response_id`` within the same run, falling back to
+    deterministic cleanup cleanly when offline, past deadline, or on any model error.
+    """
+    pulls_by_num: dict[int, str] = {}
+    for group in groups:
+        for pull in group.get("pulls", ()):
+            num = pull.get("number")
+            if isinstance(num, int) and num not in pulls_by_num:
+                pulls_by_num[num] = pull.get("title") or f"#{num}"
+
+    fallbacks = {num: clean_pr_title(title, number=num) for num, title in pulls_by_num.items()}
+    if not pulls_by_num:
+        return fallbacks
+
+    if summarizer is None and not _has_llm_credentials():
+        return fallbacks
+
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 3.0:
+            logging.info("PR title summarization skipped (deadline reached); using deterministic cleanup")
+            return fallbacks
+        llm_timeout = min(20.0, max(3.0, remaining))
+    else:
+        llm_timeout = 20.0
+
+    model = (
+        getattr(config, "review_classifier_model", None)
+        or getattr(config, "fast_model", None)
+        or FAST_MODEL
+    )
+    items_payload = {str(num): title for num, title in pulls_by_num.items()}
+    user_json = json.dumps(items_payload)
+    messages = [
+        {"role": "system", "content": _WEEKLY_SUMMARY_INSTRUCTIONS},
+        {"role": "user", "content": user_json},
+    ]
+    from contextlib import nullcontext
+    from aria.core.tracing import (
+        AGENT_ENGAGEMENT,
+        OPENINFERENCE_SPAN_KIND_CHAIN,
+        agent_span,
+        build_trace_metadata,
+        child_span,
+        current_agent_name,
+        current_session_id,
+        engagement_source_url,
+        make_run_session_id,
+    )
+
+    repo = getattr(config, "github_repository", "") or "repo"
+    session_id = current_session_id() or make_run_session_id(f"{AGENT_ENGAGEMENT}:weekly_summary:{len(pulls_by_num)}prs")
+    outer_cm = (
+        agent_span(
+            AGENT_ENGAGEMENT,
+            session_id=session_id,
+            input_value=items_payload,
+            attributes={"weekly.pr_count": len(pulls_by_num), "engagement.repository": repo},
+            source_type="discord",
+            source_url=engagement_source_url(config),
+            source_title="Weekly contributor summary",
+            metadata={"task": "weekly_summary", "repository": repo, "pr_count": len(pulls_by_num)},
+            tags=["task:weekly_summary", f"repo:{repo}"],
+        )
+        if current_agent_name() is None
+        else nullcontext()
+    )
+    with outer_cm as outer_span:
+        with child_span(
+            "weekly_summary",
+            kind=OPENINFERENCE_SPAN_KIND_CHAIN,
+            input_value=items_payload,
+            attributes={"weekly.pr_count": len(pulls_by_num)},
+        ) as span:
+            try:
+                if summarizer is not None:
+                    raw = summarizer(model, messages)
+                    start = raw.find("{") if isinstance(raw, str) else -1
+                    end = raw.rfind("}") if isinstance(raw, str) else -1
+                    parsed = json.loads(raw[start: end + 1]) if isinstance(raw, str) and start >= 0 and end >= start else {}
+                else:
+                    from aria.pr_review.review_llm import run_responses_pipeline
+
+                    metadata = build_trace_metadata(
+                        AGENT_ENGAGEMENT,
+                        session_id=session_id,
+                    )
+                    decision_dict, raw_text, resp_id, _call_id = run_responses_pipeline(
+                        model,
+                        instructions=_WEEKLY_SUMMARY_INSTRUCTIONS,
+                        user_input=user_json,
+                        tools=_WEEKLY_SUMMARY_TOOLS,
+                        decision_tool_name=_WEEKLY_SUMMARY_TOOL_NAME,
+                        previous_response_id=previous_response_id,
+                        previous_call_id=previous_call_id,
+                        timeout=llm_timeout,
+                        metadata=metadata,
+                        max_lookup_rounds=0,
+                    )
+                    if resp_id:
+                        span.set_attribute("weekly.response_id", resp_id)
+                    if isinstance(decision_dict, dict):
+                        inner = decision_dict.get("summaries")
+                        parsed = inner if isinstance(inner, dict) else decision_dict
+                    else:
+                        start = raw_text.find("{") if isinstance(raw_text, str) else -1
+                        end = raw_text.rfind("}") if isinstance(raw_text, str) else -1
+                        parsed = json.loads(raw_text[start: end + 1]) if isinstance(raw_text, str) and start >= 0 and end >= start else {}
+            except Exception as error:
+                logging.warning("PR title summarization fallback to deterministic cleanup: %s", error)
+                fallback_out = {"fallback": True, "pr_count": len(fallbacks)}
+                span.set_output(fallback_out)
+                if outer_span is not None:
+                    outer_span.set_output(fallback_out)
+                return fallbacks
+
+            if not isinstance(parsed, dict):
+                fallback_out = {"fallback": True, "pr_count": len(fallbacks)}
+                span.set_output(fallback_out)
+                if outer_span is not None:
+                    outer_span.set_output(fallback_out)
+                return fallbacks
+            summaries = dict(fallbacks)
+            for num, fallback in fallbacks.items():
+                candidate = parsed.get(str(num))
+                if isinstance(candidate, str) and candidate.strip():
+                    summaries[num] = _sanitize_summary(candidate, fallback)
+            out_map = {str(k): v for k, v in summaries.items()}
+            span.set_output(out_map)
+            if outer_span is not None:
+                outer_span.set_output(out_map)
+            return summaries
+
+
+def community_groups(
+    items: list[dict],
+    maintainers: tuple[str, ...],
+    links: dict[int, str],
+    *,
+    org_members: frozenset[str] | set[str] = frozenset(),
+    org: str | None = "BerriAI",
+    require_discord: bool = False,
+) -> list[dict]:
+    """Group merged PRs by external community contributors only.
+
+    Excludes bots, MAINTAINER_GITHUB_LOGINS, GitHub org public members,
+    BerriAI staff handles, and PRs whose author_association is not
+    CONTRIBUTOR or FIRST_TIME_CONTRIBUTOR (such as MEMBER/OWNER/COLLABORATOR).
+    """
+    skip = {login.lower() for login in maintainers} | {login.lower() for login in org_members}
+    grouped: dict[str, dict] = {}
+    for item in items:
+        login = item.get("login") or ""
+        if (
+            not login
+            or login.lower() in skip
+            or _bot_login(login, item.get("type") or "")
+            or _org_staff_login(login, org)
+        ):
+            continue
+        association = (item.get("author_association") or "").strip().upper()
+        if association not in COMMUNITY_AUTHOR_ASSOCIATIONS:
+            continue
+        user_id = item.get("user_id")
+        discord_id = links.get(user_id)
+        if require_discord and not (discord_id and is_discord_id(str(discord_id))):
+            continue
+        bucket = grouped.setdefault(login, {
+            "login": login,
+            "user_id": user_id if isinstance(user_id, int) else None,
+            "discord_id": str(discord_id) if discord_id and is_discord_id(str(discord_id)) else None,
+            "first_time": False,
+            "pulls": [],
+        })
+        if association == "FIRST_TIME_CONTRIBUTOR" or item.get("first_time"):
+            bucket["first_time"] = True
+        bucket["pulls"].append({
+            "number": item["number"],
+            "title": item.get("title") or f"#{item['number']}",
+            "url": item.get("url") or "",
+            "author_association": association,
+        })
+    return sorted(grouped.values(), key=lambda group: (-len(group["pulls"]), group["login"].lower()))
+
+
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def chunk_mention_user_ids(chunk: str) -> list[str]:
+    """Unique Discord user IDs tagged in a chunk, for explicit allowed_mentions.users."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for match in _MENTION_ID.finditer(chunk or ""):
+        uid = match.group(1)
+        if uid not in seen and len(ordered) < 100:
+            seen.add(uid)
+            ordered.append(uid)
+    return ordered
+
+
+def _pull_entry(pull: dict, summaries: dict[int, str] | None = None) -> str:
+    number = pull.get("number")
+    summary = (
+        summaries.get(number)
+        if summaries and isinstance(number, int) and number in summaries
+        else pull.get("summary") or clean_pr_title(pull.get("title") or "", number=number if isinstance(number, int) else None)
+    )
+    url = pull.get("url") or ""
+    return f"{summary} (<{url}>)" if url else summary
+
+
+def _contributor_lines(
+    group: dict,
+    *,
+    summaries: dict[int, str] | None = None,
+    limit: int = WEEKLY_CHUNK_LIMIT,
+    first_line_limit: int | None = None,
+) -> list[str]:
+    """Render one line per contributor, splitting only if a single line exceeds ``limit``."""
+    discord_id = group.get("discord_id")
+    if not discord_id or not is_discord_id(str(discord_id)):
+        raise ValueError("Weekly contributor lines require a resolved Discord user ID")
+    badge = " 🎉" if group.get("first_time") else ""
+    prefix = f"<@{discord_id}>{badge} - "
+    entries = [_pull_entry(pull, summaries) for pull in group.get("pulls", ())]
+    if not entries:
+        return []
+    head_limit = first_line_limit if first_line_limit is not None else limit
+    full_line = prefix + ", ".join(entries)
+    if _utf16_len(full_line) <= head_limit:
+        return [full_line]
+
+    # Only wrap across lines when a single contributor's PR list exceeds Discord's limit.
+    lines: list[str] = []
+    current = prefix + entries[0]
+    active_limit = head_limit
+    for entry in entries[1:]:
+        candidate = f"{current}, {entry}"
+        if _utf16_len(candidate) <= active_limit:
+            current = candidate
+        else:
+            lines.append(current)
+            current = f"<@{discord_id}> - {entry}"
+            active_limit = limit
+    lines.append(current)
+    return lines
+
+
+def _default_issues_url(repository: str = "BerriAI/litellm") -> str:
+    return f"https://github.com/{repository}/issues"
+
+
+def render_weekly(
+    groups: list[dict],
+    *,
+    since: datetime,
+    summaries: dict[int, str] | None = None,
+    issues_url: str | None = None,
+) -> str:
+    return "\n\n".join(
+        weekly_chunks(
+            groups,
+            since=since,
+            summaries=summaries,
+            issues_url=issues_url,
+            limit=100_000,
+        )
+    )
+
+
+def weekly_chunks(
+    groups: list[dict],
+    *,
+    since: datetime,
+    limit: int = WEEKLY_CHUNK_LIMIT,
+    max_chunks: int | None = None,
+    note: str = "",
+    summaries: dict[int, str] | None = None,
+    issues_url: str | None = None,
+) -> list[str]:
+    """Render the weekly thank-you post, splitting cleanly only when over ``limit``."""
+    start = since.date().isoformat()
+    matched = [group for group in groups if group.get("discord_id") and is_discord_id(str(group["discord_id"]))]
+    if not matched:
+        empty = f"no discord-matched community pull requests merged since {start}."
+        if note:
+            empty = f"{empty}\n\n{note}"
+        return [empty[:limit]]
+
+    first_line_budget = max(200, limit - _utf16_len(WEEKLY_HEADER) - 2)
+    rendered_lines: list[str] = []
+    for idx, group in enumerate(matched):
+        rendered_lines.extend(
+            _contributor_lines(
+                group,
+                summaries=summaries,
+                limit=limit,
+                first_line_limit=first_line_budget if idx == 0 else limit,
+            )
+        )
+
+    chunks: list[str] = []
+    current = WEEKLY_HEADER
+    first_in_chunk = True
+
+    for line in rendered_lines:
+        sep = "\n\n" if (not chunks and first_in_chunk) else "\n"
+        candidate = f"{current}{sep}{line}" if current else line
+        if _utf16_len(candidate) <= limit:
+            current = candidate
+            first_in_chunk = False
+            continue
+        if current:
+            chunks.append(current)
+        if max_chunks is not None and len(chunks) >= max_chunks:
+            current = ""
+            break
+        current = line
+        first_in_chunk = False
+
+    if current:
+        chunks.append(current)
+
+    footer_parts = [weekly_footer(issues_url or _default_issues_url())]
+    if note:
+        footer_parts.append(note)
+    footer = "\n".join(footer_parts)
+
+    if chunks and _utf16_len(chunks[-1] + "\n\n" + footer) <= limit:
+        chunks[-1] = chunks[-1] + "\n\n" + footer
+    elif max_chunks is None or len(chunks) < max_chunks:
+        chunks.append(footer[:limit])
+    return chunks
+
+
+def _is_rate_limit_error(error: Exception) -> bool:
+    if isinstance(error, TransientAPIError):
+        return True
+    text = str(error)
+    return "HTTP 403" in text or "HTTP 429" in text or "rate limit" in text.lower()
+
+
+def _github_get(
+    url: str,
+    token: str | None,
+    *,
+    pace: bool = False,
+    attempts: int = 2,
+    timeout: float = 15.0,
+    max_retry_delay: float = 5.0,
+):
+    if github_get_json is _real_github_get_json:
+        return github_get_json(
+            url,
+            token,
+            pace=pace,
+            attempts=attempts,
+            timeout=timeout,
+            max_retry_delay=max_retry_delay,
+        )
+    return github_get_json(url, token, pace=pace)
+
+
+def _iter_utc_dates(since: datetime, until: datetime) -> list[str]:
+    """Inclusive list of UTC YYYY-MM-DD date strings covering [since, until]."""
+    start_day = since.astimezone(UTC).date()
+    end_day = until.astimezone(UTC).date()
+    if end_day < start_day:
+        return [start_day.isoformat()]
+    days: list[str] = []
+    cursor = start_day
+    while cursor <= end_day:
+        days.append(cursor.isoformat())
+        cursor += timedelta(days=1)
+    return days
+
+
+def _item_outside_window(item: dict, since: datetime, until: datetime) -> bool:
+    """Return True only when an item carries a parseable merged/closed timestamp outside [since, until]."""
+    pr_meta = item.get("pull_request") if isinstance(item.get("pull_request"), dict) else {}
+    raw_ts = pr_meta.get("merged_at") or item.get("closed_at")
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return False
+    try:
+        ts = parse_time(raw_ts)
+    except Exception:
+        return False
+    return ts < since.astimezone(UTC) or ts > until.astimezone(UTC)
+
+
+def _search_merged_pages(
+    repository: str,
+    since: datetime,
+    token: str | None,
+    *,
+    until: datetime | None = None,
+    pace: bool = False,
+    max_pages: int = 10,
+    deadline: float | None = None,
+) -> tuple[list[dict], bool]:
+    """Fetch merged PRs across per-day ``merged:D..D`` windows, paged up to ``max_pages`` (cap 10)."""
+    end_moment = until if until is not None else datetime.now(UTC)
+    page_cap = max(1, min(int(max_pages), 10))
+    found: list[dict] = []
+    seen_numbers: set[int] = set()
+    rate_limited = False
+    stop_all = False
+
+    for day_str in _iter_utc_dates(since, end_moment):
+        if stop_all:
+            break
+        day_count = 0
+        day_warned = False
+        page = 1
+        while page <= page_cap:
+            if deadline is not None and found and time.monotonic() >= deadline:
+                logging.warning(
+                    "Weekly report search deadline reached on %s page %d; returning %d rows",
+                    day_str,
+                    page,
+                    len(found),
+                )
+                stop_all = True
+                break
+            params = urlencode({
+                "q": f"repo:{repository} is:pr is:merged merged:{day_str}..{day_str}",
+                "sort": "updated",
+                "order": "desc",
+                "per_page": 100,
+                "page": page,
+            })
+            try:
+                payload = _github_get(
+                    f"{GITHUB_API}/search/issues?{params}",
+                    token,
+                    pace=pace,
+                    attempts=2,
+                    timeout=15.0,
+                    max_retry_delay=5.0,
+                )
+            except Exception as error:
+                if _is_rate_limit_error(error):
+                    retry_after = getattr(error, "retry_after", None)
+                    if found:
+                        logging.warning(
+                            "GitHub search rate limit hit on %s page %d; returning %d rows",
+                            day_str,
+                            page,
+                            len(found),
+                        )
+                        rate_limited = True
+                        stop_all = True
+                        break
+                    raise WeeklyFetchError(str(error), rate_limited=True, retry_after=retry_after) from error
+                raise WeeklyFetchError(str(error)) from error
+            total_count = payload.get("total_count") if isinstance(payload, dict) else None
+            if not day_warned and isinstance(total_count, int) and total_count >= 1000:
+                logging.warning(
+                    "GitHub merged PR search window %s..%s for %s hit %d results (>=1000 GitHub search cap)",
+                    day_str,
+                    day_str,
+                    repository,
+                    total_count,
+                )
+                day_warned = True
+            items = payload.get("items") if isinstance(payload, dict) else None
+            if not isinstance(items, list):
+                break
+            day_count += len(items)
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if _item_outside_window(item, since, end_moment):
+                    continue
+                user = item.get("user") if isinstance(item.get("user"), dict) else {}
+                number = item.get("number")
+                if not isinstance(number, int) or number in seen_numbers:
+                    continue
+                seen_numbers.add(number)
+                found.append({
+                    "number": number,
+                    "title": item.get("title") if isinstance(item.get("title"), str) else "",
+                    "url": item.get("html_url") if isinstance(item.get("html_url"), str)
+                    else f"https://github.com/{repository}/pull/{number}",
+                    "login": user.get("login") if isinstance(user.get("login"), str) else "",
+                    "type": user.get("type") if isinstance(user.get("type"), str) else "",
+                    "user_id": user.get("id") if isinstance(user.get("id"), int) else None,
+                    "author_association": item.get("author_association")
+                    if isinstance(item.get("author_association"), str) else "",
+                    "closed_at": item.get("closed_at") if isinstance(item.get("closed_at"), str) else "",
+                })
+            if len(items) < 100:
+                break
+            if page == page_cap and not day_warned and day_count >= 1000:
+                logging.warning(
+                    "GitHub merged PR search window %s..%s for %s reached %d results (10-page / 1000-row cap)",
+                    day_str,
+                    day_str,
+                    repository,
+                    day_count,
+                )
+                day_warned = True
+            page += 1
+    return found, rate_limited
+
+
+def fetch_merged_community(
+    repository: str,
+    since: datetime,
+    token: str | None,
+    *,
+    until: datetime | None = None,
+    pace: bool = False,
+    max_pages: int = 10,
+) -> list[dict]:
+    """Merged pull requests in ``[since, until]`` across per-day search windows."""
+    rows, _rate_limited = _search_merged_pages(
+        repository, since, token, until=until, pace=pace, max_pages=max_pages,
+    )
+    return rows
+
+
+def _mark_first_time_contributors(
+    matched: list[dict],
+    repository: str,
+    token: str | None,
+    *,
+    deadline: float | None = None,
+) -> list[dict]:
+    """Detect first-time contributors whose author_association flipped to CONTRIBUTOR after merge.
+
+    GitHub changes ``FIRST_TIME_CONTRIBUTOR`` to ``CONTRIBUTOR`` once a PR merges, so
+    for each matched contributor not already flagged we check whether all of their
+    merged PRs in ``repository`` landed in this week's batch (``total_count <= len(pulls)``).
+    """
+    if not matched or not repository:
+        return matched
+    updated: list[dict] = []
+    rate_limited = False
+    for group in matched:
+        if group.get("first_time") or rate_limited:
+            updated.append(group)
+            continue
+        if deadline is not None and time.monotonic() >= deadline:
+            logging.info("First-time contributor badge check stopped at deadline; keeping remaining groups as-is")
+            rate_limited = True
+            updated.append(group)
+            continue
+        login = group.get("login") or ""
+        if not login or not re.fullmatch(r"[A-Za-z0-9-]+", login):
+            updated.append(group)
+            continue
+        first_time = False
+        try:
+            params = urlencode({
+                "q": f"repo:{repository} is:pr is:merged author:{login}",
+                "per_page": 1,
+            })
+            req_timeout = min(8.0, max(2.0, deadline - time.monotonic())) if deadline is not None else 8.0
+            payload = _github_get(
+                f"{GITHUB_API}/search/issues?{params}",
+                token,
+                pace=False,
+                attempts=1,
+                timeout=req_timeout,
+                max_retry_delay=0.0,
+            )
+            total = payload.get("total_count") if isinstance(payload, dict) else None
+            if isinstance(total, int) and total > 0 and total <= len(group.get("pulls", ())):
+                first_time = True
+        except Exception as error:
+            if _is_rate_limit_error(error):
+                rate_limited = True
+            logging.info("Could not check prior merged PR count for %s: %s", login, error)
+        updated.append({**group, "first_time": first_time} if first_time else group)
+    return updated
+
+
+def build_weekly_report(
+    config,
+    store,
+    now: datetime | None = None,
+    *,
+    since: datetime | None = None,
+    guild=None,
+    loop=None,
+    pace: bool = False,
+    max_chunks: int | None = None,
+    limit: int = WEEKLY_CHUNK_LIMIT,
+    members=None,
+    llm_complete=None,
+    graphql_caller=None,
+    jev_transport=None,
+    haiku_complete=None,
+    title_summarizer=None,
+    rest_fetcher=None,
+    rest_searcher=None,
+    deadline_seconds: float | None = WEEKLY_BUILD_DEADLINE_SECONDS,
+) -> WeeklyReport:
+    t_start = time.monotonic()
+    deadline = (t_start + deadline_seconds) if deadline_seconds is not None else None
+    moment = now or datetime.now(UTC)
+    window_since = since if since is not None else weekly_lookback_since(store, config.github_repository, moment)
+    token = config.github_token or getattr(config, "github_actor_token", None)
+    org = config.github_repository.split("/", 1)[0] if "/" in config.github_repository else ""
+    org_members = fetch_org_public_members(org, token) if org else frozenset()
+    t_fetch = time.monotonic()
+    rows, rate_limited = _search_merged_pages(
+        config.github_repository,
+        window_since,
+        token,
+        until=moment,
+        pace=pace,
+        deadline=(deadline - 45.0) if deadline is not None else None,
+    )
+    raw_groups = community_groups(
+        rows,
+        config.maintainer_logins,
+        {},
+        org_members=org_members,
+        org=org,
+    )
+    logging.info(
+        "Weekly report: fetched %d merged PRs across %d community authors in %.2fs (rate_limited=%s)",
+        len(rows),
+        len(raw_groups),
+        time.monotonic() - t_fetch,
+        rate_limited,
+    )
+    t_match = time.monotonic()
+    matched, skipped, details, diagnostics = match_community_contributors_with_diagnostics(
+        raw_groups,
+        config,
+        store,
+        guild=guild,
+        loop=loop,
+        now=moment,
+        members=members,
+        github_getter=github_get_json,
+        graphql_caller=graphql_caller,
+        llm_complete=llm_complete,
+        jev_transport=jev_transport,
+        haiku_complete=haiku_complete,
+        rest_fetcher=rest_fetcher,
+        rest_searcher=rest_searcher,
+        deadline=deadline,
+        org_members=org_members,
+    )
+    if matched and not rate_limited:
+        matched = _mark_first_time_contributors(
+            matched,
+            config.github_repository,
+            token,
+            deadline=(deadline - 10.0) if deadline is not None else None,
+        )
+    logging.info(
+        "Weekly merge summary: %d contributors matched in Discord, %d unmatched skipped "
+        "(matched=%d/%d, elapsed=%.2fs, members=%d, source=%s, llm=%s)",
+        len(matched),
+        skipped,
+        len(matched),
+        len(raw_groups),
+        time.monotonic() - t_match,
+        diagnostics.member_count,
+        diagnostics.members_source,
+        diagnostics.llm_source,
+    )
+    summaries = (
+        summarize_pr_titles(
+            config,
+            matched,
+            summarizer=title_summarizer,
+            deadline=deadline,
+            previous_response_id=diagnostics.last_response_id,
+            previous_call_id=diagnostics.last_response_call_id,
+        )
+        if matched
+        else {}
+    )
+    issues_url = good_first_issue_url(config.github_repository, token) if matched else ""
+    note = ""
+    if rate_limited:
+        note = "(stopped early because of github search rate limits; set GITHUB_TOKEN for higher limits.)"
+    chunks = weekly_chunks(
+        matched,
+        since=window_since,
+        limit=limit,
+        max_chunks=max_chunks,
+        note=note,
+        summaries=summaries,
+        issues_url=issues_url,
+    )
+    logging.info(
+        "Weekly report: built %d chunks (%d contributors) in %.2fs total",
+        len(chunks),
+        len(matched),
+        time.monotonic() - t_start,
+    )
+    return WeeklyReport(
+        chunks=chunks,
+        matched_count=len(matched),
+        skipped_count=skipped,
+        since=window_since,
+        rate_limited=rate_limited,
+        match_details=tuple(details),
+        issues_url=issues_url,
+        diagnostics=diagnostics,
+    )
+
+
+def build_weekly(config, store, now: datetime | None = None, *, guild=None, loop=None) -> str:
+    report = build_weekly_report(config, store, now, guild=guild, loop=loop, pace=False)
+    return "\n\n".join(report.chunks)
+
+
+def build_weekly_chunks(
+    config,
+    store,
+    now: datetime | None = None,
+    *,
+    guild=None,
+    loop=None,
+    pace: bool = False,
+    max_chunks: int | None = None,
+    limit: int = WEEKLY_CHUNK_LIMIT,
+) -> list[str]:
+    report = build_weekly_report(
+        config,
+        store,
+        now,
+        guild=guild,
+        loop=loop,
+        pace=pace,
+        max_chunks=max_chunks,
+        limit=limit,
+    )
+    return report.chunks
+
+
+def reset_weekly_scheduler_state() -> None:
+    """Clear in-memory weekly retry backoff and skip-log deduplication (for tests)."""
+    with _weekly_state_lock:
+        _weekly_retry_after.clear()
+        _weekly_last_skip_log.clear()
+
+
+def _weekday_name(weekday: int) -> str:
+    return _WEEKDAY_NAMES[weekday] if 0 <= weekday <= 6 else str(weekday)
+
+
+def _merged_week_info(store, repository: str, key: str) -> dict | None:
+    if store is None:
+        return None
+    if hasattr(store, "merged_week_info"):
+        return store.merged_week_info(repository, key)
+    if store.merged_week_posted(repository, key):
+        return {"week_key": key, "posted_at": None, "via": "scheduler"}
+    return None
+
+
+def _bot_user_id_from_token(token: str | None) -> str | None:
+    """Decode the bot's own Discord user ID from a standard 3-segment Discord bot token."""
+    raw = (token or "").strip()
+    parts = raw.split(".")
+    if len(parts) != 3 or not parts[0]:
+        return None
+    segment = parts[0]
+    padded = segment + "=" * (-len(segment) % 4)
+    try:
+        decoded = base64.b64decode(padded, validate=False).decode("ascii", errors="strict").strip()
+    except Exception:
+        return None
+    return decoded if is_discord_id(decoded) else None
+
+
+def _resolve_bot_user_id(config, guild=None) -> str | None:
+    me = getattr(guild, "me", None) if guild is not None else None
+    me_id = getattr(me, "id", None) if me is not None else None
+    if me_id is not None and is_discord_id(str(me_id)):
+        return str(me_id)
+    app_id = getattr(config, "discord_application_id", None)
+    if app_id and is_discord_id(str(app_id)):
+        return str(app_id)
+    return _bot_user_id_from_token(getattr(config, "discord_token", None))
+
+
+def _is_weekly_summary_message(
+    message: object,
+    target_week_key: str,
+    timezone_name: str,
+    *,
+    bot_user_id: str | None = None,
+) -> str | None:
+    """Return UTC ISO timestamp if ``message`` is our bot's weekly summary for ``target_week_key``."""
+    if not isinstance(message, dict) or message.get("webhook_id"):
+        return None
+    author = message.get("author")
+    if not isinstance(author, dict) or author.get("bot") is not True:
+        return None
+    if bot_user_id and str(author.get("id") or "") != bot_user_id:
+        return None
+    content = str(message.get("content") or "")
+    first_line = ""
+    for line in content.splitlines():
+        cleaned = line.strip().lstrip("*#> ").strip()
+        if cleaned:
+            first_line = cleaned.lower()
+            break
+    if not first_line.startswith(_WEEKLY_HEADER_PREFIX):
+        return None
+    raw_ts = message.get("timestamp")
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    try:
+        parsed = parse_time(raw_ts)
+        local = parsed.astimezone(ZoneInfo(timezone_name))
+    except Exception:
+        return None
+    if week_key(local) != target_week_key:
+        return None
+    return iso(parsed)
+
+
+def reconcile_weekly_from_channel(
+    config,
+    store,
+    now: datetime | None = None,
+    *,
+    guild=None,
+    channels_fetcher=None,
+    messages_fetcher=None,
+    limit: int = 50,
+) -> dict | None:
+    """Self-heal ``merged_weeks`` by scanning recent #announcements history for this week's bot post.
+
+    Returns the existing or newly healed ``{"week_key", "posted_at", "via"}`` row if the
+    current ISO week has already been posted publicly, else ``None``.
+    """
+    if store is None or not config.merged_weekly_enabled:
+        return None
+    moment = now or datetime.now(UTC)
+    local = moment.astimezone(ZoneInfo(config.merged_timezone))
+    key = week_key(local)
+    repo = config.github_repository
+
+    existing = _merged_week_info(store, repo, key)
+    if existing is not None:
+        return existing
+
+    channel = resolve_weekly_channel_id(config, guild=guild, channels_fetcher=channels_fetcher)
+    if not channel or not getattr(config, "discord_token", None):
+        return None
+
+    try:
+        if messages_fetcher is not None:
+            messages = messages_fetcher(channel, config.discord_token, limit=limit)
+        elif fetch_recent_messages is _real_fetch_recent_messages:
+            messages = fetch_recent_messages(
+                channel,
+                config.discord_token,
+                limit=limit,
+                timeout=10.0,
+                attempts=1,
+                max_retry_delay=2.0,
+            )
+        else:
+            messages = fetch_recent_messages(channel, config.discord_token, limit=limit)
+    except Exception as error:
+        logging.warning(
+            "Could not scan channel %s history for existing %s weekly summary: %s",
+            channel,
+            key,
+            error,
+        )
+        return None
+
+    bot_user_id = _resolve_bot_user_id(config, guild=guild)
+    for message in messages or ():
+        found_ts = _is_weekly_summary_message(
+            message,
+            key,
+            config.merged_timezone,
+            bot_user_id=bot_user_id,
+        )
+        if found_ts is None:
+            continue
+        store.mark_merged_week(repo, key, found_ts, via="channel_self_heal")
+        msg_id = str(message.get("id") or "unknown")
+        logging.info(
+            "Self-healed merged_weeks for %s %s from existing bot message %s in channel %s (posted_at=%s)",
+            repo,
+            key,
+            msg_id,
+            channel,
+            found_ts,
+        )
+        return _merged_week_info(store, repo, key) or {
+            "week_key": key,
+            "posted_at": found_ts,
+            "via": "channel_self_heal",
+        }
+    return None
+
+
+def log_weekly_boot_status(
+    config,
+    store,
+    now: datetime | None = None,
+    *,
+    guild=None,
+    channels_fetcher=None,
+    messages_fetcher=None,
+) -> dict | None:
+    """Reconcile #announcements history on boot and log clear weekly scheduler status."""
+    info = reconcile_weekly_from_channel(
+        config,
+        store,
+        now,
+        guild=guild,
+        channels_fetcher=channels_fetcher,
+        messages_fetcher=messages_fetcher,
+    )
+    if info is not None:
+        logging.info(
+            "Weekly merge summary %s already posted at %s via %s; skipping",
+            info["week_key"],
+            info.get("posted_at") or "unknown time",
+            info.get("via") or "scheduler",
+        )
+    logging.info("Weekly contributor summary: %s", weekly_schedule_status(config, store, now))
+    return info
+
+
+def _store_db_label(store) -> str:
+    raw = getattr(store, "path", None)
+    if not raw:
+        return "<unknown>"
+    if raw == ":memory:":
+        return ":memory:"
+    try:
+        return str(Path(raw).resolve())
+    except OSError:
+        return str(raw)
+
+
+def _log_weekly_skip(repository: str, scope_key: str, reason_code: str, message: str, *args) -> None:
+    """Emit one INFO log per (repo, scope, reason) transition so 60s ticks stay readable."""
+    cache_key = (repository.lower(), scope_key)
+    with _weekly_state_lock:
+        if _weekly_last_skip_log.get(cache_key) == reason_code:
+            return
+        _weekly_last_skip_log[cache_key] = reason_code
+    logging.info(message, *args)
+
+
+def _clear_weekly_skip(repository: str, scope_key: str) -> None:
+    with _weekly_state_lock:
+        _weekly_last_skip_log.pop((repository.lower(), scope_key), None)
+
+
+def weekly_schedule_status(config, store, now: datetime | None = None) -> str:
+    """Human-readable one-line status of the weekly scheduler and its SQLite state."""
+    moment = now or datetime.now(UTC)
+    local = moment.astimezone(ZoneInfo(config.merged_timezone))
+    key = week_key(local)
+    dest = (config.announcements_channel_id or "").strip() or f"#{DEFAULT_WEEKLY_CHANNEL_NAME}"
+    day_label = _weekday_name(config.merged_weekday)
+    info = _merged_week_info(store, config.github_repository, key) if store is not None else None
+    if not config.merged_weekly_enabled:
+        state = "disabled"
+    elif info is not None:
+        posted_at = info.get("posted_at") or "unknown time"
+        via = info.get("via") or "scheduler"
+        state = f"already posted at {posted_at} via {via}"
+    elif weekly_is_due(moment, config.merged_weekday, config.merged_time, config.merged_timezone, None):
+        state = "due now (will catch up)"
+    else:
+        state = f"waiting for {day_label} {config.merged_time} {config.merged_timezone}"
+    return (
+        f"{day_label} {config.merged_time} {config.merged_timezone}, "
+        f"destination {dest}, now={local.strftime('%Y-%m-%d %H:%M %Z')}, "
+        f"week={key}, status={state}, db={_store_db_label(store)}"
+    )
+
+
+def post_weekly_if_due(
+    config,
+    store,
+    now: datetime | None = None,
+    *,
+    post=None,
+    guild=None,
+    loop=None,
+    channels_fetcher=None,
+    messages_fetcher=None,
+    force: bool = False,
+    via: str | None = None,
+    clock=time.monotonic,
+) -> str | None:
+    """Post this week's summary once on the configured weekday at or after the configured time.
+
+    Safe across restarts and concurrent scheduler ticks:
+    - Protected by a process-wide lock so gateway and fallback watchdogs cannot double-post.
+    - Before the scheduled time (or on other weekdays): logs a clear INFO skip reason once and returns None.
+    - At or after the scheduled time on the target weekday: checks both SQLite ``merged_weeks`` and
+      recent #announcements channel history (self-healing SQLite if a bot post already exists), and
+      catches up only when neither has a record for that ISO week.
+    - Never marks ``merged_weeks`` when 0 contributors matched or when an error occurs, so transient
+      blips cannot silently poison the rest of the week.
+    """
+    if not force and not config.merged_weekly_enabled:
+        return None
+    if not _weekly_post_lock.acquire(blocking=False):
+        logging.info("Weekly merge summary check skipped: another weekly post run is already in progress")
+        return None
+    try:
+        moment = now or datetime.now(UTC)
+        local = moment.astimezone(ZoneInfo(config.merged_timezone))
+        key = week_key(local)
+        day_scope = local.date().isoformat()
+        repo = config.github_repository
+        day_label = _weekday_name(config.merged_weekday)
+
+        if not force:
+            posted_info = _merged_week_info(store, repo, key)
+            if posted_info is not None:
+                posted_at = posted_info.get("posted_at") or "unknown time"
+                posted_via = posted_info.get("via") or "scheduler"
+                _log_weekly_skip(
+                    repo,
+                    key,
+                    "already_posted",
+                    "Weekly merge summary %s already posted at %s via %s; skipping",
+                    key,
+                    posted_at,
+                    posted_via,
+                )
+                return None
+            if local.weekday() != config.merged_weekday:
+                _log_weekly_skip(
+                    repo,
+                    day_scope,
+                    f"wrong_weekday:{local.weekday()}",
+                    "Weekly merge summary skipped for %s: today is %s (scheduled for %s %s %s)",
+                    key,
+                    _weekday_name(local.weekday()),
+                    day_label,
+                    config.merged_time,
+                    config.merged_timezone,
+                )
+                return None
+            hour, minute = (int(part) for part in config.merged_time.split(":", 1))
+            if (local.hour, local.minute) < (hour, minute):
+                _log_weekly_skip(
+                    repo,
+                    day_scope,
+                    "before_time",
+                    "Weekly merge summary waiting for %s: local time %s is before %s %s %s",
+                    key,
+                    local.strftime("%H:%M %Z"),
+                    day_label,
+                    config.merged_time,
+                    config.merged_timezone,
+                )
+                return None
+            # Double-check with weekly_is_due as single source of truth.
+            if not weekly_is_due(
+                moment, config.merged_weekday, config.merged_time, config.merged_timezone, None,
+            ):
+                return None
+            # Before catching up, check #announcements channel history for an existing
+            # bot post from this ISO week (self-heals SQLite across ephemeral deploys).
+            should_scan_channel = (
+                messages_fetcher is not None
+                or post is None
+                or fetch_recent_messages is not _real_fetch_recent_messages
+            )
+            if should_scan_channel:
+                healed = reconcile_weekly_from_channel(
+                    config,
+                    store,
+                    moment,
+                    guild=guild,
+                    channels_fetcher=channels_fetcher,
+                    messages_fetcher=messages_fetcher,
+                )
+                if healed is not None:
+                    _log_weekly_skip(
+                        repo,
+                        key,
+                        "already_posted",
+                        "Weekly merge summary %s already posted at %s via %s; skipping",
+                        key,
+                        healed.get("posted_at") or "unknown time",
+                        healed.get("via") or "channel_self_heal",
+                    )
+                    return None
+            retry_key = (repo.lower(), key)
+            with _weekly_state_lock:
+                retry_deadline = _weekly_retry_after.get(retry_key, 0.0)
+            if clock() < retry_deadline:
+                remaining = int(max(1.0, retry_deadline - clock()))
+                _log_weekly_skip(
+                    repo,
+                    key,
+                    "zero_match_backoff",
+                    "Weekly merge summary for %s deferred after 0-match run; retrying in ~%ds",
+                    key,
+                    remaining,
+                )
+                return None
+
+        channel = resolve_weekly_channel_id(config, guild=guild, channels_fetcher=channels_fetcher)
+        if not channel:
+            logging.warning(
+                "Weekly merge summary skipped for %s: no destination channel configured or #%s found",
+                key,
+                DEFAULT_WEEKLY_CHANNEL_NAME,
+            )
+            return None
+
+        _clear_weekly_skip(repo, day_scope)
+        _clear_weekly_skip(repo, key)
+        logging.info(
+            "Weekly merge summary %s for %s (local=%s, channel=%s); building report",
+            "forced" if force else "due",
+            key,
+            local.strftime("%Y-%m-%d %H:%M %Z"),
+            channel,
+        )
+        from contextlib import nullcontext
+        from aria.core.tracing import (
+            AGENT_ENGAGEMENT,
+            agent_span,
+            current_agent_name,
+            engagement_source_url,
+            make_run_session_id,
+        )
+
+        eng_cm = (
+            agent_span(
+                AGENT_ENGAGEMENT,
+                session_id=make_run_session_id(f"{AGENT_ENGAGEMENT}:weekly:{repo}:{key}"),
+                input_value={"task": "weekly_summary", "repository": repo, "week_key": key, "force": force},
+                attributes={"engagement.task": "weekly_summary", "engagement.repository": repo},
+                source_type="discord",
+                source_url=engagement_source_url(config, channel_id=channel),
+                source_title="Weekly contributor summary",
+                metadata={"task": "weekly_summary", "repository": repo, "week_key": key, "channel_id": str(channel or "")},
+                tags=["task:weekly_summary", f"repo:{repo}"] + ([f"channel:{channel}"] if channel else []),
+            )
+            if current_agent_name() is None
+            else nullcontext()
+        )
+        try:
+            with eng_cm as eng_span:
+                report = build_weekly_report(
+                    config,
+                    store,
+                    moment,
+                    guild=guild,
+                    loop=loop,
+                    pace=False,
+                    deadline_seconds=WEEKLY_BUILD_DEADLINE_SECONDS,
+                )
+                if eng_span is not None:
+                    eng_span.set_output({"matched_count": report.matched_count, "skipped": report.skipped_count})
+        except WeeklyFetchError as error:
+            if error.rate_limited:
+                wait_note = (
+                    f" (retry_after={error.retry_after:.0f}s)"
+                    if isinstance(error.retry_after, (int, float))
+                    else ""
+                )
+                logging.warning(
+                    "Weekly merge summary for %s deferred due to GitHub rate limit%s; will retry automatically: %s",
+                    key,
+                    wait_note,
+                    error,
+                )
+                return None
+            logging.exception("Weekly merge summary GitHub fetch failed for %s", key)
+            raise
+        except Exception:
+            logging.exception("Weekly merge summary report build failed for %s", key)
+            raise
+
+        if report.matched_count == 0:
+            diag = report.diagnostics.summary_line() if report.diagnostics is not None else ""
+            if not force:
+                with _weekly_state_lock:
+                    _weekly_retry_after[(repo.lower(), key)] = clock() + WEEKLY_ZERO_MATCH_RETRY_SECONDS
+            logging.warning(
+                "Weekly merge summary skipped for %s: 0 discord-matched contributors %s "
+                "(week left unmarked in SQLite; will retry in %ds)",
+                key,
+                diag,
+                int(WEEKLY_ZERO_MATCH_RETRY_SECONDS),
+            )
+            return None
+
+        with _weekly_state_lock:
+            _weekly_retry_after.pop((repo.lower(), key), None)
+
+        sender = post or post_message
+        mark_via = via or ("cli" if force else "scheduler")
+        recorded = False
+        try:
+            for chunk in report.chunks:
+                users = chunk_mention_user_ids(chunk)
+                sender(channel, config.discord_token, {
+                    "content": chunk,
+                    "flags": SUPPRESS_EMBEDS_FLAG,
+                    "allowed_mentions": {"parse": [], "users": users},
+                })
+                if not recorded:
+                    recorded = True
+                    if not store.mark_merged_week(repo, key, iso(moment), via=mark_via):
+                        logging.info("Weekly merge summary for %s was already recorded in SQLite", key)
+        except Exception:
+            logging.exception("Weekly merge summary failed while posting to channel %s for %s", channel, key)
+            raise
+        if store is not None and hasattr(store, "save_confirmed_match"):
+            for detail in report.match_details:
+                try:
+                    existing_match = store.get_confirmed_match(detail.github_login) if hasattr(store, "get_confirmed_match") else None
+                    if existing_match is None or (detail.github_user_id and not existing_match.get("github_user_id")):
+                        clean_method = detail.method.removeprefix("sqlite:") or "weekly_summary"
+                        store.save_confirmed_match(
+                            detail.github_login,
+                            detail.discord_id,
+                            method=clean_method,
+                            confidence=detail.confidence,
+                            matched_at=iso(moment),
+                            github_user_id=detail.github_user_id,
+                        )
+                except Exception as error:
+                    logging.warning("Could not persist weekly match for %s: %s", detail.github_login, error)
+        logging.info(
+            "Posted weekly merge summary for %s to channel %s via %s (%d contributors, %d chunks)",
+            key,
+            channel,
+            mark_via,
+            report.matched_count,
+            len(report.chunks),
+        )
+        return "\n\n".join(report.chunks)
+    finally:
+        _weekly_post_lock.release()

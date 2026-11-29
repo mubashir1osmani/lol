@@ -3,15 +3,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from contributor_bot.config import Config
-from contributor_bot.review_llm import (
+from aria.core.config import Config
+from aria.pr_review.review_llm import (
     ResponsesResult,
     ResponseToolCall,
     is_lost_context_response,
     run_responses_pipeline,
 )
-from contributor_bot.store import Store
-from contributor_bot.support_agent import (
+from aria.core.store import Store
+from aria.support.support_agent import (
     PROMPT,
     LiteLLMKnowledgeBase,
     answer_support_question,

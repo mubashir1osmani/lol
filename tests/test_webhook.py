@@ -9,18 +9,18 @@ import unittest
 from contextlib import contextmanager
 from unittest import mock
 
-from contributor_bot.api import TransientAPIError
-from contributor_bot.config import get_config
-from contributor_bot.interactions import SLASH_COMMANDS, handle_interaction
-from contributor_bot.oauth import callback_page
-from contributor_bot.rewards import handle_github_event
-from contributor_bot.server import RewardsHTTPServer
-from contributor_bot.signatures import (
+from aria.core.api import TransientAPIError
+from aria.core.config import get_config
+from aria.core.interactions import SLASH_COMMANDS, handle_interaction
+from aria.integrations.oauth import callback_page
+from aria.engagement.rewards import handle_github_event
+from aria.core.server import RewardsHTTPServer
+from aria.core.signatures import (
     ed25519_verify,
     verify_discord_interaction,
     verify_github_signature,
 )
-from contributor_bot.store import Store
+from aria.core.store import Store
 from tests.test_roles import roles_env
 
 # RFC 8032 test vector 1 (empty message) and an OpenSSL Ed25519 signature over
@@ -96,10 +96,10 @@ class WebhookBehaviorTests(unittest.TestCase):
         ))
         self.store = Store(self.config.roles_db_path)
         self.addCleanup(self.store.close)
-        self.files = mock.patch("contributor_bot.rewards.fetch_pull_files", return_value=["litellm/proxy/mcp_server.py"])
-        self.add = mock.patch("contributor_bot.rewards.add_member_role")
-        self.post = mock.patch("contributor_bot.rewards.post_message", return_value={"id": "50", "channel_id": "789"})
-        self.comment = mock.patch("contributor_bot.rewards.post_issue_comment", return_value={"id": 9})
+        self.files = mock.patch("aria.engagement.rewards.fetch_pull_files", return_value=["litellm/proxy/mcp_server.py"])
+        self.add = mock.patch("aria.engagement.rewards.add_member_role")
+        self.post = mock.patch("aria.engagement.rewards.post_message", return_value={"id": "50", "channel_id": "789"})
+        self.comment = mock.patch("aria.engagement.rewards.post_issue_comment", return_value={"id": 9})
         self.fetch_files = self.files.start()
         self.add_role = self.add.start()
         self.post_message = self.post.start()
@@ -199,7 +199,7 @@ class InteractionTests(unittest.TestCase):
     def test_oauth_callback_links_once_and_my_prs_reports_status(self):
         response = self.command("link-github")
         state = response["data"]["content"].split("state=", 1)[1].split("&", 1)[0].split()[0]
-        with mock.patch("contributor_bot.oauth.exchange_github_oauth", return_value="gho_test") as exchange, mock.patch("contributor_bot.oauth.fetch_github_user", return_value={"login": "octocat", "id": 5}), mock.patch("contributor_bot.oauth.schedule_author_sync") as sync:
+        with mock.patch("aria.integrations.oauth.exchange_github_oauth", return_value="gho_test") as exchange, mock.patch("aria.integrations.oauth.fetch_github_user", return_value={"login": "octocat", "id": 5}), mock.patch("aria.integrations.oauth.schedule_author_sync") as sync:
             status, text = callback_page(self.config, self.store, f"code=abc123456789&state={state}")
             self.assertEqual(callback_page(self.config, self.store, f"code=abc123456789&state={state}")[0], 400)
         self.assertEqual(status, 200)
@@ -225,7 +225,7 @@ class InteractionTests(unittest.TestCase):
                     target(*args)
             return Started()
 
-        with mock.patch("contributor_bot.interactions.threading.Thread", inline_thread), mock.patch("contributor_bot.interactions.fetch_open_pulls_for_author", return_value=([{"number": 8, "title": "open me"}], 1)), mock.patch("contributor_bot.interactions.fetch_pull_request", return_value={"number": 8, "title": "open me", "draft": False, "merged": False, "user": {"login": "octocat"}}), mock.patch("contributor_bot.interactions.fetch_pull_reviews", return_value=[{"user": {"id": 2}, "state": "CHANGES_REQUESTED"}]), mock.patch("contributor_bot.interactions.edit_original_interaction", side_effect=lambda *args: edits.append(args)):
+        with mock.patch("aria.core.interactions.threading.Thread", inline_thread), mock.patch("aria.core.interactions.fetch_open_pulls_for_author", return_value=([{"number": 8, "title": "open me"}], 1)), mock.patch("aria.core.interactions.fetch_pull_request", return_value={"number": 8, "title": "open me", "draft": False, "merged": False, "user": {"login": "octocat"}}), mock.patch("aria.core.interactions.fetch_pull_reviews", return_value=[{"user": {"id": 2}, "state": "CHANGES_REQUESTED"}]), mock.patch("aria.core.interactions.edit_original_interaction", side_effect=lambda *args: edits.append(args)):
             deferred = self.command("my-prs")
         self.assertEqual(deferred["type"], 5)
         self.assertIn("changes requested", edits[0][2]["content"])
@@ -271,7 +271,7 @@ class HttpSignatureTests(unittest.TestCase):
             store = Store(config.roles_db_path)
             body = json.dumps(merged_event()).encode()
             signature = "sha256=" + hmac.new(b"webhook-secret-value", body, hashlib.sha256).hexdigest()
-            with running(config, store) as port, mock.patch("contributor_bot.rewards.fetch_pull_files", return_value=["README.md"]), mock.patch("contributor_bot.rewards.add_member_role"), mock.patch("contributor_bot.rewards.post_message"):
+            with running(config, store) as port, mock.patch("aria.engagement.rewards.fetch_pull_files", return_value=["README.md"]), mock.patch("aria.engagement.rewards.add_member_role"), mock.patch("aria.engagement.rewards.post_message"):
                 health, health_body = request(port, "GET", "/health")
                 rejected, _ = request(port, "POST", "/github/webhook", body, {
                     "Content-Type": "application/json",

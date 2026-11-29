@@ -14,24 +14,25 @@ from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request
 
-from contributor_bot import api, review_job
-from contributor_bot.api import TransientAPIError
-from contributor_bot.config import Config
-from contributor_bot.matcher import (
+from aria.core import api
+from aria.pr_review import review_job
+from aria.core.api import TransientAPIError
+from aria.core.config import Config
+from aria.engagement.matcher import (
     DiscordMemberInfo,
     fetch_github_profiles_graphql,
     match_community_contributors_with_diagnostics,
 )
-from contributor_bot.review_agent import AgentResult
-from contributor_bot.review_job import (
+from aria.pr_review.review_agent import AgentResult
+from aria.pr_review.review_job import (
     handle_channel_message,
     handle_thread_message,
     poll_review_channels,
     recover_pending_reviews,
 )
-from contributor_bot.roles_sync import poll_merged_prs_for_roles
-from contributor_bot.schedule import UTC, iso
-from contributor_bot.store import Store
+from aria.engagement.roles_sync import poll_merged_prs_for_roles
+from aria.core.schedule import UTC, iso
+from aria.core.store import Store
 
 
 def _make_config(state_path: Path, **overrides) -> Config:
@@ -743,7 +744,7 @@ class GitHubProfileEnrichmentRegressionTests(unittest.TestCase):
             )
         ]
 
-        with mock.patch("contributor_bot.rewards.add_member_role"):
+        with mock.patch("aria.engagement.rewards.add_member_role"):
             res = poll_merged_prs_for_roles(
                 self.config,
                 store,

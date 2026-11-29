@@ -70,7 +70,7 @@ The old `CONTRIBUTOR_ATTRIBUTION=message_author` setting is no longer used.
 
 Use the existing **litellm-discord Background Worker**, one instance:
 
-- **Build Command:** `python3 -I -m compileall -q bot.py contributor_bot`
+- **Build Command:** `python3 -I -m compileall -q bot.py aria`
 - **Start Command:** `python3 bot.py`
 - **Persistent disk:** `/opt/render/project/src/.data` (1 GB; configured directly on the worker — `render.yaml` only manages LiteLLM Lens).
 - Keep **Auto-Deploy**, **PR Previews**, and Blueprint **Auto Sync** off.
@@ -154,7 +154,7 @@ repository webhook**. It stays off until `CONTRIBUTOR_ROLES_ENABLED=true`. Role
 state lives in SQLite (`ROLES_DB_PATH`, default `.data/contributor_roles.db` on
 the persistent disk), separate from the weekly JSON ledger.
 
-Thresholds and path rules are in `contributor_bot/roles.py`. Defaults:
+Thresholds and path rules are in `aria/engagement/roles.py`. Defaults:
 
 | Role | Earned when |
 | --- | --- |
@@ -371,8 +371,8 @@ when a bot finding or a failing check names that file. Incoming guild messages
 message IDs, excluded channels, and obvious chatter) are routed by a single
 TypeSafe Jev decision (`POST https://api.typesafe.ai/v1/systemone`, model
 `REVIEW_DECISION_MODEL`, default `jev-latest`, authenticated with
-`TYPESAFE_API_KEY`) in `contributor_bot/message_router.py` via
-`contributor_bot/routing.py`. Jev returns `should_reply` (noul probability
+`TYPESAFE_API_KEY`) in `aria/core/message_router.py` via
+`aria/core/routing.py`. Jev returns `should_reply` (noul probability
 checked against `DECISION_REPLY_THRESHOLD`, default `0.7`), `route`
 (`pr_review`, `support_question`, or `none`), and `complexity` (score mapped to
 the autorouter tier). That single Jev decision drives dispatch to
@@ -585,7 +585,7 @@ On the bot worker, tracing via LiteLLM's native Lens integration
 
 - `aria-pr-review` — PR review sessions (OpenAI Agents SDK `LitellmModel` ->
   `litellm.acompletion`)
-- `aria-pr-recheck` — incremental commit re-checks (`contributor_bot/review_recheck.py`)
+- `aria-pr-recheck` — incremental commit re-checks (`aria/pr_review/review_recheck.py`)
 - `aria-support` — Discord support replies (`litellm.responses()` + KB tools)
 - `aria-router` — sampled `none` routing decisions and Haiku router fallbacks
 - `aria-engagement` — scheduled role matching, daily roles, and weekly summaries

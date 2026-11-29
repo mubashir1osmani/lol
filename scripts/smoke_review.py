@@ -24,12 +24,12 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from contributor_bot.ack import EYES, reset_ack_cache  # noqa: E402
-from contributor_bot.config import Config  # noqa: E402
-from contributor_bot.review_agent import run_review_session  # noqa: E402
-from contributor_bot.review_job import handle_channel_message, handle_thread_message  # noqa: E402
-from contributor_bot.reviews import DEFAULT_REVIEW_BOTS  # noqa: E402
-from contributor_bot.store import Store  # noqa: E402
+from aria.core.ack import EYES, reset_ack_cache  # noqa: E402
+from aria.core.config import Config  # noqa: E402
+from aria.pr_review.review_agent import run_review_session  # noqa: E402
+from aria.pr_review.review_job import handle_channel_message, handle_thread_message  # noqa: E402
+from aria.pr_review.reviews import DEFAULT_REVIEW_BOTS  # noqa: E402
+from aria.core.store import Store  # noqa: E402
 
 LIVE_KEYS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY")
 PRS = (54677, None)  # None is replaced with a small open pull request
@@ -43,7 +43,7 @@ def _live() -> str | None:
 
 
 def _small_pr(token: str | None) -> int:
-    from contributor_bot.api import github_get_json
+    from aria.core.api import github_get_json
     pulls = github_get_json(
         "https://api.github.com/repos/BerriAI/litellm/pulls?state=open&per_page=5&sort=updated",
         token,
@@ -143,7 +143,7 @@ def _install_fake_litellm():
 
 
 def _time_tools():
-    import contributor_bot.review_agent as review_agent
+    import aria.pr_review.review_agent as review_agent
     real = review_agent.execute_tool
 
     def timed(ctx, name, arguments):
@@ -161,7 +161,7 @@ def _time_tools():
 
 
 def _run_one(number: int, cap: int, posts: list) -> None:
-    import contributor_bot.review_agent as review_agent
+    import aria.pr_review.review_agent as review_agent
     config = _config(cap)
     directory = tempfile.TemporaryDirectory()
     store = Store(str(Path(directory.name) / "roles.db"))
@@ -212,9 +212,9 @@ def _discord_path(number: int) -> None:
         print(f"  thread {name} on {message_id}")
         return {"id": "900"}
 
-    import contributor_bot.ack as ack
-    import contributor_bot.review_agent as review_agent
-    import contributor_bot.review_job as review_job
+    import aria.core.ack as ack
+    import aria.pr_review.review_agent as review_agent
+    import aria.pr_review.review_job as review_job
     ack.add_reaction = add_reaction
     review_agent.post_message = post
     review_job.post_message = post

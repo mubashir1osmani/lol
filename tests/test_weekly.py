@@ -5,11 +5,12 @@ import tempfile
 import unittest
 from unittest import mock
 
-from contributor_bot import api, poller
-from contributor_bot.config import Config, get_config
-from contributor_bot.releases import parse_release_index, parse_new_contributors, release_url
-from contributor_bot.schedule import first_friday, iso, new_window, parse_time, shift_week
-from contributor_bot.state import load_state, save_state
+from aria.core import api
+from aria.engagement import poller
+from aria.core.config import Config, get_config
+from aria.integrations.releases import parse_release_index, parse_new_contributors, release_url
+from aria.core.schedule import first_friday, iso, new_window, parse_time, shift_week
+from aria.core.state import load_state, save_state
 from tests.test_bot import message
 
 FRIDAY = parse_time('2026-11-13T14:00:00Z')

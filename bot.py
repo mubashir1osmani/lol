@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-from contributor_bot.main import main
+from aria.main import main
 
 
 if __name__ == "__main__":

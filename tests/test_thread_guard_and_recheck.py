@@ -5,10 +5,11 @@ from pathlib import Path
 from unittest import mock
 from urllib.request import Request
 
-from contributor_bot import api, message_router, pr_review_agent, review_job, review_recheck
-from contributor_bot.config import Config, get_config
-from contributor_bot.review_planner import plan_review_request
-from contributor_bot.reviews import (
+from aria.core import api, message_router
+from aria.pr_review import pr_review_agent, review_job, review_recheck
+from aria.core.config import Config, get_config
+from aria.pr_review.review_planner import plan_review_request
+from aria.pr_review.reviews import (
     is_contributor_instruction,
     mentions_other_non_bot_user,
     normalize_raised_issues,
@@ -16,7 +17,7 @@ from contributor_bot.reviews import (
     thread_message_skip_reason,
     wants_recheck,
 )
-from contributor_bot.store import Store
+from aria.core.store import Store
 
 BOT_ID = "999999999999999999"
 MAINTAINER_ID = "111111111111111111"

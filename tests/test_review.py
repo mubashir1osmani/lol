@@ -12,14 +12,15 @@ from pathlib import Path
 from unittest import mock
 from urllib.request import Request
 
-from contributor_bot import api, review_github
-from contributor_bot.config import Config, get_config
-from contributor_bot.interactions import REVIEW_SLASH_COMMANDS, SLASH_COMMANDS, handle_interaction
-from contributor_bot.review_agent import tool_submit_verdict
-from contributor_bot.review_github import Snapshot, gather_snapshot
-from contributor_bot.review_job import handle_channel_message, perform_review, poll_review_channels, schedule_webhook_recheck
-from contributor_bot.review_llm import chunk_diff, complete_litellm, parse_review_json, run_llm_review
-from contributor_bot.reviews import (
+from aria.core import api
+from aria.pr_review import review_github
+from aria.core.config import Config, get_config
+from aria.core.interactions import REVIEW_SLASH_COMMANDS, SLASH_COMMANDS, handle_interaction
+from aria.pr_review.review_agent import tool_submit_verdict
+from aria.pr_review.review_github import Snapshot, gather_snapshot
+from aria.pr_review.review_job import handle_channel_message, perform_review, poll_review_channels, schedule_webhook_recheck
+from aria.pr_review.review_llm import chunk_diff, complete_litellm, parse_review_json, run_llm_review
+from aria.pr_review.reviews import (
     DEFAULT_REVIEW_BOTS,
     asks_for_review,
     assess_gate,
@@ -35,8 +36,8 @@ from contributor_bot.reviews import (
     summarize_comment,
     tag_line,
 )
-from contributor_bot.schedule import UTC, iso
-from contributor_bot.store import Store
+from aria.core.schedule import UTC, iso
+from aria.core.store import Store
 
 HEAD = "ab" * 20
 OLD = "cd" * 20
@@ -345,10 +346,10 @@ class LlmAndGithubMockTests(unittest.TestCase):
             self.assertEqual(variables["number"], 12)
             return {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False}}}}}}
 
-        with mock.patch("contributor_bot.review_github.github_get_json", side_effect=fake_get), \
-                mock.patch("contributor_bot.review_github.github_graphql", side_effect=fake_graphql), \
-                mock.patch("contributor_bot.review_github.fetch_pull_diff", return_value="diff --git a/a.py b/a.py\n"), \
-                mock.patch("contributor_bot.api.post_issue_comment", side_effect=AssertionError("github write")):
+        with mock.patch("aria.pr_review.review_github.github_get_json", side_effect=fake_get), \
+                mock.patch("aria.pr_review.review_github.github_graphql", side_effect=fake_graphql), \
+                mock.patch("aria.pr_review.review_github.fetch_pull_diff", return_value="diff --git a/a.py b/a.py\n"), \
+                mock.patch("aria.core.api.post_issue_comment", side_effect=AssertionError("github write")):
             snapshot = gather_snapshot("BerriAI/litellm", 12, "token")
         self.assertEqual(snapshot.head_sha, HEAD)
         self.assertEqual(snapshot.threads, [])
@@ -356,7 +357,7 @@ class LlmAndGithubMockTests(unittest.TestCase):
         self.assertIsNone(snapshot.combined_state)
         self.assertTrue(calls)
         self.assertTrue(all("api.github.com" in url and "/merge" not in url for url in calls))
-        with mock.patch("contributor_bot.review_github.github_graphql", return_value={"errors": [{"message": "nope"}]}):
+        with mock.patch("aria.pr_review.review_github.github_graphql", return_value={"errors": [{"message": "nope"}]}):
             self.assertIsNone(review_github._threads("BerriAI/litellm", 12, "token"))
 
 
@@ -447,13 +448,13 @@ class DiscordPostTests(unittest.TestCase):
         }
         sdk, calls = _fake_sdk(lambda context: tool_submit_verdict(context, verdict))
 
-        with mock.patch("contributor_bot.review_agent.gather_snapshot", return_value=self._snapshot()) as gather, \
-                mock.patch("contributor_bot.review_agent._load_sdk", return_value=sdk), \
-                mock.patch("contributor_bot.review_job.fetch_recent_messages", return_value=[]), \
-                mock.patch("contributor_bot.review_job.start_public_thread", return_value={"id": "900"}) as thread, \
-                mock.patch("contributor_bot.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post, \
-                mock.patch("contributor_bot.api.post_issue_comment", side_effect=AssertionError("github write")) as comment, \
-                mock.patch("contributor_bot.api._http", side_effect=AssertionError("network")):
+        with mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=self._snapshot()) as gather, \
+                mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk), \
+                mock.patch("aria.pr_review.review_job.fetch_recent_messages", return_value=[]), \
+                mock.patch("aria.pr_review.review_job.start_public_thread", return_value={"id": "900"}) as thread, \
+                mock.patch("aria.pr_review.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post, \
+                mock.patch("aria.core.api.post_issue_comment", side_effect=AssertionError("github write")) as comment, \
+                mock.patch("aria.core.api._http", side_effect=AssertionError("network")):
             result = perform_review(self.config, self.store, 12, channel_id="321", message_id="654", source="new")
         self.assertEqual(result["status"], "posted")
         self.assertEqual(result["thread_id"], "900")
@@ -482,11 +483,11 @@ class DiscordPostTests(unittest.TestCase):
         )
         sdk, _calls = _fake_sdk(lambda context: tool_submit_verdict(context, {"summary": "draft", "blocking": []}))
 
-        with mock.patch("contributor_bot.review_agent.gather_snapshot", return_value=snapshot), \
-                mock.patch("contributor_bot.review_agent._load_sdk", return_value=sdk), \
-                mock.patch("contributor_bot.review_job.fetch_recent_messages", return_value=[]), \
-                mock.patch("contributor_bot.review_job.start_public_thread", return_value={"id": "900"}), \
-                mock.patch("contributor_bot.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post:
+        with mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=snapshot), \
+                mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk), \
+                mock.patch("aria.pr_review.review_job.fetch_recent_messages", return_value=[]), \
+                mock.patch("aria.pr_review.review_job.start_public_thread", return_value={"id": "900"}), \
+                mock.patch("aria.pr_review.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}) as post:
             result = perform_review(self.config, self.store, 12, channel_id="321", message_id="654", source="new")
         self.assertEqual(result["status"], "posted")
         contents = [call.args[2]["content"] for call in post.call_args_list]
@@ -503,8 +504,8 @@ class DiscordPostTests(unittest.TestCase):
             thread_id="900", created_at=iso(now),
         )
         self.store.mark_review_done("BerriAI/litellm", 12, iso(now), HEAD)
-        with mock.patch("contributor_bot.review_agent.run_review_session") as session, \
-                mock.patch("contributor_bot.review_job._post") as posted:
+        with mock.patch("aria.pr_review.review_agent.run_review_session") as session, \
+                mock.patch("aria.pr_review.review_job._post") as posted:
             result = perform_review(self.config, self.store, 12, source="recheck")
         session.assert_not_called()
         posted.assert_called_once()
@@ -519,10 +520,10 @@ class DiscordPostTests(unittest.TestCase):
             "author": {"id": "111", "bot": False},
             "content": "please review https://github.com/BerriAI/litellm/pull/12",
         }
-        with mock.patch("contributor_bot.review_job.fetch_latest_message_id", return_value="100") as latest, \
-                mock.patch("contributor_bot.review_job.fetch_channel_messages", return_value=[message]) as history, \
-                mock.patch("contributor_bot.review_job.acknowledge_message") as ack, \
-                mock.patch("contributor_bot.review_job._spawn", side_effect=lambda target: scheduled.append(target)):
+        with mock.patch("aria.pr_review.review_job.fetch_latest_message_id", return_value="100") as latest, \
+                mock.patch("aria.pr_review.review_job.fetch_channel_messages", return_value=[message]) as history, \
+                mock.patch("aria.pr_review.review_job.acknowledge_message") as ack, \
+                mock.patch("aria.pr_review.review_job._spawn", side_effect=lambda target: scheduled.append(target)):
             poll_review_channels(self.config, self.store)
             self.assertEqual(self.store.review_cursor("321"), "100")
             latest.assert_called_once()
@@ -540,7 +541,7 @@ class DiscordPostTests(unittest.TestCase):
             "pull_request": {"number": 12},
             "repository": {"full_name": "BerriAI/litellm"},
         }
-        with mock.patch("contributor_bot.review_job._spawn", side_effect=lambda target: scheduled.append(target)):
+        with mock.patch("aria.pr_review.review_job._spawn", side_effect=lambda target: scheduled.append(target)):
             schedule_webhook_recheck(self.config, self.store, "pull_request", payload)
             self.assertEqual(scheduled, [])
             turned_on = replace(self.config, review_webhook_recheck=True)
@@ -566,7 +567,7 @@ class DiscordPostTests(unittest.TestCase):
         )
         self.store.mark_review_done("BerriAI/litellm", 12, iso(datetime.now(UTC)), HEAD)
         message = {"id": "201", "author": {"bot": False}, "content": "https://github.com/BerriAI/litellm/pull/12"}
-        with mock.patch("contributor_bot.review_job._spawn") as spawn:
+        with mock.patch("aria.pr_review.review_job._spawn") as spawn:
             handle_channel_message(self.config, self.store, "321", message)
         spawn.assert_not_called()
 

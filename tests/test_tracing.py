@@ -8,21 +8,21 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-from contributor_bot.matcher import (
+from aria.engagement.matcher import (
     CandidatePair,
     DiscordMemberInfo,
     GitHubAuthorProfile,
     _select_with_llm,
     match_community_contributors_with_diagnostics,
 )
-from contributor_bot.questions import answer_question, _recent as _qa_recent
-from contributor_bot.review_agent import run_review_session
-from contributor_bot.review_job import message_decision
-from contributor_bot.review_llm import complete_litellm
-from contributor_bot.review_recheck import evaluate_recheck_llm
-from contributor_bot.routing import decide, reset_decision_cache
-from contributor_bot.schedule import UTC
-from contributor_bot.tracing import (
+from aria.support.questions import answer_question, _recent as _qa_recent
+from aria.pr_review.review_agent import run_review_session
+from aria.pr_review.review_job import message_decision
+from aria.pr_review.review_llm import complete_litellm
+from aria.pr_review.review_recheck import evaluate_recheck_llm
+from aria.core.routing import decide, reset_decision_cache
+from aria.core.schedule import UTC
+from aria.core.tracing import (
     AGENT_ENGAGEMENT,
     AGENT_PR_RECHECK,
     AGENT_PR_REVIEW,
@@ -47,7 +47,7 @@ from contributor_bot.tracing import (
     lens_tracing_enabled,
     shutdown_tracing,
 )
-from contributor_bot.weekly import summarize_pr_titles
+from aria.engagement.weekly import summarize_pr_titles
 
 
 _ACTIVE_SPAN: contextvars.ContextVar = contextvars.ContextVar("_test_active_span", default=None)
@@ -331,7 +331,7 @@ class TracingConfigTests(unittest.TestCase):
                 self.assertEqual(fake.callbacks, ["lens"])
 
     def test_main_startup_enables_lens_only_when_lens_env_vars_set(self):
-        from contributor_bot import main as bot_main
+        from aria import main as bot_main
 
         modules_off, fake_off, _ = _fake_native_lens_modules()
         with mock.patch.dict(sys.modules, modules_off):
@@ -559,8 +559,8 @@ class AgentSpanWrappingTests(unittest.TestCase):
                 },
                 clear=True,
             ):
-                with mock.patch("contributor_bot.review_agent._load_sdk", return_value=sdk):
-                    with mock.patch("contributor_bot.review_agent._post_text"):
+                with mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk):
+                    with mock.patch("aria.pr_review.review_agent._post_text"):
                         run_review_session(config, None, 4242, "999", mode="review")
 
         self.assertEqual(state["trace_agent_calls"], [AGENT_PR_REVIEW])
@@ -616,7 +616,7 @@ class AgentSpanWrappingTests(unittest.TestCase):
                 # 1. aria-engagement
                 summarize_pr_titles(config, [{"pulls": [{"number": 10, "title": "feat: add lens"}]}])
                 # 2. aria-support
-                with mock.patch("contributor_bot.questions.post_message"):
+                with mock.patch("aria.support.questions.post_message"):
                     answer_question(
                         config,
                         "555666777",

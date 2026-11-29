@@ -26,25 +26,20 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from contributor_bot import (
-    async_loop,
-    pr_review_agent,
-    review_agent,
-    review_job,
-    tracing,
-)
-from contributor_bot.config import Config
-from contributor_bot.review_agent import AgentResult, ReviewContext, execute_tool
-from contributor_bot.review_github import Snapshot
-from contributor_bot.review_job import (
+from aria.core import async_loop, tracing
+from aria.pr_review import pr_review_agent, review_agent, review_job
+from aria.core.config import Config
+from aria.pr_review.review_agent import AgentResult, ReviewContext, execute_tool
+from aria.pr_review.review_github import Snapshot
+from aria.pr_review.review_job import (
     perform_review,
     reconcile_review_from_discord,
     recover_pending_reviews,
 )
-from contributor_bot.roles_sync import RolesPollResult, poll_merged_prs_for_roles, run_daily_roles_if_due
-from contributor_bot.schedule import iso
-from contributor_bot.store import Store
-from contributor_bot.tracing import (
+from aria.engagement.roles_sync import RolesPollResult, poll_merged_prs_for_roles, run_daily_roles_if_due
+from aria.core.schedule import iso
+from aria.core.store import Store
+from aria.core.tracing import (
     AGENT_ENGAGEMENT,
     AGENT_PR_REVIEW,
     AGENT_SOURCE_TITLE_ATTR,

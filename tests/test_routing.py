@@ -8,12 +8,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from contributor_bot.config import Config
-from contributor_bot.routing import decide, obvious_skip, reset_decision_cache
-from contributor_bot.store import Store
-from contributor_bot.triggers import plan_triggers, parse_trigger_comments, DEFAULT_TRIGGERS
-from contributor_bot.weekly import community_groups, render_weekly, week_key, weekly_is_due
-from contributor_bot.reviews import BotGate, Gate
+from aria.core.config import Config
+from aria.core.routing import decide, obvious_skip, reset_decision_cache
+from aria.core.store import Store
+from aria.pr_review.triggers import plan_triggers, parse_trigger_comments, DEFAULT_TRIGGERS
+from aria.engagement.weekly import community_groups, render_weekly, week_key, weekly_is_due
+from aria.pr_review.reviews import BotGate, Gate
 
 
 def _jev(noul, route, score=0.2, model="jev-1.14.0", tokens=180):
@@ -51,7 +51,7 @@ class RouterCallTests(unittest.TestCase):
         fake.completion_cost = lambda **_kwargs: 0.0012
         config = Config("token", "123", "456", review_model="anthropic/claude-sonnet-4-5")
         with mock.patch.dict(sys.modules, {"litellm": fake}):
-            from contributor_bot.routing import complete_auto
+            from aria.core.routing import complete_auto
             text = complete_auto(
                 config,
                 [{"role": "user", "content": "how do I add openai?"}],
@@ -108,7 +108,7 @@ class DecisionTests(unittest.TestCase):
     def test_missing_key_uses_haiku_json(self):
         reset_decision_cache()
         config = Config("token", "123", "456", review_classifier_model="anthropic/claude-haiku-4-5")
-        with mock.patch("contributor_bot.review_llm.complete_litellm", return_value='{"reply": true, "route": "bug_report", "reason": "traceback"}'):
+        with mock.patch("aria.pr_review.review_llm.complete_litellm", return_value='{"reply": true, "route": "bug_report", "reason": "traceback"}'):
             decision = decide(config, "the proxy crashes when I set num_retries, here is the traceback and the rest of the log")
         self.assertTrue(decision.reply)
         self.assertEqual(decision.route, "bug_report")
@@ -142,11 +142,11 @@ class TriggerTests(unittest.TestCase):
 
 class WeeklyTests(unittest.TestCase):
     def tearDown(self):
-        from contributor_bot.weekly import reset_org_members_cache
+        from aria.engagement.weekly import reset_org_members_cache
         reset_org_members_cache()
 
     def test_groups_filter_org_members_staff_associations_and_bots(self):
-        from contributor_bot.weekly import fetch_org_public_members, reset_org_members_cache
+        from aria.engagement.weekly import fetch_org_public_members, reset_org_members_cache
         reset_org_members_cache()
 
         groups = community_groups([
@@ -183,7 +183,7 @@ class WeeklyTests(unittest.TestCase):
             self.assertNotIn(excluded, text)
 
         # Public org members lookup caches with TTL.
-        with mock.patch("contributor_bot.weekly.github_get_json", return_value=[{"login": "AliceStaff"}, {"login": "BobStaff"}]) as getter:
+        with mock.patch("aria.engagement.weekly.github_get_json", return_value=[{"login": "AliceStaff"}, {"login": "BobStaff"}]) as getter:
             first = fetch_org_public_members("BerriAI", None)
             second = fetch_org_public_members("BerriAI", None)
         self.assertEqual(first, frozenset({"alicestaff", "bobstaff"}))
@@ -204,13 +204,13 @@ class WeeklyTests(unittest.TestCase):
 
     def test_automatic_matcher_signals_jev_batch_haiku_fallback_and_sqlite_cache(self):
         from types import SimpleNamespace
-        from contributor_bot.matcher import (
+        from aria.engagement.matcher import (
             extract_discord_handles_from_text,
             extract_discord_ids_from_text,
             normalize_base,
             normalize_strict,
         )
-        from contributor_bot.weekly import build_weekly_report, reset_org_members_cache
+        from aria.engagement.weekly import build_weekly_report, reset_org_members_cache
 
         reset_org_members_cache()
         self.assertEqual(normalize_strict("Pavel.N_83"), "paveln83")
@@ -339,7 +339,7 @@ class WeeklyTests(unittest.TestCase):
             discord_members_intent=True,
         )
 
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_gh), \
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_gh), \
                 self.assertLogs(level="INFO") as logs:
             report = build_weekly_report(
                 config,
@@ -384,7 +384,7 @@ class WeeklyTests(unittest.TestCase):
         github_calls["users"] = 0
         github_calls["commits"] = 0
         llm_requests.clear()
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_gh):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_gh):
             report2 = build_weekly_report(
                 config,
                 store,
@@ -438,7 +438,7 @@ class WeeklyTests(unittest.TestCase):
             })
 
         with mock.patch.dict("os.environ", {"MATCH_MODEL": ""}, clear=False), \
-                mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_gh):
+                mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_gh):
             report_fb = build_weekly_report(
                 cfg_fallback,
                 store2,
@@ -453,7 +453,7 @@ class WeeklyTests(unittest.TestCase):
         self.assertNotIn("gh-fuzzy-low", fb_methods)
 
     def test_ambiguous_collision_goes_to_jev_and_noreply_email_strips_id(self):
-        from contributor_bot.matcher import (
+        from aria.engagement.matcher import (
             DiscordMemberInfo,
             GitHubAuthorProfile,
             _extract_email_local,
@@ -494,7 +494,7 @@ class WeeklyTests(unittest.TestCase):
         self.assertEqual(skipped, 1)
 
     def test_pr_title_rewriting_first_time_badge_and_good_first_issue_label_check(self):
-        from contributor_bot.weekly import (
+        from aria.engagement.weekly import (
             clean_pr_title,
             good_first_issue_url,
             reset_org_members_cache,
@@ -570,7 +570,7 @@ class WeeklyTests(unittest.TestCase):
         self.assertEqual(good_first_issue_url("BerriAI/litellm"), "https://github.com/BerriAI/litellm/issues")
 
         # First-time contributor detection via prior merged PR count (when GitHub flips association to CONTRIBUTOR on merge).
-        from contributor_bot.weekly import _mark_first_time_contributors
+        from aria.engagement.weekly import _mark_first_time_contributors
         post_merge_groups = [
             {"login": "brandnew", "discord_id": "111", "first_time": False, "pulls": [{"number": 1, "title": "fix x", "url": "u1"}]},
             {"login": "veteran", "discord_id": "222", "first_time": False, "pulls": [{"number": 2, "title": "fix y", "url": "u2"}]},
@@ -579,7 +579,7 @@ class WeeklyTests(unittest.TestCase):
         def fake_author_count(url, _token, **_kwargs):
             return {"total_count": 1} if "author%3Abrandnew" in url else {"total_count": 7}
 
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_author_count):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_author_count):
             marked = _mark_first_time_contributors(post_merge_groups, "BerriAI/litellm", None)
         self.assertTrue(marked[0]["first_time"])
         self.assertFalse(marked[1]["first_time"])
@@ -587,9 +587,9 @@ class WeeklyTests(unittest.TestCase):
     def test_merged_this_week_defers_suppresses_embeds_and_splits_over_2000_chars(self):
         import asyncio
         from types import SimpleNamespace
-        from contributor_bot.gateway import _dispatch_command, commands_for_guild
-        from contributor_bot.interactions import handle_interaction
-        from contributor_bot.weekly import SUPPRESS_EMBEDS_FLAG, chunk_mention_user_ids, post_weekly_if_due, reset_org_members_cache, weekly_chunks
+        from aria.core.gateway import _dispatch_command, commands_for_guild
+        from aria.core.interactions import handle_interaction
+        from aria.engagement.weekly import SUPPRESS_EMBEDS_FLAG, chunk_mention_user_ids, post_weekly_if_due, reset_org_members_cache, weekly_chunks
 
         reset_org_members_cache()
         directory = tempfile.TemporaryDirectory()
@@ -710,10 +710,10 @@ class WeeklyTests(unittest.TestCase):
                 return []
             return {"items": items}
 
-        with mock.patch("contributor_bot.interactions.threading", SimpleNamespace(Thread=_InlineThread)), \
-                mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_github), \
-                mock.patch("contributor_bot.interactions.edit_original_interaction", side_effect=lambda *a: edits.append(a)), \
-                mock.patch("contributor_bot.interactions.post_interaction_followup", side_effect=lambda *a: followups.append(a)):
+        with mock.patch("aria.core.interactions.threading", SimpleNamespace(Thread=_InlineThread)), \
+                mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_github), \
+                mock.patch("aria.core.interactions.edit_original_interaction", side_effect=lambda *a: edits.append(a)), \
+                mock.patch("aria.core.interactions.post_interaction_followup", side_effect=lambda *a: followups.append(a)):
             asyncio.run(_dispatch_command(None, interaction, config, store))
 
         self.assertEqual(deferred, [True])
@@ -749,7 +749,7 @@ class WeeklyTests(unittest.TestCase):
         # using the exact same format, SUPPRESS_EMBEDS flag, and allowed_mentions.
         posted = []
         monday_moment = datetime(2026, 11, 23, 15, 0, tzinfo=timezone.utc)
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_github):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_github):
             self.assertIsNone(post_weekly_if_due(
                 config,
                 store,
@@ -760,7 +760,7 @@ class WeeklyTests(unittest.TestCase):
         self.assertEqual(posted, [])
 
         friday_moment = datetime(2026, 11, 27, 15, 0, tzinfo=timezone.utc)  # Friday 10:00 AM EST
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_github):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_github):
             post_weekly_if_due(
                 config,
                 store,
@@ -776,7 +776,7 @@ class WeeklyTests(unittest.TestCase):
 
         # Direct handle_interaction returns type 5 immediately (defer) for moderators.
         started = []
-        with mock.patch("contributor_bot.interactions.threading.Thread") as thread_cls:
+        with mock.patch("aria.core.interactions.threading.Thread") as thread_cls:
             response = handle_interaction(config, store, {
                 "type": 2,
                 "guild_id": "333",
@@ -812,10 +812,10 @@ class WeeklyTests(unittest.TestCase):
         self.assertIn("want to be on next week's list?", split[-1])
 
     def test_merged_this_week_handles_github_rate_limit_and_optional_guild_config(self):
-        from contributor_bot.api import TransientAPIError
-        from contributor_bot.config import get_config
-        from contributor_bot.interactions import _finish_merged_preview
-        from contributor_bot.weekly import reset_org_members_cache
+        from aria.core.api import TransientAPIError
+        from aria.core.config import get_config
+        from aria.core.interactions import _finish_merged_preview
+        from aria.engagement.weekly import reset_org_members_cache
 
         reset_org_members_cache()
         # Even with roles and PR review off, DISCORD_GUILD_ID / APPLICATION_ID are kept for /merged-this-week.
@@ -846,8 +846,8 @@ class WeeklyTests(unittest.TestCase):
             raise TransientAPIError("rate limited")
 
         edits = []
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fail_search), \
-                mock.patch("contributor_bot.interactions.edit_original_interaction", side_effect=lambda *a: edits.append(a)):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fail_search), \
+                mock.patch("aria.core.interactions.edit_original_interaction", side_effect=lambda *a: edits.append(a)):
             _finish_merged_preview(cfg, store, "tokentokentoken", "444")
         self.assertEqual(len(edits), 1)
         self.assertIn("rate limit", edits[0][2]["content"].lower())
@@ -878,9 +878,9 @@ class WeeklyTests(unittest.TestCase):
                 return page1
             raise TransientAPIError("rate limited")
 
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=page2_rate_limit), \
-                mock.patch("contributor_bot.interactions.edit_original_interaction", side_effect=lambda *a: edits.append(a)), \
-                mock.patch("contributor_bot.interactions.post_interaction_followup", side_effect=lambda *a: followups.append(a)):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=page2_rate_limit), \
+                mock.patch("aria.core.interactions.edit_original_interaction", side_effect=lambda *a: edits.append(a)), \
+                mock.patch("aria.core.interactions.post_interaction_followup", side_effect=lambda *a: followups.append(a)):
             _finish_merged_preview(cfg, store, "tokentokentoken", "444")
         combined = "\n".join([edits[0][2]["content"]] + [call[2]["content"] for call in followups])
         self.assertIn("<@777777777777777777>", combined)
@@ -889,7 +889,7 @@ class WeeklyTests(unittest.TestCase):
         self.assertIn("rate limit", combined.lower())
 
     def test_matcher_no_jev_key_deterministic_fallback_and_display_name(self):
-        from contributor_bot.matcher import (
+        from aria.engagement.matcher import (
             DiscordMemberInfo,
             match_community_contributors_with_diagnostics,
         )
@@ -969,7 +969,7 @@ class WeeklyTests(unittest.TestCase):
 
     def test_matcher_empty_and_partial_member_cache_fallbacks(self):
         from types import SimpleNamespace
-        from contributor_bot.matcher import (
+        from aria.engagement.matcher import (
             load_guild_members_with_source,
             match_community_contributors_with_diagnostics,
             reset_guild_members_cache,
@@ -1068,7 +1068,7 @@ class WeeklyTests(unittest.TestCase):
 
     def test_matcher_sqlite_ttl_and_no_negative_caching(self):
         from datetime import timedelta
-        from contributor_bot.matcher import (
+        from aria.engagement.matcher import (
             DiscordMemberInfo,
             MATCH_CACHE_TTL_DAYS,
             match_community_contributors_with_diagnostics,
@@ -1119,9 +1119,9 @@ class WeeklyTests(unittest.TestCase):
         self.assertEqual(matched3[0]["match_method"], "exact_login")
 
     def test_merged_this_week_ephemeral_zero_match_diagnostic_and_post_format(self):
-        from contributor_bot.interactions import _finish_merged_preview
-        from contributor_bot.matcher import reset_guild_members_cache
-        from contributor_bot.weekly import reset_org_members_cache
+        from aria.core.interactions import _finish_merged_preview
+        from aria.engagement.matcher import reset_guild_members_cache
+        from aria.engagement.weekly import reset_org_members_cache
 
         reset_org_members_cache()
         reset_guild_members_cache()
@@ -1161,10 +1161,10 @@ class WeeklyTests(unittest.TestCase):
 
         # Case 1: 0 members available -> ephemeral reply includes diagnostic line.
         edits = []
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_github), \
-                mock.patch("contributor_bot.matcher.fetch_guild_members", side_effect=RuntimeError("HTTP 403")), \
-                mock.patch("contributor_bot.matcher.search_guild_members", return_value=[]), \
-                mock.patch("contributor_bot.interactions.edit_original_interaction", side_effect=lambda *a: edits.append(a)):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_github), \
+                mock.patch("aria.engagement.matcher.fetch_guild_members", side_effect=RuntimeError("HTTP 403")), \
+                mock.patch("aria.engagement.matcher.search_guild_members", return_value=[]), \
+                mock.patch("aria.core.interactions.edit_original_interaction", side_effect=lambda *a: edits.append(a)):
             _finish_merged_preview(cfg, store, "tokentokentoken", "444", guild=None)
 
         self.assertEqual(len(edits), 1)
@@ -1179,9 +1179,9 @@ class WeeklyTests(unittest.TestCase):
             {"user": {"id": "111111111111111111", "username": "alice_dev", "bot": False}},
             {"user": {"id": "222222222222222222", "username": "bob_dev", "bot": False}},
         ]
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_github), \
-                mock.patch("contributor_bot.matcher.fetch_guild_members", return_value=rest_members), \
-                mock.patch("contributor_bot.interactions.edit_original_interaction", side_effect=lambda *a: edits.append(a)):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_github), \
+                mock.patch("aria.engagement.matcher.fetch_guild_members", return_value=rest_members), \
+                mock.patch("aria.core.interactions.edit_original_interaction", side_effect=lambda *a: edits.append(a)):
             _finish_merged_preview(cfg, store, "tokentokentoken", "444", guild=None)
 
         self.assertEqual(len(edits), 1)
@@ -1194,7 +1194,7 @@ class WeeklyTests(unittest.TestCase):
 
     def test_friday_schedule_restart_resilience_channel_resolution_and_lookback(self):
         from types import SimpleNamespace
-        from contributor_bot.weekly import (
+        from aria.engagement.weekly import (
             build_weekly_report,
             post_weekly_if_due,
             reset_org_members_cache,
@@ -1213,7 +1213,7 @@ class WeeklyTests(unittest.TestCase):
         cfg_ann = Config("tok", "123", "456", discord_guild_id="333")
         self.assertEqual(resolve_weekly_channel_id(cfg_ann), "456")
         # Legacy OSS_CONTRIBUTORS_CHANNEL_ID env var is ignored and never overrides ANNOUNCEMENTS_CHANNEL_ID.
-        from contributor_bot.config import get_config
+        from aria.core.config import get_config
         cfg_ignored = get_config({
             "DISCORD_BOT_TOKEN": "tok",
             "OSS_CONTRIBUTIONS_CHANNEL_ID": "123",
@@ -1284,7 +1284,7 @@ class WeeklyTests(unittest.TestCase):
         # Saturday 10:00 AM Toronto -> must NOT fire.
         sat = datetime(2026, 11, 28, 15, 0, tzinfo=timezone.utc)
 
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_github):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_github):
             self.assertIsNone(post_weekly_if_due(cfg_lookup, store, thu, post=send, guild=guild_with_channels))
             self.assertIsNone(post_weekly_if_due(cfg_lookup, store, fri_before, post=send, guild=guild_with_channels))
             self.assertEqual(posted, [])
@@ -1316,7 +1316,7 @@ class WeeklyTests(unittest.TestCase):
         import asyncio
         import threading
         from types import SimpleNamespace
-        from contributor_bot.gateway import _dispatch_command
+        from aria.core.gateway import _dispatch_command
 
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -1368,7 +1368,7 @@ class WeeklyTests(unittest.TestCase):
             response=_RecordingResponse(),
             followup=SimpleNamespace(send=record_followup),
         )
-        with mock.patch("contributor_bot.gateway.handle_interaction", side_effect=fake_handle):
+        with mock.patch("aria.core.gateway.handle_interaction", side_effect=fake_handle):
             asyncio.run(_dispatch_command(None, interaction, config, store))
 
         self.assertEqual(events, [("defer", True), ("handle_interaction",)])
@@ -1406,7 +1406,7 @@ class WeeklyTests(unittest.TestCase):
             followup=SimpleNamespace(send=record_followup),
         )
         handler_mock = mock.Mock()
-        with mock.patch("contributor_bot.gateway.handle_interaction", handler_mock), \
+        with mock.patch("aria.core.gateway.handle_interaction", handler_mock), \
                 self.assertLogs(level="WARNING") as logs:
             asyncio.run(_dispatch_command(None, expired_interaction, config, store))
         self.assertEqual(send_calls, [])
@@ -1419,10 +1419,10 @@ class WeeklyTests(unittest.TestCase):
         import time
         from email.message import Message
         from urllib.error import HTTPError
-        from contributor_bot import api
-        from contributor_bot.config import get_config
-        from contributor_bot.main import _run_loop
-        from contributor_bot.weekly import post_weekly_if_due, reset_org_members_cache
+        from aria.core import api
+        from aria.core.config import get_config
+        from aria.main import _run_loop
+        from aria.engagement.weekly import post_weekly_if_due, reset_org_members_cache
 
         api.reset_github_rate_limit_state()
         reset_org_members_cache()
@@ -1489,8 +1489,8 @@ class WeeklyTests(unittest.TestCase):
                 return []
             raise api.TransientAPIError("api.github.com returned HTTP 403", retry_after=1800.0)
 
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fail_403), \
-                mock.patch("contributor_bot.weekly.fetch_recent_messages", return_value=[]):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fail_403), \
+                mock.patch("aria.engagement.weekly.fetch_recent_messages", return_value=[]):
             result = post_weekly_if_due(cfg_actor, store, friday)
         self.assertIsNone(result)
         self.assertFalse(store.merged_week_posted("BerriAI/litellm", "2026-W48"))
@@ -1504,8 +1504,8 @@ class WeeklyTests(unittest.TestCase):
             merged_weekly_enabled=True,
             pr_review_enabled=False,
         )
-        with mock.patch("contributor_bot.main.poll_once") as legacy_poll, \
-                mock.patch("contributor_bot.weekly.fetch_recent_messages", return_value=[]), \
+        with mock.patch("aria.main.poll_once") as legacy_poll, \
+                mock.patch("aria.engagement.weekly.fetch_recent_messages", return_value=[]), \
                 self.assertLogs(level="INFO") as logs:
             _run_loop(cfg_legacy_on, stop_event, store=store, gateway=None)
         legacy_poll.assert_not_called()
@@ -1516,12 +1516,12 @@ class WeeklyTests(unittest.TestCase):
 
 class FridaySchedulerReliabilityTests(unittest.TestCase):
     def setUp(self):
-        from contributor_bot.weekly import reset_org_members_cache, reset_weekly_scheduler_state
+        from aria.engagement.weekly import reset_org_members_cache, reset_weekly_scheduler_state
         reset_org_members_cache()
         reset_weekly_scheduler_state()
 
     def tearDown(self):
-        from contributor_bot.weekly import reset_org_members_cache, reset_weekly_scheduler_state
+        from aria.engagement.weekly import reset_org_members_cache, reset_weekly_scheduler_state
         reset_org_members_cache()
         reset_weekly_scheduler_state()
 
@@ -1572,9 +1572,9 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
         import tempfile
         from datetime import datetime, timezone
         from pathlib import Path
-        from contributor_bot.interactions import handle_interaction
-        from contributor_bot.store import Store
-        from contributor_bot.weekly import (
+        from aria.core.interactions import handle_interaction
+        from aria.core.store import Store
+        from aria.engagement.weekly import (
             build_weekly_chunks,
             post_weekly_if_due,
             week_key,
@@ -1599,14 +1599,14 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
 
         # Thursday evening Nov 26, 2026: manual /merged-this-week runs and posts.
         thu_evening = datetime(2026, 11, 27, 1, 0, tzinfo=timezone.utc)  # Thu 8:00 PM Toronto
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_gh):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_gh):
             chunks = build_weekly_chunks(cfg, store, thu_evening, guild=guild)
         self.assertEqual(len(chunks), 1)
         # Manual run must NOT touch merged_weeks in SQLite.
         self.assertFalse(store.merged_week_posted("BerriAI/litellm", "2026-W48"))
 
         # Even invoking handle_interaction for /merged-this-week as a mod does not mark merged_weeks.
-        with mock.patch("contributor_bot.interactions.threading.Thread"):
+        with mock.patch("aria.core.interactions.threading.Thread"):
             resp = handle_interaction(cfg, store, {
                 "type": 2,
                 "guild_id": "333",
@@ -1628,7 +1628,7 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
 
         posted = []
         send = lambda ch, _tok, msg: posted.append((ch, msg))
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_gh), \
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_gh), \
                 self.assertLogs(level="INFO") as post_logs:
             result = post_weekly_if_due(cfg, store, fri_afternoon, post=send, guild=guild)
         self.assertIsNotNone(result)
@@ -1651,8 +1651,8 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
         import tempfile
         from datetime import datetime, timezone
         from pathlib import Path
-        from contributor_bot.store import Store
-        from contributor_bot.weekly import WEEKLY_ZERO_MATCH_RETRY_SECONDS, post_weekly_if_due
+        from aria.core.store import Store
+        from aria.engagement.weekly import WEEKLY_ZERO_MATCH_RETRY_SECONDS, post_weekly_if_due
 
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
@@ -1670,20 +1670,20 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
         send = lambda ch, _tok, msg: posted.append((ch, msg))
 
         # Transient 0-match run with member_count > 0 must NOT mark merged_weeks in SQLite.
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=self._make_fake_github(include_match=False)):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=self._make_fake_github(include_match=False)):
             self.assertIsNone(post_weekly_if_due(cfg, store, fri, post=send, guild=guild, clock=lambda: now_mono[0]))
         self.assertFalse(store.merged_week_posted("BerriAI/litellm", "2026-W48"))
         self.assertEqual(posted, [])
 
         # Within the backoff window, next 60s tick defers without hitting GitHub.
         now_mono[0] += 60.0
-        with mock.patch("contributor_bot.weekly.github_get_json") as gh_mock:
+        with mock.patch("aria.engagement.weekly.github_get_json") as gh_mock:
             self.assertIsNone(post_weekly_if_due(cfg, store, fri, post=send, guild=guild, clock=lambda: now_mono[0]))
         gh_mock.assert_not_called()
 
         # After backoff expires, a healthy run succeeds and posts!
         now_mono[0] += WEEKLY_ZERO_MATCH_RETRY_SECONDS + 1.0
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=self._make_fake_github(include_match=True)):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=self._make_fake_github(include_match=True)):
             result = post_weekly_if_due(cfg, store, fri, post=send, guild=guild, clock=lambda: now_mono[0])
         self.assertIsNotNone(result)
         self.assertEqual(len(posted), 1)
@@ -1693,8 +1693,8 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
         import tempfile
         from datetime import datetime, timezone
         from pathlib import Path
-        from contributor_bot.store import Store
-        from contributor_bot.weekly import post_weekly_if_due
+        from aria.core.store import Store
+        from aria.engagement.weekly import post_weekly_if_due
 
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
@@ -1717,8 +1717,8 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
     def test_main_run_loop_watchdog_runs_weekly_check_and_survives_exceptions(self):
         import tempfile
         from pathlib import Path
-        from contributor_bot.main import _run_loop
-        from contributor_bot.store import Store
+        from aria.main import _run_loop
+        from aria.core.store import Store
 
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
@@ -1749,8 +1749,8 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
                 raise RuntimeError("transient network error")
             return "posted"
 
-        with mock.patch("contributor_bot.main.post_weekly_if_due", side_effect=flaky_weekly), \
-                mock.patch("contributor_bot.weekly.fetch_recent_messages", return_value=[]), \
+        with mock.patch("aria.main.post_weekly_if_due", side_effect=flaky_weekly), \
+                mock.patch("aria.engagement.weekly.fetch_recent_messages", return_value=[]), \
                 self.assertLogs(level="INFO") as logs:
             _run_loop(cfg, stop_event, store=store, gateway=None)
 
@@ -1761,7 +1761,7 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
             self.assertLessEqual(call_args.args[0], 60.0)
 
     def test_gateway_run_reconnects_after_unexpected_exit(self):
-        from contributor_bot.gateway import Gateway
+        from aria.core.gateway import Gateway
 
         gw = Gateway()
         attempts = {"count": 0}
@@ -1775,7 +1775,7 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
 
         gw._serve = fake_serve
         cfg = Config("tok", "123", "456")
-        with mock.patch("contributor_bot.gateway._load_discord", return_value=object()), \
+        with mock.patch("aria.core.gateway._load_discord", return_value=object()), \
                 mock.patch.object(gw._stop, "wait", return_value=False), \
                 self.assertLogs(level="WARNING") as logs:
             gw._run(cfg, None)
@@ -1787,8 +1787,8 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
         import tempfile
         from datetime import datetime, timezone
         from pathlib import Path
-        from contributor_bot.store import Store
-        from contributor_bot.weekly import post_weekly_if_due
+        from aria.core.store import Store
+        from aria.engagement.weekly import post_weekly_if_due
 
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
@@ -1800,7 +1800,7 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
         send = lambda ch, _tok, msg: posted.append((ch, msg))
         sat = datetime(2026, 11, 28, 15, 0, tzinfo=timezone.utc)  # Saturday (outside Friday window)
 
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=self._make_fake_github(include_match=True)):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=self._make_fake_github(include_match=True)):
             result = post_weekly_if_due(cfg, store, sat, post=send, guild=guild, force=True)
         self.assertIsNotNone(result)
         self.assertEqual(len(posted), 1)
@@ -1811,9 +1811,9 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from types import SimpleNamespace
-        from contributor_bot.gateway import _bind_command_tree, _dispatch_command
-        from contributor_bot.interactions import MERGED_SLASH_COMMANDS, handle_interaction
-        from contributor_bot.store import Store
+        from aria.core.gateway import _bind_command_tree, _dispatch_command
+        from aria.core.interactions import MERGED_SLASH_COMMANDS, handle_interaction
+        from aria.core.store import Store
 
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
@@ -1892,7 +1892,7 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
             member = {"user": {"id": "111"}}
             if perms is not None:
                 member["permissions"] = perms
-            with mock.patch("contributor_bot.interactions.threading.Thread") as thread_cls:
+            with mock.patch("aria.core.interactions.threading.Thread") as thread_cls:
                 resp = handle_interaction(cfg, store, {
                     "type": 2,
                     "guild_id": "333",
@@ -1942,7 +1942,7 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
             response=_RecordingResponse(),
             followup=SimpleNamespace(send=record_followup),
         )
-        with mock.patch("contributor_bot.interactions._merged_preview") as preview_mock:
+        with mock.patch("aria.core.interactions._merged_preview") as preview_mock:
             asyncio.run(_dispatch_command(None, non_mod_interaction, cfg, store))
         self.assertEqual(followups, [("only mods can run this", True)])
         preview_mock.assert_not_called()
@@ -1954,7 +1954,7 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
             1 << 13,  # manage_messages
             1 << 40,  # moderate_members
         ):
-            with mock.patch("contributor_bot.interactions.threading.Thread") as thread_cls:
+            with mock.patch("aria.core.interactions.threading.Thread") as thread_cls:
                 resp = handle_interaction(cfg, store, {
                     "type": 2,
                     "guild_id": "333",
@@ -1972,15 +1972,15 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
         import tempfile
         from datetime import datetime, timezone
         from pathlib import Path
-        from contributor_bot.matcher import (
+        from aria.engagement.matcher import (
             DiscordMemberInfo,
             GitHubAuthorProfile,
             _MemberIndex,
             _run_guild_coro,
             score_author_against_members,
         )
-        from contributor_bot.store import Store
-        from contributor_bot.weekly import build_weekly_report, post_weekly_if_due
+        from aria.core.store import Store
+        from aria.engagement.weekly import build_weekly_report, post_weekly_if_due
 
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
@@ -2005,7 +2005,7 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
 
         posted = []
         send = lambda ch, _tok, msg: posted.append((ch, msg))
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=recording_github), \
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=recording_github), \
                 self.assertLogs(level="INFO") as logs:
             result = post_weekly_if_due(cfg, store, fri, post=send, guild=guild)
         self.assertIsNotNone(result)
@@ -2059,7 +2059,7 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
                 }
             raise AssertionError(f"Unexpected enrichment call after deadline: {url}")
 
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fuzzy_github):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fuzzy_github):
             report = build_weekly_report(
                 cfg,
                 store,
@@ -2106,7 +2106,7 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
 
         # 5) Unexpected build failure in post_weekly_if_due logs an exception clearly.
         store.clear_merged_week("BerriAI/litellm", "2026-W48")
-        with mock.patch("contributor_bot.weekly.build_weekly_report", side_effect=RuntimeError("boom")), \
+        with mock.patch("aria.engagement.weekly.build_weekly_report", side_effect=RuntimeError("boom")), \
                 self.assertLogs(level="ERROR") as err_logs:
             with self.assertRaises(RuntimeError):
                 post_weekly_if_due(cfg, store, fri, post=send, guild=guild)
@@ -2117,9 +2117,9 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
         import tempfile
         from datetime import datetime, timezone
         from pathlib import Path
-        from contributor_bot.interactions import _finish_merged_preview
-        from contributor_bot.store import Store
-        from contributor_bot.weekly import post_weekly_if_due
+        from aria.core.interactions import _finish_merged_preview
+        from aria.core.store import Store
+        from aria.engagement.weekly import post_weekly_if_due
 
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
@@ -2162,15 +2162,15 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
 
         # 2) Running ephemeral /merged-this-week preview in #announcements on Friday >= 10:00
         # must NEVER mark merged_weeks (nothing was posted publicly).
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_gh), \
-                mock.patch("contributor_bot.interactions.edit_original_interaction"), \
-                mock.patch("contributor_bot.interactions.post_interaction_followup"):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_gh), \
+                mock.patch("aria.core.interactions.edit_original_interaction"), \
+                mock.patch("aria.core.interactions.post_interaction_followup"):
             _finish_merged_preview(cfg, store, "tok", "444", channel_id="456", guild=guild, now=fri_after)
         self.assertFalse(store.merged_week_posted("BerriAI/litellm", "2026-W48"))
 
         # 3) Scheduler catch-up posts publicly to #announcements and marks 2026-W48 via='scheduler'.
         posted = []
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_gh):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_gh):
             res = post_weekly_if_due(
                 cfg,
                 store,
@@ -2190,7 +2190,7 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
         restarted = Store(db_path)
         self.addCleanup(restarted.close)
         self.assertTrue(restarted.merged_week_posted("BerriAI/litellm", "2026-W48"))
-        with mock.patch("contributor_bot.weekly.github_get_json", side_effect=fake_gh):
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_gh):
             again = post_weekly_if_due(
                 cfg,
                 restarted,

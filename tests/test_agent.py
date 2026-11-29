@@ -10,8 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from contributor_bot.config import Config, get_config
-from contributor_bot.gateway import (
+from aria.core.config import Config, get_config
+from aria.core.gateway import (
     DEFAULT_BOT_STATUS_TEXT,
     ROTATING_BOT_STATUSES,
     build_intents,
@@ -27,8 +27,8 @@ from contributor_bot.gateway import (
     tree_handles,
     _interaction_payload,
 )
-from contributor_bot.interactions import handle_interaction
-from contributor_bot.review_agent import (
+from aria.core.interactions import handle_interaction
+from aria.pr_review.review_agent import (
     MODEL_OUTPUT_TOKENS,
     STEP_SAFETY_CEILING,
     SYSTEM_PROMPT,
@@ -46,16 +46,16 @@ from contributor_bot.review_agent import (
     step_cap,
     tool_ping_maintainer,
 )
-from contributor_bot.review_job import (
+from aria.pr_review.review_job import (
     _finish_recheck,
     _recheck_command,
     handle_thread_message,
     message_decision,
     recheck_followup_text,
 )
-from contributor_bot.review_github import Snapshot
-from contributor_bot.reviews import classify_review_request, with_blocking, assess_gate
-from contributor_bot.store import Store
+from aria.pr_review.review_github import Snapshot
+from aria.pr_review.reviews import classify_review_request, with_blocking, assess_gate
+from aria.core.store import Store
 
 HEAD = "ab" * 20
 BOTS = ("cursor[bot]", "greptile-apps[bot]", "veria-ai[bot]")
@@ -250,9 +250,9 @@ class ToolTests(unittest.TestCase):
             state="open", mergeable=True, mergeable_state="clean", author_login="octocat",
             author_id=5, base_sha="cd" * 20,
         )
-        with mock.patch("contributor_bot.review_agent.gather_snapshot", return_value=snapshot), \
-                mock.patch("contributor_bot.review_agent.github_get_json", side_effect=fake_get), \
-                mock.patch("contributor_bot.api.post_issue_comment", side_effect=AssertionError("github write")):
+        with mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=snapshot), \
+                mock.patch("aria.pr_review.review_agent.github_get_json", side_effect=fake_get), \
+                mock.patch("aria.core.api.post_issue_comment", side_effect=AssertionError("github write")):
             listed = json.loads(execute_tool(self.ctx, "list_files", {}))
             diff = json.loads(execute_tool(self.ctx, "read_file_diff", {"path": "litellm/proxy/server.py"}))
             full = json.loads(execute_tool(self.ctx, "read_file", {"path": "litellm/proxy/server.py", "ref": "head"}))
@@ -301,7 +301,7 @@ class ClassifyAndFollowupTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         store = Store(str(Path(directory.name) / "roles.db"))
         self.addCleanup(store.close)
-        from contributor_bot.schedule import UTC, iso
+        from aria.core.schedule import UTC, iso
         from datetime import datetime
         now = iso(datetime.now(UTC))
         store.save_review_thread(
@@ -310,7 +310,7 @@ class ClassifyAndFollowupTests(unittest.TestCase):
         )
         store.mark_review_done("BerriAI/litellm", 12, now, HEAD)
         config = _config()
-        with mock.patch("contributor_bot.review_job.perform_review", return_value={"status": "cooldown"}) as review:
+        with mock.patch("aria.pr_review.review_job.perform_review", return_value={"status": "cooldown"}) as review:
             handle_thread_message(config, store, {
                 "channel_id": "900",
                 "content": "i fixed it, check again",
@@ -382,7 +382,7 @@ class GatewayTests(unittest.TestCase):
 
     def test_missing_discord_py_stays_offline(self):
         config = Config("token", "123", "456")
-        with mock.patch("contributor_bot.gateway._load_discord", side_effect=ImportError):
+        with mock.patch("aria.core.gateway._load_discord", side_effect=ImportError):
             gateway = start_gateway(config, None)
             self.assertIsNotNone(gateway._thread)
             gateway._thread.join(timeout=2)
@@ -478,7 +478,7 @@ class RecheckThreadTests(unittest.TestCase):
         self.store = Store(str(Path(self.directory.name) / "roles.db"))
         self.addCleanup(self.store.close)
         self.config = _config()
-        from contributor_bot.schedule import UTC, iso
+        from aria.core.schedule import UTC, iso
         from datetime import datetime
         self.now = iso(datetime.now(UTC))
         self.store.save_review_thread(
@@ -500,7 +500,7 @@ class RecheckThreadTests(unittest.TestCase):
         # A resolved parent must not replace the raw thread id.
         interaction.channel = SimpleNamespace(id="777", parent_id=None, type=SimpleNamespace(value=0))
         self.assertEqual(interaction_place(interaction)["channel_id"], "900")
-        with mock.patch("contributor_bot.review_job._spawn") as spawn:
+        with mock.patch("aria.pr_review.review_job._spawn") as spawn:
             response = handle_interaction(self.config, self.store, payload)
         self.assertEqual(response["type"], 5)
         self.assertEqual(response["data"]["flags"], 64)
@@ -510,7 +510,7 @@ class RecheckThreadTests(unittest.TestCase):
     def test_cooldown_and_budget_are_shown_and_errors_are_logged(self):
         self.store.mark_review_done("BerriAI/litellm", 12, self.now, HEAD)
         payload = _interaction_payload(_thread_interaction())
-        with mock.patch("contributor_bot.review_job._post") as posted:
+        with mock.patch("aria.pr_review.review_job._post") as posted:
             response = _recheck_command(self.config, self.store, payload)
         self.assertEqual(response["type"], 4)
         self.assertIn("checked recently", response["data"]["content"])
@@ -518,14 +518,14 @@ class RecheckThreadTests(unittest.TestCase):
         self.assertIn("ran out of budget", recheck_followup_text({
             "status": "budget", "detail": "ran out of budget for today. try again tomorrow.",
         }))
-        with mock.patch("contributor_bot.review_job.perform_review", return_value={
+        with mock.patch("aria.pr_review.review_job.perform_review", return_value={
             "status": "budget", "thread_id": "900",
             "detail": "ran out of budget for today. try again tomorrow.",
-        }), mock.patch("contributor_bot.review_job.edit_original_interaction") as edit:
+        }), mock.patch("aria.pr_review.review_job.edit_original_interaction") as edit:
             _finish_recheck(self.config, self.store, 12, "444", "tokentoken")
         self.assertIn("ran out of budget", edit.call_args.args[2]["content"])
-        with mock.patch("contributor_bot.review_job.perform_review", side_effect=RuntimeError("boom")), \
-                mock.patch("contributor_bot.review_job.edit_original_interaction") as failed, \
+        with mock.patch("aria.pr_review.review_job.perform_review", side_effect=RuntimeError("boom")), \
+                mock.patch("aria.pr_review.review_job.edit_original_interaction") as failed, \
                 self.assertLogs(level="ERROR") as logs:
             _finish_recheck(self.config, self.store, 12, "444", "tokentoken")
         self.assertTrue(any("Recheck failed" in line for line in logs.output))
@@ -541,7 +541,7 @@ class RecheckThreadTests(unittest.TestCase):
         self.assertFalse(message_is_thread(
             SimpleNamespace(channel=SimpleNamespace(id="555", type=None)), self.store,
         ))
-        with mock.patch("contributor_bot.review_job.perform_review", return_value={"status": "posted"}) as review:
+        with mock.patch("aria.pr_review.review_job.perform_review", return_value={"status": "posted"}) as review:
             handle_thread_message(self.config, self.store, {
                 "channel_id": "900",
                 "content": "check again",
@@ -615,7 +615,7 @@ class AgentsSdkTests(unittest.TestCase):
     def _run(self, config, run, env=None):
         sdk, calls = self._sdk(run)
         ctx = ReviewContext(config=config, store=None, number=12, thread_id="900")
-        with mock.patch("contributor_bot.review_agent._load_sdk", return_value=sdk), \
+        with mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk), \
                 mock.patch.dict(os.environ, env or {}, clear=False):
             if env is None:
                 os.environ.pop("OPENAI_API_KEY", None)
@@ -623,7 +623,7 @@ class AgentsSdkTests(unittest.TestCase):
         return result, calls
 
     def test_runner_uses_litellm_model_and_disables_tracing_without_an_openai_key(self):
-        from contributor_bot.routing import STRONG_REVIEW_MODEL
+        from aria.core.routing import STRONG_REVIEW_MODEL
 
         config = replace(_config(), review_model="anthropic/claude-sonnet-4-5", review_usage_cap=0, review_timeout_seconds=0)
 

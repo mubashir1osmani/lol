@@ -21,21 +21,13 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-from contributor_bot import (
-    engagement_agent,
-    pr_review_agent,
-    review_agent,
-    review_job,
-    review_llm,
-    review_planner,
-    roles_sync,
-    routing,
-    support_agent,
-    tracing,
-)
-from contributor_bot.config import Config, get_config
-from contributor_bot.schedule import UTC
-from contributor_bot.store import Store
+from aria.core import routing, tracing
+from aria.engagement import engagement_agent, roles_sync
+from aria.pr_review import pr_review_agent, review_agent, review_job, review_llm, review_planner
+from aria.support import support_agent
+from aria.core.config import Config, get_config
+from aria.core.schedule import UTC
+from aria.core.store import Store
 
 
 class _FakeSpan:
