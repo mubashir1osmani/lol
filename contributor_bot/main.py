@@ -221,7 +221,6 @@ def start_contributor_roles(config):
         config.contributor_roles_enabled
         or config.pr_review_enabled
         or config.pr_board_enabled
-        or config.support_agent_enabled
         or (config.merged_weekly_enabled and bool(config.discord_guild_id))
     )
     if not features and not os.environ.get("PORT", "").strip():
@@ -280,18 +279,23 @@ def start_contributor_roles(config):
             "PR review agent is on for %s using %s. It only posts in Discord.",
             ", ".join(config.review_channel_ids), config.review_model,
         )
-    if config.support_agent_enabled:
-        if config.support_agent_channel_ids:
-            logging.info(
-                "Support agent is on for channels %s (KB refresh every %dh).",
-                ", ".join(config.support_agent_channel_ids),
-                config.support_kb_refresh_hours,
-            )
-        else:
-            logging.warning(
-                "SUPPORT_AGENT_ENABLED=true but SUPPORT_AGENT_CHANNEL_IDS is empty; "
-                "support_agent will stay quiet until channels are allowlisted."
-            )
+    if config.support_agent_channel_ids:
+        logging.info(
+            "Support agent is on for allowlisted channels %s (KB refresh every %dh).",
+            ", ".join(config.support_agent_channel_ids),
+            config.support_kb_refresh_hours,
+        )
+    elif config.support_agent_exclude_channel_ids:
+        logging.info(
+            "Support agent is on for all readable guild channels/threads except %s (KB refresh every %dh).",
+            ", ".join(config.support_agent_exclude_channel_ids),
+            config.support_kb_refresh_hours,
+        )
+    else:
+        logging.info(
+            "Support agent is on for all readable guild channels/threads (KB refresh every %dh).",
+            config.support_kb_refresh_hours,
+        )
     if config.contributor_roles_enabled:
         if not config.roles_announce_enabled:
             logging.info("Role announcements disabled (ROLES_ANNOUNCE_ENABLED=false); roles will be granted silently")
@@ -305,7 +309,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
     from .support_agent import refresh_knowledge_base
 
     reviews = bool(config.pr_review_enabled and store is not None)
-    support_kb = bool(config.support_agent_enabled and store is not None)
+    support_kb = store is not None
     weekly_watchdog = bool(config.merged_weekly_enabled and store is not None)
     roles_daily = bool(config.contributor_roles_enabled and store is not None)
     pr_board_sync = False

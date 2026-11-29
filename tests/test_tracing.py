@@ -719,6 +719,7 @@ class AgentSpanWrappingTests(unittest.TestCase):
         self.assertIn("pr_review_classifier", chain_names)
         self.assertNotIn("discord_qa", agent_names)
         self.assertNotIn("message_router", agent_names)
+        self.assertNotIn("route_message", agent_names)
         self.assertNotIn("role_matcher", agent_names)
         self.assertNotIn("weekly_summary", agent_names)
 
