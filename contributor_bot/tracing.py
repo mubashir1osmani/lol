@@ -377,14 +377,35 @@ def install_tracer_provider(provider) -> None:
         _configured = True
 
 
+def disable_openai_agents_tracing() -> bool:
+    """Unconditionally disable OpenAI Agents SDK trace export (we trace via Lens only).
+
+    Imports ``agents`` lazily so stdlib-only tests and environments without the
+    SDK do not fail. Returns True if ``agents.set_tracing_disabled(True)`` ran.
+    """
+    try:
+        import agents
+    except ImportError:
+        return False
+    set_disabled = getattr(agents, "set_tracing_disabled", None)
+    if callable(set_disabled):
+        set_disabled(True)
+        return True
+    return False
+
+
 def configure_litellm_tracing(env: Mapping[str, str] | None = None) -> bool:
     """Enable LiteLLM's native Lens callback iff ``LENS_URL`` and ``LENS_TRACING_KEY`` are set.
 
-    No-op (does not import ``litellm`` or ``opentelemetry``) when either env var
-    is unset or blank. Guards missing ``litellm`` or missing native Lens symbols
-    so the bot starts cleanly even on older ``litellm`` builds. Idempotent.
+    Always disables OpenAI Agents SDK tracing when the ``agents`` package is
+    installed (tracing goes to Lens only, never OpenAI). No-op for LiteLLM Lens
+    callback (does not import ``litellm`` or ``opentelemetry``) when either env
+    var is unset or blank. Guards missing ``litellm`` or missing native Lens
+    symbols so the bot starts cleanly even on older ``litellm`` builds. Idempotent.
     """
     global _configured, _native_lens_enabled, _atexit_registered
+
+    disable_openai_agents_tracing()
 
     url, key = lens_config(env)
     if not (url and key):

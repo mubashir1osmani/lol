@@ -11,7 +11,6 @@ import contextvars
 import inspect
 import json
 import logging
-import os
 import re
 import shutil
 import subprocess
@@ -45,6 +44,7 @@ from .reviews import (
     render_review,
     resolve_verdict,
     split_discord_messages,
+    summarize_workflow_runs,
     tag_line,
     verify_findings,
 )
@@ -75,10 +75,11 @@ _BASE_SYSTEM_PROMPT = (
     "   - provider_layout: call sibling_layout(endpoint) and compare against two siblings (transformation.py/handler.py, @client, HTTPHandler.post/get, _is_async, get_provider_*_config).\n"
     "   - lifetime: find who holds the resource beyond one request (guardrail __init__, closures, module globals) and check whether it survives eviction/close.\n"
     "   - auth_identities / sdk_without_proxy / hot_path: state the outcome per identity (litellm-dashboard UI_TEAM_ID, master key, JWT, no-team user); "
-    "breaking SDK-only callers when llm_router is None is a bug even if proxy works; "
-    "on hot paths check per-request CPU and memory cost of any new regex, scanning loop, or compilation on large escape-heavy inputs.\n"
+    "breaking SDK-only callers when llm_router is None is a bug (not a suggestion) even if proxy works; "
+    "on hot paths — and whenever standards_signals.hot_path_regex_signals is non-empty — evaluate the per-request or per-chunk CPU, backtracking, and memory allocation cost of every flagged regex call or scanning loop on large escape-heavy payloads.\n"
     "   - live_proof_in_body: check PR body for live-call proof on LLM translation PRs (AGENTS.md:49); put missing proof in summary only.\n"
     "   - If the PR patches around the root cause, mark that finding root_cause=true so it ranks first and name the exact file and function where the real fix belongs.\n"
+    "   - As soon as you confirm a real defect (blocker or bug), call note_finding(...) to record it in your scratchpad so it is never lost if you approach the turn ceiling.\n"
     "3. Evidence rules (strict):\n"
     "   - Any claim that something is 'not allowed', 'banned', or violates a rule MUST quote repo_rules text with file:line.\n"
     "   - Maintainer house rule exception: contributors should not add or change .md files at all, so flag any added or modified .md file in a contributor PR (no exemptions for AGENTS.md, .github/, or docs/; also enforced deterministically and never filtered out).\n"
@@ -90,14 +91,17 @@ _BASE_SYSTEM_PROMPT = (
     "   - Inline imports (PLC0415 is not run in litellm CI; never in tests/; never blocking; at most a nit in new non-test code).\n"
     "   - Pre-existing lint counts the PR does not raise (lint_delta <= 0), or legacy-file style in a small fix.\n"
     "   - Speculation without a concrete trigger and concrete bad outcome.\n"
-    "5. Ranking, verdict, and format (strict):\n"
-    "   - Severity: blocker > bug > suggestion > nit. Max 5 inline findings, max 1 nit. If 2+ blockers exist, drop nits and suggestions.\n"
-    f"   - Verdict: any blocker -> \"{VERDICT_BELOW_STANDARDS}\"; any bug or red/pending/action_required gate -> \"{VERDICT_NEEDS_WORK}\"; "
-    f"\"{VERDICT_LOOKS_GOOD}\" requires zero blocker/bug findings plus a green gate (leave findings empty).\n"
-    "   - Each inline finding has severity, path, line, text (15-25 words, problem then concrete fix, plain lowercase engineering prose), evidence ({quote, rule, callers, lint_delta, sibling}), and root_cause.\n"
+    "5. Ranking, verdict, and maintainer voice (strict):\n"
+    "   - Internal JSON fields only: severity (blocker > bug > suggestion > nit) and verdict "
+    f"(any blocker -> \"{VERDICT_BELOW_STANDARDS}\"; any bug or red/pending/action_required gate -> \"{VERDICT_NEEDS_WORK}\"; "
+    f"\"{VERDICT_LOOKS_GOOD}\" requires zero blocker/bug findings plus a green gate with empty findings). "
+    "Max 5 inline findings, max 1 nit; if 2+ blockers exist, drop nits and suggestions.\n"
+    "   - Write each finding's text (15-25 words) and optional summary the way an experienced, friendly LiteLLM maintainer writes on GitHub: "
+    "use conversational first person ('I'd...'), be direct about what blocks merge, briefly explain why, suggest a concrete fix (with code pointers or short snippets when useful), "
+    "and ask a question when unsure instead of asserting.\n"
+    "   - NEVER put verdict labels ('doesn't meet our standards', 'needs work', 'rejected'), severity tags ([blocker]/[bug]), rubric jargon, bot-speak, harsh wording, all-caps, no headings, no emojis, and no em-dashes in finding text or summary.\n"
     "   - Anchor only to real lines in the diff (or verified broken caller lines with verbatim evidence.quote). "
     "PR body, CI, GitHub Actions approval, and bot-review findings go in summary, NEVER inline on a source file.\n"
-    "   - No praise padding, no headings, no emojis, no em-dashes, no hedging, and no PR summary.\n"
     "6. Call submit_verdict once with verdict, findings, and optional summary (1-4 short sentences for non-code items only). "
     "If a check could not be completed (tool error, file too large), say so in summary instead of guessing.\n"
     "   - For a new third-party provider, note plainly that we do not have credentials to test it and ask for e2e proof.\n"
@@ -137,10 +141,83 @@ MAX_READ_FILE_CHARS = 4500
 MODEL_OUTPUT_TOKENS = 8192
 # Unlimited steps still stop here so a tool loop cannot run forever or blow cost budget.
 STEP_SAFETY_CEILING = 24
+_WRAP_UP_NOTICE = (
+    "BUDGET NOTICE: you have used ~75% of your turn budget. Start wrapping up your "
+    "investigation, record any confirmed defects with note_finding if not already noted, "
+    "and call submit_verdict soon with what you have."
+)
 _FINAL_TURN_SUBMIT_NOTICE = (
     "FINAL TURN: you have reached the step limit. Stop investigating and call "
     "submit_verdict right now with the evidence you already have."
 )
+
+
+def _format_noted_findings_digest(noted_findings: list[dict]) -> str:
+    if not noted_findings:
+        return ""
+    lines = ["Confirmed findings already recorded in your scratchpad (MUST be included in submit_verdict unless explicitly disproved):"]
+    for idx, item in enumerate(noted_findings[:8], start=1):
+        sev = str(item.get("severity") or SEVERITY_BUG)
+        path = str(item.get("path") or "")
+        line = item.get("line")
+        loc = f"{path}:{line}" if path and line else path
+        desc = str(item.get("text") or item.get("reason") or "").strip()
+        sugg = str(item.get("suggestion") or "").strip()
+        detail = f"{desc} ({sugg})" if (desc and sugg and not item.get("text")) else (desc or sugg)
+        lines.append(f"{idx}. [{sev}] {loc} - {_clip(detail, 260)}")
+    return "\n".join(lines)
+
+
+def _build_final_turn_notice(noted_findings: list[dict] | None = None) -> str:
+    digest = _format_noted_findings_digest(noted_findings or [])
+    if not digest:
+        return _FINAL_TURN_SUBMIT_NOTICE
+    return f"{_FINAL_TURN_SUBMIT_NOTICE}\n\n{digest}"
+
+
+def _digest_recent_input_items(input_items: list, *, max_chars: int = 3500) -> str:
+    """Build a compact digest of recent assistant thoughts and tool outputs for MaxTurnsExceeded recovery."""
+    if not input_items:
+        return ""
+    snippets: list[str] = []
+    for item in input_items[-18:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or item.get("type") or "")
+        if role == "assistant":
+            content = item.get("content")
+            text = ""
+            if isinstance(content, str):
+                text = content.strip()
+            elif isinstance(content, list):
+                parts = [
+                    str(p.get("text") or "")
+                    for p in content
+                    if isinstance(p, dict) and p.get("text")
+                ]
+                text = " ".join(parts).strip()
+            if text:
+                snippets.append(f"assistant: {_clip(text, 500)}")
+        elif role in {"function_call_output", "tool"}:
+            out = str(item.get("output") or item.get("content") or "").strip()
+            if out and not out.startswith('{"deduplicated"'):
+                snippets.append(f"tool_result: {_clip(out, 450)}")
+    joined = "\n".join(snippets)
+    if len(joined) > max_chars:
+        joined = joined[-max_chars:]
+    return joined
+
+
+def _build_recovery_prompt(
+    base_prompt: str,
+    noted_findings: list[dict] | None,
+    last_input_items: list | None,
+) -> str:
+    parts = [base_prompt, _build_final_turn_notice(noted_findings)]
+    digest = _digest_recent_input_items(last_input_items or [])
+    if digest:
+        parts.append(f"Recent investigation notes before hitting the turn ceiling:\n{digest}")
+    return "\n\n".join(parts)
 _GENERATED_OR_LOCK_SUFFIXES = (
     ".lock",
     ".min.js",
@@ -535,6 +612,33 @@ TOOLS = [
         ["message_id", "content"],
     ),
     _tool(
+        "note_finding",
+        "Record a confirmed candidate defect in the running findings scratchpad as soon as you discover it, so a forced final-turn submit never loses it.",
+        {
+            "severity": {
+                "type": "string",
+                "enum": [SEVERITY_BLOCKER, SEVERITY_BUG, SEVERITY_SUGGESTION, SEVERITY_NIT],
+            },
+            "path": {"type": "string"},
+            "line": {"type": ["integer", "null"]},
+            "text": {"type": "string"},
+            "reason": {"type": "string"},
+            "suggestion": {"type": "string"},
+            "evidence": {
+                "type": "object",
+                "properties": {
+                    "quote": {"type": ["string", "null"]},
+                    "rule": {"type": ["string", "null"]},
+                    "callers": {"type": ["array", "null"], "items": {"type": "string"}},
+                    "lint_delta": {"type": ["string", "object", "null"]},
+                    "sibling": {"type": ["string", "null"]},
+                },
+            },
+            "root_cause": {"type": "boolean"},
+        },
+        ["path"],
+    ),
+    _tool(
         "submit_verdict",
         "Post the review verdict. verdict must be one of: looks good, needs work, doesn't meet our standards. "
         "findings is a list of at most 5 inline findings (max 1 nit; drop nit/suggestions if 2+ blockers). "
@@ -636,6 +740,9 @@ class ReviewContext:
     rules_corpus: str = ""
     risk_map: dict | None = None
     seen_tool_calls: set = field(default_factory=set)
+    noted_findings: list = field(default_factory=list)
+    last_input_items: list = field(default_factory=list)
+    forced_final_turn: bool = False
 
 
 def _safe_path(path: object) -> str:
@@ -1531,7 +1638,16 @@ def tool_get_ci(ctx: ReviewContext, _args: dict) -> str:
         for wf in (wf_runs or [])[:20]
         if isinstance(wf, dict)
     ]
-    return _json({"checks": runs, "workflow_runs": wf_summary, "combined_state": pull.combined_state})
+    payload: dict = {"checks": runs, "workflow_runs": wf_summary, "combined_state": pull.combined_state}
+    if wf_runs is not None:
+        wf_info = summarize_workflow_runs(wf_runs)
+        payload["workflow_runs_summary"] = {
+            "total": wf_info["total"],
+            "action_required": len(wf_info["action_required"]),
+            "failing": len(wf_info["failing"]),
+            "pending": len(wf_info["pending"]),
+        }
+    return _json(payload)
 
 
 def tool_review_bundle(ctx: ReviewContext, _args: dict) -> str:
@@ -1632,17 +1748,12 @@ def tool_review_bundle(ctx: ReviewContext, _args: dict) -> str:
         "standards_signals": signals,
     }
     if wf_runs is not None:
-        action_req_count = sum(
-            1 for wf in wf_runs
-            if isinstance(wf, dict)
-            and (
-                str(wf.get("status") or "").lower() == "action_required"
-                or str(wf.get("conclusion") or "").lower() == "action_required"
-            )
-        )
+        wf_info = summarize_workflow_runs(wf_runs)
         payload["workflow_runs_summary"] = {
-            "total": len(wf_runs),
-            "action_required": action_req_count,
+            "total": wf_info["total"],
+            "action_required": len(wf_info["action_required"]),
+            "failing": len(wf_info["failing"]),
+            "pending": len(wf_info["pending"]),
         }
     if eq_shas:
         payload["equivalent_head_shas"] = list(eq_shas)
@@ -1725,6 +1836,76 @@ def _extract_findings(args: dict) -> list:
     return items
 
 
+def _merge_noted_findings(submitted: list, noted: list) -> list:
+    """Merge scratchpad findings into a forced submit without duplicating existing entries."""
+    merged = list(submitted)
+    seen: set[tuple[str, int | None]] = set()
+    seen_prefix: set[tuple[str, str]] = set()
+    for item in merged:
+        if not isinstance(item, dict):
+            continue
+        p = str(item.get("path") or "").strip().lower()
+        ln = item.get("line") if isinstance(item.get("line"), int) else None
+        if p and ln is not None:
+            seen.add((p, ln))
+        desc = str(item.get("text") or item.get("reason") or "").strip().lower()[:40]
+        if p and desc:
+            seen_prefix.add((p, desc))
+    for item in noted:
+        if not isinstance(item, dict):
+            continue
+        p = str(item.get("path") or "").strip().lower()
+        ln = item.get("line") if isinstance(item.get("line"), int) else None
+        desc = str(item.get("text") or item.get("reason") or "").strip().lower()[:40]
+        if (p and ln is not None and (p, ln) in seen) or (p and desc and (p, desc) in seen_prefix):
+            continue
+        merged.append(dict(item))
+        if p and ln is not None:
+            seen.add((p, ln))
+        if p and desc:
+            seen_prefix.add((p, desc))
+    return merged
+
+
+def tool_note_finding(ctx: ReviewContext, args: dict) -> str:
+    """Record a confirmed candidate finding in the running scratchpad."""
+    if not isinstance(args, dict):
+        return _json({"error": "finding must be an object"})
+    path = str(args.get("path") or "").strip()
+    text = str(args.get("text") or "").strip()
+    reason = str(args.get("reason") or "").strip()
+    suggestion = str(args.get("suggestion") or "").strip()
+    if not path:
+        return _json({"error": "path is required"})
+    if not (text or reason):
+        return _json({"error": "text or reason is required"})
+    if not text and not suggestion:
+        return _json({"error": "provide either 'text' (problem + fix) or both 'reason' and 'suggestion'"})
+    severity = str(args.get("severity") or SEVERITY_BUG).strip().lower()
+    if severity not in {SEVERITY_BLOCKER, SEVERITY_BUG, SEVERITY_SUGGESTION, SEVERITY_NIT}:
+        severity = SEVERITY_BUG
+    raw_line = args.get("line")
+    line = raw_line if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line > 0 else None
+    entry: dict = {
+        "severity": severity,
+        "path": path,
+        "line": line,
+    }
+    if text:
+        entry["text"] = text
+    if reason:
+        entry["reason"] = reason
+    if suggestion:
+        entry["suggestion"] = suggestion
+    if isinstance(args.get("evidence"), dict) and args["evidence"]:
+        entry["evidence"] = dict(args["evidence"])
+    if args.get("root_cause"):
+        entry["root_cause"] = True
+    if len(ctx.noted_findings) < 10:
+        ctx.noted_findings = _merge_noted_findings(ctx.noted_findings, [entry])
+    return _json({"noted": True, "count": len(ctx.noted_findings)})
+
+
 def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
     if ctx.verdict_posted:
         return _json({"error": "verdict already posted"})
@@ -1745,8 +1926,13 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         workflow_runs=getattr(pull, "workflow_runs", None),
         equivalent_head_shas=getattr(pull, "equivalent_head_shas", ()),
     )
+    requested_verdict = args.get("verdict")
     findings = _extract_findings(args)
-    missing_suggestions = findings_missing_suggestions(args.get("verdict"), findings)
+    if ctx.forced_final_turn and ctx.noted_findings:
+        findings = _merge_noted_findings(findings, ctx.noted_findings)
+        if findings and requested_verdict == VERDICT_LOOKS_GOOD:
+            requested_verdict = VERDICT_NEEDS_WORK
+    missing_suggestions = findings_missing_suggestions(requested_verdict, findings)
     if missing_suggestions:
         return _json({
             "error": (
@@ -1797,7 +1983,7 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
     deterministic = analyze_pr_files(files_for_checks)["deterministic_findings"] if files_for_checks else []
     verdict, ready, bullets = resolve_verdict(
         gate,
-        requested_verdict=args.get("verdict"),
+        requested_verdict=requested_verdict,
         findings=kept_findings,
         deterministic_findings=deterministic,
         summary_items=summary_items,
@@ -1883,6 +2069,7 @@ _HANDLERS = {
     "lookup_contributor": tool_lookup_contributor,
     "post_message": tool_post_message,
     "update_message": tool_update_message,
+    "note_finding": tool_note_finding,
     "submit_verdict": tool_submit_verdict,
     "ping_maintainer": tool_ping_maintainer,
 }
@@ -2033,6 +2220,8 @@ def run_agent_loop(
     steps = step_cap(max_steps)
     completed_steps = 0
     supports_tool_choice = _accepts_kwarg(complete, "tool_choice")
+    wrap_up_step = (steps * 3) // 4 - 1 if steps >= 4 else -1
+    wrap_up_sent = False
     for step_idx in range(steps):
         if timeout_seconds > 0 and now() >= start + timeout_seconds:
             return AgentResult(
@@ -2050,6 +2239,15 @@ def run_agent_loop(
         remaining = 180.0 if timeout_seconds <= 0 else max(5.0, start + timeout_seconds - now())
         shrink_tool_outputs(messages, TOOL_RESULT_CHARS)
         is_final_turn = force_submit_on_last_turn and step_idx == steps - 1
+        if (
+            force_submit_on_last_turn
+            and not is_final_turn
+            and not wrap_up_sent
+            and wrap_up_step >= 0
+            and step_idx == wrap_up_step
+        ):
+            messages.append({"role": "user", "content": _WRAP_UP_NOTICE})
+            wrap_up_sent = True
         turn_tools = _submit_only_tool_defs(TOOLS) if is_final_turn else TOOLS
         if is_final_turn and (
             not messages or messages[-1].get("content") != _FINAL_TURN_SUBMIT_NOTICE
@@ -2239,13 +2437,8 @@ def _load_sdk():
 
 
 def _configure_tracing(sdk, config) -> None:
-    """Tracing talks to OpenAI. Leave it off unless a key or the flag asks for it."""
-    flag = getattr(config, "review_agent_tracing", None)
-    if flag is True:
-        sdk.set_tracing_disabled(False)
-        return
-    if flag is False or not os.environ.get("OPENAI_API_KEY", "").strip():
-        sdk.set_tracing_disabled(True)
+    """Always disable OpenAI Agents SDK trace export; we trace via Lens only."""
+    sdk.set_tracing_disabled(True)
 
 
 def _usage_field(usage, *names: str) -> int | None:
@@ -2338,27 +2531,39 @@ def _usage_hooks(
             self.can_degrade = can_degrade
             self.max_turns = max_turns
             self._turns_started = 0
+            self._wrap_up_sent = False
             self._started = None
 
         async def on_llm_start(self, context, agent, system_prompt, input_items):
             self._started = time.monotonic()
             self._turns_started += 1
+            if isinstance(input_items, list):
+                ctx.last_input_items = list(input_items[-24:])
+            if getattr(ctx, "mode", "review") != "review" or ctx.verdict_posted or self.max_turns <= 0:
+                return
+            wrap_up_turn = (self.max_turns * 3) // 4 if self.max_turns >= 4 else 0
             if (
-                self.max_turns > 0
-                and self._turns_started >= self.max_turns
-                and getattr(ctx, "mode", "review") == "review"
-                and not ctx.verdict_posted
+                wrap_up_turn > 0
+                and self._turns_started == wrap_up_turn
+                and self._turns_started < self.max_turns
+                and not self._wrap_up_sent
             ):
+                self._wrap_up_sent = True
+                if isinstance(input_items, list):
+                    input_items.append({"role": "user", "content": _WRAP_UP_NOTICE})
+            elif self._turns_started >= self.max_turns:
                 # Do not bounce back for a word-count resubmit on the final allowed turn.
+                ctx.forced_final_turn = True
                 ctx.verdict_resubmits = max(ctx.verdict_resubmits, 1)
+                final_notice = _build_final_turn_notice(ctx.noted_findings)
                 if isinstance(input_items, list):
                     last_content = (
                         input_items[-1].get("content")
                         if input_items and isinstance(input_items[-1], dict)
                         else None
                     )
-                    if last_content != _FINAL_TURN_SUBMIT_NOTICE:
-                        input_items.append({"role": "user", "content": _FINAL_TURN_SUBMIT_NOTICE})
+                    if not isinstance(last_content, str) or not last_content.startswith(_FINAL_TURN_SUBMIT_NOTICE):
+                        input_items.append({"role": "user", "content": final_notice})
                 _force_agent_submit_only(sdk, agent)
 
         async def on_llm_end(self, context, agent, response):
@@ -2516,6 +2721,35 @@ def _sdk_tools(sdk) -> list:
     def update_message(ctx, message_id: str, content: str):
         return execute_tool(ctx.context, "update_message", {"message_id": message_id, "content": content})
 
+    def note_finding(
+        ctx,
+        path: str,
+        severity: str = SEVERITY_BUG,
+        line: int | None = None,
+        text: str = "",
+        reason: str = "",
+        suggestion: str = "",
+        evidence_json: str = "",
+        root_cause: bool = False,
+    ):
+        payload: dict = {
+            "path": path,
+            "severity": severity,
+            "line": line,
+            "text": text,
+            "reason": reason,
+            "suggestion": suggestion,
+            "root_cause": root_cause,
+        }
+        if isinstance(evidence_json, str) and evidence_json.strip():
+            try:
+                parsed_ev = json.loads(evidence_json)
+                if isinstance(parsed_ev, dict):
+                    payload["evidence"] = parsed_ev
+            except json.JSONDecodeError:
+                pass
+        return execute_tool(ctx.context, "note_finding", payload)
+
     def submit_verdict(
         ctx,
         verdict: str = VERDICT_NEEDS_WORK,
@@ -2554,6 +2788,13 @@ def _sdk_tools(sdk) -> list:
         (lookup_contributor, "lookup_contributor", "Look up the author's linked Discord account and merged pull requests this bot has stored."),
         (post_message, "post_message", "Post a message in this review thread. No role pings."),
         (update_message, "update_message", "Edit a message you posted earlier in this thread."),
+        (
+            note_finding,
+            "note_finding",
+            "Record a confirmed candidate defect in the running scratchpad as soon as you find it "
+            "(path, severity=blocker|bug|suggestion|nit, line, text or reason+suggestion, optional evidence_json, root_cause) "
+            "so a forced final-turn submit never loses already-discovered findings.",
+        ),
         (
             submit_verdict,
             "submit_verdict",
@@ -2797,10 +3038,12 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
                 "review.budget_degraded": True,
                 "review.degraded_from": normalize_model_name(route.primary),
             })
+            noted_digest = _format_noted_findings_digest(ctx.noted_findings)
             finalize_prompt = (
                 f"{prompt}\n\n"
                 "Cost budget notice: finish immediately using already-gathered evidence "
                 "(or one review_bundle call if needed) and call submit_verdict now."
+                + (f"\n\n{noted_digest}" if noted_digest else "")
             )
             result = _execute_with_model(
                 degrade_target,
@@ -2857,8 +3100,9 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
             if ctx.verdict_posted:
                 return _stamp(AgentResult("verdict submitted on final turn."), ctx)
             if getattr(ctx, "mode", mode) == "review":
+                ctx.forced_final_turn = True
                 ctx.verdict_resubmits = max(ctx.verdict_resubmits, 1)
-                forced_prompt = f"{prompt}\n\n{_FINAL_TURN_SUBMIT_NOTICE}"
+                forced_prompt = _build_recovery_prompt(prompt, ctx.noted_findings, ctx.last_input_items)
                 try:
                     _execute_with_model(
                         ctx.model_used or route.primary,
@@ -2870,6 +3114,12 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
                 except Exception as forced_error:
                     if not ctx.verdict_posted:
                         logging.warning("Forced final-turn submit_verdict failed for #%s: %s", ctx.number, forced_error)
+                if not ctx.verdict_posted and ctx.noted_findings:
+                    # Last-resort deterministic submission so noted candidate findings are never dropped.
+                    tool_submit_verdict(ctx, {
+                        "verdict": VERDICT_NEEDS_WORK,
+                        "findings": list(ctx.noted_findings),
+                    })
                 if ctx.verdict_posted:
                     return _stamp(AgentResult("verdict submitted on final turn."), ctx)
             return _stamp(AgentResult(

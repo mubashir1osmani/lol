@@ -14,6 +14,7 @@ Severity is set by the worst realistic outcome for a LiteLLM user, mapped onto `
   - A CI-gating lint rule whose count on a changed file actually increases from base to head (`lint_delta` head > base), or a zero-tolerance rule firing (`LIT009` `# type: ignore`, `pyproject.toml` `extend-select`).
 - **bug** (wrong behavior on a reachable path, limited blast radius or workaround):
   - Error path returning raw `httpx.HTTPStatusError` or `ValueError` instead of a `BaseLLMException` subclass.
+  - Breaking standalone SDK callers (code outside `litellm/proxy/` that assumes `llm_router` is non-`None` or proxy globals are initialized).
   - Long-lived object capturing a pooled client outside the handler so it goes stale.
   - Sync vs async path mismatch (`llm_provider`, defaults, parameters).
   - Missing regression test for the bug fixed (a test that would still pass before the fix per `AGENTS.md:21-27`).

@@ -278,7 +278,8 @@ class StandardsDocTests(unittest.TestCase):
 class OutputFormatTests(unittest.TestCase):
     def test_clean_review_is_one_line_with_no_fluff_or_emojis(self):
         rendered = render_review(VERDICT_LOOKS_GOOD)
-        self.assertEqual(rendered, "looks good")
+        self.assertTrue(rendered.startswith("Thank you for the PR!"))
+        self.assertIn("looks good", rendered.lower())
         self.assertEqual(len(rendered.splitlines()), 1)
         self.assertIsNone(_EMOJI_RE.search(rendered))
         self.assertNotIn("—", rendered)
@@ -295,8 +296,9 @@ class OutputFormatTests(unittest.TestCase):
         ]
         rendered = render_review(VERDICT_BELOW_STANDARDS, noisy_bullets)
         lines = rendered.splitlines()
-        self.assertEqual(lines[0], VERDICT_BELOW_STANDARDS)
-        bullet_lines = lines[1:]
+        self.assertTrue(lines[0].startswith("Thank you for the PR!"))
+        self.assertNotIn(VERDICT_BELOW_STANDARDS, rendered.lower())
+        bullet_lines = [line for line in lines if line.startswith("- ")]
         self.assertEqual(len(bullet_lines), MAX_REVIEW_BULLETS)
         self.assertTrue(all(line.startswith("- ") for line in bullet_lines))
         self.assertIsNone(_EMOJI_RE.search(rendered))
@@ -611,9 +613,10 @@ class PR54805UglyCodeFixtureTests(unittest.TestCase):
         contents = [call.args[2]["content"] for call in post.call_args_list]
         review_msg = contents[0]
         lines = review_msg.splitlines()
-        self.assertEqual(lines[0], VERDICT_BELOW_STANDARDS)
+        self.assertTrue(lines[0].startswith("Thank you for the PR!"))
+        self.assertNotIn(VERDICT_BELOW_STANDARDS, review_msg.lower())
 
-        bullets = lines[1:]
+        bullets = [line for line in lines if line.startswith("- ")]
         self.assertEqual(len(bullets), MAX_REVIEW_BULLETS)
         self.assertTrue(all(line.startswith("- ") for line in bullets))
         self.assertIn("litellm/__init__.py:1694:", bullets[0])
@@ -735,7 +738,8 @@ class StrictRuleChecksTests(unittest.TestCase):
         self.assertFalse(verdict_res["ready"])
         self.assertIn("refusing", ping_res["error"])
         posted = post.call_args_list[0].args[2]["content"]
-        self.assertTrue(posted.startswith("needs work\n- "))
+        self.assertTrue(posted.startswith("Thank you for the PR!"))
+        self.assertNotIn("needs work", posted.lower())
         self.assertIn("NOTES.md", posted)
         self.assertIn("AGENTS.md", posted)
         self.assertNotIn("OLD_AI_SLOP.md", posted)
@@ -1122,8 +1126,9 @@ class RootCauseAnalysisTests(unittest.TestCase):
 
         posted = post.call_args_list[0].args[2]["content"]
         lines = posted.splitlines()
-        self.assertEqual(lines[0], VERDICT_BELOW_STANDARDS)
-        bullets = lines[1:]
+        self.assertTrue(lines[0].startswith("Thank you for the PR!"))
+        self.assertNotIn(VERDICT_BELOW_STANDARDS, posted.lower())
+        bullets = [line for line in lines if line.startswith("- ")]
         self.assertLessEqual(len(bullets), MAX_REVIEW_BULLETS)
         # Root-cause patch-around finding MUST be the top bullet (bullets[0]).
         self.assertIn("patches around the root cause", bullets[0])

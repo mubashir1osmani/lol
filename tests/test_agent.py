@@ -652,9 +652,9 @@ class AgentsSdkTests(unittest.TestCase):
         _traced, traced = self._run(
             replace(config, review_agent_tracing=True), noop, {"OPENAI_API_KEY": ""},
         )
-        self.assertEqual(traced["tracing"], [False])
+        self.assertEqual(traced["tracing"], [True])
         _keyed, keyed = self._run(config, noop, {"OPENAI_API_KEY": "sk-test"})
-        self.assertEqual(keyed["tracing"], [])
+        self.assertEqual(keyed["tracing"], [True])
         _forced, forced = self._run(
             replace(config, review_agent_tracing=False), noop, {"OPENAI_API_KEY": "sk-test"},
         )

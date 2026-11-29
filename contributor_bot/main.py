@@ -37,7 +37,7 @@ from .server import start_http_server, stop_http_server
 from .signatures import ed25519_public_key_ok
 from .state import save_state
 from .async_loop import shutdown_shared_loop
-from .tracing import configure_litellm_tracing, shutdown_tracing
+from .tracing import configure_litellm_tracing, disable_openai_agents_tracing, shutdown_tracing
 from .weekly import log_weekly_boot_status, post_weekly_if_due, weekly_schedule_status
 
 
@@ -139,6 +139,7 @@ def main(argv: list[str] | None = None) -> None:
         format="%(asctime)s %(levelname)s %(message)s",
         datefmt="%Y-%m-%dT%H:%M:%S%z",
     )
+    disable_openai_agents_tracing()
     configure_litellm_tracing()
     if args.test_channel_id is not None:
         url = send_test_message(args.test_channel_id, os.environ.get("DISCORD_BOT_TOKEN", "").strip())

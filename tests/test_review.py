@@ -175,7 +175,8 @@ class BotFilterAndVerdictTests(unittest.TestCase):
         self.assertTrue(gate.ready)
         self.assertEqual(gate.reasons, ())
         text = render_status(gate, number=12, title="add a timeout", url="https://github.com/BerriAI/litellm/pull/12", head_sha=HEAD)
-        self.assertEqual(text, "looks good")
+        self.assertTrue(text.startswith("Thank you for the PR!"))
+        self.assertIn("looks good", text.lower())
         self.assertEqual(len(text.splitlines()), 1)
         self.assertNotIn("✅", text)
 
@@ -204,8 +205,11 @@ class BotFilterAndVerdictTests(unittest.TestCase):
         self.assertIn("veria-ai[bot] has not reviewed this pr", text)
         self.assertNotIn("codecov", text)
         rendered = render_status(gate, number=12, title="fix @everyone\nnow", url="https://github.com/BerriAI/litellm/pull/12", head_sha=HEAD)
-        self.assertTrue(rendered.startswith("needs work\n- "))
-        self.assertLessEqual(len(rendered.splitlines()) - 1, 5)
+        self.assertTrue(rendered.startswith("Thank you for the PR!"))
+        self.assertFalse(rendered.lower().startswith(("needs work", "doesn't meet our standards", "rejected")))
+        bullet_lines = [line for line in rendered.splitlines() if line.startswith("- ")]
+        self.assertGreaterEqual(len(bullet_lines), 1)
+        self.assertLessEqual(len(bullet_lines), 5)
         self.assertNotIn("fix these before a maintainer looks:", rendered)
         self.assertNotIn("@everyone", rendered)
 
@@ -460,7 +464,8 @@ class DiscordPostTests(unittest.TestCase):
         thread.assert_called_once()
         comment.assert_not_called()
         contents = [call.args[2]["content"] for call in post.call_args_list]
-        self.assertEqual(contents[0], "looks good")
+        self.assertTrue(contents[0].startswith("Thank you for the PR!"))
+        self.assertIn("looks good", contents[0].lower())
         self.assertNotIn("✅", "\n".join(contents))
         self.assertIn("<@111>", contents[-1])
         self.assertIn("<@&555>", contents[-1])
@@ -485,7 +490,8 @@ class DiscordPostTests(unittest.TestCase):
             result = perform_review(self.config, self.store, 12, channel_id="321", message_id="654", source="new")
         self.assertEqual(result["status"], "posted")
         contents = [call.args[2]["content"] for call in post.call_args_list]
-        self.assertTrue(contents[0].startswith("needs work"))
+        self.assertTrue(contents[0].startswith("Thank you for the PR!"))
+        self.assertFalse(contents[0].lower().startswith(("needs work", "doesn't meet our standards", "rejected")))
         self.assertIn("still a draft", contents[0])
         self.assertTrue(all(call.kwargs.get("mention_roles") in (None, []) for call in post.call_args_list))
         self.assertNotIn("<@&555>", "\n".join(contents))

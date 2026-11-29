@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -40,6 +43,7 @@ from contributor_bot.review_github import Snapshot
 from contributor_bot.review_planner import plan_pr_risk_map
 from contributor_bot.reviews import (
     SEVERITY_NIT,
+    VERDICT_BELOW_STANDARDS,
     VERDICT_LOOKS_GOOD,
     VERDICT_NEEDS_WORK,
     assess_gate,
@@ -1005,6 +1009,228 @@ class LiveEvalAndForcedFinalTurnTests(unittest.TestCase):
             self.assertIn("bug", low)
             self.assertIn("regex", low)
             self.assertIn("per-request", low)
+
+
+class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
+    """Verify warm maintainer tone and all 4 live-eval fixes from 1228f1b."""
+
+    def test_maintainer_tone_with_md_file_and_two_findings(self) -> None:
+        from contributor_bot.reviews import analyze_pr_files, format_finding_bullet, render_review, resolve_verdict
+
+        gate = assess_gate(
+            bots=(),
+            head_sha="abc123",
+            draft=False,
+            merged=False,
+            state="open",
+            mergeable=True,
+            mergeable_state="clean",
+            reviews=[],
+            comments=[],
+            threads=[],
+            check_runs=[{"name": "unit", "status": "completed", "conclusion": "success"}],
+            combined_state="success",
+            workflow_runs=[{"name": "unit", "status": "completed", "conclusion": "success"}],
+        )
+        files = [
+            {"filename": "REVIEW_NOTES.md", "status": "added", "patch": "+# notes\n"},
+            {"filename": "litellm/proxy/auth/auth_checks.py", "status": "modified", "patch": "+x = 1\n"},
+        ]
+        deterministic = analyze_pr_files(files)["deterministic_findings"]
+        findings = [
+            {
+                "severity": "blocker",
+                "path": "litellm/proxy/auth/auth_checks.py",
+                "line": 142,
+                "text": "litellm-dashboard UI_TEAM_ID has no DB row so checking team_table raises TeamNotFoundError and 404s every UI request; exempt UI_TEAM_ID first.",
+            },
+            {
+                "severity": "bug",
+                "path": "litellm/integrations/custom_logger.py",
+                "line": 88,
+                "text": "Calling llm_router.get_model_info() crashes standalone SDK callers when llm_router is None; guard on llm_router before indexing.",
+            },
+        ]
+        verdict, ready, bullets = resolve_verdict(
+            gate,
+            requested_verdict=VERDICT_NEEDS_WORK,
+            findings=findings,
+            deterministic_findings=deterministic,
+        )
+        self.assertEqual(verdict, VERDICT_BELOW_STANDARDS)
+        self.assertFalse(ready)
+        # format_finding_bullet must omit bracketed severity tags.
+        sample_bullet = format_finding_bullet(findings[0])
+        self.assertFalse(sample_bullet.startswith("[blocker]"))
+        self.assertNotIn("[blocker]", sample_bullet)
+
+        rendered = render_review(verdict, bullets)
+        self.assertTrue(rendered.startswith("Thank you for the PR!"))
+        self.assertIn("REVIEW_NOTES.md", rendered)
+        self.assertIn("which seem unnecessary", rendered)
+        self.assertIn("Also, here are a couple things I'd want this PR to do better:", rendered)
+        self.assertIn("Happy to take another look once these are in!", rendered)
+        low = rendered.lower()
+        for forbidden in ("doesn't meet our standards", "needs work", "[blocker]", "[bug]", "[suggestion]", "[nit]", "rejected"):
+            self.assertNotIn(forbidden, low)
+        self.assertNotIn("—", rendered)
+
+    def test_maintainer_tone_md_only_and_clean(self) -> None:
+        from contributor_bot.reviews import render_review
+
+        md_only = render_review(
+            VERDICT_NEEDS_WORK,
+            ["NOTES.md: contributors should not add or modify .md files in PRs; remove or revert this file."],
+        )
+        self.assertTrue(md_only.startswith("Thank you for the PR!"))
+        self.assertIn("NOTES.md", md_only)
+        self.assertNotIn("Also, here are", md_only)
+        self.assertIn("Happy to take another look once", md_only)
+
+        clean = render_review(VERDICT_LOOKS_GOOD, [])
+        self.assertTrue(clean.startswith("Thank you for the PR!"))
+        self.assertIn("looks good", clean.lower())
+        self.assertEqual(len(clean.splitlines()), 1)
+
+    def test_note_finding_and_forced_submit_never_drop_discovered_findings(self) -> None:
+        from contributor_bot.review_agent import (
+            _WRAP_UP_NOTICE,
+            _build_recovery_prompt,
+            _usage_hooks,
+            execute_tool,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = Store(Path(tmpdir) / "state.json")
+            cfg = _test_config(review_max_steps=8)
+            ctx = ReviewContext(
+                config=cfg,
+                store=store,
+                number=36837,
+                thread_id="1",
+                post_to_discord=False,
+                strict_rubric_verifier=False,
+            )
+            ctx.snapshot = _make_snapshot()
+            ctx.files = []
+
+            noted = json.loads(execute_tool(ctx, "note_finding", {
+                "severity": "blocker",
+                "path": "litellm/proxy/auth/auth_checks.py",
+                "line": 142,
+                "text": "litellm-dashboard UI_TEAM_ID has no team row so lookup raises TeamNotFoundError and 404s every UI request; exempt UI_TEAM_ID.",
+            }))
+            self.assertTrue(noted["noted"])
+            self.assertEqual(noted["count"], 1)
+
+            # Simulate forced final turn where the model erroneously submits looks good with empty findings.
+            ctx.forced_final_turn = True
+            res = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_LOOKS_GOOD, "findings": []}))
+            self.assertIn(res["verdict"], (VERDICT_NEEDS_WORK, VERDICT_BELOW_STANDARDS))
+            self.assertFalse(res["ready"])
+            self.assertTrue(any("TeamNotFoundError" in r for r in res["reasons"]))
+
+            # Verify 75% wrap-up notice fires at turn 6 of 8 in _usage_hooks.
+            class FakeRunHooks:
+                pass
+
+            sdk = SimpleNamespace(RunHooks=FakeRunHooks, ModelSettings=lambda **kw: SimpleNamespace(**kw))
+            ctx2 = ReviewContext(config=cfg, store=store, number=36837, thread_id="1", post_to_discord=False)
+            ctx2.noted_findings = list(ctx.noted_findings)
+            hooks = _usage_hooks(sdk, ctx2, 0, max_turns=8)
+            agent_obj = SimpleNamespace(tools=[SimpleNamespace(name="review_bundle"), SimpleNamespace(name="submit_verdict")], model_settings=SimpleNamespace(tool_choice=None))
+            items: list = [{"role": "user", "content": "review #36837"}]
+            for _ in range(6):
+                asyncio.run(hooks.on_llm_start(None, agent_obj, "", items))
+            self.assertEqual(items[-1]["content"], _WRAP_UP_NOTICE)
+            # Recovery prompt includes both noted findings and recent history.
+            rec = _build_recovery_prompt("review #36837", ctx2.noted_findings, [{"role": "assistant", "content": "Found TeamNotFoundError on UI_TEAM_ID."}])
+            self.assertIn("TeamNotFoundError", rec)
+            self.assertIn("Found TeamNotFoundError on UI_TEAM_ID", rec)
+
+    def test_hot_path_regex_scanner_flags_48213_style_per_request_regex(self) -> None:
+        from contributor_bot.reviews import analyze_pr_files, scan_patch_hot_path_regex
+
+        patch = (
+            "@@ -10,2 +10,8 @@ def sanitize_body(body: str) -> str:\n"
+            "+    pattern = re.compile(r'(?:\\\\.)+|[^\"\\\\]+')\n"
+            "+    for match in pattern.finditer(body):\n"
+            "+        out.append(match.group(0))\n"
+            "+    return re.sub(r'\\x00', '', ''.join(out))\n"
+        )
+        hits = scan_patch_hot_path_regex("litellm/litellm_core_utils/http_parsing_utils.py", patch)
+        self.assertGreaterEqual(len(hits), 2)
+        self.assertTrue(any("re.compile" in h["snippet"] for h in hits))
+        self.assertTrue(any("re.sub" in h["snippet"] for h in hits))
+        self.assertTrue(any(h["high_risk"] for h in hits))
+
+        # Non-hot-path files should not trigger the hot-path regex signal.
+        self.assertEqual(scan_patch_hot_path_regex("litellm/scripts/check_docs.py", patch), [])
+
+        signals = analyze_pr_files([
+            {"filename": "litellm/litellm_core_utils/http_parsing_utils.py", "status": "modified", "patch": patch},
+        ])
+        self.assertTrue(signals["hot_path_regex_signals"])
+
+    def test_openai_agents_tracing_disabled_unconditionally_at_startup(self) -> None:
+        from contributor_bot.tracing import configure_litellm_tracing, disable_openai_agents_tracing
+
+        recorded: list[bool] = []
+        fake_agents = SimpleNamespace(set_tracing_disabled=lambda flag: recorded.append(bool(flag)))
+        with mock.patch.dict(sys.modules, {"agents": fake_agents}, clear=False):
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-live-test"}, clear=False):
+                self.assertTrue(disable_openai_agents_tracing())
+                configure_litellm_tracing(env={})
+        self.assertEqual(recorded, [True, True])
+
+    def test_workflow_runs_count_single_source_of_truth_for_50744(self) -> None:
+        from contributor_bot.review_agent import tool_review_bundle
+        from contributor_bot.reviews import summarize_workflow_runs
+
+        # 12 raw workflow runs where "Tests" appears twice -> 11 unique workflows waiting approval.
+        raw_runs = [{"name": f"wf-{i}", "status": "action_required", "conclusion": "action_required"} for i in range(10)]
+        raw_runs.append({"name": "Tests", "status": "action_required", "conclusion": "action_required"})
+        raw_runs.append({"name": "Tests", "status": "action_required", "conclusion": "action_required"})
+
+        wf_info = summarize_workflow_runs(raw_runs)
+        self.assertEqual(wf_info["total"], 11)
+        self.assertEqual(len(wf_info["action_required"]), 11)
+
+        ci_kind, ci_names = summarize_ci([], "pending", workflow_runs=raw_runs)
+        self.assertEqual(ci_kind, "action_required")
+        self.assertEqual(len(ci_names), 11)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = Store(Path(tmpdir) / "state.json")
+            ctx = ReviewContext(config=_test_config(), store=store, number=50744, thread_id="1", post_to_discord=False)
+            ctx.snapshot = _make_snapshot(check_runs=[], combined_state="pending", workflow_runs=raw_runs)
+            ctx.files = []
+            bundle = json.loads(tool_review_bundle(ctx, {}))
+        self.assertEqual(bundle["workflow_runs_summary"]["action_required"], 11)
+        self.assertEqual(bundle["workflow_runs_summary"]["total"], 11)
+        self.assertTrue(any("11 workflow runs" in r for r in bundle["reasons"]))
+
+    def test_sdk_without_router_finding_promoted_from_suggestion_to_bug(self) -> None:
+        findings = [
+            {
+                "severity": "suggestion",
+                "path": "litellm/integrations/telemetry.py",
+                "line": 42,
+                "text": "Accessing llm_router directly breaks standalone SDK callers when llm_router is None; guard on llm_router before lookup.",
+            },
+            {
+                "severity": "suggestion",
+                "path": "litellm/integrations/telemetry.py",
+                "line": 90,
+                "text": "Duplicate helper duplicates existing parser in utils.py; reuse shared helper to avoid drift.",
+            },
+        ]
+        res = verify_findings(findings, strict_word_count=False)
+        kept = res["kept"]
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(kept[0]["severity"], "bug")
+        self.assertIn("llm_router", kept[0]["text"])
+        self.assertEqual(kept[1]["severity"], "suggestion")
 
 
 if __name__ == "__main__":
