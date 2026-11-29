@@ -405,6 +405,48 @@ class DashboardLensLogicTests(unittest.TestCase):
         last_word = case["expected_preview"][:-1].split()[-1]
         self.assertIn(last_word, long_expected.split())
 
+    def test_dataset_repairs_source_truncated_descriptions(self) -> None:
+        base = (
+            "The router cooldown calculation updates failure counts across retries and "
+            "persists provider health metadata while checking active deployment limits "
+            "before dispatching requests to secondary fallback targets. "
+        )
+        mid_word = base + "Must be inten"
+        unbalanced_bracket = base + "List length must be exactly [5"
+        unbalanced_paren = base + "Ensure timeout (see config"
+        complete_period = base + "Must be intentional."
+        complete_code = base + "Return `True`"
+        complete_bracket = base + "Allowed values are [1, 2, 3]"
+
+        payload = {
+            "id": "dataset-source-cutoff",
+            "name": "aria-pr-review-cases",
+            "revision": 5,
+            "cases": [
+                {"id": "c-mid", "input": {"title": "Mid word"}, "expected": mid_word},
+                {"id": "c-bracket", "input": {"title": "Unbalanced bracket"}, "expected": unbalanced_bracket},
+                {"id": "c-paren", "input": {"title": "Unbalanced paren"}, "expected": unbalanced_paren},
+                {"id": "c-period", "input": {"title": "Complete period"}, "expected": complete_period},
+                {"id": "c-code", "input": {"title": "Complete code"}, "expected": complete_code},
+                {"id": "c-closed", "input": {"title": "Complete bracket"}, "expected": complete_bracket},
+            ],
+        }
+        summary = lens_client.summarize_dataset_payload(payload)
+        by_id = {c["case_id"]: c["expected_preview"] for c in summary["recent_cases"]}
+
+        self.assertTrue(by_id["c-mid"].endswith("Must be\u2026"))
+        self.assertNotIn("inten", by_id["c-mid"])
+
+        self.assertTrue(by_id["c-bracket"].endswith("exactly\u2026"))
+        self.assertNotIn("[5", by_id["c-bracket"])
+
+        self.assertTrue(by_id["c-paren"].endswith("timeout\u2026"))
+        self.assertNotIn("(see", by_id["c-paren"])
+
+        self.assertEqual(by_id["c-period"], complete_period)
+        self.assertEqual(by_id["c-code"], complete_code)
+        self.assertEqual(by_id["c-closed"], complete_bracket)
+
     def test_lens_client_sends_bearer_token_and_falls_back_on_dataset_404(self) -> None:
         calls: list[tuple[str, str, str | None]] = []
 

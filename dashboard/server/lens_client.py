@@ -647,8 +647,40 @@ def _clean_case_text(
     return cleaned
 
 
+_TERMINAL_PUNCT = frozenset(".!?)\"`']}>\u2026")
+_SOURCE_TRUNCATION_MIN_CHARS = 140
+
+
 def _norm_compare(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def _strip_trailing_unbalanced_openers(text: str) -> tuple[str, bool]:
+    """Drop any trailing unclosed ``[`` or ``(`` fragment from ``text``."""
+    openers = {"[": "]", "(": ")"}
+    closers = {"]": "[", ")": "("}
+    current = text
+    stripped_any = False
+    while True:
+        stack: list[tuple[int, str]] = []
+        for idx, ch in enumerate(current):
+            if ch in openers:
+                stack.append((idx, ch))
+            elif ch in closers:
+                want = closers[ch]
+                for pos in range(len(stack) - 1, -1, -1):
+                    if stack[pos][1] == want:
+                        del stack[pos]
+                        break
+        if not stack:
+            break
+        cut_idx = stack[-1][0]
+        head = current[:cut_idx].rstrip(" ,;:-")
+        if not head:
+            break
+        current = head
+        stripped_any = True
+    return current, stripped_any
 
 
 def _truncate_words(text: str, max_chars: int) -> str:
@@ -663,10 +695,35 @@ def _truncate_words(text: str, max_chars: int) -> str:
     prefix = cleaned[:limit]
     if len(cleaned) > limit and not cleaned[limit].isspace() and " " in prefix:
         prefix = prefix.rsplit(" ", 1)[0]
+    prefix, _ = _strip_trailing_unbalanced_openers(prefix)
     trimmed = prefix.rstrip(" ,;:-")
     if not trimmed:
         trimmed = cleaned[:limit].rstrip()
     return f"{trimmed}\u2026"
+
+
+def _format_expected_preview(text: str, max_chars: int = 280) -> str:
+    """Format a dataset description, repairing mid-word source cutoffs with ``…``."""
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return ""
+    if len(cleaned) > max_chars:
+        return _truncate_words(cleaned, max_chars)
+
+    cleaned, dropped_unbalanced = _strip_trailing_unbalanced_openers(cleaned)
+    if dropped_unbalanced:
+        return f"{cleaned.rstrip(' ,;:-')}\u2026"
+
+    if len(cleaned) >= _SOURCE_TRUNCATION_MIN_CHARS and cleaned[-1] not in _TERMINAL_PUNCT:
+        if " " in cleaned:
+            prefix = cleaned.rsplit(" ", 1)[0]
+            prefix, _ = _strip_trailing_unbalanced_openers(prefix)
+            trimmed = prefix.rstrip(" ,;:-")
+            if trimmed:
+                return f"{trimmed}\u2026"
+        return f"{cleaned}\u2026"
+
+    return cleaned
 
 
 def _case_summary(
@@ -753,7 +810,7 @@ def summarize_dataset_payload(
         source_header = source_match.group(1).strip() if source_match else ("maintainer-feedback" if is_fb else "seed")
         expected_body = raw_expected[source_match.end():].strip() if source_match else raw_expected.strip()
         expected_clean = _clean_case_text(expected_body)
-        expected_preview = _truncate_words(expected_clean, 280)
+        expected_preview = _format_expected_preview(expected_clean, 280)
 
         summary_text = _case_summary(case, pr_number, kind=kind)
         if expected_preview and _norm_compare(expected_preview) == _norm_compare(summary_text):
