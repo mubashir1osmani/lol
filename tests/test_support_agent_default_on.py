@@ -16,8 +16,10 @@ from contributor_bot.gateway import (
 from contributor_bot.store import Store
 from contributor_bot.support_agent import (
     AGENT_NAME,
+    PROMPT,
     LiteLLMKnowledgeBase,
     answer_support_question,
+    format_support_reply,
     handle_routed_message,
     is_reply_to_other_human,
     is_support_channel_allowed,
@@ -513,6 +515,61 @@ class SupportAgentDefaultOnTests(unittest.TestCase):
             count = refresh_knowledge_base(cfg, self.store)
         self.assertEqual(count, 3)
         refresh.assert_called_once()
+
+    def test_format_support_reply_scrubs_ai_tells_headings_bullets_and_signoffs(self) -> None:
+        self.assertIn("1-3 short sentences", PROMPT)
+        self.assertIn("No bullet dumps", PROMPT)
+        self.assertIn("No sign-offs", PROMPT)
+
+        raw = (
+            "Great question! ## Virtual Keys 🚀\n\n"
+            "**Steps:**\n"
+            "- Call `POST /key/generate` with `max_budget` — that caps spend per key\n"
+            "- Optionally pass `budget_duration` (like `30d`) to reset automatically\n"
+            "- Check usage via `/key/info`\n"
+            "- Extra bullet that should be dropped\n\n"
+            "Hope this helps! Let me know if you have any questions!\n"
+            "Cheers,\n"
+            "Aria"
+        )
+        cleaned = format_support_reply(
+            raw,
+            cited_urls=["https://docs.litellm.ai/docs/proxy/virtual_keys"],
+        )
+        lowered = cleaned.lower()
+        self.assertNotIn("great question", lowered)
+        self.assertNotIn("##", cleaned)
+        self.assertNotIn("**steps:**", lowered)
+        self.assertNotIn("🚀", cleaned)
+        self.assertNotIn("—", cleaned)
+        self.assertNotIn("\n- ", cleaned)
+        self.assertNotIn("extra bullet that should be dropped", lowered)
+        self.assertNotIn("hope this helps", lowered)
+        self.assertNotIn("let me know if you have any questions", lowered)
+        self.assertNotIn("cheers", lowered)
+        self.assertIn("POST /key/generate", cleaned)
+        self.assertIn("https://docs.litellm.ai/docs/proxy/virtual_keys", cleaned)
+
+    def test_format_support_reply_preserves_fenced_yaml_and_redacts_secrets(self) -> None:
+        raw = (
+            "Sure! Here's how:\n"
+            "Set `fallbacks` under `router_settings` with your key sk-secret123456789012345678:\n"
+            "```yaml\n"
+            "router_settings:\n"
+            "  fallbacks:\n"
+            "    - {\"gpt-4o\": [\"claude-3-5-sonnet\"]}\n"
+            "```\n"
+            "Feel free to reach out if you need anything else!"
+        )
+        cleaned = format_support_reply(
+            raw,
+            cited_urls=["https://docs.litellm.ai/docs/proxy/reliability"],
+        )
+        self.assertIn("```yaml\nrouter_settings:\n  fallbacks:\n    - {\"gpt-4o\": [\"claude-3-5-sonnet\"]}\n```", cleaned)
+        self.assertNotIn("sk-secret123456789012345678", cleaned)
+        self.assertNotIn("feel free to reach out", cleaned.lower())
+        self.assertFalse(cleaned.lower().startswith("sure"))
+        self.assertIn("https://docs.litellm.ai/docs/proxy/reliability", cleaned)
 
 
 if __name__ == "__main__":
