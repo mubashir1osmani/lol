@@ -22,12 +22,14 @@ from .api import (
 )
 from .difftool import pr_hunks, pr_summary
 from .review_agent import redact
+from .review_examples import ExampleQuery, KIND_RECHECK, build_few_shot_prompt
 from .review_llm import complete_litellm, cost_tracking_scope
 from .reviews import (
     DISCORD_MESSAGE_LIMIT,
     MAX_REVIEW_BULLETS,
     clean_review_text,
     discord_safe,
+    parse_json_object_tolerant,
     parse_raised_issues,
     split_discord_messages,
 )
@@ -60,9 +62,9 @@ _RECHECK_SYSTEM_PROMPT = (
     "- resolved: the new code clearly fixes or removes the raised issue.\n"
     "- remaining: the diff does not address the issue, only partially fixes it, or does not touch the relevant code.\n"
     "Be conservative: only mark an issue resolved when the diff clearly shows the fix.\n"
-    "Return ONE JSON object and nothing else (no markdown fences):\n"
+    "Return ONE raw JSON object and nothing else — NO markdown code fences (no ```json or ```) and no surrounding prose:\n"
     '{"items": [{"id": 1, "status": "resolved" | "remaining", "note": "brief plain reason (<= 140 chars)"}]}\n'
-    "Style for notes: plain, direct, concise, no emojis, no em-dashes, no praise."
+    "Style for notes: plain, direct, concise, constructive, no emojis, no em-dashes, no praise."
 )
 
 
@@ -198,26 +200,7 @@ def build_recheck_diff_context(
 
 
 def _extract_json_object(raw: str) -> dict | None:
-    text = (raw or "").strip()
-    if not text:
-        return None
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z0-9_-]*\n?", "", text)
-        text = re.sub(r"\n?```$", "", text).strip()
-    try:
-        parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else None
-    except ValueError:
-        pass
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        try:
-            parsed = json.loads(text[start : end + 1])
-            return parsed if isinstance(parsed, dict) else None
-        except ValueError:
-            return None
-    return None
+    return parse_json_object_tolerant(raw)
 
 
 def parse_recheck_response(raw: str, raised_issues: list[dict]) -> dict | None:
@@ -372,10 +355,46 @@ def evaluate_recheck_llm(
         "raised_issues": raised_issues,
         "diff": diff_context,
     }
+    recheck_paths: list[str] = []
+    for item in raised_issues:
+        if isinstance(item, dict):
+            p = str(item.get("path") or "").strip()
+            if p and p not in recheck_paths:
+                recheck_paths.append(p)
+    diff_hunk_parts: list[str] = []
+    if isinstance(diff_context, dict):
+        for entry in (diff_context.get("summary") or {}).get("shown_files") or ():
+            if isinstance(entry, dict):
+                p = str(entry.get("path") or "").strip()
+                if p and p not in recheck_paths:
+                    recheck_paths.append(p)
+        for hunk in (diff_context.get("hunks") or ())[:6]:
+            if isinstance(hunk, dict):
+                p = str(hunk.get("path") or "").strip()
+                if p and p not in recheck_paths:
+                    recheck_paths.append(p)
+                diff_snippet = str(hunk.get("diff") or "")[:600]
+                if diff_snippet:
+                    diff_hunk_parts.append(f"{p}\n{diff_snippet}")
+    issue_text = "\n".join(
+        str(item.get("summary") or "")
+        for item in raised_issues
+        if isinstance(item, dict) and item.get("summary")
+    )
+    examples_block = build_few_shot_prompt(
+        ExampleQuery(
+            kind=KIND_RECHECK,
+            file_paths=tuple(recheck_paths[:20]),
+            diff_hunks="\n".join(diff_hunk_parts)[:3000],
+            thread_text=issue_text[:1000],
+        )
+    )
     user_prompt = (
-        "Check each raised issue against the new diff and return the JSON verdict.\n"
+        "Check each raised issue against the new diff and return the raw JSON verdict (no code fences).\n"
         + json.dumps(payload, ensure_ascii=False)
     )
+    if examples_block:
+        user_prompt = f"{examples_block}\n\n{user_prompt}"
     messages = [
         {"role": "system", "content": _RECHECK_SYSTEM_PROMPT},
         {"role": "user", "content": user_prompt},

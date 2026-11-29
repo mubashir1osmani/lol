@@ -118,6 +118,58 @@ _NON_CODE_FINDING_RE = re.compile(
 _ASK = re.compile(
     r"(?i)\b(reviews?|reviewer|ptal|lgtm|take a look|have a look|needs? a look|ready for review)\b"
 )
+_SECRET_RE = re.compile(
+    r"(?i)(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._\-]{8,})"
+)
+_JSON_FENCE_BLOCK_RE = re.compile(r"```(?:[A-Za-z0-9_-]+)?\s*\n?(.*?)```", re.DOTALL)
+_LEADING_FENCE_RE = re.compile(r"^```(?:[A-Za-z0-9_-]+)?\s*\n?")
+_TRAILING_FENCE_RE = re.compile(r"\n?```\s*$")
+
+
+def redact_secrets(text: str) -> str:
+    """Replace token-shaped secrets with ``[redacted]``."""
+    return _SECRET_RE.sub("[redacted]", text or "")
+
+
+def parse_json_object_tolerant(raw: str) -> dict | None:
+    """Parse a JSON object from LLM output, tolerating markdown code fences and surrounding prose."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+
+    candidates: list[str] = [text]
+    for match in _JSON_FENCE_BLOCK_RE.finditer(text):
+        inner = match.group(1).strip()
+        if inner:
+            candidates.append(inner)
+    if text.startswith("```"):
+        stripped = _TRAILING_FENCE_RE.sub("", _LEADING_FENCE_RE.sub("", text)).strip()
+        if stripped:
+            candidates.append(stripped)
+
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+
+    decoder = json.JSONDecoder()
+    for candidate in candidates:
+        pos = candidate.find("{")
+        while pos != -1:
+            try:
+                parsed, _end = decoder.raw_decode(candidate, pos)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                pass
+            pos = candidate.find("{", pos + 1)
+    return None
 
 
 def load_review_standards(path: Path | None = None) -> str:
@@ -726,6 +778,51 @@ def scan_patch_sdk_router_signals(path: str, patch: str, *, max_per_file: int = 
     return signals
 
 
+_ROUTER_BYPASS_CALL_RE = re.compile(
+    r"\blitellm\.(?:a?completion|a?embedding|a?responses|a?text_completion|a?rerank|a?image_generation|a?transcription|a?speech|a?moderation)\s*\("
+)
+
+
+def scan_patch_router_bypass_signals(path: str, patch: str, *, max_per_file: int = 4) -> list[dict]:
+    """Detect proxy/router code calling top-level litellm SDK functions directly instead of llm_router."""
+    if not path.lower().endswith(".py") or _is_test_path(path) or not isinstance(patch, str) or not patch.strip():
+        return []
+    if not path.startswith(("litellm/proxy/", "litellm/router")):
+        return []
+    if not _ROUTER_BYPASS_CALL_RE.search(patch):
+        return []
+    signals: list[dict] = []
+    new_line = 0
+    for raw in patch.splitlines():
+        header = _HUNK_HEADER_RE.match(raw)
+        if header:
+            new_line = int(header.group(1))
+            continue
+        if raw.startswith(("---", "+++", "\\")):
+            continue
+        if raw.startswith("-"):
+            continue
+        is_added = raw.startswith("+")
+        code = raw[1:] if raw.startswith(("+", " ")) else raw
+        stripped = code.strip()
+        if is_added and stripped and not stripped.startswith("#") and _ROUTER_BYPASS_CALL_RE.search(stripped):
+            signals.append({
+                "path": path,
+                "line": new_line if new_line > 0 else None,
+                "snippet": plain(stripped, 140),
+                "note": (
+                    "Proxy/router path calls a top-level litellm SDK function directly instead of llm_router. "
+                    "Direct SDK calls that bypass llm_router skip retries, fallbacks, deployment routing, "
+                    "and proxy spend/budget enforcement. Verify whether llm_router should be used instead; "
+                    "if it bypasses the router unintentionally, call note_finding(severity='bug', ...) immediately."
+                ),
+            })
+            if len(signals) >= max_per_file:
+                break
+        new_line += 1
+    return signals
+
+
 def analyze_pr_files(files: list[dict]) -> dict:
     """Run deterministic standards checks and collect review signals on PR files."""
     md_findings = scan_md_files(files)
@@ -734,6 +831,7 @@ def analyze_pr_files(files: list[dict]) -> dict:
     hot_path_regex_signals: list[dict] = []
     team_auth_signals: list[dict] = []
     sdk_router_signals: list[dict] = []
+    router_bypass_signals: list[dict] = []
     shared_paths_touched: list[str] = []
     new_provider_dirs: list[str] = []
     touches_openai_like_providers_json = False
@@ -761,6 +859,8 @@ def analyze_pr_files(files: list[dict]) -> dict:
                 team_auth_signals.extend(scan_patch_team_auth_signals(path, patch))
             if len(sdk_router_signals) < 8:
                 sdk_router_signals.extend(scan_patch_sdk_router_signals(path, patch))
+            if len(router_bypass_signals) < 8:
+                router_bypass_signals.extend(scan_patch_router_bypass_signals(path, patch))
             if len(added_comments) < 10:
                 remaining = 10 - len(added_comments)
                 added_comments.extend(scan_patch_added_comments(path, patch, max_per_file=min(5, remaining)))
@@ -781,6 +881,7 @@ def analyze_pr_files(files: list[dict]) -> dict:
         "hot_path_regex_signals": hot_path_regex_signals[:8],
         "team_auth_signals": team_auth_signals[:8],
         "sdk_router_signals": sdk_router_signals[:8],
+        "router_bypass_signals": router_bypass_signals[:8],
         "added_comments": added_comments,
         "shared_paths_touched": shared_paths_touched,
         "new_provider_dirs": new_provider_dirs,
@@ -2486,16 +2587,33 @@ _DECORATOR_OR_BOT_HANDLES = frozenset(
 _QUESTION_FOR_ARIA_PREFIX_RE = re.compile(r"(?i)^\s*(?:how|why|what|which|where|when)\b")
 _CONTRIBUTOR_INSTRUCTION_RE = re.compile(
     r"(?i)(?:"
-    r"\b(?:please|pls|plz)\s+(?:address|fix|resolve|handle|take\s+care\s+of|clean\s+up|update)\s+"
-    r"(?:these|those|this|them|all\s+of\s+these|the\s+(?:issues?|comments?|feedback|findings?|review\s+(?:comments?|feedback|items?)|points?)|aria['’]?s\b)"
-    r"|(?:^|[.!?\n]\s*)(?:address|fix|resolve|handle|take\s+care\s+of)\s+"
-    r"(?:these|those|them|the\s+(?:issues?|comments?|feedback|findings?|review\s+(?:comments?|feedback|items?)|above)|aria['’]?s\b)"
-    r"|\b(?:can|could|would)\s+you\s+(?:please\s+)?(?:address|fix|resolve|handle|take\s+care\s+of)\s+"
-    r"(?:these|those|them|the\s+(?:issues?|comments?|feedback|findings?|review\s+(?:comments?|feedback|items?)|above)|aria['’]?s\b)"
+    r"\b(?:please|pls|plz)\s+(?:also\s+)?(?:address|fix|resolve|handle|take\s+care\s+of|clean\s+up|update)\s+"
+    r"(?:these|those|this|them|all\s+of\s+these|the\s+(?:issues?|comments?|feedback|findings?|review\s+(?:comments?|feedback|items?)|points?|above)|aria['’]?s\b)"
+    r"|(?:^|[.!?\n]\s*)(?:hey[,\s]+)?(?:address|fix|resolve|handle|take\s+care\s+of|clean\s+up)\s+"
+    r"(?:these|those|this|them|the\s+(?:issues?|comments?|feedback|findings?|review\s+(?:comments?|feedback|items?)|above)|aria['’]?s\b)"
+    r"|\b(?:can|could|would)\s+you\s+(?:please\s+)?(?:also\s+)?(?:address|fix|resolve|handle|take\s+care\s+of|clean\s+up|update)\s+"
+    r"(?:these|those|this|them|the\s+(?:issues?|comments?|feedback|findings?|review\s+(?:comments?|feedback|items?)|above)|aria['’]?s\b)"
     r"|\baddress\s+aria['’]?s\s+(?:comments?|feedback|issues?|findings?|review|points?)\b"
     r"|\bfix\s+(?:the\s+)?(?:issues?|things?|problems?|comments?)\s+aria\s+(?:raised|flagged|found|mentioned)\b"
     r")"
 )
+_THANKS_CLAUSE = (
+    r"(?:"
+    r"thanks?(?:\s+(?:so\s+much|a\s+lot|a\s+ton|everyone|all|again|aria|for\s+(?:the\s+|your\s+)?(?:review|feedback|catch|help|looking|checking|this|that|it)))?"
+    r"|thank\s+you(?:\s+(?:so\s+much|very\s+much|everyone|all|again|aria|for\s+(?:the\s+|your\s+)?(?:review|feedback|catch|help|looking|checking|this|that|it)))?"
+    r"|ty(?:sm|vm)?|thx"
+    r"|appreciate\s+(?:it|this|that|the\s+(?:review|feedback|help|catch))"
+    r"|appreciated"
+    r"|cheers"
+    r"|got\s+it|makes\s+sense|sounds\s+good|will\s+do|on\s+it|noted|acknowledged"
+    r"|ok(?:ay)?|cool|nice|great|awesome|perfect|sgtm|np|no\s+problem|sure\s+thing"
+    r"|good\s+catch|fair\s+point|good\s+point"
+    r")"
+)
+_THANKS_OR_ACK_RE = re.compile(
+    rf"(?i)^{_THANKS_CLAUSE}(?:[\s,.;:!\-]+{_THANKS_CLAUSE}){{0,2}}$"
+)
+_PR_REF_IN_TEXT_RE = re.compile(r"(?i)(?:https?://github\.com/\S+/pull/\d+|(?<![A-Za-z0-9_])#\d+\b)")
 _FILE_LINE_PREFIX_RE = re.compile(r"^(?P<path>[A-Za-z0-9_./-]+\.[A-Za-z0-9_+-]+):(?P<line>\d+)\s*[-:]\s*(?P<summary>.+)$")
 
 
@@ -2642,6 +2760,24 @@ def mentions_other_non_bot_user(config, message: dict) -> bool:
     return False
 
 
+def is_thanks_or_ack(text: str) -> bool:
+    """True when a thread message is pure gratitude/acknowledgment with no question or recheck ask."""
+    cleaned = _strip_code_spans(text or "").strip()
+    if not cleaned:
+        return False
+    if "?" in cleaned or wants_recheck(cleaned) or _PR_REF_IN_TEXT_RE.search(cleaned):
+        return False
+    stripped = _DISCORD_USER_MENTION_RE.sub(" ", cleaned)
+    stripped = _ARIA_NAME_MENTION_RE.sub(" ", stripped)
+    stripped = _EMOJI_RE.sub(" ", stripped)
+    stripped = re.sub(r"[\s.!?,:;~^]+$", "", stripped)
+    stripped = re.sub(r"^[\s.!?,:;~^]+", "", stripped)
+    stripped = re.sub(r"\s+", " ", stripped).strip()
+    if not stripped:
+        return False
+    return _THANKS_OR_ACK_RE.fullmatch(stripped) is not None
+
+
 def is_contributor_instruction(text: str) -> bool:
     """True when text looks like a maintainer instructing a contributor to address review feedback."""
     cleaned = _strip_code_spans(text or "").strip()
@@ -2662,6 +2798,8 @@ def thread_message_skip_reason(config, message: dict) -> str | None:
     text = str(message.get("content") or "").strip()
     if not text:
         return "empty_message"
+    if is_thanks_or_ack(text):
+        return "acknowledgment_or_thanks"
     explicit_bot_mention = mentions_bot_in_text(config, message)
     if mentions_other_non_bot_user(config, message) and not explicit_bot_mention:
         return "addressed_to_other_user"

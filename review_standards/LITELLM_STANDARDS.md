@@ -15,6 +15,7 @@ Severity is set by the worst realistic outcome for a LiteLLM user, mapped onto `
 - **bug** (wrong behavior on a reachable path, limited blast radius or workaround):
   - Error path returning raw `httpx.HTTPStatusError` or `ValueError` instead of a `BaseLLMException` subclass.
   - Breaking standalone SDK callers (code outside `litellm/proxy/` that assumes `llm_router` is non-`None` or proxy globals are initialized).
+  - Direct SDK calls (`litellm.completion`, `litellm.acompletion`, `litellm.embedding`, `litellm.responses`, etc.) in proxy or router-managed paths that bypass `llm_router`, skipping retries, fallbacks, deployment routing, and proxy spend/budget enforcement.
   - Long-lived object capturing a pooled client outside the handler so it goes stale.
   - Sync vs async path mismatch (`llm_provider`, defaults, parameters).
   - Missing regression test for the bug fixed (a test that would still pass before the fix per `AGENTS.md:21-27`).
@@ -70,7 +71,7 @@ Severity is set by the worst realistic outcome for a LiteLLM user, mapped onto `
 - Define explicit FastAPI routes with typed Pydantic request/response models instead of catch-all `/{endpoint:path}` regex dispatchers with `response_model=dict[str, object]`.
 - Do not modify shared core pass-through signatures (`litellm/proxy/pass_through_endpoints/pass_through_endpoints.py`) for a single niche provider unless it genuinely generalizes.
 - **Auth and fallback branches**: Verify behavior for every special identity (`litellm-dashboard` `UI_TEAM_ID`, master key, JWT, no-team user, proxy-admin).
-- **SDK without proxy**: Any code reading `llm_router`, `proxy_server`, or proxy-only globals must stay safe when `llm_router is None`; breaking standalone SDK callers is a `bug` even when proxy callers still work.
+- **SDK without proxy & router bypass**: Any code reading `llm_router`, `proxy_server`, or proxy-only globals must stay safe when `llm_router is None`; breaking standalone SDK callers is a `bug` even when proxy callers still work. Conversely, proxy endpoints, middleware, and router-managed code must dispatch model calls through `llm_router` rather than calling top-level SDK functions (`litellm.completion`, `litellm.acompletion`, `litellm.embedding`, `litellm.responses`, etc.) directly — SDK calls that bypass `llm_router` skip retries, fallbacks, deployment routing, and spend/budget enforcement and are a `bug`.
 - **Hot paths**: Request parsing, middleware, cost calculation, and per-call logging must avoid unbounded CPU/memory on adversarial inputs — check per-request CPU and memory cost of any new regex, scanning loop, or compilation on every request (e.g. large escape-heavy JSON bodies).
 
 ## 6. Error Handling and Regression Safety

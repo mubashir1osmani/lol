@@ -96,7 +96,8 @@ def obvious_skip(text: str) -> bool:
     letters = [ch for ch in body if ch.isalpha()]
     if len(letters) < 3:
         return True
-    if body.lower() in {"thanks", "thank you", "ty", "lol", "lgtm", "ok", "okay", "nice", "gm"}:
+    normalized = body.lower().rstrip(".!,~ ")
+    if normalized in {"thanks", "thank you", "ty", "thx", "tysm", "lol", "lgtm", "ok", "okay", "nice", "gm", "got it", "will do", "sounds good"}:
         return True
     return False
 
