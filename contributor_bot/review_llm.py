@@ -4,9 +4,11 @@ The SDK is imported inside the call so the Friday roundup and contributor
 roles keep working when the package is not installed.
 """
 
+import contextvars
 import json
 import re
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 
 from .reviews import (
     VERDICT_BELOW_STANDARDS,
@@ -21,11 +23,338 @@ from .tracing import (
     build_trace_metadata,
     configure_litellm_tracing,
     current_agent_name,
+    current_session_id,
+    llm_model_context,
+    normalize_model_name,
     tool_span,
+    using_session_context,
 )
 
 DIFF_CHUNK_CHARS = 20_000
 DIFF_MAX_CHUNKS = 3
+ANTHROPIC_CACHE_CONTROL: dict[str, str] = {"type": "ephemeral"}
+MAX_ANTHROPIC_CACHE_BREAKPOINTS = 4
+DEFAULT_REVIEW_MAX_COST_USD = 1.0
+DEFAULT_COST_DEGRADE_RATIO = 0.60
+
+# USD per 1M tokens: (input, output, cache_read, cache_creation).
+_MODEL_PRICING_PER_MTOK: tuple[tuple[str, tuple[float, float, float, float]], ...] = (
+    ("claude-opus-4-1", (15.0, 75.0, 1.50, 18.75)),
+    ("claude-opus-4-0", (15.0, 75.0, 1.50, 18.75)),
+    ("claude-opus-5", (5.0, 25.0, 0.50, 6.25)),
+    ("claude-opus-4-6", (5.0, 25.0, 0.50, 6.25)),
+    ("claude-opus-4-5", (5.0, 25.0, 0.50, 6.25)),
+    ("claude-opus", (5.0, 25.0, 0.50, 6.25)),
+    ("claude-sonnet", (3.0, 15.0, 0.30, 3.75)),
+    ("claude-haiku", (1.0, 5.0, 0.10, 1.25)),
+    ("gpt-4o-mini", (0.15, 0.60, 0.075, 0.15)),
+    ("gpt-4o", (2.50, 10.0, 1.25, 2.50)),
+    ("gpt-5", (2.00, 8.0, 0.20, 2.00)),
+)
+
+
+def is_anthropic_model(model: str | None) -> bool:
+    """Return True when ``model`` routes to Anthropic Claude."""
+    low = normalize_model_name(model).lower()
+    return low.startswith(("anthropic/", "claude-"))
+
+
+def anthropic_cache_injection_points(model: str | None) -> list[dict[str, object]] | None:
+    """Return LiteLLM ``cache_control_injection_points`` for Anthropic models, else ``None``."""
+    if not is_anthropic_model(model):
+        return None
+    return [
+        {"location": "message", "role": "system"},
+        {"location": "message", "role": "user", "index": 0},
+        {"location": "message", "index": -1},
+    ]
+
+
+def _strip_cache_control_from_content(content: object) -> object:
+    if not isinstance(content, list):
+        return content
+    cleaned: list[object] = []
+    for block in content:
+        if isinstance(block, dict):
+            copied = {k: v for k, v in block.items() if k != "cache_control"}
+            cleaned.append(copied)
+        else:
+            cleaned.append(block)
+    return cleaned
+
+
+def _mark_message_cacheable(message: dict) -> dict:
+    """Return a copy of ``message`` with Anthropic ``cache_control`` on its final text block."""
+    copied = dict(message)
+    content = copied.get("content")
+    if isinstance(content, str):
+        if content.strip():
+            copied["content"] = [
+                {"type": "text", "text": content, "cache_control": dict(ANTHROPIC_CACHE_CONTROL)}
+            ]
+        return copied
+    if isinstance(content, list) and content:
+        blocks: list[object] = [dict(b) if isinstance(b, dict) else b for b in content]
+        for idx in range(len(blocks) - 1, -1, -1):
+            block = blocks[idx]
+            if isinstance(block, dict) and (block.get("text") or block.get("content") or block.get("type")):
+                block["cache_control"] = dict(ANTHROPIC_CACHE_CONTROL)
+                copied["content"] = blocks
+                return copied
+    return copied
+
+
+def inject_anthropic_cache_control(
+    messages: list[dict],
+    model: str | None,
+    *,
+    cache_last_turn: bool = True,
+) -> list[dict]:
+    """Attach Anthropic ``cache_control`` breakpoints to system prompt + PR prefix + rolling tail.
+
+    Never mutates caller ``messages``. Guarantees at most 3 breakpoints (under Anthropic's 4 limit).
+    """
+    if not messages or not is_anthropic_model(model):
+        return messages
+
+    copied: list[dict] = []
+    for msg in messages:
+        if isinstance(msg, dict):
+            item = dict(msg)
+            if "content" in item:
+                item["content"] = _strip_cache_control_from_content(item["content"])
+            copied.append(item)
+        else:
+            copied.append(msg)
+
+    targets: list[int] = []
+    first_system: int | None = None
+    first_user: int | None = None
+    last_cacheable: int | None = None
+
+    for idx, msg in enumerate(copied):
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        content = msg.get("content")
+        has_content = bool(content.strip()) if isinstance(content, str) else bool(content)
+        if not has_content:
+            continue
+        if role == "system" and first_system is None:
+            first_system = idx
+        elif role == "user" and first_user is None:
+            first_user = idx
+        if role in {"user", "tool"}:
+            last_cacheable = idx
+
+    if first_system is not None:
+        targets.append(first_system)
+    if first_user is not None:
+        targets.append(first_user)
+    if cache_last_turn and last_cacheable is not None and last_cacheable not in targets and len(copied) > 2:
+        targets.append(last_cacheable)
+
+    for idx in targets[:MAX_ANTHROPIC_CACHE_BREAKPOINTS]:
+        copied[idx] = _mark_message_cacheable(copied[idx])
+    return copied
+
+
+def _int_field(obj: object, *names: str) -> int | None:
+    if obj is None:
+        return None
+    for name in names:
+        val = obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
+
+
+def extract_usage_tokens(response_or_usage: object) -> dict[str, int]:
+    """Extract input, output, cache_read, and cache_creation token counts from a response or usage object."""
+    usage = _field(response_or_usage, "usage")
+    if usage is None:
+        usage = response_or_usage
+    if usage is None:
+        return {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+        }
+    input_tokens = _int_field(usage, "input_tokens", "prompt_tokens")
+    output_tokens = _int_field(usage, "output_tokens", "completion_tokens")
+    if input_tokens is None and output_tokens is None:
+        total = _int_field(usage, "total_tokens") or 0
+        input_tokens, output_tokens = 0, total
+    else:
+        input_tokens = input_tokens or 0
+        output_tokens = output_tokens or 0
+
+    prompt_details = _field(usage, "prompt_tokens_details") or _field(usage, "input_tokens_details")
+    cache_read = (
+        _int_field(usage, "cache_read_input_tokens")
+        or _int_field(prompt_details, "cached_tokens", "cache_read_tokens")
+        or 0
+    )
+    cache_creation = (
+        _int_field(usage, "cache_creation_input_tokens")
+        or _int_field(prompt_details, "cache_creation_tokens")
+        or 0
+    )
+    return {
+        "input_tokens": max(0, input_tokens),
+        "output_tokens": max(0, output_tokens),
+        "cache_read_tokens": max(0, cache_read),
+        "cache_creation_tokens": max(0, cache_creation),
+    }
+
+
+def _pricing_for_model(model: str | None) -> tuple[float, float, float, float]:
+    norm = normalize_model_name(model).lower()
+    for prefix, rates in _MODEL_PRICING_PER_MTOK:
+        if prefix in norm:
+            return rates
+    return (3.0, 15.0, 0.30, 3.75)
+
+
+def estimate_cost_usd(
+    model: str | None,
+    *,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    cache_creation_tokens: int = 0,
+    response: object = None,
+) -> float:
+    """Estimate USD cost for one LLM call, accounting for Anthropic/OpenAI prompt cache discounts."""
+    if response is not None:
+        import sys
+        litellm_mod = sys.modules.get("litellm")
+        cost_fn = getattr(litellm_mod, "completion_cost", None) if litellm_mod is not None else None
+        if callable(cost_fn):
+            try:
+                computed = float(cost_fn(completion_response=response))
+                if computed > 0.0:
+                    return computed
+            except Exception:
+                pass
+    in_rate, out_rate, read_rate, write_rate = _pricing_for_model(model)
+    inp = max(0, int(input_tokens))
+    out = max(0, int(output_tokens))
+    c_read = max(0, int(cache_read_tokens))
+    c_write = max(0, int(cache_creation_tokens))
+    # LiteLLM normalizes prompt_tokens to include cached + cache_creation tokens.
+    uncached = max(0, inp - c_read - c_write) if (c_read + c_write) <= inp else inp
+    return (
+        uncached * in_rate
+        + out * out_rate
+        + c_read * read_rate
+        + c_write * write_rate
+    ) / 1_000_000.0
+
+
+@dataclass
+class ReviewCostTracker:
+    """Per-review USD cost and prompt-cache accumulator with hard budget guard."""
+
+    budget_usd: float = DEFAULT_REVIEW_MAX_COST_USD
+    degrade_ratio: float = DEFAULT_COST_DEGRADE_RATIO
+    cost_usd: float = 0.0
+    llm_calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
+    degraded: bool = False
+    budget_exceeded: bool = False
+    models_used: list[str] = field(default_factory=list)
+
+    def record_call(
+        self,
+        model: str | None,
+        *,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_creation_tokens: int = 0,
+        cost_usd: float | None = None,
+        response: object = None,
+    ) -> float:
+        call_cost = (
+            float(cost_usd)
+            if cost_usd is not None
+            else estimate_cost_usd(
+                model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cache_read_tokens=cache_read_tokens,
+                cache_creation_tokens=cache_creation_tokens,
+                response=response,
+            )
+        )
+        self.llm_calls += 1
+        self.input_tokens += max(0, int(input_tokens))
+        self.output_tokens += max(0, int(output_tokens))
+        self.cache_read_tokens += max(0, int(cache_read_tokens))
+        self.cache_creation_tokens += max(0, int(cache_creation_tokens))
+        self.cost_usd += max(0.0, call_cost)
+        norm = normalize_model_name(model)
+        if norm and norm not in self.models_used:
+            self.models_used.append(norm)
+        if self.budget_usd > 0 and self.cost_usd >= self.budget_usd:
+            self.budget_exceeded = True
+        return call_cost
+
+    def should_degrade(self) -> bool:
+        return self.budget_usd > 0 and self.cost_usd >= (self.budget_usd * self.degrade_ratio)
+
+    def is_over_budget(self) -> bool:
+        return self.budget_usd > 0 and self.cost_usd >= self.budget_usd
+
+    def span_attributes(self) -> dict[str, object]:
+        attrs: dict[str, object] = {
+            "review.cost_usd": round(self.cost_usd, 6),
+            "review.budget_usd": float(self.budget_usd),
+            "review.llm_calls": int(self.llm_calls),
+            "review.input_tokens": int(self.input_tokens),
+            "review.output_tokens": int(self.output_tokens),
+            "review.cache_read_tokens": int(self.cache_read_tokens),
+            "review.cache_creation_tokens": int(self.cache_creation_tokens),
+            "review.budget_degraded": bool(self.degraded),
+        }
+        if self.budget_exceeded:
+            attrs["review.budget_exceeded"] = True
+        return attrs
+
+
+_ACTIVE_COST_TRACKER: contextvars.ContextVar[ReviewCostTracker | None] = contextvars.ContextVar(
+    "contributor_bot_active_cost_tracker", default=None
+)
+
+
+def active_cost_tracker() -> ReviewCostTracker | None:
+    """Return the active per-review cost tracker, if any."""
+    return _ACTIVE_COST_TRACKER.get()
+
+
+@contextmanager
+def cost_tracking_scope(
+    budget_usd: float = DEFAULT_REVIEW_MAX_COST_USD,
+    *,
+    degrade_ratio: float = DEFAULT_COST_DEGRADE_RATIO,
+    reuse_existing: bool = True,
+):
+    """Bind a ``ReviewCostTracker`` for a PR review run (reusing an outer tracker when nested)."""
+    existing = _ACTIVE_COST_TRACKER.get()
+    if reuse_existing and existing is not None:
+        yield existing
+        return
+    tracker = ReviewCostTracker(budget_usd=float(budget_usd), degrade_ratio=float(degrade_ratio))
+    token = _ACTIVE_COST_TRACKER.set(tracker)
+    try:
+        yield tracker
+    finally:
+        _ACTIVE_COST_TRACKER.reset(token)
 
 _SYSTEM_BASE = (
     "You review pull requests for BerriAI/litellm. "
@@ -165,6 +494,7 @@ def complete_litellm(
     metadata: dict | None = None,
     temperature: float = 0.2,
     max_tokens: int = 700,
+    enable_prompt_caching: bool = True,
 ) -> str:
     """One ``litellm.completion`` call. Provider keys come from the process environment."""
     try:
@@ -174,9 +504,14 @@ def complete_litellm(
     configure_litellm_tracing()
     from .routing import supports_custom_temperature
 
+    prepared_messages = (
+        inject_anthropic_cache_control(messages, model)
+        if enable_prompt_caching
+        else messages
+    )
     kwargs: dict = {
         "model": model,
-        "messages": messages,
+        "messages": prepared_messages,
         "max_tokens": max_tokens,
         "timeout": timeout,
         "drop_params": True,
@@ -185,7 +520,25 @@ def complete_litellm(
         kwargs["temperature"] = temperature
     if metadata:
         kwargs["metadata"] = metadata
-    response = litellm.completion(**kwargs)
+    session_id = (
+        str(metadata.get("session_id") or "").strip()
+        if isinstance(metadata, dict)
+        else ""
+    ) or current_session_id()
+    with using_session_context(session_id):
+        with llm_model_context(model):
+            response = litellm.completion(**kwargs)
+    tracker = active_cost_tracker()
+    if tracker is not None:
+        toks = extract_usage_tokens(response)
+        tracker.record_call(
+            model,
+            input_tokens=toks["input_tokens"],
+            output_tokens=toks["output_tokens"],
+            cache_read_tokens=toks["cache_read_tokens"],
+            cache_creation_tokens=toks["cache_creation_tokens"],
+            response=response,
+        )
     choices = getattr(response, "choices", None)
     if choices is None and isinstance(response, dict):
         choices = response.get("choices")
@@ -379,7 +732,25 @@ def responses_litellm(
         kwargs["previous_response_id"] = previous_response_id
     if metadata:
         kwargs["metadata"] = metadata
-    response = litellm.responses(**kwargs)
+    session_id = (
+        str(metadata.get("session_id") or "").strip()
+        if isinstance(metadata, dict)
+        else ""
+    ) or current_session_id()
+    with using_session_context(session_id):
+        with llm_model_context(model):
+            response = litellm.responses(**kwargs)
+    tracker = active_cost_tracker()
+    if tracker is not None:
+        toks = extract_usage_tokens(response)
+        tracker.record_call(
+            model,
+            input_tokens=toks["input_tokens"],
+            output_tokens=toks["output_tokens"],
+            cache_read_tokens=toks["cache_read_tokens"],
+            cache_creation_tokens=toks["cache_creation_tokens"],
+            response=response,
+        )
     return parse_responses_output(response)
 
 

@@ -74,8 +74,10 @@ from .tracing import (
     current_agent_name,
     current_agent_span,
     current_span,
+    engagement_source_url,
     flush_tracing,
     log_decision,
+    make_run_session_id,
 )
 from .weekly import (
     EXCLUDED_AUTHOR_ASSOCIATIONS,
@@ -949,31 +951,6 @@ def _search_merged_numbers_per_day(
     return {int(row["number"]) for row in _search_merged_rows_per_day(repository, start, end, token)}
 
 
-def _emit_engagement_start_span(
-    *,
-    task: str,
-    session_id: str,
-    repository: str,
-    source_title: str,
-    input_value: dict[str, Any],
-    attributes: dict[str, Any],
-) -> None:
-    """Emit and immediately flush a start-checkpoint ``engagement_agent`` root span."""
-    if current_agent_name() is not None:
-        return
-    start_attrs = dict(attributes)
-    start_attrs["engagement.phase"] = "started"
-    with agent_span(
-        AGENT_ENGAGEMENT,
-        session_id=session_id,
-        input_value={**input_value, "phase": "started"},
-        attributes=start_attrs,
-        source_type="discord",
-        source_title=f"{source_title} (started)",
-    ) as start_span:
-        start_span.set_output({"status": "started", "task": task, "repository": repository})
-
-
 def poll_merged_prs_for_roles(
     config: Config,
     store: Store,
@@ -1029,7 +1006,7 @@ def poll_merged_prs_for_roles(
             outer_poll_span = span_stack.enter_context(
                 agent_span(
                     AGENT_ENGAGEMENT,
-                    session_id=f"{AGENT_ENGAGEMENT}:roles_poll:{repo}:{moment.date().isoformat()}",
+                    session_id=make_run_session_id(f"{AGENT_ENGAGEMENT}:roles_poll:{repo}:{moment.date().isoformat()}"),
                     input_value={"task": "roles_poll", "repository": repo, "announce_enabled": bool(config.roles_announce_enabled)},
                     attributes={
                         "engagement.task": "roles_poll",
@@ -1037,7 +1014,10 @@ def poll_merged_prs_for_roles(
                         "engagement.announce_enabled": bool(config.roles_announce_enabled),
                     },
                     source_type="discord",
+                    source_url=engagement_source_url(config),
                     source_title="Daily contributor role match",
+                    metadata={"task": "roles_poll", "repository": repo, "run_date": moment.date().isoformat()},
+                    tags=["task:roles_poll", f"repo:{repo}"],
                 )
             )
         search_start, eval_window_start, window_source = _resolve_poll_search_window(store, repo, moment)
@@ -1748,21 +1728,13 @@ def run_daily_roles_if_due(
             local.strftime("%Y-%m-%d %H:%M %Z"),
         )
         runner = poll_fn or poll_merged_prs_for_roles
-        daily_session_id = f"{AGENT_ENGAGEMENT}:daily_roles:{repo}:{run_date}"
+        daily_session_id = make_run_session_id(f"{AGENT_ENGAGEMENT}:daily_roles:{repo}:{run_date}")
         daily_input = {"task": "daily_roles", "repository": repo, "run_date": run_date, "force": force}
         daily_attrs = {
             "engagement.task": "daily_roles",
             "engagement.repository": repo,
             "roles.announce_enabled": bool(config.roles_announce_enabled),
         }
-        _emit_engagement_start_span(
-            task="daily_roles",
-            session_id=daily_session_id,
-            repository=repo,
-            source_title="Daily contributor role match",
-            input_value=daily_input,
-            attributes=daily_attrs,
-        )
         eng_cm = (
             agent_span(
                 AGENT_ENGAGEMENT,
@@ -1770,7 +1742,10 @@ def run_daily_roles_if_due(
                 input_value=daily_input,
                 attributes={**daily_attrs, "engagement.phase": "running"},
                 source_type="discord",
+                source_url=engagement_source_url(config),
                 source_title="Daily contributor role match",
+                metadata={"task": "daily_roles", "repository": repo, "run_date": run_date, "force": bool(force)},
+                tags=["task:daily_roles", f"repo:{repo}"],
             )
             if current_agent_name() is None
             else nullcontext()
@@ -1936,7 +1911,7 @@ def run_roles_backfill(
     token = config.effective_github_token
     search_fn = search_merged_fn or fetch_merged_numbers
 
-    backfill_session_id = f"{AGENT_ENGAGEMENT}:roles_backfill:{repo}:{moment.date().isoformat()}"
+    backfill_session_id = make_run_session_id(f"{AGENT_ENGAGEMENT}:roles_backfill:{repo}:{moment.date().isoformat()}")
     backfill_input = {"task": "roles_backfill", "repository": repo, "announce_summary": bool(announce_summary)}
     backfill_attrs = {
         "engagement.task": "roles_backfill",
@@ -1947,14 +1922,6 @@ def run_roles_backfill(
     outer_backfill_span = None
     try:
         if current_agent_name() is None:
-            _emit_engagement_start_span(
-                task="roles_backfill",
-                session_id=backfill_session_id,
-                repository=repo,
-                source_title="Contributor roles backfill",
-                input_value=backfill_input,
-                attributes=backfill_attrs,
-            )
             outer_backfill_span = span_stack.enter_context(
                 agent_span(
                     AGENT_ENGAGEMENT,
@@ -1962,7 +1929,10 @@ def run_roles_backfill(
                     input_value=backfill_input,
                     attributes={**backfill_attrs, "engagement.phase": "running"},
                     source_type="discord",
+                    source_url=engagement_source_url(config),
                     source_title="Contributor roles backfill",
+                    metadata={"task": "roles_backfill", "repository": repo, "run_date": moment.date().isoformat()},
+                    tags=["task:roles_backfill", f"repo:{repo}"],
                 )
             )
         if org_members_fetcher is not None:
@@ -2620,11 +2590,14 @@ def revalidate_all_grants_on_boot(
                             outer_cm = (
                                 agent_span(
                                     AGENT_ENGAGEMENT,
-                                    session_id=f"{AGENT_ENGAGEMENT}:revalidate_grants:{repo}:{moment.date().isoformat()}",
+                                    session_id=make_run_session_id(f"{AGENT_ENGAGEMENT}:revalidate_grants:{repo}:{moment.date().isoformat()}"),
                                     input_value={"task": "revalidate_grants", "repository": repo, "github_login": login},
                                     attributes={"engagement.task": "revalidate_grants", "engagement.repository": repo},
                                     source_type="discord",
+                                    source_url=engagement_source_url(config),
                                     source_title="Contributor grants revalidation",
+                                    metadata={"task": "revalidate_grants", "repository": repo, "github_login": login},
+                                    tags=["task:revalidate_grants", f"repo:{repo}"],
                                 )
                                 if current_agent_name() is None
                                 else nullcontext()

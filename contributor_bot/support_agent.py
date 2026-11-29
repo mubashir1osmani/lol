@@ -49,6 +49,7 @@ from .schedule import UTC, iso, parse_time
 from .store import Store
 from .tracing import (
     AGENT_SUPPORT,
+    OPENINFERENCE_CONVERSATION_ID_ATTR,
     OPENINFERENCE_SPAN_KIND_CHAIN,
     OPENINFERENCE_SPAN_KIND_RETRIEVER,
     agent_span,
@@ -56,6 +57,8 @@ from .tracing import (
     child_span,
     discord_source_url,
     log_decision,
+    make_run_session_id,
+    normalize_model_name,
     tool_span,
     truncate_source_title,
 )
@@ -1066,6 +1069,7 @@ def answer_support_question(
     route_info: dict | None = None,
     guild_id: str | None = None,
     message_id: str | None = None,
+    user_id: str | None = None,
 ) -> SupportOutcome:
     """Answer one LiteLLM support question inside the ``support_agent`` AGENT span."""
     safe_question = discord_safe(text or "")[:1500].strip()
@@ -1100,6 +1104,7 @@ def answer_support_question(
             route_info=route_info,
             guild_id=guild_id,
             message_id=mid or None,
+            user_id=user_id,
         )
     finally:
         if mid:
@@ -1122,11 +1127,25 @@ def _run_support_question(
     route_info: dict | None = None,
     guild_id: str | None = None,
     message_id: str | None = None,
+    user_id: str | None = None,
 ) -> SupportOutcome:
-    session_id = f"{AGENT_NAME}:{channel_id}"
+    # Per-answer session.id so each support reply is one Lens trace, while
+    # conversation.id stays stable per Discord channel/thread for conversation view.
+    session_id = (
+        f"{AGENT_NAME}:{channel_id}:{message_id}"
+        if message_id
+        else make_run_session_id(f"{AGENT_NAME}:{channel_id}")
+    )
+    conversation_id = f"{AGENT_NAME}:{channel_id}"
     effective_guild_id = str(guild_id or getattr(config, "discord_guild_id", None) or "")
     source_url = discord_source_url(effective_guild_id, channel_id, message_id)
     source_title = truncate_source_title(safe_question, fallback="Support question")
+    support_meta = {
+        "channel_id": str(channel_id),
+        "message_id": str(message_id or ""),
+        "conversation_id": conversation_id,
+    }
+    support_tags = [f"channel:{channel_id}", "agent:support"]
     question_detected = bool(
         (route_info or {}).get("reason") == "support_question"
         or is_support_question(safe_question, getattr(config, "github_repository", "BerriAI/litellm"))
@@ -1145,6 +1164,7 @@ def _run_support_question(
                 input_value={"channel_id": str(channel_id), "question": safe_question},
                 attributes={
                     "discord.channel_id": str(channel_id),
+                    OPENINFERENCE_CONVERSATION_ID_ATTR: conversation_id,
                     "support.question_detected": question_detected,
                     "support.outcome": "skipped",
                     "support.skip_reason": "channel_cooldown",
@@ -1152,6 +1172,9 @@ def _run_support_question(
                 source_type="discord",
                 source_url=source_url,
                 source_title=source_title,
+                user_id=user_id,
+                metadata=support_meta,
+                tags=support_tags,
             ) as span:
                 if route_info is not None:
                     route_input = route_info.get("router_input") if isinstance(route_info.get("router_input"), dict) else {
@@ -1200,11 +1223,15 @@ def _run_support_question(
         input_value={"channel_id": str(channel_id), "question": safe_question},
         attributes={
             "discord.channel_id": str(channel_id),
+            OPENINFERENCE_CONVERSATION_ID_ATTR: conversation_id,
             "support.question_detected": question_detected,
         },
         source_type="discord",
         source_url=source_url,
         source_title=source_title,
+        user_id=user_id,
+        metadata=support_meta,
+        tags=support_tags,
     ) as span:
         if route_info is not None:
             route_input = route_info.get("router_input") if isinstance(route_info.get("router_input"), dict) else {
@@ -1351,7 +1378,7 @@ def _run_support_question(
             },
             attributes={
                 "discord.channel_id": str(channel_id),
-                "support.model": selected_model,
+                "support.model": normalize_model_name(selected_model),
                 "support.decision_tier": route_tier,
                 "support.kb_strong_hits_count": len(strong_hits),
             },
@@ -1670,6 +1697,7 @@ def handle_routed_message(
         route_info=route_info,
         guild_id=str(message.get("guild_id") or getattr(config, "discord_guild_id", None) or "") or None,
         message_id=message_id,
+        user_id=str(author.get("id") or "") or None,
     )
 
 

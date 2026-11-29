@@ -2648,10 +2648,17 @@ def _select_with_llm(
                 except ValueError:
                     parsed = {}
     else:
+        from .tracing import (
+            current_session_id,
+            llm_model_context,
+            using_session_context,
+        )
+
         otel_ctx = parent_otel_context if parent_otel_context is not None else capture_otel_context()
+        active_sid = current_session_id() or f"{AGENT_ENGAGEMENT}:role_matcher:{profile.login}"
         metadata = build_trace_metadata(
             AGENT_ENGAGEMENT,
-            session_id=f"{AGENT_ENGAGEMENT}:role_matcher:{profile.login}",
+            session_id=active_sid,
             extra={"github_login": profile.login},
         )
         token = getattr(config, "effective_github_token", None) if config is not None else None
@@ -2680,40 +2687,43 @@ def _select_with_llm(
 
         def _traced_responses(call_model, call_input, **call_kwargs):
             with ensure_otel_context(otel_ctx, force=True):
-                configure_litellm_tracing()
-                litellm_mod = sys.modules.get("litellm")
-                need_fallback_span = (
-                    get_tracer() is not None
-                    and not litellm_responses_is_instrumented()
-                    and bool(getattr(litellm_mod, "__file__", None))
-                )
-                if need_fallback_span:
-                    with llm_span(
-                        "responses",
-                        model=call_model,
-                        input_value=call_input,
-                        attributes={"contributor.github_login": profile.login},
-                    ) as fallback_llm:
-                        res = responses_litellm(call_model, call_input, **call_kwargs)
-                        fallback_llm.set_output({"id": res.id, "tool_calls": [tc.name for tc in res.tool_calls]})
-                        return res
-                return responses_litellm(call_model, call_input, **call_kwargs)
+                with using_session_context(active_sid):
+                    with llm_model_context(call_model):
+                        configure_litellm_tracing()
+                        litellm_mod = sys.modules.get("litellm")
+                        need_fallback_span = (
+                            get_tracer() is not None
+                            and not litellm_responses_is_instrumented()
+                            and bool(getattr(litellm_mod, "__file__", None))
+                        )
+                        if need_fallback_span:
+                            with llm_span(
+                                "responses",
+                                model=call_model,
+                                input_value=call_input,
+                                attributes={"contributor.github_login": profile.login},
+                            ) as fallback_llm:
+                                res = responses_litellm(call_model, call_input, **call_kwargs)
+                                fallback_llm.set_output({"id": res.id, "tool_calls": [tc.name for tc in res.tool_calls]})
+                                return res
+                        return responses_litellm(call_model, call_input, **call_kwargs)
 
         with ensure_otel_context(otel_ctx, force=True):
-            decision_dict, _raw_text, response_id, response_call_id = run_responses_pipeline(
-                model,
-                instructions=_MATCH_INSTRUCTIONS,
-                user_input=user_json,
-                tools=tools,
-                decision_tool_name=_MATCH_DECISION_TOOL_NAME,
-                lookup_handlers=lookup_handlers,
-                previous_response_id=previous_response_id,
-                previous_call_id=previous_call_id,
-                timeout=timeout,
-                metadata=metadata,
-                max_lookup_rounds=1,
-                responses_fn=_traced_responses,
-            )
+            with using_session_context(active_sid):
+                decision_dict, _raw_text, response_id, response_call_id = run_responses_pipeline(
+                    model,
+                    instructions=_MATCH_INSTRUCTIONS,
+                    user_input=user_json,
+                    tools=tools,
+                    decision_tool_name=_MATCH_DECISION_TOOL_NAME,
+                    lookup_handlers=lookup_handlers,
+                    previous_response_id=previous_response_id,
+                    previous_call_id=previous_call_id,
+                    timeout=timeout,
+                    metadata=metadata,
+                    max_lookup_rounds=1,
+                    responses_fn=_traced_responses,
+                )
         if isinstance(decision_dict, dict):
             parsed = decision_dict
 
@@ -2896,14 +2906,17 @@ def _disambiguate_with_reasons(
                 })
                 return login_key, None, error
 
+            from .tracing import normalize_model_name
+
             selected_pair = pair_map.get(res.discord_id or "")
+            norm_llm_model = normalize_model_name(str(res.model or model_used))
             if selected_pair is not None and _llm_selection_accepted(res, selected_pair=selected_pair):
                 cspan.set_attributes({
                     "contributor.method": "llm",
                     "contributor.outcome": "matched",
                     "contributor.discord_id": str(res.discord_id),
                     "contributor.confidence": round(float(res.confidence), 4),
-                    "contributor.llm_model": str(res.model or model_used),
+                    "contributor.llm_model": norm_llm_model,
                 })
                 cspan.set_output({
                     "github_login": profile.login,
@@ -2913,7 +2926,7 @@ def _disambiguate_with_reasons(
                     "confidence": round(float(res.confidence), 4),
                     "evidence": list(res.evidence),
                     "reasoning": res.reason or "",
-                    "model": res.model or model_used,
+                    "model": norm_llm_model,
                 })
             else:
                 rej_reason, rej_detail = _llm_rejection_reason(res, selected_pair)
@@ -2922,7 +2935,7 @@ def _disambiguate_with_reasons(
                     "contributor.outcome": "skipped",
                     "contributor.skip_reason": rej_reason,
                     "contributor.confidence": round(float(res.confidence), 4),
-                    "contributor.llm_model": str(res.model or model_used),
+                    "contributor.llm_model": norm_llm_model,
                 }
                 skip_out: dict[str, object] = {
                     "github_login": profile.login,
@@ -3686,6 +3699,8 @@ def match_community_contributors_with_diagnostics(
         "matcher.repository": repo,
         "matcher.contributor_count": len(groups),
     }
+    from .tracing import engagement_source_url
+
     outer_cm = (
         agent_span(
             AGENT_ENGAGEMENT,
@@ -3693,7 +3708,10 @@ def match_community_contributors_with_diagnostics(
             input_value=input_payload,
             attributes=span_attrs,
             source_type="discord",
+            source_url=engagement_source_url(config),
             source_title="Daily contributor role match",
+            metadata={"task": "role_matcher", "repository": repo, "contributor_count": len(groups)},
+            tags=["task:role_matcher", f"repo:{repo}"],
         )
         if current_agent_name() is None
         else nullcontext()

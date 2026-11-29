@@ -450,17 +450,24 @@ def summarize_pr_titles(
         build_trace_metadata,
         child_span,
         current_agent_name,
+        current_session_id,
+        engagement_source_url,
+        make_run_session_id,
     )
 
-    session_id = f"{AGENT_ENGAGEMENT}:weekly_summary:{len(pulls_by_num)}prs"
+    repo = getattr(config, "github_repository", "") or "repo"
+    session_id = current_session_id() or make_run_session_id(f"{AGENT_ENGAGEMENT}:weekly_summary:{len(pulls_by_num)}prs")
     outer_cm = (
         agent_span(
             AGENT_ENGAGEMENT,
             session_id=session_id,
             input_value=items_payload,
-            attributes={"weekly.pr_count": len(pulls_by_num)},
+            attributes={"weekly.pr_count": len(pulls_by_num), "engagement.repository": repo},
             source_type="discord",
+            source_url=engagement_source_url(config),
             source_title="Weekly contributor summary",
+            metadata={"task": "weekly_summary", "repository": repo, "pr_count": len(pulls_by_num)},
+            tags=["task:weekly_summary", f"repo:{repo}"],
         )
         if current_agent_name() is None
         else nullcontext()
@@ -1530,16 +1537,25 @@ def post_weekly_if_due(
             channel,
         )
         from contextlib import nullcontext
-        from .tracing import AGENT_ENGAGEMENT, agent_span, current_agent_name
+        from .tracing import (
+            AGENT_ENGAGEMENT,
+            agent_span,
+            current_agent_name,
+            engagement_source_url,
+            make_run_session_id,
+        )
 
         eng_cm = (
             agent_span(
                 AGENT_ENGAGEMENT,
-                session_id=f"{AGENT_ENGAGEMENT}:weekly:{repo}:{key}",
+                session_id=make_run_session_id(f"{AGENT_ENGAGEMENT}:weekly:{repo}:{key}"),
                 input_value={"task": "weekly_summary", "repository": repo, "week_key": key, "force": force},
                 attributes={"engagement.task": "weekly_summary", "engagement.repository": repo},
                 source_type="discord",
+                source_url=engagement_source_url(config, channel_id=channel),
                 source_title="Weekly contributor summary",
+                metadata={"task": "weekly_summary", "repository": repo, "week_key": key, "channel_id": str(channel or "")},
+                tags=["task:weekly_summary", f"repo:{repo}"] + ([f"channel:{channel}"] if channel else []),
             )
             if current_agent_name() is None
             else nullcontext()
