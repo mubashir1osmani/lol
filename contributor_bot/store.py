@@ -90,6 +90,9 @@ CREATE TABLE IF NOT EXISTS review_threads (
     release_tag TEXT,
     release_notified_at TEXT,
     closed_unmerged_at TEXT,
+    raised_issues_json TEXT,
+    last_verdict TEXT,
+    rechecked_sha TEXT,
     PRIMARY KEY (repository, number)
 );
 CREATE INDEX IF NOT EXISTS review_threads_thread_id
@@ -328,6 +331,9 @@ class Store:
                 "release_tag",
                 "release_notified_at",
                 "closed_unmerged_at",
+                "raised_issues_json",
+                "last_verdict",
+                "rechecked_sha",
             ):
                 if rt_columns and col not in rt_columns:
                     self._conn.execute(f"ALTER TABLE review_threads ADD COLUMN {col} TEXT")
@@ -1556,19 +1562,81 @@ class Store:
             )
             self._conn.commit()
 
-    def mark_review_done(self, repository: str, number: int, reviewed_at: str, head_sha: str) -> None:
+    def mark_review_done(
+        self,
+        repository: str,
+        number: int,
+        reviewed_at: str,
+        head_sha: str,
+        *,
+        raised_issues: list[dict] | list[str] | tuple | None = None,
+        verdict: str | None = None,
+    ) -> None:
         self._review_key(repository, number)
         if not re.fullmatch(r"[0-9a-f]{40}", head_sha or ""):
             head_sha = ""
+        updates = ["last_reviewed_at = ?", "head_sha = ?"]
+        params: list[object] = [reviewed_at, head_sha or None]
+        if raised_issues is not None:
+            updates.append("raised_issues_json = ?")
+            params.append(json.dumps(list(raised_issues), ensure_ascii=False))
+            updates.append("rechecked_sha = NULL")
+        if verdict is not None:
+            updates.append("last_verdict = ?")
+            params.append(str(verdict)[:80])
+        params.extend([repository, number])
         with self._lock:
             self._conn.execute(
-                """
-                UPDATE review_threads SET last_reviewed_at = ?, head_sha = ?
-                WHERE repository = ? AND number = ?
-                """,
-                (reviewed_at, head_sha or None, repository, number),
+                f"UPDATE review_threads SET {', '.join(updates)} WHERE repository = ? AND number = ?",
+                tuple(params),
             )
             self._conn.commit()
+
+    def mark_review_recheck_done(
+        self,
+        repository: str,
+        number: int,
+        *,
+        checked_at: str,
+        head_sha: str,
+        remaining_issues: list[dict] | list[str] | tuple | None = None,
+    ) -> None:
+        """Persist the latest re-checked head SHA and any remaining open issues for a review thread."""
+        self._review_key(repository, number)
+        if not re.fullmatch(r"[0-9a-f]{40}", head_sha or ""):
+            raise ValueError("Invalid head sha")
+        updates = ["head_sha = ?", "rechecked_sha = ?", "last_followup_at = ?"]
+        params: list[object] = [head_sha, head_sha, checked_at]
+        if remaining_issues is not None:
+            updates.append("raised_issues_json = ?")
+            params.append(json.dumps(list(remaining_issues), ensure_ascii=False))
+        params.extend([repository, number])
+        with self._lock:
+            self._conn.execute(
+                f"UPDATE review_threads SET {', '.join(updates)} WHERE repository = ? AND number = ?",
+                tuple(params),
+            )
+            self._conn.commit()
+
+    def recheck_candidate_review_threads(self, repository: str) -> list[dict]:
+        """Return open review threads with a recorded reviewed SHA and open raised issues."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM review_threads
+                WHERE lower(repository) = lower(?)
+                  AND merged_at IS NULL
+                  AND closed_unmerged_at IS NULL
+                  AND head_sha IS NOT NULL
+                  AND head_sha != ''
+                  AND raised_issues_json IS NOT NULL
+                  AND raised_issues_json != ''
+                  AND raised_issues_json != '[]'
+                ORDER BY created_at ASC, number ASC
+                """,
+                (repository,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def get_pr_board_item(self, project_id: str, repository: str, pr_number: int) -> dict | None:
         with self._lock:

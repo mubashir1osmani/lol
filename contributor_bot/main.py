@@ -305,7 +305,7 @@ def start_contributor_roles(config):
 
 
 def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> None:
-    from .pr_review_agent import poll_review_thread_lifecycle
+    from .pr_review_agent import poll_review_thread_commits, poll_review_thread_lifecycle
     from .support_agent import refresh_knowledge_base
 
     reviews = bool(config.pr_review_enabled and store is not None)
@@ -369,6 +369,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
     first_tick = True
     next_board_sync = 0.0
     next_lifecycle_poll = 0.0
+    next_commit_poll = 0.0
     next_kb_refresh = 0.0
     boot_backfill_started = False
     grants_rehydrated = False
@@ -390,6 +391,12 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
                 poll_review_thread_lifecycle(config, store)
             except Exception:
                 logging.exception("PR review thread lifecycle poll failed")
+        if reviews and time.monotonic() >= next_commit_poll:
+            next_commit_poll = time.monotonic() + float(config.review_commit_poll_seconds)
+            try:
+                poll_review_thread_commits(config, store)
+            except Exception:
+                logging.exception("PR review thread commit recheck poll failed")
         if support_kb and time.monotonic() >= next_kb_refresh:
             next_kb_refresh = time.monotonic() + 3600.0
             try:
@@ -432,6 +439,8 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
             except Exception:
                 logging.exception("Contributor PR board sync failed")
         delay = float(config.poll_interval_seconds)
+        if reviews:
+            delay = min(delay, max(1.0, next_commit_poll - time.monotonic()))
         if weekly_watchdog or roles_daily:
             delay = min(delay, 60.0)
         if pr_board_sync:

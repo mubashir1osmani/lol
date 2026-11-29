@@ -36,10 +36,15 @@ from .review_planner import (
     plan_review_request,
 )
 from .reviews import (
+    asks_for_review,
     classify_review_request,
     cooldown_remaining,
+    mentions_bot_in_text,
+    normalize_raised_issues,
+    parse_raised_issues,
     recheck_number,
     should_review_message,
+    thread_message_skip_reason,
     wants_recheck,
 )
 from .schedule import UTC, iso, parse_time
@@ -546,13 +551,26 @@ def _perform_review(
             store, repository, number, request_message_id, status="failed", error=str(error), increment_attempts=True,
         )
         return {"status": "error", "thread_id": thread_id, "detail": "the reviewer hit an error. try /recheck in a bit.", "pr_number": int(number)}
-    if post_to_discord:
-        store.mark_review_done(repository, number, iso(datetime.now(UTC)), result.head_sha or "")
-        _record_request_outcome(store, repository, number, request_message_id, status="done", increment_attempts=True)
     posted_ids = list(getattr(result, "posted_message_ids", ()) or ())
     primary_msg_id = posted_ids[0] if posted_ids else ""
     findings = list(getattr(result, "findings", ()) or ())
     bullets = list(getattr(result, "bullets", ()) or ())
+    if post_to_discord:
+        verdict = str(getattr(result, "verdict", "") or "")
+        raised_issues = (
+            []
+            if getattr(result, "ready", False)
+            else normalize_raised_issues(findings=findings, bullets=bullets)
+        )
+        store.mark_review_done(
+            repository,
+            number,
+            iso(datetime.now(UTC)),
+            result.head_sha or "",
+            raised_issues=raised_issues,
+            verdict=verdict or None,
+        )
+        _record_request_outcome(store, repository, number, request_message_id, status="done", increment_attempts=True)
     if result.verdict_posted:
         log_decision(
             "review_verdict_posted" if post_to_discord else "review_verdict_collected",
@@ -1635,7 +1653,19 @@ def _execute_review_plan_body(
     now_iso = iso(datetime.now(UTC))
     for outcome in outcomes:
         if outcome.status == "reviewed":
-            store.mark_review_done(repository, outcome.number, now_iso, outcome.head_sha or "")
+            raised_issues = (
+                []
+                if outcome.ready is True
+                else normalize_raised_issues(findings=outcome.findings, bullets=outcome.bullets)
+            )
+            store.mark_review_done(
+                repository,
+                outcome.number,
+                now_iso,
+                outcome.head_sha or "",
+                raised_issues=raised_issues,
+                verdict=outcome.verdict or None,
+            )
             _record_request_outcome(
                 store, repository, outcome.number, message_id or None,
                 status="done", increment_attempts=True,
@@ -1688,6 +1718,19 @@ def handle_thread_message(config: Config, store: Store, message: dict) -> None:
     if author.get("bot") or message.get("webhook_id"):
         return
     channel_id = str(message.get("channel_id") or "")
+    skip_reason = thread_message_skip_reason(config, message)
+    if skip_reason:
+        log_decision(
+            "review_thread_skipped",
+            "Skipping message in thread %s (%s)",
+            channel_id or "unknown",
+            skip_reason,
+            attributes={
+                "discord.thread_id": channel_id,
+                "review.skip_reason": skip_reason,
+            },
+        )
+        return
     records = [
         rec for rec in (store.review_threads_by_discord(channel_id) if is_discord_id(channel_id) else [])
         if rec["repository"].lower() == config.github_repository.lower()
@@ -1777,6 +1820,12 @@ def handle_thread_message(config: Config, store: Store, message: dict) -> None:
                 outer_span.set_attributes(cost_tracker.span_attributes())
 
 
+_LOOK_AT_RE = re.compile(r"(?i)\b(?:look\s+at|check\s+out|review|re-?check|take\s+a\s+look)\b")
+_THREAD_QUESTION_RE = re.compile(
+    r"(?i)(?:\?|\b(?:why|how|what|where|which|should\s+i|can\s+you\s+explain|could\s+you\s+explain|is\s+this|do\s+we\s+need)\b)"
+)
+
+
 def _handle_thread_message_body(
     config: Config,
     store: Store,
@@ -1785,6 +1834,7 @@ def _handle_thread_message_body(
     records: list[dict],
     known_nums: list[int],
 ) -> None:
+    from .review_recheck import recheck_pr_issues
     from .tracing import current_span, log_decision
 
     text = message.get("content") or ""
@@ -1805,8 +1855,27 @@ def _handle_thread_message_body(
 
     matched = _mentioned_numbers_in_thread(text, config.github_repository, records) if len(records) > 1 else []
     recheck_by_phrase = wants_recheck(text)
-    recheck_by_mention = _mentions_bot(config, message)
+    explicit_bot_mention = mentions_bot_in_text(config, message)
+    recheck_by_mention = explicit_bot_mention and (
+        asks_for_review(text)
+        or bool(matched)
+        or bool(_LOOK_AT_RE.search(text))
+        or not _THREAD_QUESTION_RE.search(text)
+    )
     is_recheck = recheck_by_phrase or recheck_by_mention or plan.intent in {"re_review", "review"}
+    if not is_recheck and (not plan.should_act or plan.intent == "other") and not explicit_bot_mention:
+        log_decision(
+            "review_thread_skipped",
+            "Skipping message in thread %s (%s)",
+            channel_id,
+            plan.reason or "thread_not_addressed_to_bot",
+            attributes={
+                "discord.thread_id": channel_id,
+                "review.skip_reason": plan.reason or "thread_not_addressed_to_bot",
+                "review.plan_intent": plan.intent,
+            },
+        )
+        return
     if is_recheck:
         trigger_reason = (
             "phrase" if recheck_by_phrase
@@ -1837,10 +1906,28 @@ def _handle_thread_message_body(
         )
         _ack(config, channel_id, message_id or None, message)
         if len(target_nums) == 1:
+            target_num = target_nums[0]
+            target_rec = next((rec for rec in records if int(rec["number"]) == target_num), None)
+            has_tracked_issues = bool(
+                target_rec
+                and re.fullmatch(r"[0-9a-f]{40}", str(target_rec.get("head_sha") or "").lower())
+                and parse_raised_issues(target_rec)
+            )
+            if has_tracked_issues:
+                recheck_result = recheck_pr_issues(
+                    config,
+                    store,
+                    config.github_repository,
+                    target_num,
+                    thread_id=channel_id,
+                    source="thread_ask",
+                )
+                if recheck_result.get("ok") or recheck_result.get("skipped") == "already_rechecked":
+                    return
             kwargs: dict = {"source": "recheck"}
             if plan.specific_asks:
                 kwargs["specific_asks"] = plan.specific_asks
-            perform_review(config, store, target_nums[0], **kwargs)
+            perform_review(config, store, target_num, **kwargs)
         else:
             from dataclasses import replace as _dc_replace
             from .tracing import current_agent_name
