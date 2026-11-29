@@ -884,14 +884,18 @@ def _build_kb_context(kb: LiteLLMKnowledgeBase, hits: list[KBSearchHit], *, fetc
     return "\n\n---\n\n".join(blocks)
 
 
-def _support_model(config: Config) -> str:
-    return (
+def _support_model(config: Config, *, tier: str | None = None) -> str:
+    fast = (
         getattr(config, "support_agent_model", "")
         or getattr(config, "fast_model", "")
         or getattr(config, "review_classifier_model", "")
-        or getattr(config, "review_model", "")
         or "anthropic/claude-haiku-4-5"
     )
+    if (tier or "").strip().upper() in {"COMPLEX", "REASONING"}:
+        capable = getattr(config, "review_model", "")
+        if capable and fast in {"", "anthropic/claude-haiku-4-5"}:
+            return capable
+    return fast or getattr(config, "review_model", "") or "anthropic/claude-haiku-4-5"
 
 
 def answer_support_question(
@@ -1007,6 +1011,8 @@ def _run_support_question(
                             "router.target": AGENT_NAME,
                             "router.intent": str(route_info.get("intent") or "support_question"),
                             "router.confidence": route_info.get("confidence"),
+                            "router.complexity_score": route_info.get("complexity_score"),
+                            "router.tier": str(route_info.get("tier") or ""),
                             "router.reason": str(route_info.get("reason") or ""),
                             "router.source": str(route_info.get("source") or ""),
                         },
@@ -1058,6 +1064,8 @@ def _run_support_question(
                     "router.target": AGENT_NAME,
                     "router.intent": str(route_info.get("intent") or "support_question"),
                     "router.confidence": route_info.get("confidence"),
+                    "router.complexity_score": route_info.get("complexity_score"),
+                    "router.tier": str(route_info.get("tier") or ""),
                     "router.reason": str(route_info.get("reason") or ""),
                     "router.source": str(route_info.get("source") or ""),
                 },
@@ -1173,6 +1181,8 @@ def _run_support_question(
 
         parsed = None
         raw = ""
+        route_tier = str((route_info or {}).get("tier") or (route_info or {}).get("decision_tier") or "SIMPLE").strip().upper()
+        selected_model = _support_model(config, tier=route_tier)
         with child_span(
             "support_answer",
             kind=OPENINFERENCE_SPAN_KIND_CHAIN,
@@ -1183,20 +1193,21 @@ def _run_support_question(
             },
             attributes={
                 "discord.channel_id": str(channel_id),
-                "support.model": _support_model(config),
+                "support.model": selected_model,
+                "support.decision_tier": route_tier,
                 "support.kb_strong_hits_count": len(strong_hits),
             },
         ) as answer_span:
             try:
                 if complete is None:
-                    model = _support_model(config)
                     metadata = build_trace_metadata(
                         AGENT_NAME,
                         session_id=session_id,
-                        extra={"channel_id": str(channel_id)},
+                        extra={"channel_id": str(channel_id), "decision_tier": route_tier},
                     )
+                    metadata["decision_tier"] = route_tier
                     decision_dict, raw_text, resp_id, _call_id = run_responses_pipeline(
-                        model,
+                        selected_model,
                         instructions=PROMPT,
                         user_input=user_prompt,
                         tools=support_tools,

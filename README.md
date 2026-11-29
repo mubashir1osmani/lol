@@ -366,9 +366,25 @@ even when that key is present.
 
 The review starts with one `review_bundle` call (bots, unresolved threads, CI,
 file names). It does not download the full diff. A file patch is read only
-when a bot finding or a failing check names that file. Classifying channel
-messages uses `anthropic/claude-haiku-4-5` unless `REVIEW_CLASSIFIER_MODEL` is
-set. A non-command message is scored by TypeSafe Jev (`POST https://api.typesafe.ai/v1/systemone`, model `jev-latest`) before anyone is answered. `should_reply` is a noul; the bot stays silent below `DECISION_REPLY_THRESHOLD` (default 0.7) or when the route is `maintainer_only`. Simple questions then go to `REVIEW_FAST_MODEL` and pull-request or bug-report work goes to `REVIEW_MODEL`, through LiteLLM's Autorouter (`auto_router/complexity_router`) with a custom classifier that reuses that one Jev decision. Without `TYPESAFE_API_KEY` the same decision is a Haiku JSON call. Explicit review requests, `/recheck`, and `check again` skip the gate.
+when a bot finding or a failing check names that file. Incoming guild messages
+(after cheap prefilters for bots/webhooks, DMs, empty text, already-handled
+message IDs, excluded channels, and obvious chatter) are routed by a single
+TypeSafe Jev decision (`POST https://api.typesafe.ai/v1/systemone`, model
+`REVIEW_DECISION_MODEL`, default `jev-latest`, authenticated with
+`TYPESAFE_API_KEY`) in `contributor_bot/message_router.py` via
+`contributor_bot/routing.py`. Jev returns `should_reply` (noul probability
+checked against `DECISION_REPLY_THRESHOLD`, default `0.7`), `route`
+(`pr_review`, `support_question`, or `none`), and `complexity` (score mapped to
+the autorouter tier). That single Jev decision drives dispatch to
+`pr_review_agent`, `support_agent`, or silence (`none`) and is reused directly
+as `decision_tier` for the downstream model/autorouter (`TierClassifier` in
+`auto_router/complexity_router`, with no second Jev call). Only when
+`TYPESAFE_API_KEY` is missing or Jev errors does routing fall back to the
+existing Haiku JSON call (`REVIEW_CLASSIFIER_MODEL`, default
+`anthropic/claude-haiku-4-5`). Each routing decision is traced in Lens as a
+`route_message` `CHAIN` span (`source=jev|fallback`), parented to the target
+agent's root span or emitted as a lightweight sampled root `CHAIN` span
+(`ROUTER_NONE_TRACE_SAMPLE_RATE`, default `0.10`) when routed to `none`.
 
 As soon as a request is accepted, the bot reacts with 👀 and then the guild's
 custom `ty` emoji before the agent runs. `ACK_REACTIONS` is a comma-separated

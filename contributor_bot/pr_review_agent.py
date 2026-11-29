@@ -95,6 +95,8 @@ def handle_routed_message(
                     "router.target": AGENT_NAME,
                     "router.intent": str(route_info.get("intent") or "pr_review"),
                     "router.confidence": route_info.get("confidence"),
+                    "router.complexity_score": route_info.get("complexity_score"),
+                    "router.tier": str(route_info.get("tier") or ""),
                     "router.reason": str(route_info.get("reason") or ""),
                     "router.source": str(route_info.get("source") or ""),
                     "router.pr_numbers": list(route_info.get("pr_numbers") or ()),
