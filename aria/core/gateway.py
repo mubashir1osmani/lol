@@ -13,6 +13,7 @@ is never synced, because that would wipe commands already registered over REST.
 import asyncio
 import logging
 import threading
+from typing import Literal
 
 from aria.core.config import Config, is_discord_id
 from aria.engagement.engagement_agent import run_daily_roles, run_weekly_summary
@@ -32,6 +33,11 @@ from aria.core.message_router import (
     route_and_dispatch_message,
 )
 from aria.pr_review.pr_review_agent import handle_thread_followup
+from aria.pr_review.review_feedback import (
+    FEEDBACK_SLASH_COMMANDS,
+    handle_reaction_feedback,
+    is_lens_feedback_configured,
+)
 from aria.engagement.roles_sync import log_roles_daily_boot_status, rehydrate_grants_from_discord
 from aria.core.store import Store
 from aria.support.support_agent import is_support_channel_allowed
@@ -259,6 +265,47 @@ class Gateway:
             )
 
         @client.event
+        async def on_raw_reaction_add(payload):
+            if self._stop.is_set() or store is None or not config.pr_review_enabled:
+                return
+            if getattr(payload, "guild_id", None) is None:
+                return
+            member = getattr(payload, "member", None)
+            if member is not None and getattr(member, "bot", False):
+                return
+            bot_uid = (
+                str(client.user.id)
+                if getattr(client, "user", None) and getattr(client.user, "id", None)
+                else None
+            )
+            guild = None
+            if hasattr(client, "get_guild"):
+                try:
+                    guild = client.get_guild(int(payload.guild_id))
+                except (TypeError, ValueError):
+                    guild = None
+            role_ids = [
+                str(getattr(role, "id", role))
+                for role in (getattr(member, "roles", None) or ())
+                if getattr(role, "id", role) is not None
+            ]
+            emoji_obj = getattr(payload, "emoji", None)
+            emoji_name = str(getattr(emoji_obj, "name", None) or emoji_obj or "")
+            event = {
+                "guild_id": str(payload.guild_id),
+                "channel_id": str(getattr(payload, "channel_id", "") or ""),
+                "message_id": str(getattr(payload, "message_id", "") or ""),
+                "user_id": str(getattr(payload, "user_id", "") or ""),
+                "user_bot": bool(getattr(member, "bot", False)) if member is not None else False,
+                "username": str(getattr(member, "name", "") or "") if member is not None else "",
+                "role_ids": role_ids,
+                "emoji": emoji_name,
+                "bot_user_id": bot_uid,
+                "_guild": guild,
+            }
+            _start_worker(handle_reaction_feedback, (config, store, event), "review-reaction-feedback")
+
+        @client.event
         async def on_interaction(interaction):
             # The command tree answers commands it knows. This covers a command
             # that arrived before the tree had it, or a REST-only command.
@@ -420,11 +467,12 @@ def _start_worker(target, args, name: str) -> None:
 
 
 def build_intents(discord, *, members: bool):
-    """Guilds, guild emojis/stickers, guild messages, and message content. Members only when requested."""
+    """Guilds, guild emojis/stickers, guild messages, guild reactions, and message content. Members only when requested."""
     intents = discord.Intents.none()
     intents.guilds = True
     intents.emojis_and_stickers = True
     intents.guild_messages = True
+    intents.guild_reactions = True
     intents.message_content = True
     if members:
         intents.members = True
@@ -507,6 +555,8 @@ def commands_for_guild(config: Config) -> list[dict]:
         commands.extend(role_slash_commands(config))
     if config.pr_review_enabled:
         commands.extend(REVIEW_SLASH_COMMANDS)
+        if is_lens_feedback_configured():
+            commands.extend(FEEDBACK_SLASH_COMMANDS)
     if config.merged_weekly_enabled and config.discord_guild_id:
         commands.extend(MERGED_SLASH_COMMANDS)
     if (config.contributor_roles_enabled or config.merged_weekly_enabled) and config.discord_guild_id:
@@ -725,6 +775,15 @@ def _message_payload(message, *, loop=None, bot_user_id: str | None = None) -> d
         payload["mentions"] = mentions
     if bot_user_id:
         payload["bot_user_id"] = str(bot_user_id)
+    author_roles = getattr(author, "roles", None)
+    if author_roles:
+        role_ids = [
+            str(getattr(role, "id", role))
+            for role in author_roles
+            if getattr(role, "id", role) is not None
+        ]
+        if role_ids:
+            payload["member"] = {"roles": role_ids}
     guild = getattr(message, "guild", None)
     if guild is not None:
         guild_id = getattr(guild, "id", None)
@@ -757,7 +816,20 @@ def _interaction_payload(interaction, *, guild=None, loop=None) -> dict:
                 continue
             options.append({"name": name, "value": value})
     place = interaction_place(interaction)
-    member_payload: dict = {"user": {"id": str(interaction.user.id)}}
+    user_payload: dict = {"id": str(interaction.user.id)}
+    username = getattr(interaction.user, "name", None)
+    if username:
+        user_payload["username"] = str(username)
+    member_payload: dict = {"user": user_payload}
+    user_roles = getattr(interaction.user, "roles", None)
+    if user_roles:
+        role_ids = [
+            str(getattr(role, "id", role))
+            for role in user_roles
+            if getattr(role, "id", role) is not None
+        ]
+        if role_ids:
+            member_payload["roles"] = role_ids
     perms = getattr(interaction, "permissions", None)
     if perms is None:
         perms = getattr(interaction.user, "guild_permissions", None)
@@ -796,6 +868,7 @@ _DEFERRED_COMMAND_EPHEMERAL = {
     "my-prs": True,
     "roles-backfill": True,
     "links-backfill": True,
+    "aria-feedback": True,
 }
 
 
@@ -893,6 +966,26 @@ def _bind_command_tree(discord, client, config: Config, store: Store | None):
 
         described = app.describe(url=review_spec["options"][0]["description"])(review_pr)
         add(review_spec, described)
+
+        if is_lens_feedback_configured():
+            feedback_spec = FEEDBACK_SLASH_COMMANDS[0]
+
+            async def aria_feedback(
+                interaction,
+                verdict: Literal["good", "correction"] | None = None,
+                correction: str | None = None,
+                pr_number: int | None = None,
+                kind: Literal["pr_review", "recheck", "followup", "planner"] | None = None,
+            ):
+                await _dispatch_command(discord, interaction, config, store, client=client)
+
+            described_fb = app.describe(
+                verdict="good (Aria's review was good) or correction (provide corrected review)",
+                correction="Maintainer's corrected review text",
+                pr_number="Pull request number (defaults to this review thread's PR)",
+                kind="Dataset case kind (pr_review, recheck, followup, planner)",
+            )(aria_feedback)
+            add(feedback_spec, described_fb)
     if config.merged_weekly_enabled and config.discord_guild_id:
         spec = MERGED_SLASH_COMMANDS[0]
 

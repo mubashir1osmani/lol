@@ -596,8 +596,63 @@ On the bot worker, tracing via LiteLLM's native Lens integration
 | --- | --- |
 | `LENS_URL` | Base Lens URL (for example `https://lens-f7cz.onrender.com`; LiteLLM posts OTLP HTTP spans to `/v1/traces`, and review few-shot examples fetch `/lens/admin/datasets/...`). Leaving either `LENS_URL` or `LENS_TRACING_KEY` unset keeps tracing completely off. |
 | `LENS_TRACING_KEY` | Bearer tracing key for LiteLLM Lens (`Authorization: Bearer <key>`). |
-| `LENS_ADMIN_TOKEN` | Optional admin bearer token for `/lens/admin/datasets/...` so Aria can fetch labelled past review cases (`aria-pr-review-cases`, cached 1h in memory) as few-shot reference examples at review time. Fails open (reviews proceed with no examples) when unset or when Lens is unavailable. |
+| `LENS_ADMIN_TOKEN` | Optional admin bearer token for `/lens/admin/datasets/...` so Aria can read labelled past review cases (`aria-pr-review-cases`, cached 1h in memory) as few-shot reference examples at review time and write new maintainer-feedback cases back via the self-improvement loop below. Skips silently / fails open when unset or when Lens is unavailable. |
 | `OTEL_SERVICE_NAME` | Optional; defaults to `aria-litellm-discord`. |
+
+### Self-improvement feedback loop (`aria/pr_review/review_feedback.py`)
+
+When `LENS_URL` and `LENS_ADMIN_TOKEN` are set, Aria writes new labelled cases
+back to the Lens dataset `aria-pr-review-cases`
+(`3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc`, overrideable via
+`LENS_REVIEW_DATASET_ID` / `LENS_REVIEW_DATASET_NAME`) whenever a maintainer
+corrects or confirms a review:
+
+- **Maintainer-only gating**:
+  - **Discord**: member has `REVIEW_MAINTAINER_ROLE_ID` or maps to a login in
+    `MAINTAINER_GITHUB_LOGINS` (via `GITHUB_DISCORD_MAP` or confirmed/linked
+    store match). Non-maintainers are rejected/ignored.
+  - **GitHub**: user is in `MAINTAINER_GITHUB_LOGINS` or has
+    `write` / `maintain` / `admin` permission on `GITHUB_REPOSITORY` (checked
+    read-only via `GET /repos/{owner}/{repo}/collaborators/{login}/permission`,
+    with `OWNER`/`MEMBER` association fallback when the token lacks collaborator
+    permission scope).
+- **Triggers** (Discord gateway events and read-only polling only — no GitHub
+  webhooks, no OAuth, and Aria never DMs users):
+  1. **`/aria-feedback` slash command** (ephemeral, guild-only, registered when
+     `PR_REVIEW_ENABLED=true` and `LENS_ADMIN_TOKEN` is set): accepts
+     `verdict` (`good` or `correction`), optional `correction` text, optional
+     `pr_number` (inferred from the current review thread when omitted), and
+     optional `kind` (`pr_review`, `recheck`, `followup`, `planner`).
+  2. **`✅` / `❌` reactions on Aria's review message** in a tracked review
+     thread (uses the non-privileged `guild_reactions` intent): `✅` records
+     Aria's own review as a positive example; `❌` records the maintainer's
+     correction reply (either already posted in the thread or their next reply
+     within 24 hours).
+  3. **Maintainer correction replies in a PR-review Discord thread**: messages
+     from a maintainer disagreeing with or correcting Aria (for example false
+     positive reports, missed-bug notes, or verdict overrides) are captured
+     automatically without interrupting thread flow.
+  4. **Read-only GitHub PR polling** (every 5 minutes on recently reviewed PRs):
+     captures maintainer PR reviews contradicting Aria's recorded verdict or
+     maintainer comments/reviews explicitly correcting Aria's review.
+- **Case format, persistence, and revision safety**:
+  - `input` uses the same per-kind shape that `aria/pr_review/review_examples.py`
+    consumes (`pr_review`, `recheck`, `followup`, `planner`), built from the
+    original PR context.
+  - `expected` is prefixed with `[source: maintainer-feedback YYYY-MM-DD <maintainer>]`
+    followed by the maintainer's corrected review (or Aria's own review for `✅`).
+    All untrusted text passes through `redact_secrets()` and `discord_safe()`.
+  - Because `POST /lens/admin/datasets/{id}/revisions` replaces the full case
+    list with `{"base_revision": N, "cases": [...]}`, Aria fetches the latest
+    revision, appends and deduplicates by `(pr_number, kind, content_hash)`,
+    caps the dataset at **200 cases** (always preserving seed cases and evicting
+    the oldest feedback cases first), retries **once** on a `base_revision`
+    conflict, and invalidates `review_examples`' in-memory cache immediately
+    after a successful write.
+  - Cases are persisted in the bot's SQLite `feedback_queue` table before
+    writing so nothing is lost if Lens is temporarily down; pending items flush
+    automatically on the next feedback event or periodic poll tick. All write
+    paths fail open and skip silently when `LENS_ADMIN_TOKEN` is unset.
 
 ### Temporary Render build note (git-pinned `litellm`)
 
