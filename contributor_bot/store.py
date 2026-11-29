@@ -278,6 +278,14 @@ CREATE TABLE IF NOT EXISTS kb_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS support_replies (
+    message_id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    posted_message_id TEXT NOT NULL DEFAULT '',
+    replied_at TEXT NOT NULL
+);
 """
 
 
@@ -2425,6 +2433,59 @@ class Store:
                     "SELECT doc_id, source, title, url, content, fetched_at FROM kb_documents ORDER BY doc_id ASC"
                 ).fetchall()
         return [dict(row) for row in rows]
+
+    def has_support_reply(self, message_id: str) -> bool:
+        mid = str(message_id or "").strip()
+        if not mid:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM support_replies WHERE message_id = ?",
+                (mid,),
+            ).fetchone()
+        return row is not None
+
+    def has_done_review_message(self, message_id: str) -> bool:
+        mid = str(message_id or "").strip()
+        if not is_discord_id(mid):
+            return False
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status FROM review_requests WHERE message_id = ?",
+                (mid,),
+            ).fetchall()
+        return bool(rows) and all(str(row["status"]) == "done" for row in rows)
+
+    def record_support_reply(
+        self,
+        message_id: str,
+        channel_id: str,
+        *,
+        action: str,
+        posted_message_id: str = "",
+        replied_at: str,
+    ) -> bool:
+        mid = str(message_id or "").strip()
+        cid = str(channel_id or "").strip()
+        if not mid or not cid:
+            return False
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO support_replies (
+                    message_id, channel_id, action, posted_message_id, replied_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    mid,
+                    cid,
+                    str(action or "reply").strip() or "reply",
+                    str(posted_message_id or "").strip(),
+                    str(replied_at or ""),
+                ),
+            )
+            self._conn.commit()
+        return cursor.rowcount > 0
 
     @staticmethod
     def _review_key(repository: str, number: int) -> None:

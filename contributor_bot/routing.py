@@ -73,6 +73,20 @@ class Decision:
     source: str
     input_tokens: int = 0
     cost_usd: float = 0.0
+    should_reply_prob: float = 0.0
+    route_confidence: float | None = None
+    complexity_score: float = 0.0
+
+
+VALID_ROUTES = frozenset({
+    "pr_review",
+    "support_question",
+    "none",
+    "simple_qa",
+    "bug_report",
+    "maintainer_only",
+})
+_SILENT_ROUTES = frozenset({"none", "maintainer_only"})
 
 
 def obvious_skip(text: str) -> bool:
@@ -102,20 +116,23 @@ def _questions() -> dict:
     return {
         "should_reply": {
             "type": "noul",
-            "instructions": "Is this a question or request the bot can usefully answer, rather than chatter or something only a maintainer can decide?",
+            "instructions": (
+                "Is this Discord guild message a PR review request or a LiteLLM support "
+                "question the bot should act on, rather than chatter, a human-to-human side "
+                "discussion, an announcement, or a maintainer-only decision?"
+            ),
             "criteria": {
-                "true": "A question, bug report, or request a bot can answer",
-                "false": "Chatter, thanks, or a call only a maintainer should make",
+                "true": "A genuine PR review ask or LiteLLM support/troubleshooting question for the bot",
+                "false": "Chit-chat, thanks, announcements, human-to-human discussion, or a maintainer-only decision",
             },
         },
         "route": {
             "type": "choice",
-            "instructions": "Which route should handle this message?",
+            "instructions": "Which route should handle this Discord message?",
             "criteria": {
-                "simple_qa": "A short factual question",
-                "pr_review": "A request to review a pull request",
-                "bug_report": "A bug report or stack trace",
-                "maintainer_only": "Merging, permissions, or another maintainer decision",
+                "pr_review": "A request to review, re-review, or check LiteLLM pull request(s) (not merely mentioning a PR)",
+                "support_question": "A LiteLLM usage, config, proxy, SDK, bug report, or troubleshooting question",
+                "none": "Chit-chat, thanks, announcements, human-to-human discussion, or a maintainer-only call",
             },
         },
         "complexity": {
@@ -133,20 +150,23 @@ def _questions() -> dict:
 def _tier(route: str, score: float) -> str:
     if score >= 1.5 or route in {"pr_review", "bug_report"}:
         return "REASONING" if score >= 1.5 and route == "bug_report" else "COMPLEX"
-    if route == "simple_qa":
-        return "SIMPLE"
+    if route in {"simple_qa", "support_question"}:
+        return "SIMPLE" if score < 0.8 else "MEDIUM"
     return "MEDIUM"
 
 
 def _from_jev(payload: dict, threshold: float) -> Decision:
     answers = payload.get("answers") or {}
-    noul = ((answers.get("should_reply") or {}).get("noul"))
-    choice = (answers.get("route") or {}).get("choice") or "maintainer_only"
+    noul = (answers.get("should_reply") or {}).get("noul")
+    route_ans = answers.get("route") or {}
+    choice = route_ans.get("choice") or "none"
+    raw_route_conf = route_ans.get("confidence")
+    route_conf = float(raw_route_conf) if isinstance(raw_route_conf, (int, float)) else None
     score = (answers.get("complexity") or {}).get("score")
     score = float(score) if isinstance(score, (int, float)) else 0.0
     probability = float(noul) if isinstance(noul, (int, float)) else 0.0
-    route = choice if choice in {"simple_qa", "pr_review", "bug_report", "maintainer_only"} else "maintainer_only"
-    reply = probability >= threshold and route != "maintainer_only"
+    route = choice if choice in VALID_ROUTES else "none"
+    reply = probability >= threshold and route not in _SILENT_ROUTES
     usage = payload.get("usage") or {}
     tokens = usage.get("input_tokens") if isinstance(usage.get("input_tokens"), int) else 0
     return Decision(
@@ -158,6 +178,9 @@ def _from_jev(payload: dict, threshold: float) -> Decision:
         source="jev",
         input_tokens=tokens,
         cost_usd=tokens * JEV_INPUT_USD_PER_TOKEN,
+        should_reply_prob=probability,
+        route_confidence=route_conf,
+        complexity_score=score,
     )
 
 
@@ -196,8 +219,17 @@ def call_jev(model: str, state: str, api_key: str, transport=None) -> dict:
     return call_jev_questions(model, state, _questions(), api_key, transport=transport)
 
 
-def decide(config, text: str, *, channel: str = "", context: str = "", transport=None) -> Decision:
-    """One decision. Heuristics skip the network. Explicit reviews are not decided here."""
+def decide(
+    config,
+    text: str,
+    *,
+    channel: str = "",
+    context: str = "",
+    transport=None,
+    emit_span: bool = True,
+    haiku_complete=None,
+) -> Decision:
+    """One Jev decision. Heuristics skip obvious chatter; Haiku JSON is fallback only."""
     if obvious_skip(text):
         return Decision(False, "skip", "SIMPLE", "obvious chatter", "", "heuristic")
     key = _cache_key(channel, text)
@@ -206,7 +238,7 @@ def decide(config, text: str, *, channel: str = "", context: str = "", transport
         return cached
     state = json.dumps({
         "channel": channel,
-        "context": (context or "")[:500],
+        "context": (context or "")[:1000],
         "message": (text or "")[:1500],
     })
     from contextlib import nullcontext
@@ -217,12 +249,12 @@ def decide(config, text: str, *, channel: str = "", context: str = "", transport
     threshold = float(getattr(config, "decision_reply_threshold", 0.7) or 0.7)
     span_cm = (
         child_span(
-            "message_router",
+            "route_message",
             kind=OPENINFERENCE_SPAN_KIND_CHAIN,
             input_value={"channel": channel, "message": (text or "")[:800]},
             attributes={"discord.channel": str(channel)},
         )
-        if current_agent_name() is not None
+        if emit_span and current_agent_name() is not None
         else nullcontext()
     )
     with span_cm as span:
@@ -232,9 +264,9 @@ def decide(config, text: str, *, channel: str = "", context: str = "", transport
                 decision = _from_jev(payload, threshold)
             except Exception as error:
                 logging.warning("Jev decision failed, using the Haiku fallback: %s", error)
-                decision = _haiku_decision(config, text)
+                decision = _haiku_decision(config, text, complete=haiku_complete, context=context, threshold=threshold)
         else:
-            decision = _haiku_decision(config, text)
+            decision = _haiku_decision(config, text, complete=haiku_complete, context=context, threshold=threshold)
         if span is not None:
             span.set_output({
                 "reply": decision.reply,
@@ -242,6 +274,8 @@ def decide(config, text: str, *, channel: str = "", context: str = "", transport
                 "tier": decision.tier,
                 "source": decision.source,
                 "reason": decision.reason,
+                "should_reply_prob": decision.should_reply_prob,
+                "complexity_score": decision.complexity_score,
             })
     logging.info(
         "Decision should_reply=%s route=%s model=%s source=%s cost_usd=%.8f",
@@ -254,8 +288,18 @@ def decide(config, text: str, *, channel: str = "", context: str = "", transport
     return decision
 
 
-def _haiku_decision(config, text: str, complete=None) -> Decision:
+def _haiku_decision(
+    config,
+    text: str,
+    complete=None,
+    *,
+    context: str = "",
+    threshold: float = 0.7,
+) -> Decision:
     model = config.review_classifier_model or FAST_MODEL
+    user_content = (text or "")[:800]
+    if context:
+        user_content = f"Context:\n{context[:700]}\n\nMessage:\n{user_content}"
     if complete is None:
         try:
             from .review_llm import complete_litellm
@@ -263,23 +307,43 @@ def _haiku_decision(config, text: str, complete=None) -> Decision:
             raw = complete_litellm(
                 model,
                 [
-                    {"role": "system", "content": "Reply with JSON only: {\"reply\": true|false, \"route\": \"simple_qa|pr_review|bug_report|maintainer_only\", \"reason\": \"short\"}"},
-                    {"role": "user", "content": (text or "")[:800]},
+                    {
+                        "role": "system",
+                        "content": (
+                            'Reply with JSON only: {"reply": true|false, '
+                            '"route": "pr_review|support_question|none", '
+                            '"confidence": 0.0, "reason": "short"}'
+                        ),
+                    },
+                    {"role": "user", "content": user_content},
                 ],
                 metadata=build_trace_metadata(current_agent_name() or AGENT_SUPPORT),
             )
         except Exception as error:
             logging.warning("Haiku decision fallback failed: %s", error)
-            return Decision(False, "maintainer_only", "COMPLEX", "classifier unavailable", "", "haiku")
+            return Decision(False, "none", "COMPLEX", "classifier unavailable", "", "haiku")
     else:
-        raw = complete(text)
+        raw = complete(user_content)
     try:
         parsed = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
     except (ValueError, AttributeError):
         parsed = {}
-    route = parsed.get("route") if parsed.get("route") in {"simple_qa", "pr_review", "bug_report", "maintainer_only"} else "maintainer_only"
-    reply = bool(parsed.get("reply")) and route != "maintainer_only"
-    return Decision(reply, route, _tier(route, 0.0), str(parsed.get("reason") or "haiku"), model, "haiku")
+    raw_route = parsed.get("route")
+    route = raw_route if raw_route in VALID_ROUTES else "none"
+    raw_conf = parsed.get("confidence")
+    confidence = float(raw_conf) if isinstance(raw_conf, (int, float)) else (1.0 if parsed.get("reply") else 0.0)
+    confidence = max(0.0, min(1.0, confidence))
+    reply = bool(parsed.get("reply")) and route not in _SILENT_ROUTES and confidence >= threshold
+    return Decision(
+        reply,
+        route,
+        _tier(route, 0.0),
+        str(parsed.get("reason") or "haiku"),
+        model,
+        "haiku",
+        should_reply_prob=confidence,
+        route_confidence=confidence,
+    )
 
 
 def _note_cost(amount: float) -> None:

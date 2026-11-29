@@ -112,7 +112,6 @@ def _make_config(tmp_dir: str, **overrides) -> Config:
         discord_application_id="100000000000000001",
         discord_guild_id="123456789012345678",
         review_channel_ids=("333333333333333333",),
-        support_agent_enabled=True,
         support_agent_channel_ids=("444444444444444444",),
         github_repository="BerriAI/litellm",
         github_token="ghp_test_token",
