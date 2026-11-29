@@ -623,6 +623,8 @@ class AgentsSdkTests(unittest.TestCase):
         return result, calls
 
     def test_runner_uses_litellm_model_and_disables_tracing_without_an_openai_key(self):
+        from contributor_bot.routing import STRONG_REVIEW_MODEL
+
         config = replace(_config(), review_model="anthropic/claude-sonnet-4-5", review_usage_cap=0, review_timeout_seconds=0)
 
         async def run(calls, hooks):
@@ -630,13 +632,16 @@ class AgentsSdkTests(unittest.TestCase):
 
         result, calls = self._run(config, run)
         self.assertIn("looks fine", result.text)
-        self.assertEqual(calls["model"], "anthropic/claude-sonnet-4-5")
+        self.assertEqual(calls["model"], STRONG_REVIEW_MODEL)
         self.assertEqual(calls["settings"]["max_tokens"], MODEL_OUTPUT_TOKENS)
         self.assertEqual(calls["max_turns"], 4)
         self.assertIsNotNone(calls["hooks"])
         self.assertEqual(calls["tracing"], [True])
         self.assertIn("untrusted", calls["instructions"])
         self.assertGreaterEqual(calls["tool_count"], 8)
+        overridden_cfg = replace(config, review_strong_model="anthropic/claude-sonnet-4-5")
+        _over_res, over_calls = self._run(overridden_cfg, run)
+        self.assertEqual(over_calls["model"], "anthropic/claude-sonnet-4-5")
         unlimited = replace(config, review_max_steps=0)
         _result, wide = self._run(unlimited, run)
         self.assertEqual(wide["max_turns"], STEP_SAFETY_CEILING)

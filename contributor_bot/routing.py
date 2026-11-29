@@ -16,6 +16,23 @@ from .poller import extract_pr_numbers
 JEV_URL = "https://api.typesafe.ai/v1/systemone"
 JEV_INPUT_USD_PER_TOKEN = 4.2e-8
 FAST_MODEL = "anthropic/claude-haiku-4-5"
+# Exact newest Claude Opus & Sonnet IDs verified in installed litellm.model_cost (provider: anthropic).
+STRONG_REVIEW_MODEL = "anthropic/claude-opus-5-5"
+FALLBACK_REVIEW_MODEL = "anthropic/claude-sonnet-5-5"
+COMPLEX_DIFF_LINES = 250
+COMPLEX_CHANGED_FILES = 6
+COMPLEX_PR_COUNT = 2
+_CRITICAL_PATH_TOKENS = (
+    "litellm/proxy/",
+    "litellm/router.py",
+    "litellm/main.py",
+    "litellm/utils.py",
+    "litellm/litellm_core_utils/",
+    "/auth",
+    "auth_",
+    "security",
+    "spend",
+)
 _DECISION_CACHE: dict[str, "Decision"] = {}
 _DAILY_COST = 0.0
 
@@ -306,9 +323,217 @@ def build_router(config):
     )
 
 
+@dataclass(frozen=True)
+class ModelRoute:
+    task: str
+    primary: str
+    fallback: str | None
+    tier: str
+    reason: str
+    escalated: bool = False
+
+
+def _is_anthropic_model(model: str) -> bool:
+    low = (model or "").strip().lower()
+    return low.startswith(("anthropic/", "claude-"))
+
+
+def supports_custom_temperature(model: str) -> bool:
+    """Return False for models (such as Claude 5.5) that only support temperature=1."""
+    low = (model or "").strip().lower()
+    return "claude-opus-5" not in low and "claude-sonnet-5" not in low
+
+
+def is_complex_pr(
+    *,
+    diff_lines: int = 0,
+    changed_files: int = 0,
+    pr_count: int = 1,
+    file_paths: tuple[str, ...] | list[str] = (),
+) -> tuple[bool, str]:
+    """Return ``(is_complex, reason)`` for auto-escalation to the strong model."""
+    reasons: list[str] = []
+    if int(diff_lines or 0) >= COMPLEX_DIFF_LINES:
+        reasons.append(f"diff_lines={int(diff_lines)}")
+    if int(changed_files or 0) >= COMPLEX_CHANGED_FILES:
+        reasons.append(f"changed_files={int(changed_files)}")
+    if int(pr_count or 1) >= COMPLEX_PR_COUNT:
+        reasons.append(f"pr_count={int(pr_count)}")
+    for raw_path in file_paths or ():
+        path = str(raw_path or "").strip().lower()
+        if any(token in path for token in _CRITICAL_PATH_TOKENS):
+            reasons.append("critical_path")
+            break
+    return (bool(reasons), ",".join(reasons))
+
+
+def select_review_model(
+    config,
+    task: str = "review",
+    *,
+    diff_lines: int = 0,
+    changed_files: int = 0,
+    pr_count: int = 1,
+    file_paths: tuple[str, ...] | list[str] = (),
+) -> ModelRoute:
+    """Small code-driven autorouter for ``pr_review_agent``.
+
+    - ``intent`` / ``classify``: cheap fast model (default ``anthropic/claude-haiku-4-5``).
+    - ``review`` / ``compose``: strong Opus model (default ``anthropic/claude-opus-5-5``),
+      auto-escalating on large/complex diffs or multi-PR requests, with Sonnet
+      (default ``anthropic/claude-sonnet-5-5``) as automatic fallback on error.
+    """
+    normalized_task = (task or "review").strip().lower()
+    fast = (
+        getattr(config, "review_classifier_model", None)
+        or getattr(config, "fast_model", None)
+        or FAST_MODEL
+    )
+    if normalized_task in {"intent", "classify", "plan"}:
+        return ModelRoute(
+            task=normalized_task,
+            primary=fast,
+            fallback=None,
+            tier="fast",
+            reason="intent_classification",
+            escalated=False,
+        )
+
+    configured_strong = (getattr(config, "review_strong_model", None) or "").strip()
+    configured_standard = (getattr(config, "review_standard_model", None) or "").strip()
+    configured_fallback = (getattr(config, "review_fallback_model", None) or "").strip()
+    configured_review = (getattr(config, "review_model", None) or "").strip()
+
+    if configured_strong:
+        strong = configured_strong
+    elif (
+        configured_review
+        and not _is_anthropic_model(configured_review)
+        and not os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    ):
+        strong = configured_review
+    else:
+        strong = STRONG_REVIEW_MODEL
+
+    if configured_fallback:
+        fallback: str | None = configured_fallback
+    elif (
+        configured_review
+        and configured_review != strong
+        and ("sonnet" in configured_review.lower() or not _is_anthropic_model(configured_review))
+    ):
+        fallback = configured_review
+    elif _is_anthropic_model(strong) and strong != FALLBACK_REVIEW_MODEL:
+        fallback = FALLBACK_REVIEW_MODEL
+    else:
+        fallback = None
+
+    if fallback == strong:
+        fallback = None
+
+    if normalized_task == "compose":
+        multi = int(pr_count or 1) >= COMPLEX_PR_COUNT
+        return ModelRoute(
+            task="compose",
+            primary=strong,
+            fallback=fallback,
+            tier="strong",
+            reason="multi_pr_compose" if multi else "compose_default",
+            escalated=multi,
+        )
+
+    if normalized_task == "followup":
+        primary = configured_standard or strong
+        tier = "standard" if configured_standard else "strong"
+        return ModelRoute(
+            task="followup",
+            primary=primary,
+            fallback=fallback if primary != fallback else None,
+            tier=tier,
+            reason="followup",
+            escalated=False,
+        )
+
+    complex_flag, complex_reason = is_complex_pr(
+        diff_lines=diff_lines,
+        changed_files=changed_files,
+        pr_count=pr_count,
+        file_paths=file_paths,
+    )
+    if complex_flag:
+        return ModelRoute(
+            task="review",
+            primary=strong,
+            fallback=fallback,
+            tier="strong",
+            reason=f"escalated:{complex_reason}",
+            escalated=True,
+        )
+    if configured_standard:
+        return ModelRoute(
+            task="review",
+            primary=configured_standard,
+            fallback=fallback if configured_standard != fallback else None,
+            tier="standard",
+            reason="standard_override",
+            escalated=False,
+        )
+    return ModelRoute(
+        task="review",
+        primary=strong,
+        fallback=fallback,
+        tier="strong",
+        reason="review_default",
+        escalated=False,
+    )
+
+
+def complete_with_fallback(
+    config,
+    route: ModelRoute,
+    messages: list[dict],
+    *,
+    metadata: dict | None = None,
+    temperature: float = 0.2,
+    max_tokens: int = 1600,
+    complete_fn=None,
+) -> tuple[str, str, bool]:
+    """Execute one completion on ``route.primary`` and automatically fall back to ``route.fallback`` on error."""
+    from .review_llm import complete_litellm
+
+    caller = complete_fn or complete_litellm
+    try:
+        text = caller(
+            route.primary,
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            metadata=metadata,
+        )
+        return text, route.primary, False
+    except Exception as primary_error:
+        if not route.fallback or route.fallback == route.primary:
+            raise
+        logging.warning(
+            "Autorouter primary model %s failed for %s (%s); falling back to %s",
+            route.primary,
+            route.task,
+            primary_error,
+            route.fallback,
+        )
+        text = caller(
+            route.fallback,
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            metadata=metadata,
+        )
+        return text, route.fallback, True
+
+
 def capable_model(config) -> str:
-    """The model the COMPLEX and REASONING tiers name. Reviews use this directly."""
-    return config.review_model or "anthropic/claude-sonnet-4-5"
+    """The primary capable model for PR reviews (defaults to Opus 5.5)."""
+    return select_review_model(config, "review").primary
 
 
 def complete_auto(config, messages: list, *, session_id: str, tier: str, agent: str = "auto_router") -> str:

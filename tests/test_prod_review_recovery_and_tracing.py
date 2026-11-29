@@ -628,6 +628,7 @@ class LensNestingAndEngagementFlushTests(unittest.TestCase):
             mock.patch.object(review_job, "acknowledge_message"),
             mock.patch.object(review_job, "start_public_thread", return_value={"id": "1576292666428104857"}),
             mock.patch.object(review_job, "fetch_recent_messages", return_value=[]),
+            mock.patch.object(review_job, "post_message", return_value={"id": "1576299999999999999"}),
             mock.patch.object(review_agent, "_files", return_value=[]),
             mock.patch.object(review_agent, "_run_sdk_session", side_effect=fake_sdk_session),
         ):
@@ -637,11 +638,20 @@ class LensNestingAndEngagementFlushTests(unittest.TestCase):
                 "1391835163780186154",
                 message,
                 route_info={"target": AGENT_PR_REVIEW, "reason": "explicit_pr_review", "pr_numbers": [54805]},
+                compose_complete_fn=lambda _m, _msgs, **_kw: "<@222000000000000001>\n\n**#54805** - looks good.",
             )
 
         spans = self.exporter.get_finished_spans()
         by_name = {s.name: s for s in spans}
-        for required in ("pr_review_agent", "pr_review_session", "review_bundle", "acompletion"):
+        for required in (
+            "pr_review_agent",
+            "pr_review_plan",
+            "review_pr",
+            "pr_review_session",
+            "review_bundle",
+            "acompletion",
+            "pr_review_compose",
+        ):
             self.assertIn(required, by_name, f"missing span {required}; got {[s.name for s in spans]}")
 
         # Single trace across the entire review!
@@ -661,10 +671,16 @@ class LensNestingAndEngagementFlushTests(unittest.TestCase):
         )
         self.assertTrue(root_attrs[AGENT_SOURCE_TITLE_ATTR])
 
-        # Parent links: pr_review_agent -> pr_review_session -> (review_bundle, acompletion).
-        self.assertEqual(_parent_span_id(by_name["pr_review_session"]), _span_id(roots[0]))
+        # Parent links:
+        # pr_review_agent -> pr_review_plan
+        # pr_review_agent -> review_pr -> pr_review_session -> (review_bundle, acompletion)
+        # pr_review_agent -> pr_review_compose
+        self.assertEqual(_parent_span_id(by_name["pr_review_plan"]), _span_id(roots[0]))
+        self.assertEqual(_parent_span_id(by_name["review_pr"]), _span_id(roots[0]))
+        self.assertEqual(_parent_span_id(by_name["pr_review_session"]), _span_id(by_name["review_pr"]))
         self.assertEqual(_parent_span_id(by_name["review_bundle"]), _span_id(by_name["pr_review_session"]))
         self.assertEqual(_parent_span_id(by_name["acompletion"]), _span_id(by_name["pr_review_session"]))
+        self.assertEqual(_parent_span_id(by_name["pr_review_compose"]), _span_id(roots[0]))
 
         # review_bundle carries meaningful input & output (never '{}') and is a TOOL span.
         rb_attrs = _span_attrs(by_name["review_bundle"])
@@ -699,10 +715,10 @@ class LensNestingAndEngagementFlushTests(unittest.TestCase):
 
         def fake_sdk_session(ctx: ReviewContext, prompt: str, config) -> AgentResult:
             snap = _make_snapshot(ctx.number, head_sha="e" * 40)
+            ctx.snapshot = snap
 
             async def _do() -> None:
-                with mock.patch.object(review_agent, "_snapshot", return_value=snap):
-                    await asyncio.to_thread(execute_tool, ctx, "review_bundle", {})
+                await asyncio.to_thread(execute_tool, ctx, "review_bundle", {})
                 tracer = self.inner_provider.get_tracer("openinference.instrumentation.litellm")
                 with tracer.start_as_current_span("acompletion") as llm_span:
                     llm_span.set_attribute(OPENINFERENCE_SPAN_KIND_ATTR, "LLM")
@@ -911,6 +927,7 @@ class LensNestingAndEngagementFlushTests(unittest.TestCase):
                     "1391835163780186154",
                     message,
                     route_info={"target": AGENT_PR_REVIEW, "reason": "explicit_pr_review", "pr_numbers": [54805]},
+                    compose_complete_fn=lambda _m, _msgs, **_kw: "<@222000000000000001>\n\n**#54805** - looks good.",
                 )
             finally:
                 if instrumentor.is_instrumented_by_opentelemetry:
@@ -926,12 +943,14 @@ class LensNestingAndEngagementFlushTests(unittest.TestCase):
         roots = [s for s in spans if _parent_span_id(s) is None]
         self.assertEqual([r.name for r in roots], [AGENT_PR_REVIEW])
         names = [s.name for s in spans]
-        self.assertIn("pr_review_session", names)
-        self.assertIn("review_bundle", names)
-        self.assertIn("submit_verdict", names)
+        for expected_span in ("pr_review_plan", "review_pr", "pr_review_session", "review_bundle", "submit_verdict", "pr_review_compose"):
+            self.assertIn(expected_span, names)
         llm_spans = [s for s in spans if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == "LLM"]
         self.assertGreaterEqual(len(llm_spans), 2, f"expected real LLM spans; got {names}")
         session_span = next(s for s in spans if s.name == "pr_review_session")
+        review_pr_span = next(s for s in spans if s.name == "review_pr")
+        self.assertEqual(_parent_span_id(review_pr_span), _span_id(roots[0]))
+        self.assertEqual(_parent_span_id(session_span), _span_id(review_pr_span))
         for llm_span in llm_spans:
             self.assertEqual(_span_trace_id(llm_span), _span_trace_id(roots[0]))
             self.assertEqual(_parent_span_id(llm_span), _span_id(session_span))

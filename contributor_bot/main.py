@@ -357,7 +357,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
         return
     if config.pr_review_enabled and not reviews:
         logging.error("PR pre-review is enabled but the HTTP server did not start, so channel reviews will not run")
-    if reviews:
+    if reviews and config.review_boot_recovery:
         try:
             recover_pending_reviews(config, store)
         except Exception:
@@ -375,7 +375,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
             if gateway is not None and hasattr(gateway, "current_guild_and_loop")
             else (None, None)
         )
-        if reviews and not gateway_live:
+        if reviews and gateway is None:
             try:
                 poll_review_channels(config, store)
             except Exception:

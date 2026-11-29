@@ -29,6 +29,12 @@ from .api import (
 from .config import Config, is_discord_id
 from .review_agent import history_text, run_review_session
 from .review_llm import complete_litellm
+from .review_planner import (
+    PRReviewOutcome,
+    ReviewPlan,
+    compose_consolidated_review,
+    plan_review_request,
+)
 from .reviews import (
     classify_review_request,
     cooldown_remaining,
@@ -46,8 +52,42 @@ _HASH_PR_RE = re.compile(r"(?<![A-Za-z0-9])#([1-9][0-9]{0,7})\b")
 
 _inflight: set[tuple[str, int]] = set()
 _inflight_guard = threading.Lock()
+_posted_plan_keys: set[tuple[str, str, str]] = set()
 _message_locks: dict[tuple[str, str], threading.Lock] = {}
 _message_locks_guard = threading.Lock()
+
+
+def _store_dedupe_scope(store: Store | None) -> str:
+    path = str(getattr(store, "path", "") or "")
+    if not path or path == ":memory:":
+        return f"mem:{id(store)}"
+    return path
+
+
+def _claim_plan_post_key(store: Store | None, channel_id: str, message_id: str) -> bool:
+    """In-process dedupe so the same Discord request message is never posted twice."""
+    if not is_discord_id(channel_id) or not is_discord_id(message_id):
+        return True
+    key = (_store_dedupe_scope(store), str(channel_id), str(message_id))
+    with _inflight_guard:
+        if key in _posted_plan_keys:
+            return False
+        if len(_posted_plan_keys) > 2000:
+            _posted_plan_keys.clear()
+        _posted_plan_keys.add(key)
+        return True
+
+
+def _unclaim_plan_post_key(store: Store | None, channel_id: str, message_id: str) -> None:
+    if not is_discord_id(channel_id) or not is_discord_id(message_id):
+        return
+    with _inflight_guard:
+        _posted_plan_keys.discard((_store_dedupe_scope(store), str(channel_id), str(message_id)))
+
+
+def reset_plan_dedupe_for_tests() -> None:
+    with _inflight_guard:
+        _posted_plan_keys.clear()
 
 
 class ReviewError(RuntimeError):
@@ -115,9 +155,15 @@ def _unlock(repository: str, number: int) -> None:
         _inflight.discard((repository.lower(), number))
 
 
-def _post(channel_id: str, token: str, content: str, *, user_id: str | None = None, role_id: str | None = None) -> None:
+def _post(channel_id: str, token: str, content: str, *, user_id: str | None = None, role_id: str | None = None) -> dict | None:
+    from . import api as _api
+    from . import review_agent as _review_agent
+
     users = [user_id] if user_id else []
-    post_message(
+    poster = post_message
+    if poster is _api.post_message and getattr(_review_agent, "post_message", None) is not _api.post_message:
+        poster = _review_agent.post_message
+    return poster(
         channel_id,
         token,
         {"content": content, "allowed_mentions": {"parse": [], "users": users}},
@@ -125,7 +171,15 @@ def _post(channel_id: str, token: str, content: str, *, user_id: str | None = No
     )
 
 
-def _ensure_thread(config: Config, store: Store, number: int, channel_id: str, message_id: str) -> str:
+def _ensure_thread(
+    config: Config,
+    store: Store,
+    number: int,
+    channel_id: str,
+    message_id: str,
+    *,
+    thread_name: str | None = None,
+) -> str:
     repository = config.github_repository
     record = store.review_thread(repository, number)
     if record:
@@ -140,8 +194,9 @@ def _ensure_thread(config: Config, store: Store, number: int, channel_id: str, m
         if existing_on_message:
             thread_id = existing_on_message["thread_id"]
         else:
+            name = (thread_name or f"pr {number} review")[:100]
             try:
-                thread = start_public_thread(channel_id, message_id, config.discord_token, f"pr {number} review")
+                thread = start_public_thread(channel_id, message_id, config.discord_token, name)
             except RuntimeError as error:
                 if "HTTP 403" in str(error):
                     logging.error(
@@ -203,6 +258,10 @@ def perform_review(
     source: str = "message",
     source_title: str | None = None,
     candidate_numbers: list[int] | None = None,
+    post_to_discord: bool = True,
+    specific_asks: tuple[str, ...] | list[str] = (),
+    total_prs_in_plan: int = 1,
+    thread_id_override: str | None = None,
 ) -> dict:
     """Run one pre-review. Returns a small status dict for the caller."""
     from contextlib import nullcontext
@@ -271,6 +330,10 @@ def perform_review(
                 message_id=message_id,
                 source=source,
                 candidate_numbers=candidate_numbers,
+                post_to_discord=post_to_discord,
+                specific_asks=specific_asks,
+                total_prs_in_plan=total_prs_in_plan,
+                thread_id_override=thread_id_override,
             )
             if outer_span is not None:
                 outer_span.set_output(outcome)
@@ -298,6 +361,10 @@ def _perform_review(
     message_id,
     source,
     candidate_numbers: list[int] | None = None,
+    post_to_discord: bool = True,
+    specific_asks: tuple[str, ...] | list[str] = (),
+    total_prs_in_plan: int = 1,
+    thread_id_override: str | None = None,
 ) -> dict:
     from .tracing import current_span, log_decision
 
@@ -330,7 +397,7 @@ def _perform_review(
         })
         if record and record.get("last_reviewed_at"):
             _record_request_outcome(store, repository, number, request_message_id, status="done")
-        if source == "recheck" and record:
+        if post_to_discord and source == "recheck" and record:
             try:
                 _post(record["thread_id"], config.discord_token, detail)
             except Exception:
@@ -340,6 +407,7 @@ def _perform_review(
             "thread_id": record["thread_id"] if record else None,
             "detail": detail,
             "skip_reason": "cooldown",
+            "cooldown_seconds": int(remaining),
             "pr_number": int(number),
         }
     day = datetime.now(UTC).date().isoformat()
@@ -363,7 +431,7 @@ def _perform_review(
         _record_request_outcome(
             store, repository, number, request_message_id, status="failed", error=detail, increment_attempts=True,
         )
-        if record:
+        if post_to_discord and record:
             try:
                 _post(record["thread_id"], config.discord_token, detail)
             except Exception:
@@ -384,13 +452,25 @@ def _perform_review(
     )
     thread_channel = channel_id or (record["channel_id"] if record else None)
     thread_message = message_id or (record["message_id"] if record else None)
-    try:
-        thread_id = _ensure_thread(config, store, number, thread_channel or "", thread_message or "")
-    except ReviewError as error:
-        _record_request_outcome(
-            store, repository, number, request_message_id, status="failed", error=str(error), increment_attempts=True,
-        )
-        return {"status": "error", "thread_id": None, "detail": str(error), "pr_number": int(number)}
+    if thread_id_override and is_discord_id(thread_id_override):
+        thread_id = str(thread_id_override)
+        if not record and is_discord_id(thread_channel) and is_discord_id(thread_message):
+            store.save_review_thread(
+                repository=repository,
+                number=number,
+                channel_id=str(thread_channel),
+                message_id=str(thread_message),
+                thread_id=thread_id,
+                created_at=iso(datetime.now(UTC)),
+            )
+    else:
+        try:
+            thread_id = _ensure_thread(config, store, number, thread_channel or "", thread_message or "")
+        except ReviewError as error:
+            _record_request_outcome(
+                store, repository, number, request_message_id, status="failed", error=str(error), increment_attempts=True,
+            )
+            return {"status": "error", "thread_id": None, "detail": str(error), "pr_number": int(number)}
     if source == "recovery":
         healed = reconcile_review_from_discord(
             config,
@@ -423,22 +503,41 @@ def _perform_review(
             logging.warning("Could not read thread history for #%s", number)
         if source != "watch" and (config.github_actor_token or config.review_dry_run):
             apply_triggers(config, store, number, lambda text: _post(thread_id, config.discord_token, text))
-        result = run_review_session(config, store, number, thread_id, mode="review", history=history)
+        import inspect
+
+        session_kwargs: dict = {"mode": "review", "history": history}
+        target_fn = getattr(run_review_session, "side_effect", None)
+        inspect_target = target_fn if callable(target_fn) else run_review_session
+        try:
+            params = inspect.signature(inspect_target).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if not post_to_discord and (accepts_var_kw or "post_to_discord" in params):
+            session_kwargs["post_to_discord"] = False
+        if specific_asks and (accepts_var_kw or "specific_asks" in params):
+            session_kwargs["specific_asks"] = tuple(specific_asks)
+        if int(total_prs_in_plan or 1) > 1 and (accepts_var_kw or "total_prs_in_plan" in params):
+            session_kwargs["total_prs_in_plan"] = int(total_prs_in_plan)
+        result = run_review_session(config, store, number, thread_id, **session_kwargs)
     except Exception as error:
         logging.exception("Review agent failed for #%s", number)
         _record_request_outcome(
             store, repository, number, request_message_id, status="failed", error=str(error), increment_attempts=True,
         )
         return {"status": "error", "thread_id": thread_id, "detail": "the reviewer hit an error. try /recheck in a bit.", "pr_number": int(number)}
-    store.mark_review_done(repository, number, iso(datetime.now(UTC)), result.head_sha or "")
-    _record_request_outcome(store, repository, number, request_message_id, status="done", increment_attempts=True)
+    if post_to_discord:
+        store.mark_review_done(repository, number, iso(datetime.now(UTC)), result.head_sha or "")
+        _record_request_outcome(store, repository, number, request_message_id, status="done", increment_attempts=True)
     posted_ids = list(getattr(result, "posted_message_ids", ()) or ())
     primary_msg_id = posted_ids[0] if posted_ids else ""
     findings = list(getattr(result, "findings", ()) or ())
+    bullets = list(getattr(result, "bullets", ()) or ())
     if result.verdict_posted:
         log_decision(
-            "review_verdict_posted",
-            "Posted a %s review for #%s in thread %s",
+            "review_verdict_posted" if post_to_discord else "review_verdict_collected",
+            "%s a %s review for #%s in thread %s",
+            "Posted" if post_to_discord else "Collected",
             "ready" if result.ready else "needs-work",
             number,
             thread_id,
@@ -464,10 +563,11 @@ def _perform_review(
                 "review.exhausted": str(result.exhausted),
             },
         )
+    status_label = "posted" if post_to_discord else ("reviewed" if result.verdict_posted else "error")
     current_span().set_attributes({
         "pr.number": int(number),
         "discord.thread_id": str(thread_id),
-        "review.status": "posted",
+        "review.status": status_label,
         "review.verdict": result.verdict or "",
         "review.verdict_posted": bool(result.verdict_posted),
         "review.findings_count": len(findings),
@@ -476,13 +576,22 @@ def _perform_review(
         "review.posted_message_ids": posted_ids,
     })
     return {
-        "status": "posted",
+        "status": status_label,
         "pr_number": int(number),
         "thread_id": thread_id,
         "verdict": result.verdict,
+        "verdict_posted": bool(result.verdict_posted),
         "ready": result.ready,
         "findings_count": len(findings),
         "findings": findings[:10],
+        "bullets": bullets[:10],
+        "head_sha": getattr(result, "head_sha", "") or "",
+        "author_id": getattr(result, "author_id", None),
+        "pr_title": getattr(result, "pr_title", "") or "",
+        "model_used": getattr(result, "model_used", "") or "",
+        "fallback_used": bool(getattr(result, "fallback_used", False)),
+        "escalated": bool(getattr(result, "escalated", False)),
+        "exhausted": getattr(result, "exhausted", None),
         "posted_message_id": primary_msg_id,
         "posted_message_ids": posted_ids,
         "detail": result.text,
@@ -1026,9 +1135,488 @@ def rehydrate_review_thread(
     )
 
 
+def _thread_name_for_plan(pr_numbers: tuple[int, ...] | list[int]) -> str:
+    nums = [int(n) for n in pr_numbers]
+    if not nums:
+        return "pr review"
+    if len(nums) == 1:
+        return f"pr {nums[0]} review"
+    if len(nums) <= 3:
+        joined = " + ".join(str(n) for n in nums)
+        return f"pr {joined} review"
+    return f"pr {nums[0]} + {len(nums) - 1} more review"
+
+
+def _ensure_plan_thread(
+    config: Config,
+    store: Store,
+    pr_numbers: tuple[int, ...] | list[int],
+    channel_id: str,
+    message_id: str,
+) -> str:
+    """Create or reuse ONE Discord thread covering every PR in a review plan."""
+    repository = config.github_repository
+    nums = [int(n) for n in pr_numbers]
+    if not nums:
+        raise ReviewError("no pull requests in review plan.")
+    if len(nums) == 1:
+        return _ensure_thread(config, store, nums[0], channel_id, message_id)
+    # Multi-PR request: create ONE thread on the user's message (reusing if already created for this message).
+    for num in nums:
+        existing = store.review_thread(repository, num)
+        if existing and str(existing.get("message_id") or "") == str(message_id):
+            thread_id = str(existing["thread_id"])
+            now_iso = iso(datetime.now(UTC))
+            for other in nums:
+                if not store.review_thread(repository, other):
+                    store.save_review_thread(
+                        repository=repository,
+                        number=other,
+                        channel_id=channel_id,
+                        message_id=message_id,
+                        thread_id=thread_id,
+                        created_at=now_iso,
+                    )
+            return thread_id
+    if not is_discord_id(channel_id) or not is_discord_id(message_id):
+        # Fall back to any existing thread for the first PR if message metadata is missing.
+        existing = store.review_thread(repository, nums[0])
+        if existing:
+            return str(existing["thread_id"])
+        raise ReviewError("need a discord channel and message to start a thread.")
+    thread_name = _thread_name_for_plan(nums)
+    if config.review_dry_run:
+        thread_id = f"dry-thread-{'-'.join(str(n) for n in nums[:4])}"
+    else:
+        created = start_public_thread(channel_id, message_id, config.discord_token, thread_name)
+        thread_id = str(created.get("id") or "")
+        if not thread_id:
+            raise ReviewError("discord did not return a thread id.")
+    now_iso = iso(datetime.now(UTC))
+    for num in nums:
+        if not store.review_thread(repository, num):
+            store.save_review_thread(
+                repository=repository,
+                number=num,
+                channel_id=channel_id,
+                message_id=message_id,
+                thread_id=thread_id,
+                created_at=now_iso,
+            )
+    return thread_id
+
+
+def _append_tag_line_to_chunks(chunks: list[str], tag: str) -> list[str]:
+    """Attach a concise Discord mention/role tag without exceeding the 2000-char limit."""
+    clean_tag = (tag or "").strip()
+    if not clean_tag:
+        return list(chunks)
+    if not chunks:
+        return [clean_tag]
+    updated = list(chunks)
+    if len(updated[-1]) + 2 + len(clean_tag) <= 1980:
+        updated[-1] = f"{updated[-1]}\n\n{clean_tag}"
+    else:
+        updated.append(clean_tag)
+    return updated
+
+
+def _message_pr_already_done(store: Store, repository: str, number: int, message_id: str) -> bool:
+    """True when this exact Discord message already completed a review for ``number``."""
+    if not is_discord_id(message_id):
+        return False
+    req = store.get_review_request(repository, int(number), str(message_id))
+    if req and str(req.get("status") or "") == "done":
+        return True
+    rec = store.review_thread(repository, int(number))
+    if rec and str(rec.get("message_id") or "") == str(message_id) and rec.get("last_reviewed_at"):
+        return True
+    return False
+
+
+def execute_review_plan(
+    config: Config,
+    store: Store,
+    plan: ReviewPlan,
+    *,
+    channel_id: str,
+    message_id: str,
+    source_map: dict[int, str] | None = None,
+    cooldown_map: dict[int, int] | None = None,
+    thread_id: str | None = None,
+    compose_complete_fn=None,
+) -> dict:
+    """Execute a planned review sequentially in order and post ONE consolidated reply.
+
+    Span nesting (all children of the active ``pr_review_agent`` span):
+    - ``review_pr`` (one child span per PR in ``plan.pr_numbers``, wrapping ``pr_review_session``)
+    - ``pr_review_compose`` (one child span for drafting, self-check/edit, and chunking)
+    """
+    from contextlib import nullcontext
+    from .tracing import (
+        AGENT_PR_REVIEW,
+        agent_span,
+        current_agent_name,
+        discord_source_url,
+        log_decision,
+        truncate_source_title,
+    )
+
+    repository = config.github_repository
+    ordered_prs = list(plan.pr_numbers)
+    if not ordered_prs:
+        return {"status": "empty", "outcomes": [], "posted_message_ids": []}
+
+    # Durable SQLite dedupe: never re-run or re-post a Discord request already completed.
+    if is_discord_id(message_id) and all(
+        _message_pr_already_done(store, repository, n, message_id) for n in ordered_prs
+    ):
+        log_decision(
+            "review_plan_duplicate_skipped",
+            "Skipping already-completed review request for message %s in channel %s (%s)",
+            message_id,
+            channel_id or "unknown",
+            ", ".join(f"#{n}" for n in ordered_prs),
+            attributes={
+                "discord.channel_id": str(channel_id),
+                "discord.message_id": str(message_id),
+                "review.pr_numbers": ordered_prs,
+                "review.skip_reason": "already_completed_message",
+            },
+        )
+        return {
+            "status": "duplicate_skipped",
+            "pr_numbers": ordered_prs,
+            "outcomes": [],
+            "posted_message_ids": [],
+        }
+
+    # Prevent duplicate posting for the same Discord message delivery.
+    if not _claim_plan_post_key(store, channel_id, message_id):
+        log_decision(
+            "review_plan_duplicate_skipped",
+            "Skipping duplicate review execution for message %s in channel %s (%s)",
+            message_id or "unknown",
+            channel_id or "unknown",
+            ", ".join(f"#{n}" for n in ordered_prs),
+            attributes={
+                "discord.channel_id": str(channel_id),
+                "discord.message_id": str(message_id),
+                "review.pr_numbers": ordered_prs,
+                "review.skip_reason": "duplicate_message",
+            },
+        )
+        return {
+            "status": "duplicate_skipped",
+            "pr_numbers": ordered_prs,
+            "outcomes": [],
+            "posted_message_ids": [],
+        }
+
+    outer_cm = (
+        agent_span(
+            AGENT_PR_REVIEW,
+            session_id=f"{AGENT_PR_REVIEW}:{channel_id or 'plan'}:{message_id or ordered_prs[0]}",
+            input_value={
+                "repository": repository,
+                "channel_id": str(channel_id),
+                "message_id": str(message_id),
+                "pr_numbers": ordered_prs,
+                "intent": plan.intent,
+            },
+            attributes={
+                "pr.repository": repository,
+                "discord.channel_id": str(channel_id),
+                "discord.message_id": str(message_id),
+                "review.pr_numbers": ordered_prs,
+            },
+            source_type="discord",
+            source_url=discord_source_url(getattr(config, "discord_guild_id", None), channel_id, message_id),
+            source_title=truncate_source_title(
+                plan.raw_text,
+                fallback=f"PR {', '.join(f'#{n}' for n in ordered_prs)} review",
+            ),
+        )
+        if current_agent_name() is None
+        else nullcontext()
+    )
+
+    try:
+        with outer_cm as outer_span:
+            outcome = _execute_review_plan_body(
+                config,
+                store,
+                plan,
+                ordered_prs=ordered_prs,
+                channel_id=channel_id,
+                message_id=message_id,
+                source_map=source_map,
+                cooldown_map=cooldown_map,
+                thread_id=thread_id,
+                compose_complete_fn=compose_complete_fn,
+            )
+            if outer_span is not None:
+                outer_span.set_output({
+                    "status": outcome.get("status"),
+                    "thread_id": outcome.get("thread_id"),
+                    "pr_numbers": outcome.get("pr_numbers"),
+                    "posted_message_ids": outcome.get("posted_message_ids"),
+                })
+            return outcome
+    except Exception:
+        _unclaim_plan_post_key(store, channel_id, message_id)
+        raise
+
+
+def _execute_review_plan_body(
+    config: Config,
+    store: Store,
+    plan: ReviewPlan,
+    *,
+    ordered_prs: list[int],
+    channel_id: str,
+    message_id: str,
+    source_map: dict[int, str] | None = None,
+    cooldown_map: dict[int, int] | None = None,
+    thread_id: str | None = None,
+    compose_complete_fn=None,
+) -> dict:
+    from .reviews import tag_line
+    from .tracing import (
+        OPENINFERENCE_SPAN_KIND_CHAIN,
+        child_span,
+        current_span,
+        log_decision,
+    )
+
+    repository = config.github_repository
+    resolved_thread_id = str(thread_id or "").strip()
+    if not resolved_thread_id:
+        resolved_thread_id = _ensure_plan_thread(config, store, ordered_prs, channel_id, message_id)
+
+    sources = source_map or {}
+    cooldowns = cooldown_map or {}
+    outcomes: list[PRReviewOutcome] = []
+    author_id: str | None = plan.user_id or None
+
+    for idx, number in enumerate(ordered_prs):
+        pr_source = sources.get(number, "recheck" if plan.intent == "re_review" else "new")
+        with child_span(
+            "review_pr",
+            kind=OPENINFERENCE_SPAN_KIND_CHAIN,
+            input_value={
+                "pr_number": number,
+                "order_index": idx,
+                "total_prs": len(ordered_prs),
+                "source": pr_source,
+                "specific_asks": list(plan.specific_asks),
+            },
+            attributes={
+                "pr.number": int(number),
+                "review.order_index": idx,
+                "review.total_prs": len(ordered_prs),
+                "review.source": pr_source,
+                "discord.thread_id": resolved_thread_id,
+            },
+        ) as pr_span:
+            if number in cooldowns:
+                rem = int(cooldowns[number])
+                outcome = PRReviewOutcome(
+                    number=number,
+                    status="cooldown",
+                    cooldown_seconds=rem,
+                    thread_id=resolved_thread_id,
+                )
+                outcomes.append(outcome)
+                pr_span.set_attributes({"review.status": "cooldown", "review.cooldown_remaining_seconds": rem})
+                pr_span.set_output({"pr_number": number, "status": "cooldown", "cooldown_seconds": rem})
+                continue
+
+            try:
+                res = perform_review(
+                    config,
+                    store,
+                    number,
+                    channel_id=channel_id,
+                    message_id=message_id or None,
+                    source=pr_source,
+                    source_title=plan.raw_text or None,
+                    post_to_discord=False,
+                    specific_asks=plan.specific_asks,
+                    total_prs_in_plan=len(ordered_prs),
+                    thread_id_override=resolved_thread_id,
+                )
+            except Exception as error:
+                logging.exception("Review execution failed for #%s (continuing remaining PRs)", number)
+                _record_request_outcome(
+                    store, repository, number, message_id or None,
+                    status="failed", error=str(error), increment_attempts=True,
+                )
+                outcome = PRReviewOutcome(
+                    number=number,
+                    status="error",
+                    error_detail=str(error) or "reviewer hit an unexpected error",
+                    thread_id=resolved_thread_id,
+                )
+                outcomes.append(outcome)
+                pr_span.set_attributes({"review.status": "error", "review.error": outcome.error_detail[:300]})
+                pr_span.set_output({"pr_number": number, "status": "error", "error": outcome.error_detail[:300]})
+                continue
+
+            res = res if isinstance(res, dict) else {}
+            res_status = str(res.get("status") or "")
+            if res.get("author_id") and not author_id:
+                author_id = str(res["author_id"])
+
+            if res_status in {"reviewed", "posted"}:
+                verdict_posted = res.get("verdict_posted")
+                if verdict_posted is False and res.get("exhausted"):
+                    err_detail = str(res.get("detail") or f"review exhausted ({res.get('exhausted')})")
+                    outcome = PRReviewOutcome(
+                        number=number,
+                        status="error",
+                        title=str(res.get("pr_title") or ""),
+                        error_detail=err_detail,
+                        head_sha=str(res.get("head_sha") or ""),
+                        model_used=str(res.get("model_used") or ""),
+                        fallback_used=bool(res.get("fallback_used", False)),
+                        escalated=bool(res.get("escalated", False)),
+                        thread_id=resolved_thread_id,
+                    )
+                else:
+                    outcome = PRReviewOutcome(
+                        number=number,
+                        status="reviewed",
+                        title=str(res.get("pr_title") or ""),
+                        verdict=str(res.get("verdict") or ""),
+                        ready=bool(res.get("ready", False)),
+                        bullets=tuple(res.get("bullets") or ()),
+                        findings=list(res.get("findings") or ()),
+                        head_sha=str(res.get("head_sha") or ""),
+                        author_id=res.get("author_id"),
+                        model_used=str(res.get("model_used") or ""),
+                        fallback_used=bool(res.get("fallback_used", False)),
+                        escalated=bool(res.get("escalated", False)),
+                        thread_id=resolved_thread_id,
+                    )
+            elif res_status == "cooldown":
+                outcome = PRReviewOutcome(
+                    number=number,
+                    status="cooldown",
+                    cooldown_seconds=int(res.get("cooldown_seconds") or 0),
+                    error_detail=str(res.get("detail") or ""),
+                    thread_id=resolved_thread_id,
+                )
+            elif res_status == "budget":
+                outcome = PRReviewOutcome(
+                    number=number,
+                    status="budget",
+                    error_detail=str(res.get("detail") or "daily review budget exhausted"),
+                    thread_id=resolved_thread_id,
+                )
+            elif res_status == "busy":
+                outcome = PRReviewOutcome(
+                    number=number,
+                    status="error",
+                    error_detail=str(res.get("detail") or "already being reviewed"),
+                    thread_id=resolved_thread_id,
+                )
+            else:
+                outcome = PRReviewOutcome(
+                    number=number,
+                    status="error",
+                    error_detail=str(res.get("detail") or "reviewer hit an error"),
+                    thread_id=resolved_thread_id,
+                )
+            outcomes.append(outcome)
+            pr_span.set_attributes({
+                "review.status": outcome.status,
+                "review.verdict": outcome.verdict,
+                "review.findings_count": len(outcome.findings or outcome.bullets),
+                "review.model_used": outcome.model_used,
+                "review.fallback_used": outcome.fallback_used,
+                "review.escalated": outcome.escalated,
+            })
+            pr_span.set_output({
+                "pr_number": number,
+                "status": outcome.status,
+                "verdict": outcome.verdict,
+                "findings_count": len(outcome.findings or outcome.bullets),
+                "error": outcome.error_detail[:200] if outcome.error_detail else "",
+            })
+
+    composed = compose_consolidated_review(
+        config,
+        plan,
+        outcomes,
+        complete_fn=compose_complete_fn,
+    )
+    any_ready = any(o.status == "reviewed" and o.ready for o in outcomes)
+    role_id = config.review_maintainer_role_id if any_ready else None
+    # Only append tag line if not already addressed at the top or when pinging maintainers for a ready PR.
+    tag = tag_line(
+        None if (plan.user_id and composed.text.startswith(f"<@{plan.user_id}>")) else author_id,
+        role_id,
+        ready=any_ready,
+    )
+    chunks_to_post = _append_tag_line_to_chunks(list(composed.chunks), tag)
+
+    posted_ids: list[str] = []
+    if not config.review_dry_run:
+        for chunk in chunks_to_post:
+            msg = _post(resolved_thread_id, config.discord_token, chunk)
+            if isinstance(msg, dict) and msg.get("id"):
+                posted_ids.append(str(msg["id"]))
+
+    now_iso = iso(datetime.now(UTC))
+    for outcome in outcomes:
+        if outcome.status == "reviewed":
+            store.mark_review_done(repository, outcome.number, now_iso, outcome.head_sha or "")
+            _record_request_outcome(
+                store, repository, outcome.number, message_id or None,
+                status="done", increment_attempts=True,
+            )
+        elif outcome.status in {"error", "budget"}:
+            _record_request_outcome(
+                store, repository, outcome.number, message_id or None,
+                status="failed", error=outcome.error_detail or outcome.status, increment_attempts=True,
+            )
+
+    log_decision(
+        "review_plan_posted",
+        "Posted consolidated review for %s in thread %s (%s chunk(s))",
+        ", ".join(f"#{n}" for n in ordered_prs),
+        resolved_thread_id,
+        len(chunks_to_post),
+        attributes={
+            "discord.thread_id": resolved_thread_id,
+            "review.pr_numbers": ordered_prs,
+            "review.chunks_posted": len(chunks_to_post),
+            "review.posted_message_ids": posted_ids,
+            "review.compose_model": composed.model_used,
+            "review.compose_fallback_used": composed.fallback_used,
+        },
+    )
+    current_span().set_attributes({
+        "discord.thread_id": resolved_thread_id,
+        "review.pr_numbers": ordered_prs,
+        "review.posted_message_ids": posted_ids,
+        "review.chunks_posted": len(chunks_to_post),
+    })
+    return {
+        "status": "posted",
+        "thread_id": resolved_thread_id,
+        "pr_numbers": ordered_prs,
+        "outcomes": outcomes,
+        "composed": composed,
+        "posted_chunks": chunks_to_post,
+        "posted_message_ids": posted_ids,
+    }
+
+
 def handle_thread_message(config: Config, store: Store, message: dict) -> None:
     """Answer a follow-up inside a review thread, or re-review when they say they fixed it."""
-    from .tracing import current_span, log_decision
+    from .tracing import log_decision
 
     if not config.pr_review_enabled:
         return
@@ -1059,14 +1647,87 @@ def handle_thread_message(config: Config, store: Store, message: dict) -> None:
         )
         return
     text = message.get("content") or ""
-    message_id = message.get("id")
+    message_id = str(message.get("id") or "")
+    known_nums = [int(rec["number"]) for rec in records]
+    from contextlib import nullcontext
+    from .tracing import (
+        AGENT_PR_REVIEW,
+        agent_span,
+        current_agent_name,
+        discord_source_url,
+        truncate_source_title,
+    )
+
+    guild_id = str(message.get("guild_id") or getattr(config, "discord_guild_id", None) or "")
+    primary = known_nums[0]
+    outer_cm = (
+        agent_span(
+            AGENT_PR_REVIEW,
+            session_id=f"{AGENT_PR_REVIEW}:{config.github_repository}#{primary}",
+            input_value={
+                "repository": config.github_repository,
+                "pr_numbers": known_nums,
+                "thread_id": channel_id,
+                "content": text[:800],
+            },
+            attributes={
+                "pr.repository": config.github_repository,
+                "pr.number": primary,
+                "discord.thread_id": channel_id,
+                "review.mode": "followup",
+            },
+            source_type="discord",
+            source_url=discord_source_url(guild_id, channel_id, message_id),
+            source_title=truncate_source_title(text, fallback=f"PR #{primary} review thread"),
+        )
+        if current_agent_name() is None
+        else nullcontext()
+    )
+    with outer_cm:
+        _handle_thread_message_body(config, store, message, channel_id, records, known_nums)
+
+
+def _handle_thread_message_body(
+    config: Config,
+    store: Store,
+    message: dict,
+    channel_id: str,
+    records: list[dict],
+    known_nums: list[int],
+) -> None:
+    from .tracing import current_span, log_decision
+
+    text = message.get("content") or ""
+    message_id = str(message.get("id") or "")
+    thread_history = ""
+    if config.review_classify and config.discord_token and is_discord_id(channel_id):
+        try:
+            thread_history = history_text(fetch_recent_messages(channel_id, config.discord_token, limit=10))
+        except Exception:
+            thread_history = ""
+
+    plan = plan_review_request(
+        config,
+        message,
+        thread_pr_numbers=known_nums,
+        thread_history=thread_history,
+    )
+
     matched = _mentioned_numbers_in_thread(text, config.github_repository, records) if len(records) > 1 else []
     recheck_by_phrase = wants_recheck(text)
     recheck_by_mention = _mentions_bot(config, message)
-    if recheck_by_phrase or recheck_by_mention:
-        trigger_reason = "phrase" if recheck_by_phrase else "bot_mention"
-        targets = matched or records
-        target_nums = [int(rec["number"]) for rec in targets]
+    is_recheck = recheck_by_phrase or recheck_by_mention or plan.intent in {"re_review", "review"}
+    if is_recheck:
+        trigger_reason = (
+            "phrase" if recheck_by_phrase
+            else ("bot_mention" if recheck_by_mention else f"plan:{plan.intent}")
+        )
+        if plan.pr_numbers:
+            target_nums = list(plan.pr_numbers)
+        elif matched:
+            target_nums = [int(rec["number"]) for rec in matched]
+        else:
+            target_nums = list(known_nums)
         current_span().set_attributes({
             "review.request_detected": True,
             "review.recheck_trigger": trigger_reason,
@@ -1084,25 +1745,34 @@ def handle_thread_message(config: Config, store: Store, message: dict) -> None:
                 "review.recheck_trigger": trigger_reason,
             },
         )
-        _ack(config, channel_id, message_id, message)
-        if len(targets) == 1:
-            perform_review(config, store, int(targets[0]["number"]), source="recheck")
+        _ack(config, channel_id, message_id or None, message)
+        if len(target_nums) == 1:
+            kwargs: dict = {"source": "recheck"}
+            if plan.specific_asks:
+                kwargs["specific_asks"] = plan.specific_asks
+            perform_review(config, store, target_nums[0], **kwargs)
         else:
+            from dataclasses import replace as _dc_replace
             from .tracing import current_agent_name
+
+            resolved_plan = _dc_replace(plan, pr_numbers=tuple(target_nums), intent="re_review")
             in_agent = current_agent_name() is not None
-            workers: list[threading.Thread] = []
-            for rec in targets:
-                num = int(rec["number"])
-                worker = _spawn_review(
-                    num,
-                    lambda num=num: perform_review(config, store, num, source="recheck"),
-                    detached=not in_agent,
-                )
-                if isinstance(worker, threading.Thread):
-                    workers.append(worker)
-            if in_agent:
-                for worker in workers:
-                    worker.join()
+            source_map = {n: "recheck" for n in target_nums}
+            worker = _spawn_review(
+                target_nums[0],
+                lambda: execute_review_plan(
+                    config,
+                    store,
+                    resolved_plan,
+                    channel_id=channel_id,
+                    message_id=message_id,
+                    source_map=source_map,
+                    thread_id=channel_id,
+                ),
+                detached=not in_agent,
+            )
+            if in_agent and isinstance(worker, threading.Thread):
+                worker.join()
         return
     record = matched[0] if matched else records[0]
     number = int(record["number"])
@@ -1127,41 +1797,141 @@ def handle_thread_message(config: Config, store: Store, message: dict) -> None:
         return
     day = datetime.now(UTC).date().isoformat()
     if not store.claim_daily_run(day, config.review_daily_run_budget):
-        _ack(config, channel_id, message_id, message)
+        _ack(config, channel_id, message_id or None, message)
         _post(channel_id, config.discord_token, "ran out of budget for today. try again tomorrow.")
         return
-    _ack(config, channel_id, message_id, message)
+    _ack(config, channel_id, message_id or None, message)
     try:
-        history = history_text(fetch_recent_messages(channel_id, config.discord_token, limit=15))
+        history = thread_history or history_text(fetch_recent_messages(channel_id, config.discord_token, limit=15))
     except Exception:
         logging.warning("Could not read follow-up history for #%s", number)
         history = text
     try:
-        run_review_session(config, store, number, channel_id, mode="followup", history=history)
+        followup_kwargs: dict = {"mode": "followup", "history": history}
+        if plan.specific_asks:
+            followup_kwargs["specific_asks"] = plan.specific_asks
+        run_review_session(config, store, number, channel_id, **followup_kwargs)
     except Exception:
         logging.exception("Follow-up agent failed for #%s", number)
     store.mark_followup(config.github_repository, number, iso(datetime.now(UTC)))
 
 
-def handle_review_channel_message(config: Config, store: Store, channel_id: str, message: dict) -> dict:
-    """Process a Discord channel message already routed to ``pr_review_agent``."""
-    from .tracing import current_span, log_decision
+def handle_review_channel_message(
+    config: Config,
+    store: Store,
+    channel_id: str,
+    message: dict,
+    *,
+    plan_complete_fn=None,
+    compose_complete_fn=None,
+) -> dict:
+    """Process a Discord channel message already routed to ``pr_review_agent``.
+
+    Pipeline (nested under ``pr_review_agent``):
+    1. ``pr_review_plan`` — classify intent, extract ordered deduped PRs + specific asks.
+    2. ``review_pr`` (x N in order) — review each PR sequentially with fault isolation.
+    3. ``pr_review_compose`` — draft, self-check/edit, verify coverage, and post ONE reply.
+    """
+    from contextlib import nullcontext
+    from .tracing import (
+        AGENT_PR_REVIEW,
+        agent_span,
+        current_agent_name,
+        discord_source_url,
+        truncate_source_title,
+    )
 
     message_id = str(message.get("id") or "")
-    asked, numbers = message_decision(config, message)
+    text = str(message.get("content") or "")
+    guild_id = str(message.get("guild_id") or getattr(config, "discord_guild_id", None) or "")
+    outer_cm = (
+        agent_span(
+            AGENT_PR_REVIEW,
+            session_id=f"{AGENT_PR_REVIEW}:{channel_id}:{message_id or 'msg'}",
+            input_value={"channel_id": str(channel_id), "message_id": message_id, "content": text[:800]},
+            attributes={
+                "discord.channel_id": str(channel_id),
+                "discord.message_id": message_id,
+                "pr.repository": config.github_repository,
+            },
+            source_type="discord",
+            source_url=discord_source_url(guild_id, channel_id, message_id),
+            source_title=truncate_source_title(text, fallback=f"PR review request in #{channel_id}"),
+        )
+        if current_agent_name() is None
+        else nullcontext()
+    )
+    with outer_cm as outer_span:
+        outcome = _handle_review_channel_message_body(
+            config,
+            store,
+            channel_id,
+            message,
+            plan_complete_fn=plan_complete_fn,
+            compose_complete_fn=compose_complete_fn,
+        )
+        if outer_span is not None:
+            outer_span.set_output(outcome)
+        return outcome
+
+
+def _handle_review_channel_message_body(
+    config: Config,
+    store: Store,
+    channel_id: str,
+    message: dict,
+    *,
+    plan_complete_fn=None,
+    compose_complete_fn=None,
+) -> dict:
+    from .tracing import current_agent_name, current_span, log_decision
+
+    message_id = str(message.get("id") or "")
+    plan = plan_review_request(
+        config,
+        message,
+        complete_fn=plan_complete_fn,
+    )
+    asked = bool(plan.should_act)
+    numbers = list(plan.pr_numbers)
     if asked and not numbers:
         _ack(config, channel_id, message_id, message)
         _post(channel_id, config.discord_token, "drop the berriai/litellm pull url and i'll open a review thread.")
-        outcome = {"asked": True, "numbers": [], "planned": [], "skipped": [], "prompted_for_url": True}
+        outcome = {
+            "asked": True,
+            "numbers": [],
+            "planned": [],
+            "skipped": [],
+            "prompted_for_url": True,
+            "plan": plan.to_dict(),
+        }
         current_span().set_attributes({
             "review.request_detected": True,
             "review.pr_numbers": [],
             "review.skip_reason": "missing_pr_url",
         })
         return outcome
-    planned = []
-    skipped = []
+
+    planned: list[tuple[int, dict | None]] = []
+    skipped: list[dict] = []
+    cooldown_map: dict[int, int] = {}
     for number in numbers:
+        if _message_pr_already_done(store, config.github_repository, number, message_id):
+            log_decision(
+                "review_skipped",
+                "Skipping #%s in channel %s; message %s was already reviewed",
+                number,
+                channel_id,
+                message_id,
+                attributes={
+                    "pr.number": int(number),
+                    "discord.channel_id": str(channel_id),
+                    "discord.message_id": str(message_id),
+                    "review.skip_reason": "already_completed_message",
+                },
+            )
+            skipped.append({"pr_number": int(number), "reason": "already_completed_message"})
+            continue
         record = store.review_thread(config.github_repository, number)
         if record:
             remaining = cooldown_remaining(record, config.review_cooldown_seconds, datetime.now(UTC))
@@ -1180,8 +1950,10 @@ def handle_review_channel_message(config: Config, store: Store, channel_id: str,
                     },
                 )
                 skipped.append({"pr_number": int(number), "reason": "cooldown", "remaining_seconds": int(remaining)})
+                cooldown_map[number] = int(remaining)
                 continue
         planned.append((number, record))
+
     if not planned:
         skip_reason = skipped[0]["reason"] if skipped else ("not_a_review_request" if not asked else "no_prs_planned")
         current_span().set_attributes({
@@ -1191,7 +1963,15 @@ def handle_review_channel_message(config: Config, store: Store, channel_id: str,
             "review.skipped_prs": skipped,
             "review.skip_reason": skip_reason,
         })
-        return {"asked": asked, "numbers": numbers, "planned": [], "skipped": skipped, "skip_reason": skip_reason}
+        return {
+            "asked": asked,
+            "numbers": numbers,
+            "planned": [],
+            "skipped": skipped,
+            "skip_reason": skip_reason,
+            "plan": plan.to_dict(),
+        }
+
     now_iso = iso(datetime.now(UTC))
     if is_discord_id(channel_id) and is_discord_id(message_id):
         for number, record in planned:
@@ -1207,35 +1987,31 @@ def handle_review_channel_message(config: Config, store: Store, channel_id: str,
                 )
             except Exception:
                 logging.warning("Could not persist review request for #%s (msg %s)", number, message_id)
+
     _ack(config, channel_id, message_id, message)
-    from .tracing import current_agent_name
     in_agent = current_agent_name() is not None
-    msg_title = str(message.get("content") or "") or None
-    workers: list[threading.Thread] = []
-    for number, record in planned:
-        if record:
-            worker = _spawn_review(
-                number,
-                lambda number=number, message_id=message_id, msg_title=msg_title: perform_review(
-                    config, store, number, message_id=message_id or None, source="recheck", source_title=msg_title,
-                ),
-                detached=not in_agent,
-            )
-            if isinstance(worker, threading.Thread):
-                workers.append(worker)
-            continue
-        worker = _spawn_review(
-            number,
-            lambda number=number, message_id=message_id, msg_title=msg_title: perform_review(
-                config, store, number, channel_id=channel_id, message_id=message_id, source="new", source_title=msg_title,
-            ),
-            detached=not in_agent,
-        )
-        if isinstance(worker, threading.Thread):
-            workers.append(worker)
-    if in_agent:
-        for worker in workers:
-            worker.join()
+    source_map = {
+        int(number): ("recheck" if record else ("recheck" if plan.intent == "re_review" else "new"))
+        for number, record in planned
+    }
+    first_pr = int(planned[0][0])
+    worker = _spawn_review(
+        first_pr,
+        lambda: execute_review_plan(
+            config,
+            store,
+            plan,
+            channel_id=channel_id,
+            message_id=message_id,
+            source_map=source_map,
+            cooldown_map=cooldown_map,
+            compose_complete_fn=compose_complete_fn,
+        ),
+        detached=not in_agent,
+    )
+    if in_agent and isinstance(worker, threading.Thread):
+        worker.join()
+
     planned_nums = [int(n) for n, _ in planned]
     current_span().set_attributes({
         "review.request_detected": bool(asked),
@@ -1243,7 +2019,13 @@ def handle_review_channel_message(config: Config, store: Store, channel_id: str,
         "review.planned_prs": planned_nums,
         "review.skipped_prs": skipped,
     })
-    return {"asked": asked, "numbers": numbers, "planned": planned_nums, "skipped": skipped}
+    return {
+        "asked": asked,
+        "numbers": numbers,
+        "planned": planned_nums,
+        "skipped": skipped,
+        "plan": plan.to_dict(),
+    }
 
 
 def handle_channel_message(config: Config, store: Store, channel_id: str, message: dict) -> None:

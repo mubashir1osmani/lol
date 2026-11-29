@@ -88,10 +88,14 @@ class Config:
     pr_review_enabled: bool = False
     review_channel_ids: tuple[str, ...] = ()
     review_model: str = ""
+    review_strong_model: str = ""
+    review_standard_model: str = ""
+    review_fallback_model: str = ""
     review_bot_logins: tuple[str, ...] = ()
     review_maintainer_role_id: str | None = None
     review_cooldown_seconds: int = 600
     review_webhook_recheck: bool = False
+    review_boot_recovery: bool = False
     review_require_ask: bool = False
     review_classify: bool = False
     review_watch_all_channels: bool = False
@@ -282,10 +286,14 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         pr_review_enabled=review_enabled,
         review_channel_ids=() if review_settings is None else review_settings["review_channel_ids"],
         review_model="" if review_settings is None else review_settings["review_model"],
+        review_strong_model=_optional_model(values, "REVIEW_STRONG_MODEL") if review_settings is None else review_settings["review_strong_model"],
+        review_standard_model=_optional_model(values, "REVIEW_STANDARD_MODEL") if review_settings is None else review_settings["review_standard_model"],
+        review_fallback_model=_optional_model(values, "REVIEW_FALLBACK_MODEL") if review_settings is None else review_settings["review_fallback_model"],
         review_bot_logins=() if review_settings is None else review_settings["review_bot_logins"],
         review_maintainer_role_id=None if review_settings is None else review_settings["review_maintainer_role_id"],
         review_cooldown_seconds=600 if review_settings is None else review_settings["review_cooldown_seconds"],
         review_webhook_recheck=False if review_settings is None else review_settings["review_webhook_recheck"],
+        review_boot_recovery=_flag(values, "REVIEW_BOOT_RECOVERY", False),
         review_require_ask=False if review_settings is None else review_settings["review_require_ask"],
         review_classify=False if review_settings is None else review_settings["review_classify"],
         review_watch_all_channels=False if review_settings is None else review_settings["review_watch_all_channels"],
@@ -555,6 +563,13 @@ def _review_bots(values: dict[str, str]) -> tuple[str, ...]:
     return tuple(ordered)
 
 
+def _optional_model(values: dict[str, str], name: str) -> str:
+    value = values.get(name, "").strip()
+    if value and not re.fullmatch(r"[A-Za-z0-9_./:+-]{1,200}", value):
+        raise ValueError(f"{name} must be a LiteLLM model name")
+    return value
+
+
 def _review_settings(values: dict[str, str]) -> dict:
     app = _discord_application(values)
     host, port = _http_bind(values)
@@ -569,6 +584,9 @@ def _review_settings(values: dict[str, str]) -> dict:
     model = values.get("REVIEW_MODEL", "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_./:+-]{1,200}", model):
         raise ValueError("REVIEW_MODEL must be a LiteLLM model name, like openai/gpt-4o-mini")
+    strong_model = _optional_model(values, "REVIEW_STRONG_MODEL")
+    standard_model = _optional_model(values, "REVIEW_STANDARD_MODEL")
+    fallback_model = _optional_model(values, "REVIEW_FALLBACK_MODEL")
     role_id = values.get("REVIEW_MAINTAINER_ROLE_ID", "").strip()
     if role_id and not is_discord_id(role_id):
         raise ValueError("REVIEW_MAINTAINER_ROLE_ID must be a Discord role ID")
@@ -588,6 +606,9 @@ def _review_settings(values: dict[str, str]) -> dict:
         "http_port": port,
         "review_channel_ids": tuple(channels),
         "review_model": model,
+        "review_strong_model": strong_model,
+        "review_standard_model": standard_model,
+        "review_fallback_model": fallback_model,
         "review_bot_logins": _review_bots(values),
         "review_maintainer_role_id": role_id or None,
         "review_cooldown_seconds": cooldown,

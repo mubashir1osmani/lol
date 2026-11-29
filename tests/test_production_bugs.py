@@ -143,10 +143,17 @@ class MultiPrReviewAndMigrationTests(unittest.TestCase):
             ),
         }
 
+        posted_messages: list[str] = []
+
+        def fake_post(channel_id: str, token: str, payload: dict, **_kwargs) -> dict:
+            posted_messages.append(str(payload.get("content") or ""))
+            return {"id": f"88800000000000000{len(posted_messages)}"}
+
         with (
             mock.patch.object(review_job, "start_public_thread", side_effect=fake_start_thread),
             mock.patch.object(review_job, "fetch_recent_messages", return_value=[]),
             mock.patch.object(review_job, "run_review_session", side_effect=fake_session),
+            mock.patch.object(review_job, "post_message", side_effect=fake_post),
             mock.patch.object(review_job, "acknowledge_message"),
             self.assertLogs(level="ERROR") as logs,
         ):
@@ -157,6 +164,10 @@ class MultiPrReviewAndMigrationTests(unittest.TestCase):
 
         # Thread creation was serialized: Discord only received ONE start_public_thread call.
         self.assertEqual(len(thread_creates), 1)
+        # ONE consolidated Discord reply covering both #54805 (error) and #54852 (reviewed).
+        self.assertEqual(len(posted_messages), 1)
+        self.assertIn("#54805", posted_messages[0])
+        self.assertIn("#54852", posted_messages[0])
         # Both PRs ran and share the same thread_id in SQLite.
         self.assertEqual(sorted(reviewed_numbers), [54805, 54852])
         rec_a = store.review_thread("BerriAI/litellm", 54805)

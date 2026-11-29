@@ -58,6 +58,8 @@ def handle_routed_message(
     message: dict,
     *,
     route_info: dict | None = None,
+    plan_complete_fn=None,
+    compose_complete_fn=None,
 ) -> None:
     """Entry point for a Discord channel message routed to ``pr_review_agent``."""
     from .review_job import handle_review_channel_message
@@ -91,7 +93,14 @@ def handle_routed_message(
                 },
             ) as router_span:
                 router_span.set_output(route_info)
-        outcome = handle_review_channel_message(config, store, channel_id, message)
+        outcome = handle_review_channel_message(
+            config,
+            store,
+            channel_id,
+            message,
+            plan_complete_fn=plan_complete_fn,
+            compose_complete_fn=compose_complete_fn,
+        )
         span.set_output(outcome or {"handled": True})
 
 
