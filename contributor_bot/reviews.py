@@ -35,14 +35,14 @@ SEVERITY_RANK = {
 }
 MAX_NIT_FINDINGS = 1
 FINDING_MIN_WORDS = 15
-FINDING_MAX_WORDS = 25
+FINDING_MAX_WORDS = 40
 
 STANDARDS_PATH = Path(__file__).resolve().parents[1] / "review_standards" / "LITELLM_STANDARDS.md"
 
 DISCORD_MESSAGE_LIMIT = 2000
 MAX_REVIEW_POSTS = 8
 MAX_REVIEW_BULLETS = 5
-MAX_BULLET_CHARS = 340
+MAX_BULLET_CHARS = 480
 MAX_PRS_PER_MESSAGE = 3
 MAX_FINDINGS_PER_BOT = 5
 _STALE_MARKER = "BUGBOT_REVIEW_STALE"
@@ -143,6 +143,35 @@ def normalize_verdict(value: object) -> str | None:
     return None
 
 
+_SENTENCE_END_RE = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\betc)(?<!\bvs)[.!?](?=\s|$)")
+
+
+def _trim_at_sentence_boundary(text: str, limit: int) -> str:
+    """Trim overlong text cleanly at a sentence or clause boundary without mid-sentence '...'."""
+    if len(text) <= limit:
+        return text
+    window = text[:limit]
+    min_cut = max(24, int(limit * 0.35))
+    matches = [m for m in _SENTENCE_END_RE.finditer(window) if m.end() >= min_cut]
+    if matches:
+        return window[: matches[-1].end()].rstrip()
+    # Fall back to a clean clause boundary if no sentence terminator fits within limit.
+    clause_min = max(24, int(limit * 0.40))
+    for sep in ("; ", " - ", ", "):
+        pos = window.rfind(sep)
+        if pos >= clause_min:
+            trimmed = window[:pos].rstrip(" ,;:-")
+            if trimmed and trimmed[-1] not in ".!?":
+                trimmed += "."
+            return trimmed
+    # Last resort: cut on a word boundary cleanly (no trailing "...").
+    space_pos = window.rfind(" ")
+    trimmed = window[:space_pos].rstrip(" ,;:-") if space_pos >= 20 else window.rstrip(" ,;:-")
+    if trimmed and trimmed[-1] not in ".!?":
+        trimmed += "."
+    return trimmed
+
+
 def clean_review_text(text: str, *, limit: int = MAX_BULLET_CHARS) -> str:
     """Strip emojis, em-dashes, markdown headings, and praise padding."""
     cleaned = discord_safe(text or "")
@@ -159,7 +188,7 @@ def clean_review_text(text: str, *, limit: int = MAX_BULLET_CHARS) -> str:
             break
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if len(cleaned) > limit:
-        return cleaned[: limit - 3].rstrip() + "..."
+        return _trim_at_sentence_boundary(cleaned, limit)
     return cleaned
 
 
@@ -259,8 +288,8 @@ def format_finding_bullet(item: object) -> str:
         if text:
             body = text
         else:
-            reason = _strip_severity_tag(clean_review_text(str(item.get("reason") or item.get("message") or ""), limit=180))
-            suggestion = clean_review_text(str(item.get("suggestion") or item.get("fix") or ""), limit=220)
+            reason = _strip_severity_tag(clean_review_text(str(item.get("reason") or item.get("message") or ""), limit=300))
+            suggestion = clean_review_text(str(item.get("suggestion") or item.get("fix") or ""), limit=300)
             body = _combine_reason_and_suggestion(reason, suggestion)
         if not body:
             return ""
@@ -553,9 +582,73 @@ def scan_patch_hot_path_regex(path: str, patch: str, *, max_per_file: int = 4) -
                 "line": new_line if new_line > 0 else None,
                 "snippet": plain(stripped, 140),
                 "high_risk": high_risk,
+                "required_analysis": (
+                    "Estimate worst-case CPU and memory cost = (input size on a multi-MB request body) "
+                    "x (per-request call frequency) + backtracking / per-match allocations on escape-heavy "
+                    "inputs (e.g., long JSON strings with many escaped quotes or backslashes). "
+                    "Check whether scanning runs unconditionally on every request instead of only on parse "
+                    "failure or behind a fast byte pre-check. If unbounded or expensive, call "
+                    "note_finding(severity='blocker', ...) immediately."
+                ),
                 "note": (
-                    "New regex compile/scan added on a per-request or streaming hot path; "
-                    "check worst-case CPU and memory cost on large escape-heavy payloads."
+                    "New regex compile/scan added on a per-request or streaming hot path. Do NOT dismiss "
+                    "without a concrete worst-case analysis: input size (multi-MB body) x per-request calls, "
+                    "backtracking and memory/match-object cost on escape-heavy input, and whether it runs on "
+                    "every request unconditionally. If unbounded or costly, call note_finding(severity='blocker', ...) now."
+                ),
+            })
+            if len(signals) >= max_per_file:
+                break
+        new_line += 1
+    return signals
+
+
+_TEAM_AUTH_CODE_RE = re.compile(
+    r"\b(?:get_team_object|TeamNotFoundError|_check_team|check_team|team_id_check|"
+    r"LiteLLM_TeamTable|litellm_teamtable|UI_TEAM_ID|litellm-dashboard|team_table|get_team_from_db)\b"
+)
+_TEAM_AUTH_FILE_RE = re.compile(
+    r"(?i)(?:litellm/proxy/auth/|user_api_key_auth|auth_checks|login_utils|team_endpoints|jwt|rbac)"
+)
+
+
+def scan_patch_team_auth_signals(path: str, patch: str, *, max_per_file: int = 4) -> list[dict]:
+    """Detect changes to team lookup or auth fallback paths and prompt sentinel-ID DB-row checks.
+
+    Advisory signal (never a blind hard-blocker) prompting immediate verification that
+    special/sentinel team IDs (UI_TEAM_ID / 'litellm-dashboard', default/empty team)
+    do not fail with TeamNotFoundError when no DB row exists.
+    """
+    if not path.lower().endswith(".py") or _is_test_path(path) or not isinstance(patch, str) or not patch.strip():
+        return []
+    if not (_TEAM_AUTH_FILE_RE.search(path) or _TEAM_AUTH_CODE_RE.search(patch)):
+        return []
+    signals: list[dict] = []
+    new_line = 0
+    for raw in patch.splitlines():
+        header = _HUNK_HEADER_RE.match(raw)
+        if header:
+            new_line = int(header.group(1))
+            continue
+        if raw.startswith(("---", "+++", "\\")):
+            continue
+        if raw.startswith("-"):
+            continue
+        is_added = raw.startswith("+")
+        code = raw[1:] if raw.startswith(("+", " ")) else raw
+        stripped = code.strip()
+        if is_added and stripped and not stripped.startswith("#") and _TEAM_AUTH_CODE_RE.search(stripped):
+            signals.append({
+                "path": path,
+                "line": new_line if new_line > 0 else None,
+                "snippet": plain(stripped, 140),
+                "sentinel_team_ids": ["UI_TEAM_ID ('litellm-dashboard')", "default / empty / None team_id"],
+                "note": (
+                    "Team lookup / auth fallback changed. Check FIRST whether special or sentinel team IDs "
+                    "(UI_TEAM_ID / 'litellm-dashboard', default/empty team) actually have DB rows in "
+                    "LiteLLM_TeamTable. If get_team_object or a team-table query runs without exempting "
+                    "UI_TEAM_ID ('litellm-dashboard'), check whether UI/dashboard requests raise "
+                    "TeamNotFoundError (404) and call note_finding(severity='blocker', ...) immediately."
                 ),
             })
             if len(signals) >= max_per_file:
@@ -570,6 +663,7 @@ def analyze_pr_files(files: list[dict]) -> dict:
     inline_import_findings: list[dict] = []
     added_comments: list[dict] = []
     hot_path_regex_signals: list[dict] = []
+    team_auth_signals: list[dict] = []
     shared_paths_touched: list[str] = []
     new_provider_dirs: list[str] = []
     touches_openai_like_providers_json = False
@@ -593,6 +687,8 @@ def analyze_pr_files(files: list[dict]) -> dict:
             inline_import_findings.extend(scan_patch_inline_imports(path, patch))
             if len(hot_path_regex_signals) < 8:
                 hot_path_regex_signals.extend(scan_patch_hot_path_regex(path, patch))
+            if len(team_auth_signals) < 8:
+                team_auth_signals.extend(scan_patch_team_auth_signals(path, patch))
             if len(added_comments) < 10:
                 remaining = 10 - len(added_comments)
                 added_comments.extend(scan_patch_added_comments(path, patch, max_per_file=min(5, remaining)))
@@ -611,6 +707,7 @@ def analyze_pr_files(files: list[dict]) -> dict:
             for item in inline_import_findings
         ],
         "hot_path_regex_signals": hot_path_regex_signals[:8],
+        "team_auth_signals": team_auth_signals[:8],
         "added_comments": added_comments,
         "shared_paths_touched": shared_paths_touched,
         "new_provider_dirs": new_provider_dirs,
@@ -887,10 +984,46 @@ def _parse_lint_delta_value(raw_delta: object, code: str) -> int | None:
 
 
 def _truncate_words(text: str, max_words: int = FINDING_MAX_WORDS) -> str:
+    """Trim overlong finding text at a complete sentence boundary rather than mid-sentence."""
     words = text.split()
     if len(words) <= max_words:
         return text
-    return " ".join(words[:max_words]).rstrip(",;:")
+    # Split into sentences at clean sentence-ending punctuation.
+    parts: list[str] = []
+    start = 0
+    for match in _SENTENCE_END_RE.finditer(text):
+        seg = text[start : match.end()].strip()
+        if seg:
+            parts.append(seg)
+        start = match.end()
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    if len(parts) > 1:
+        kept: list[str] = []
+        used = 0
+        for seg in parts:
+            seg_words = len(seg.split())
+            if kept and used + seg_words > max_words:
+                break
+            if not kept and seg_words > max_words + 15:
+                break
+            kept.append(seg)
+            used += seg_words
+        if kept:
+            return " ".join(kept)
+    # Single very long sentence: if it fits within a small grace window, keep it whole;
+    # otherwise trim at a clean clause boundary and terminate cleanly.
+    if len(words) <= max_words + 15:
+        return text
+    clipped = " ".join(words[:max_words])
+    for sep in ("; ", " - ", ", "):
+        pos = clipped.rfind(sep)
+        if pos >= len(clipped) // 2:
+            trimmed = clipped[:pos].rstrip(" ,;:-")
+            return trimmed if trimmed.endswith((".", "!", "?")) else f"{trimmed}."
+    trimmed = clipped.rstrip(" ,;:-")
+    return trimmed if trimmed.endswith((".", "!", "?")) else f"{trimmed}."
 
 
 def _is_md_house_rule_item(item: dict) -> bool:
@@ -1183,6 +1316,93 @@ def _already_covered(item: dict, existing_bullets: list[str]) -> bool:
     return False
 
 
+_ACTIONS_APPROVAL_BULLET_RE = re.compile(
+    r"(?i)(?:github\s+actions\s+awaiting\s+maintainer\s+approval|"
+    r"\baction_required\b|"
+    r"workflows?\s+(?:require|awaiting|waiting(?:\s+for)?)\s+(?:maintainer\s+)?approval)"
+)
+_INTERNAL_STATUS_BULLET_RE = re.compile(
+    r"(?i)^(?:"
+    r"already\s+merged|"
+    r"pr\s+is\s+closed|"
+    r"couldn['’]t\s+read\s+review[- ]thread\s+resolution(?:\s+from\s+github)?|"
+    r"couldn['’]t\s+read\s+ci\s+checks|"
+    r"ci\s+has\s+not\s+reported\s+yet|"
+    r"ci\s+(?:still\s+running|stale)\s*:|"
+    r"mergeability\s+isn['’]t\s+known\s+yet|"
+    r"no\s+github\s+actions\s+workflow\s+runs\s+have\s+started.*|"
+    r"[^\s:]+\[bot\]\s+has\s+not\s+(?:reviewed\s+this\s+pr|re-reviewed\s+the\s+latest\s+commit)"
+    r")\.?$"
+)
+_CODE_ANCHOR_RE = re.compile(
+    r"(?:^|[`(\s])[A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|jsx|json|ya?ml|toml|sql|prisma|sh|md)(?::\d+)?(?:\b|:)"
+)
+_NO_DEFECT_SUMMARY_RE = re.compile(
+    r"(?i)(?:\b(?:found\s+no\s+(?:code\s+)?defects?|no\s+(?:code\s+)?(?:defects?|issues?|bugs?|blockers?)\s+(?:found|identified|detected|to\s+flag)|"
+    r"nothing\s+(?:else\s+)?to\s+(?:flag|change|fix)|no\s+blocking\s+issues?)\b)"
+)
+_PRAISE_SUMMARY_START_RE = re.compile(
+    r"(?i)^(?:"
+    r"(?:the\s+)?(?:root[- ]cause\s+)?(?:fix|change|patch|pr|implementation|approach|refactor|code|diff|logic|tests?)\s+"
+    r"(?:looks?|seems?|is)\s+(?:right|good|clean|solid|correct|sound|reasonable|straightforward|well[- ]structured|great|nice)"
+    r"|(?:this|it|everything(?:\s+else)?)\s+(?:looks?|seems?)\s+(?:right|good|clean|solid|correct|ready|great|nice)"
+    r"|overall[\s,]+(?:this|the\s+\w+)\s+(?:looks?|seems?)\s+(?:good|solid|clean|right|great|nice)"
+    r"|nice\s+(?:catch|fix|cleanup|refactor|work)"
+    r")"
+)
+_ACTIONABLE_PIVOT_RE = re.compile(
+    r"(?i)\b(?:however|but|except|although|though|still\s+needs?|missing|failing|conflicts?|"
+    r"unresolved|should\s+(?:also|still|be|add|fix|guard|check|remove|avoid|handle)|"
+    r"please\s+(?:add|fix|remove|update|guard|check)|could\s+(?:we|you)|i['’]d\s+(?:want|suggest|recommend|change|move|guard|fix|remove|add))\b"
+)
+
+
+def _is_actions_approval_bullet(text: str) -> bool:
+    return bool(_ACTIONS_APPROVAL_BULLET_RE.search(text or ""))
+
+
+def _is_internal_status_bullet(text: str) -> bool:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    return bool(_INTERNAL_STATUS_BULLET_RE.match(cleaned))
+
+
+def _first_sentence(text: str) -> str:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    match = _SENTENCE_END_RE.search(cleaned)
+    if match:
+        return cleaned[: match.end()].strip()
+    return cleaned if cleaned[-1] in ".!?" else f"{cleaned}."
+
+
+def _classify_praise_or_summary(text: str) -> tuple[bool, str | None]:
+    """Return ``(is_non_actionable, optional_praise_sentence)`` for praise or no-defect summaries."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True, None
+    if _CODE_ANCHOR_RE.search(cleaned):
+        return False, None
+    if _NO_DEFECT_SUMMARY_RE.search(cleaned) and not _ACTIONABLE_PIVOT_RE.search(cleaned):
+        return True, None
+    if _PRAISE_SUMMARY_START_RE.match(cleaned) and not _ACTIONABLE_PIVOT_RE.search(cleaned):
+        return True, _first_sentence(cleaned)
+    return False, None
+
+
+def is_actionable_summary_item(text: str) -> bool:
+    """True only when a summary note represents a real actionable item for the contributor."""
+    cleaned = clean_review_text(str(text or ""), limit=MAX_BULLET_CHARS)
+    if not cleaned:
+        return False
+    if _is_internal_status_bullet(cleaned) or _is_actions_approval_bullet(cleaned):
+        return False
+    is_non_actionable, _praise = _classify_praise_or_summary(cleaned)
+    return not is_non_actionable
+
+
 def resolve_verdict(
     gate: "Gate",
     *,
@@ -1254,12 +1474,15 @@ def resolve_verdict(
             det_bullets.append(bullet)
 
     extra_summary_bullets: list[str] = []
+    actionable_summary_count = 0
     for item in summary_items or ():
         bullet = clean_review_text(str(item), limit=MAX_BULLET_CHARS)
         key = bullet.lower()
         if bullet and key not in seen:
             seen.add(key)
             extra_summary_bullets.append(bullet)
+            if is_actionable_summary_item(bullet):
+                actionable_summary_count += 1
 
     gate_bullets: list[str] = []
     for reason in gate.reasons:
@@ -1275,18 +1498,14 @@ def resolve_verdict(
         for b in det_bullets:
             if _extract_md_path_from_bullet(b) and b not in bullets:
                 bullets.append(b)
-        if not bullets:
-            bullets = ["I'd refactor this to follow the standard provider/router layer and add unit tests before we merge."]
         return VERDICT_BELOW_STANDARDS, False, tuple(bullets)
 
-    if not gate.ready or has_non_nit_finding or det_bullets or extra_summary_bullets or requested == VERDICT_NEEDS_WORK:
+    if not gate.ready or has_non_nit_finding or det_bullets or actionable_summary_count > 0 or requested == VERDICT_NEEDS_WORK:
         combined = agent_bullets + det_bullets + extra_summary_bullets + gate_bullets
         bullets = combined[:max_bullets]
         for b in det_bullets:
             if _extract_md_path_from_bullet(b) and b not in bullets:
                 bullets.append(b)
-        if not bullets:
-            bullets = ["I'd address the blocking items and push an update so a maintainer can review."]
         return VERDICT_NEEDS_WORK, False, tuple(bullets)
 
     return VERDICT_LOOKS_GOOD, True, ()
@@ -1311,15 +1530,19 @@ def render_review(
 ) -> str:
     """Render contributor-facing feedback in a friendly, experienced LiteLLM maintainer voice.
 
-    Internal verdict labels (looks good / needs work / doesn't meet our standards) and
-    severity tags stay strictly internal for gating and status; contributor-facing prose
-    always opens with a warm acknowledgement, mentions unnecessary .md files gently when
-    present, lists concise human-readable suggestions, and closes warmly.
+    Internal verdict labels (looks good / needs work / doesn't meet our standards),
+    severity tags, and internal bot/GitHub status lines stay out of contributor-facing
+    bullets. Praise/summary statements never appear in the "do better" list; at most
+    one concise positive sentence follows the thank-you opening. When no actionable
+    findings remain, renders the warm approval form.
     """
-    normalized = normalize_verdict(verdict) or VERDICT_NEEDS_WORK
+    _ = normalize_verdict(verdict)
     md_paths: list[str] = []
     other_bullets: list[str] = []
+    praise_note: str | None = None
+    needs_actions_approval = False
     seen: set[str] = set()
+
     for raw in bullets:
         bullet = _strip_severity_tag(clean_review_text(str(raw), limit=MAX_BULLET_CHARS))
         if not bullet:
@@ -1329,6 +1552,16 @@ def render_review(
             if md_path not in md_paths:
                 md_paths.append(md_path)
             continue
+        if _is_actions_approval_bullet(bullet):
+            needs_actions_approval = True
+            continue
+        if _is_internal_status_bullet(bullet):
+            continue
+        is_non_actionable, maybe_praise = _classify_praise_or_summary(bullet)
+        if is_non_actionable:
+            if maybe_praise and praise_note is None:
+                praise_note = maybe_praise
+            continue
         key = bullet.lower()
         if key in seen:
             continue
@@ -1336,15 +1569,26 @@ def render_review(
         if len(other_bullets) < max_bullets:
             other_bullets.append(bullet)
 
-    if normalized == VERDICT_LOOKS_GOOD and not md_paths and not other_bullets:
+    praise_prefix = f" {praise_note}" if praise_note else ""
+    actions_closer = " I'll approve the CI workflows so they can run." if needs_actions_approval else ""
+
+    if not md_paths and not other_bullets:
+        if needs_actions_approval:
+            if praise_note:
+                return f"Thank you for the PR!{praise_prefix}{actions_closer}"
+            return "Thank you for the PR! Everything looks good on my end. I'll approve the CI workflows so they can run."
+        if praise_note:
+            if "looks good" in praise_note.lower():
+                return f"Thank you for the PR!{praise_prefix} Happy to pass this along to a maintainer."
+            return f"Thank you for the PR!{praise_prefix} Everything looks good on my end, happy to pass this along to a maintainer."
         return "Thank you for the PR! Everything looks good on my end, happy to pass this along to a maintainer."
 
     if md_paths and not other_bullets:
         md_names = _format_md_list(md_paths)
         return (
-            f"Thank you for the PR! It looks like you have some .md files{md_names} which seem unnecessary, "
+            f"Thank you for the PR!{praise_prefix} It looks like you have some .md files{md_names} which seem unnecessary, "
             "since we generally keep markdown changes out of contributor PRs. I'd remove those before we merge.\n\n"
-            "Happy to take another look once that's cleaned up!"
+            f"Happy to take another look once that's cleaned up!{actions_closer}"
         )
 
     if md_paths:
@@ -1355,23 +1599,17 @@ def render_review(
             else "Also, here are a couple things I'd want this PR to do better:"
         )
         opener = (
-            f"Thank you for the PR! It looks like you have some .md files{md_names} which seem unnecessary, "
+            f"Thank you for the PR!{praise_prefix} It looks like you have some .md files{md_names} which seem unnecessary, "
             f"since we generally keep markdown changes out of contributor PRs. {lead_in}"
         )
-        closer = "Happy to take another look once these are in!"
-    elif other_bullets:
-        if len(other_bullets) == 1:
-            opener = "Thank you for the PR! Here's one thing I'd want this PR to do better:"
-            closer = "Happy to take another look once this is updated!"
-        else:
-            opener = "Thank you for the PR! Here are a couple things I'd want this PR to do better:"
-            closer = "Happy to take another look once these are in!"
+        closer = f"Happy to take another look once these are in!{actions_closer}"
     else:
-        return (
-            "Thank you for the PR! There are a couple things I'd want addressed before merging, "
-            "so I'd check the failing checks or diff details and push an update.\n\n"
-            "Happy to take another look once these are in!"
-        )
+        if len(other_bullets) == 1:
+            opener = f"Thank you for the PR!{praise_prefix} Here's one thing I'd want this PR to do better:"
+            closer = f"Happy to take another look once this is updated!{actions_closer}"
+        else:
+            opener = f"Thank you for the PR!{praise_prefix} Here are a couple things I'd want this PR to do better:"
+            closer = f"Happy to take another look once these are in!{actions_closer}"
 
     bullet_block = "\n".join(f"- {b}" for b in other_bullets)
     return f"{opener}\n\n{bullet_block}\n\n{closer}"

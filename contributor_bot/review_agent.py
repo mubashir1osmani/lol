@@ -74,12 +74,12 @@ _BASE_SYSTEM_PROMPT = (
     "If masked or transformed data overwrites real data, that is a blocker. Never recommend narrowing a security fix in a way that reopens a leak it closed.\n"
     "   - provider_layout: call sibling_layout(endpoint) and compare against two siblings (transformation.py/handler.py, @client, HTTPHandler.post/get, _is_async, get_provider_*_config).\n"
     "   - lifetime: find who holds the resource beyond one request (guardrail __init__, closures, module globals) and check whether it survives eviction/close.\n"
-    "   - auth_identities / sdk_without_proxy / hot_path: state the outcome per identity (litellm-dashboard UI_TEAM_ID, master key, JWT, no-team user); "
-    "breaking SDK-only callers when llm_router is None is a bug (not a suggestion) even if proxy works; "
-    "on hot paths — and whenever standards_signals.hot_path_regex_signals is non-empty — evaluate the per-request or per-chunk CPU, backtracking, and memory allocation cost of every flagged regex call or scanning loop on large escape-heavy payloads.\n"
+    "   - auth_identities / team_auth_signals: whenever standards_signals.team_auth_signals is non-empty (or auth/team lookup changes), check special/sentinel team IDs FIRST within your first 5 tool calls — specifically UI_TEAM_ID ('litellm-dashboard') and default/empty team IDs — and verify whether they have DB rows in LiteLLM_TeamTable. If get_team_object or a team-table query runs without exempting UI_TEAM_ID and raises TeamNotFoundError (404) on UI requests, call note_finding(severity='blocker', ...) immediately.\n"
+    "   - sdk_without_proxy: breaking standalone SDK callers when llm_router is None is a bug (not a suggestion) even if proxy works.\n"
+    "   - hot_path / hot_path_regex_signals: whenever standards_signals.hot_path_regex_signals is non-empty (or a request/streaming hot path changes), do NOT casually dismiss a regex after glancing at it. Compute the concrete worst-case cost: input size (multi-MB request body) x per-request call frequency, backtracking and per-match/string memory allocations on escape-heavy input (e.g. long JSON strings with many escaped quotes), and whether scanning runs unconditionally on every request instead of only on parse failure or behind a fast byte pre-check. If worst-case CPU or memory is unbounded or costly, call note_finding(severity='blocker', ...) immediately.\n"
     "   - live_proof_in_body: check PR body for live-call proof on LLM translation PRs (AGENTS.md:49); put missing proof in summary only.\n"
     "   - If the PR patches around the root cause, mark that finding root_cause=true so it ranks first and name the exact file and function where the real fix belongs.\n"
-    "   - As soon as you confirm a real defect (blocker or bug), call note_finding(...) to record it in your scratchpad so it is never lost if you approach the turn ceiling.\n"
+    "   - Call note_finding(...) EARLY — immediately the moment you verify a blocker or bug (do not wait until the end of your investigation or turn ceiling; record your first confirmed defect as soon as you prove it).\n"
     "3. Evidence rules (strict):\n"
     "   - Any claim that something is 'not allowed', 'banned', or violates a rule MUST quote repo_rules text with file:line.\n"
     "   - Maintainer house rule exception: contributors should not add or change .md files at all, so flag any added or modified .md file in a contributor PR (no exemptions for AGENTS.md, .github/, or docs/; also enforced deterministically and never filtered out).\n"
@@ -96,13 +96,13 @@ _BASE_SYSTEM_PROMPT = (
     f"(any blocker -> \"{VERDICT_BELOW_STANDARDS}\"; any bug or red/pending/action_required gate -> \"{VERDICT_NEEDS_WORK}\"; "
     f"\"{VERDICT_LOOKS_GOOD}\" requires zero blocker/bug findings plus a green gate with empty findings). "
     "Max 5 inline findings, max 1 nit; if 2+ blockers exist, drop nits and suggestions.\n"
-    "   - Write each finding's text (15-25 words) and optional summary the way an experienced, friendly LiteLLM maintainer writes on GitHub: "
+    "   - Write each finding's text as 1-2 complete, concise sentences (roughly 15-35 words, never cut off mid-sentence) the way an experienced, friendly LiteLLM maintainer writes on GitHub: "
     "use conversational first person ('I'd...'), be direct about what blocks merge, briefly explain why, suggest a concrete fix (with code pointers or short snippets when useful), "
     "and ask a question when unsure instead of asserting.\n"
-    "   - NEVER put verdict labels ('doesn't meet our standards', 'needs work', 'rejected'), severity tags ([blocker]/[bug]), rubric jargon, bot-speak, harsh wording, all-caps, no headings, no emojis, and no em-dashes in finding text or summary.\n"
+    "   - NEVER put verdict labels ('doesn't meet our standards', 'needs work', 'rejected'), severity tags ([blocker]/[bug]), rubric jargon, bot-speak, harsh wording, all-caps, no headings, no emojis, and no em-dashes, internal GitHub/CI status lines ('already merged', 'couldn't read review-thread resolution', raw 'action_required'), or praise/'no defects found' lines into findings or summary.\n"
     "   - Anchor only to real lines in the diff (or verified broken caller lines with verbatim evidence.quote). "
-    "PR body, CI, GitHub Actions approval, and bot-review findings go in summary, NEVER inline on a source file.\n"
-    "6. Call submit_verdict once with verdict, findings, and optional summary (1-4 short sentences for non-code items only). "
+    "Leave summary empty unless there is a specific contributor-facing non-code ask (like missing live-call proof on a new provider).\n"
+    "6. Call submit_verdict once with verdict, findings, and optional summary (leave empty if no non-code contributor ask; never put praise or internal status in summary). "
     "If a check could not be completed (tool error, file too large), say so in summary instead of guessing.\n"
     "   - For a new third-party provider, note plainly that we do not have credentials to test it and ask for e2e proof.\n"
     "   - For a follow-up question in the thread, answer concisely with post_message. Call submit_verdict on a follow-up only when asked to recheck.\n"
@@ -642,7 +642,7 @@ TOOLS = [
         "submit_verdict",
         "Post the review verdict. verdict must be one of: looks good, needs work, doesn't meet our standards. "
         "findings is a list of at most 5 inline findings (max 1 nit; drop nit/suggestions if 2+ blockers). "
-        "Each finding has severity (blocker|bug|suggestion|nit), path, line, text (15-25 words, problem then fix) "
+        "Each finding has severity (blocker|bug|suggestion|nit), path, line, text (15-35 words, 1-2 complete concise sentences: problem then fix) "
         "(or legacy reason+suggestion), evidence ({quote, rule, callers, lint_delta, sibling}), and root_cause. "
         "Non-code findings (PR body, CI, Actions approval, bot gate) belong in summary, never inline. "
         "The tool runs a deterministic verifier and enforces the CI/Actions/bot/mergeability gate.",
@@ -1937,7 +1937,7 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         return _json({
             "error": (
                 "every finding on a non-clean verdict requires a concrete non-empty 'suggestion' "
-                "(or rubric 'text' combining problem and fix in 15-25 words). "
+                "(or rubric 'text' combining problem and fix in 1-2 complete sentences, 15-35 words). "
                 f"Missing 'suggestion' on finding indices: {missing_suggestions}. "
                 "Resubmit submit_verdict with 'suggestion' or 'text' populated on each finding."
             ),
@@ -2800,7 +2800,7 @@ def _sdk_tools(sdk) -> list:
             "submit_verdict",
             "Post the verdict. verdict must be one of: looks good, needs work, doesn't meet our standards. "
             "findings_json is a JSON list of at most 5 inline findings (max 1 nit; drop nit/suggestions if 2+ blockers), each with "
-            "{severity, path, line, text (15-25 words problem+fix), evidence: {quote, rule, callers, lint_delta, sibling}, root_cause}. "
+            "{severity, path, line, text (15-35 words, 1-2 complete sentences: problem + fix), evidence: {quote, rule, callers, lint_delta, sibling}, root_cause}. "
             "Put non-code items (PR body, CI, Actions approval, bot gate) in summary, never inline. "
             "The tool runs the deterministic verifier and enforces the CI/Actions/bot/mergeability gate.",
         ),

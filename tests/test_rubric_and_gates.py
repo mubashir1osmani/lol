@@ -657,8 +657,10 @@ class VerifierAndSubmitVerdictTests(unittest.TestCase):
 
             too_long = (
                 "update_credential only restores top-level masked keys so nested secrets returned as literal "
-                "stars by mask_sensitive_values will be permanently written back to the database as stars "
-                "whenever any user edits an existing credential in the dashboard."
+                "stars by mask_sensitive_values will be permanently written back to the database as stars. "
+                "Recursively restore nested masked fields before writing to Prisma. "
+                "This extra trailing sentence pushes the total length well past the maximum word budget so "
+                "sentence-boundary trimming must drop it cleanly without cutting mid-sentence."
             )
             findings = [
                 {
@@ -684,7 +686,10 @@ class VerifierAndSubmitVerdictTests(unittest.TestCase):
             self.assertFalse(second.get("resubmit_required", False))
             self.assertTrue(ctx.verdict_posted)
             self.assertTrue(any("Actions" in r or "approval" in r for r in second.get("reasons") or ()))
-            self.assertLessEqual(len(ctx.verdict_findings[0]["text"].split()), 25)
+            trimmed_text = ctx.verdict_findings[0]["text"]
+            self.assertLessEqual(len(trimmed_text.split()), 40)
+            self.assertTrue(trimmed_text.endswith("."))
+            self.assertNotIn("...", trimmed_text)
 
     def test_verify_findings_drops_anchor_mismatch(self) -> None:
         head_files = {"litellm/foo.py": "line1\nline2\nline3\nline4\nline5\n"}
@@ -1231,6 +1236,158 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertEqual(kept[0]["severity"], "bug")
         self.assertIn("llm_router", kept[0]["text"])
         self.assertEqual(kept[1]["severity"], "suggestion")
+
+    def test_contributor_comment_filters_internal_status_lines_and_handles_actions_approval(self) -> None:
+        from contributor_bot.reviews import render_review
+
+        # Rule 1: Internal status lines never leak into contributor bullets; Actions approval becomes warm closing line.
+        bullets_with_finding = [
+            "litellm/proxy/auth/auth_checks.py:142: UI_TEAM_ID has no DB row so team lookup 404s every UI request. I'd exempt UI_TEAM_ID before calling get_team_object.",
+            "couldn't read review-thread resolution from github",
+            "already merged",
+            "github actions awaiting maintainer approval (11 workflow runs action_required: Unit Tests, Lint (+9 more))",
+            "cursor[bot] has not reviewed this pr",
+        ]
+        rendered = render_review(VERDICT_NEEDS_WORK, bullets_with_finding)
+        self.assertIn("litellm/proxy/auth/auth_checks.py:142:", rendered)
+        self.assertIn("I'll approve the CI workflows so they can run.", rendered)
+        low = rendered.lower()
+        for leaked in (
+            "couldn't read review-thread resolution",
+            "already merged",
+            "action_required",
+            "github actions awaiting maintainer approval",
+            "has not reviewed this pr",
+        ):
+            self.assertNotIn(leaked, low)
+
+    def test_contributor_comment_moves_praise_out_of_do_better_and_uses_warm_approval_when_no_findings(self) -> None:
+        from contributor_bot.reviews import render_review
+
+        # Rule 2 & Rule 3: Praise ("The root-cause fix looks right to me.") never goes into a "do better" list,
+        # and when no actionable findings remain (even with internal status lines), uses the warm approval form.
+        rendered_praise_only = render_review(
+            VERDICT_NEEDS_WORK,
+            [
+                "The root-cause fix looks right to me.",
+                "couldn't read review-thread resolution from github",
+                "already merged",
+            ],
+        )
+        self.assertTrue(rendered_praise_only.startswith("Thank you for the PR! The root-cause fix looks right to me."))
+        self.assertNotIn("do better", rendered_praise_only.lower())
+        self.assertNotIn("\n- ", rendered_praise_only)
+        self.assertNotIn("already merged", rendered_praise_only.lower())
+
+        # With Actions approval and no actionable findings: warm approval + maintainer CI workflow line.
+        rendered_actions_only = render_review(
+            VERDICT_NEEDS_WORK,
+            [
+                "I found no code defects in this change.",
+                "github actions awaiting maintainer approval (11 workflow runs action_required: Tests)",
+            ],
+        )
+        self.assertTrue(rendered_actions_only.startswith("Thank you for the PR!"))
+        self.assertIn("Everything looks good on my end.", rendered_actions_only)
+        self.assertIn("I'll approve the CI workflows so they can run.", rendered_actions_only)
+        self.assertNotIn("do better", rendered_actions_only.lower())
+        self.assertNotIn("found no code defects", rendered_actions_only.lower())
+        self.assertNotIn("action_required", rendered_actions_only.lower())
+
+        # With praise + a real finding: praise goes right after thank-you, ONLY the real finding is a bullet.
+        rendered_praise_plus_finding = render_review(
+            VERDICT_NEEDS_WORK,
+            [
+                "The root-cause fix looks right to me.",
+                "litellm/integrations/telemetry.py:42: Accessing llm_router directly breaks standalone SDK callers when llm_router is None. I'd guard on llm_router before calling it.",
+            ],
+        )
+        self.assertTrue(
+            rendered_praise_plus_finding.startswith(
+                "Thank you for the PR! The root-cause fix looks right to me. Here's one thing I'd want this PR to do better:"
+            )
+        )
+        bullet_lines = [ln for ln in rendered_praise_plus_finding.splitlines() if ln.startswith("- ")]
+        self.assertEqual(len(bullet_lines), 1)
+        self.assertIn("litellm/integrations/telemetry.py:42:", bullet_lines[0])
+
+    def test_contributor_comment_never_truncates_bullets_mid_sentence(self) -> None:
+        from contributor_bot.reviews import _truncate_words, clean_review_text, render_review
+
+        # Rule 4: Long multi-sentence text trims at a sentence boundary with no "..." and no dangling fragment.
+        long_text = (
+            "litellm/proxy/auth/auth_checks.py:142: Checking the team table unconditionally breaks dashboard "
+            "requests because UI_TEAM_ID ('litellm-dashboard') has no row in LiteLLM_TeamTable and raises "
+            "TeamNotFoundError. I'd exempt UI_TEAM_ID before calling get_team_object so UI requests keep working. "
+            "This extra third sentence is intentionally verbose to push past a tight character limit so that "
+            "clean_review_text must trim cleanly at the previous sentence boundary instead of slicing mid-word."
+        )
+        trimmed = clean_review_text(long_text, limit=295)
+        self.assertNotIn("...", trimmed)
+        self.assertTrue(trimmed.endswith("."))
+        self.assertIn("so UI requests keep working.", trimmed)
+
+        # _truncate_words trims at sentence boundary rather than chopping mid-phrase like "I'd skip this check without".
+        wordy = (
+            "This regex runs on every proxy request body and allocates heavily on escape-heavy JSON strings. "
+            "I'd skip this check without a cheap byte pre-check or only run it when orjson raises JSONDecodeError. "
+            "Adding a third trailing sentence ensures the word count exceeds forty words and triggers sentence trimming "
+            "cleanly right after the second complete sentence without cutting off mid-clause."
+        )
+        word_trimmed = _truncate_words(wordy, max_words=40)
+        self.assertNotIn("...", word_trimmed)
+        self.assertTrue(word_trimmed.endswith("."))
+        self.assertIn("when orjson raises JSONDecodeError.", word_trimmed)
+
+        rendered = render_review(VERDICT_NEEDS_WORK, [long_text])
+        self.assertNotIn("...", rendered)
+        bullet_lines = [ln for ln in rendered.splitlines() if ln.startswith("- ")]
+        self.assertEqual(len(bullet_lines), 1)
+        self.assertTrue(bullet_lines[0].endswith("."))
+
+    def test_team_auth_signal_surfaces_sentinel_team_ids_for_36837(self) -> None:
+        from contributor_bot.reviews import analyze_pr_files, scan_patch_team_auth_signals
+
+        patch = (
+            "@@ -110,4 +110,8 @@ async def _check_team(team_id: str, prisma_client):\n"
+            "+    team_obj = await get_team_object(team_id=team_id, prisma_client=prisma_client)\n"
+            "+    if team_obj is None:\n"
+            "+        raise TeamNotFoundError(team_id)\n"
+        )
+        hits = scan_patch_team_auth_signals("litellm/proxy/auth/auth_checks.py", patch)
+        self.assertGreaterEqual(len(hits), 1)
+        self.assertIn("UI_TEAM_ID ('litellm-dashboard')", hits[0]["sentinel_team_ids"])
+        self.assertIn("LiteLLM_TeamTable", hits[0]["note"])
+        self.assertIn("note_finding", hits[0]["note"])
+
+        signals = analyze_pr_files([
+            {"filename": "litellm/proxy/auth/auth_checks.py", "status": "modified", "patch": patch},
+        ])
+        self.assertTrue(signals["team_auth_signals"])
+
+        # Non-auth, non-team files do not trigger.
+        self.assertEqual(
+            scan_patch_team_auth_signals("litellm/llms/openai/chat/transformation.py", "@@ -1,1 +1,2 @@\n+x = 1\n"),
+            [],
+        )
+
+    def test_hot_path_regex_signal_demands_concrete_worst_case_analysis_for_48213(self) -> None:
+        from contributor_bot.reviews import scan_patch_hot_path_regex
+
+        patch = (
+            "@@ -161,4 +162,8 @@ def _has_int_outside_orjson_range(body: bytes) -> bool:\n"
+            "+    for m in _INT_SCAN_RE.finditer(body):\n"
+            "+        if len(m.group(0)) >= 19:\n"
+            "+            return True\n"
+        )
+        hits = scan_patch_hot_path_regex("litellm/proxy/common_utils/http_parsing_utils.py", patch)
+        self.assertEqual(len(hits), 1)
+        combined = f"{hits[0]['note']} {hits[0]['required_analysis']}".lower()
+        self.assertIn("input size", combined)
+        self.assertIn("per-request", combined)
+        self.assertIn("backtracking", combined)
+        self.assertIn("escape-heavy", combined)
+        self.assertIn("note_finding", combined)
 
 
 if __name__ == "__main__":
