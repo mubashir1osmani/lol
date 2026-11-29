@@ -26,7 +26,11 @@ from .interactions import (
 )
 from .links_backfill import record_pr_links_from_message
 from .matcher import record_recent_poster
-from .message_router import is_review_channel_allowed, route_and_dispatch_message
+from .message_router import (
+    is_review_channel_allowed,
+    record_channel_message,
+    route_and_dispatch_message,
+)
 from .pr_review_agent import handle_thread_followup
 from .roles_sync import log_roles_daily_boot_status, rehydrate_grants_from_discord
 from .store import Store
@@ -204,12 +208,20 @@ class Gateway:
 
         @client.event
         async def on_message(message):
-            if (
-                self._stop.is_set()
-                or message.author.bot
-                or getattr(message, "webhook_id", None)
-                or message.guild is None
-            ):
+            if self._stop.is_set() or message.guild is None:
+                return
+            bot_uid = str(client.user.id) if getattr(client, "user", None) and getattr(client.user, "id", None) else None
+            try:
+                payload = _message_payload(message, loop=self.loop, bot_user_id=bot_uid)
+            except Exception:
+                logging.exception("Could not read a Discord message")
+                return
+            channel_name = getattr(message.channel, "name", "") or ""
+            payload["channel_name"] = channel_name
+            channel_type = channel_type_value(getattr(message.channel, "type", None))
+            if channel_type in {0, 5} or channel_type in THREAD_CHANNEL_TYPES:
+                record_channel_message(payload["channel_id"], payload)
+            if message.author.bot or getattr(message, "webhook_id", None):
                 return
             record_recent_poster(str(message.guild.id), str(message.author.id))
             if store is not None:
@@ -233,18 +245,10 @@ class Gateway:
                     )
                 except Exception:
                     logging.exception("Could not record PR link poster from message")
-            try:
-                bot_uid = str(client.user.id) if getattr(client, "user", None) and getattr(client.user, "id", None) else None
-                payload = _message_payload(message, loop=self.loop, bot_user_id=bot_uid)
-            except Exception:
-                logging.exception("Could not read a Discord message")
-                return
-            channel_name = getattr(message.channel, "name", "") or ""
-            payload["channel_name"] = channel_name
-            channel_type = channel_type_value(getattr(message.channel, "type", None))
             is_thread = channel_type in THREAD_CHANNEL_TYPES
             if not is_thread and store is not None:
                 is_thread = await asyncio.to_thread(message_is_thread, message, store)
+            payload["is_thread"] = bool(is_thread)
             await asyncio.to_thread(
                 _dispatch_gateway_message,
                 config,
@@ -637,6 +641,9 @@ def _dispatch_gateway_message(
     channel_id = str(payload.get("channel_id") or "")
     if not channel_id:
         return None
+    payload.setdefault("is_thread", bool(is_thread))
+    if is_thread or channel_type in {0, 5}:
+        record_channel_message(channel_id, payload)
     parent_id = str(payload.get("parent_id") or "") or None
     if is_thread:
         if _is_review_thread(
@@ -679,7 +686,11 @@ def _message_payload(message, *, loop=None, bot_user_id: str | None = None) -> d
         "type": 19 if ref else 0,
         "content": message.content or "",
         "webhook_id": str(message.webhook_id) if message.webhook_id else None,
-        "author": {"id": str(author.id), "bot": bool(author.bot)},
+        "author": {
+            "id": str(author.id),
+            "bot": bool(author.bot),
+            "username": str(getattr(author, "name", "") or ""),
+        },
         "channel_id": message_channel_id(message),
     }
     if channel_type is not None:

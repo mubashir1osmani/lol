@@ -2445,6 +2445,17 @@ class Store:
             ).fetchone()
         return row is not None
 
+    def has_done_review_message(self, message_id: str) -> bool:
+        mid = str(message_id or "").strip()
+        if not is_discord_id(mid):
+            return False
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status FROM review_requests WHERE message_id = ?",
+                (mid,),
+            ).fetchall()
+        return bool(rows) and all(str(row["status"]) == "done" for row in rows)
+
     def record_support_reply(
         self,
         message_id: str,

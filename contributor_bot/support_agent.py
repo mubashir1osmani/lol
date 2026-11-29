@@ -906,16 +906,24 @@ def _run_support_question(
                 source_title=source_title,
             ) as span:
                 if route_info is not None:
+                    route_input = route_info.get("router_input") if isinstance(route_info.get("router_input"), dict) else {
+                        "channel_id": str(channel_id),
+                        "content": safe_question[:500],
+                    }
+                    route_output = {k: v for k, v in route_info.items() if k != "router_input"}
                     with child_span(
-                        "message_router",
+                        "route_message",
                         kind=OPENINFERENCE_SPAN_KIND_CHAIN,
-                        input_value={"channel_id": str(channel_id), "content": safe_question[:500]},
+                        input_value=route_input,
                         attributes={
                             "router.target": AGENT_NAME,
+                            "router.intent": str(route_info.get("intent") or "support_question"),
+                            "router.confidence": route_info.get("confidence"),
                             "router.reason": str(route_info.get("reason") or ""),
+                            "router.source": str(route_info.get("source") or ""),
                         },
                     ) as router_span:
-                        router_span.set_output(route_info)
+                        router_span.set_output(route_output)
                 log_decision(
                     "support_skipped",
                     "Support question in channel %s skipped: channel_cooldown",
@@ -949,16 +957,24 @@ def _run_support_question(
         source_title=source_title,
     ) as span:
         if route_info is not None:
+            route_input = route_info.get("router_input") if isinstance(route_info.get("router_input"), dict) else {
+                "channel_id": str(channel_id),
+                "content": safe_question[:500],
+            }
+            route_output = {k: v for k, v in route_info.items() if k != "router_input"}
             with child_span(
-                "message_router",
+                "route_message",
                 kind=OPENINFERENCE_SPAN_KIND_CHAIN,
-                input_value={"channel_id": str(channel_id), "content": safe_question[:500]},
+                input_value=route_input,
                 attributes={
                     "router.target": AGENT_NAME,
+                    "router.intent": str(route_info.get("intent") or "support_question"),
+                    "router.confidence": route_info.get("confidence"),
                     "router.reason": str(route_info.get("reason") or ""),
+                    "router.source": str(route_info.get("source") or ""),
                 },
             ) as router_span:
-                router_span.set_output(route_info)
+                router_span.set_output(route_output)
 
         hits = active_kb.search(safe_question, limit=4, refresh_if_needed=(kb is None))
         strong_hits = [h for h in hits if h.score >= MIN_KB_SCORE]

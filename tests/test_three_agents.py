@@ -383,9 +383,9 @@ class ThreeAgentsArchitectureTests(unittest.TestCase):
         self.assertEqual(_span_attrs(by_name["lookup_contributor"]).get(OPENINFERENCE_TOOL_NAME_ATTR), "lookup_contributor")
         self.assertEqual(_span_parent_name(by_name["lookup_contributor"], spans), "pr_review_session")
 
-        self.assertIn("message_router", by_name)
-        self.assertEqual(_span_attrs(by_name["message_router"]).get(OPENINFERENCE_SPAN_KIND_ATTR), OPENINFERENCE_SPAN_KIND_CHAIN)
-        self.assertEqual(_span_parent_name(by_name["message_router"], spans), AGENT_SUPPORT)
+        self.assertIn("route_message", by_name)
+        self.assertEqual(_span_attrs(by_name["route_message"]).get(OPENINFERENCE_SPAN_KIND_ATTR), OPENINFERENCE_SPAN_KIND_CHAIN)
+        self.assertEqual(_span_parent_name(by_name["route_message"], spans), AGENT_SUPPORT)
         self.assertIn("kb_retrieve", by_name)
         self.assertEqual(_span_attrs(by_name["kb_retrieve"]).get(OPENINFERENCE_SPAN_KIND_ATTR), OPENINFERENCE_SPAN_KIND_RETRIEVER)
         self.assertEqual(_span_parent_name(by_name["kb_retrieve"], spans), AGENT_SUPPORT)
@@ -438,7 +438,7 @@ class MessageRouterTests(unittest.TestCase):
         spans = exporter.get_finished_spans()
         agent_spans = [s for s in spans if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == OPENINFERENCE_SPAN_KIND_AGENT]
         self.assertEqual([_span_attrs(s).get(OPENINFERENCE_AGENT_NAME_ATTR) for s in agent_spans], [AGENT_PR_REVIEW])
-        router_spans = [s for s in spans if s.name == "message_router"]
+        router_spans = [s for s in spans if s.name == "route_message"]
         self.assertEqual(len(router_spans), 1)
         self.assertEqual(_span_parent_name(router_spans[0], spans), AGENT_PR_REVIEW)
 
@@ -487,7 +487,7 @@ class MessageRouterTests(unittest.TestCase):
         spans = exporter.get_finished_spans()
         agent_spans = [s for s in spans if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == OPENINFERENCE_SPAN_KIND_AGENT]
         self.assertEqual([_span_attrs(s).get(OPENINFERENCE_AGENT_NAME_ATTR) for s in agent_spans], [AGENT_SUPPORT])
-        router_spans = [s for s in spans if s.name == "message_router"]
+        router_spans = [s for s in spans if s.name == "route_message"]
         self.assertEqual(len(router_spans), 1)
         self.assertEqual(_span_parent_name(router_spans[0], spans), AGENT_SUPPORT)
 

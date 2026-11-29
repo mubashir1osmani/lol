@@ -82,17 +82,25 @@ def handle_routed_message(
         source_title=truncate_source_title(text, fallback=f"PR review request in #{channel_id}"),
     ) as span:
         if route_info is not None:
+            route_input = route_info.get("router_input") if isinstance(route_info.get("router_input"), dict) else {
+                "channel_id": str(channel_id),
+                "content": text[:500],
+            }
+            route_output = {k: v for k, v in route_info.items() if k != "router_input"}
             with child_span(
-                "message_router",
+                "route_message",
                 kind=OPENINFERENCE_SPAN_KIND_CHAIN,
-                input_value={"channel_id": str(channel_id), "content": text[:500]},
+                input_value=route_input,
                 attributes={
                     "router.target": AGENT_NAME,
+                    "router.intent": str(route_info.get("intent") or "pr_review"),
+                    "router.confidence": route_info.get("confidence"),
                     "router.reason": str(route_info.get("reason") or ""),
+                    "router.source": str(route_info.get("source") or ""),
                     "router.pr_numbers": list(route_info.get("pr_numbers") or ()),
                 },
             ) as router_span:
-                router_span.set_output(route_info)
+                router_span.set_output(route_output)
         outcome = handle_review_channel_message(
             config,
             store,
