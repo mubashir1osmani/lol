@@ -14,7 +14,7 @@ import asyncio
 import logging
 import threading
 
-from .config import Config
+from .config import Config, is_discord_id
 from .engagement_agent import run_daily_roles, run_weekly_summary
 from .interactions import (
     LINKS_BACKFILL_SLASH_COMMANDS,
@@ -204,60 +204,55 @@ class Gateway:
 
         @client.event
         async def on_message(message):
-            if self._stop.is_set() or message.author.bot or message.guild is None:
+            if (
+                self._stop.is_set()
+                or message.author.bot
+                or getattr(message, "webhook_id", None)
+                or message.guild is None
+            ):
                 return
             record_recent_poster(str(message.guild.id), str(message.author.id))
-            if store is None:
-                return
-            try:
-                store.note_member_activity(str(message.author.id), str(message.id))
-            except Exception:
-                logging.exception("Could not update member identity activity marker")
-            try:
-                raw_embeds = [
-                    {"url": getattr(embed, "url", "") or ""}
-                    for embed in (getattr(message, "embeds", None) or ())
-                ]
-                record_pr_links_from_message(
-                    store,
-                    config.github_repository,
-                    discord_id=str(message.author.id),
-                    message_id=str(message.id),
-                    content=getattr(message, "content", "") or "",
-                    ts=getattr(message, "created_at", None),
-                    embeds=raw_embeds,
-                )
-            except Exception:
-                logging.exception("Could not record PR link poster from message")
+            if store is not None:
+                try:
+                    store.note_member_activity(str(message.author.id), str(message.id))
+                except Exception:
+                    logging.exception("Could not update member identity activity marker")
+                try:
+                    raw_embeds = [
+                        {"url": getattr(embed, "url", "") or ""}
+                        for embed in (getattr(message, "embeds", None) or ())
+                    ]
+                    record_pr_links_from_message(
+                        store,
+                        config.github_repository,
+                        discord_id=str(message.author.id),
+                        message_id=str(message.id),
+                        content=getattr(message, "content", "") or "",
+                        ts=getattr(message, "created_at", None),
+                        embeds=raw_embeds,
+                    )
+                except Exception:
+                    logging.exception("Could not record PR link poster from message")
             try:
                 bot_uid = str(client.user.id) if getattr(client, "user", None) and getattr(client.user, "id", None) else None
                 payload = _message_payload(message, loop=self.loop, bot_user_id=bot_uid)
             except Exception:
                 logging.exception("Could not read a Discord message")
                 return
-            channel_id = payload["channel_id"]
             channel_name = getattr(message.channel, "name", "") or ""
             payload["channel_name"] = channel_name
             channel_type = channel_type_value(getattr(message.channel, "type", None))
-            if config.pr_review_enabled:
-                is_thread = channel_type in THREAD_CHANNEL_TYPES
-                if not is_thread:
-                    is_thread = await asyncio.to_thread(message_is_thread, message, store)
-                if is_thread:
-                    _start_worker(handle_thread_followup, (config, store, payload), "review-followup")
-                    return
-            if channel_type not in {0, 5}:
-                return
-            in_review_channel = is_review_channel_allowed(config, channel_id)
-            in_support_channel = is_support_channel_allowed(config, channel_id)
-            if not in_review_channel and not in_support_channel:
-                return
-            if in_review_channel and payload.get("id"):
-                try:
-                    store.advance_review_cursor(channel_id, str(payload["id"]))
-                except Exception:
-                    logging.debug("Could not advance review cursor for channel %s", channel_id, exc_info=True)
-            _start_worker(route_and_dispatch_message, (config, store, channel_id, payload), "message-router")
+            is_thread = channel_type in THREAD_CHANNEL_TYPES
+            if not is_thread and store is not None:
+                is_thread = await asyncio.to_thread(message_is_thread, message, store)
+            await asyncio.to_thread(
+                _dispatch_gateway_message,
+                config,
+                store,
+                payload,
+                is_thread=is_thread,
+                channel_type=channel_type,
+            )
 
         @client.event
         async def on_interaction(interaction):
@@ -606,17 +601,101 @@ def message_is_thread(message, store: Store | None) -> bool:
     return store.review_thread_by_discord(channel_id) is not None
 
 
+def _is_review_thread(
+    config: Config,
+    store: Store | None,
+    channel_id: str,
+    *,
+    parent_id: str | None = None,
+    channel_type: int | None = None,
+) -> bool:
+    if not config.pr_review_enabled:
+        return False
+    if store is not None and is_discord_id(channel_id) and store.review_thread_by_discord(channel_id) is not None:
+        return True
+    if parent_id and is_review_channel_allowed(config, parent_id):
+        return True
+    if channel_type is not None and channel_type not in THREAD_CHANNEL_TYPES:
+        return True
+    return False
+
+
+def _dispatch_gateway_message(
+    config: Config,
+    store: Store | None,
+    payload: dict,
+    *,
+    is_thread: bool,
+    channel_type: int | None,
+    worker_starter=None,
+) -> str | None:
+    """Dispatch a guild gateway message to review follow-up or the unified message router."""
+    starter = worker_starter or _start_worker
+    author = payload.get("author") or {}
+    if author.get("bot") or payload.get("webhook_id") or not payload.get("guild_id"):
+        return None
+    channel_id = str(payload.get("channel_id") or "")
+    if not channel_id:
+        return None
+    parent_id = str(payload.get("parent_id") or "") or None
+    if is_thread:
+        if _is_review_thread(
+            config,
+            store,
+            channel_id,
+            parent_id=parent_id,
+            channel_type=channel_type,
+        ):
+            if store is None:
+                return None
+            starter(handle_thread_followup, (config, store, payload), "review-followup")
+            return "review-followup"
+        if is_support_channel_allowed(config, channel_id, parent_id=parent_id):
+            starter(route_and_dispatch_message, (config, store, channel_id, payload), "message-router")
+            return "message-router"
+        return None
+    if channel_type not in {0, 5}:
+        return None
+    in_review_channel = is_review_channel_allowed(config, channel_id)
+    in_support_channel = is_support_channel_allowed(config, channel_id)
+    if not in_review_channel and not in_support_channel:
+        return None
+    if in_review_channel and store is not None and payload.get("id"):
+        try:
+            store.advance_review_cursor(channel_id, str(payload["id"]))
+        except Exception:
+            logging.debug("Could not advance review cursor for channel %s", channel_id, exc_info=True)
+    starter(route_and_dispatch_message, (config, store, channel_id, payload), "message-router")
+    return "message-router"
+
+
 def _message_payload(message, *, loop=None, bot_user_id: str | None = None) -> dict:
     author = message.author
+    channel = getattr(message, "channel", None)
+    channel_type = channel_type_value(getattr(channel, "type", None)) if channel is not None else None
+    ref = getattr(message, "reference", None)
     payload = {
         "id": str(message.id),
-        "type": 19 if message.reference else 0,
+        "type": 19 if ref else 0,
         "content": message.content or "",
         "webhook_id": str(message.webhook_id) if message.webhook_id else None,
         "author": {"id": str(author.id), "bot": bool(author.bot)},
         "channel_id": message_channel_id(message),
     }
-    channel = getattr(message, "channel", None)
+    if channel_type is not None:
+        payload["channel_type"] = channel_type
+    if ref is not None:
+        ref_info: dict[str, object] = {}
+        if getattr(ref, "message_id", None):
+            ref_info["message_id"] = str(ref.message_id)
+        if getattr(ref, "channel_id", None):
+            ref_info["channel_id"] = str(ref.channel_id)
+        resolved = getattr(ref, "resolved", None)
+        ref_author = getattr(resolved, "author", None) if resolved is not None else None
+        if ref_author is not None and getattr(ref_author, "id", None):
+            ref_info["author_id"] = str(ref_author.id)
+            ref_info["author_bot"] = bool(getattr(ref_author, "bot", False))
+        payload["message_reference"] = ref_info
     parent_id = getattr(channel, "parent_id", None) if channel is not None else None
     if parent_id:
         payload["parent_id"] = str(parent_id)

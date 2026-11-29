@@ -251,8 +251,8 @@ def _base_config(db_path: str, **overrides) -> Config:
         "review_model": "anthropic/claude-sonnet-4-5",
         "review_classifier_model": "anthropic/claude-haiku-4-5",
         "review_classify": False,
-        "support_agent_enabled": True,
         "support_agent_channel_ids": ("444444444444444444", "333333333333333333"),
+        "support_agent_exclude_channel_ids": (),
         "support_agent_model": "anthropic/claude-haiku-4-5",
         "support_kb_refresh_hours": 12,
         "fast_model": "anthropic/claude-haiku-4-5",
@@ -491,7 +491,7 @@ class MessageRouterTests(unittest.TestCase):
         self.assertEqual(len(router_spans), 1)
         self.assertEqual(_span_parent_name(router_spans[0], spans), AGENT_SUPPORT)
 
-    def test_support_agent_gating_env_flag_and_channel_allowlist(self) -> None:
+    def test_support_agent_gating_channel_allowlist_and_excludes(self) -> None:
         exporter, _provider, _ = _install_in_memory_exporter()
         question_msg = {
             "id": "530000000000000001",
@@ -499,18 +499,27 @@ class MessageRouterTests(unittest.TestCase):
             "content": "how do i set fallbacks on the litellm proxy?",
         }
 
-        # Disabled by default -> none, zero spans.
-        disabled_cfg = _base_config(self.db_path, support_agent_enabled=False)
-        d1 = message_router.route_and_dispatch_message(disabled_cfg, self.store, "444444444444444444", question_msg)
+        # Default (empty allowlist) -> ON in any guild channel!
+        default_cfg = _base_config(self.db_path, support_agent_channel_ids=())
+        d_default = message_router.classify_route(default_cfg, "999999999999999999", question_msg)
+        self.assertEqual(d_default.target, message_router.ROUTE_SUPPORT)
+
+        # Excluded channel -> none, zero spans.
+        excluded_cfg = _base_config(
+            self.db_path,
+            support_agent_channel_ids=(),
+            support_agent_exclude_channel_ids=("999999999999999999",),
+        )
+        d1 = message_router.route_and_dispatch_message(excluded_cfg, self.store, "999999999999999999", question_msg)
         self.assertEqual(d1.target, message_router.ROUTE_NONE)
 
-        # Enabled, but channel not in SUPPORT_AGENT_CHANNEL_IDS -> none, zero spans.
-        other_channel_cfg = _base_config(self.db_path, support_agent_enabled=True, support_agent_channel_ids=("444444444444444444",))
+        # Narrowed allowlist, channel not in SUPPORT_AGENT_CHANNEL_IDS -> none, zero spans.
+        other_channel_cfg = _base_config(self.db_path, support_agent_channel_ids=("444444444444444444",))
         d2 = message_router.route_and_dispatch_message(other_channel_cfg, self.store, "999999999999999999", question_msg)
         self.assertEqual(d2.target, message_router.ROUTE_NONE)
 
-        # Enabled, but PR URL in a support-only channel (review disabled) -> never misrouted to support_agent.
-        pr_only_cfg = _base_config(self.db_path, pr_review_enabled=False, support_agent_enabled=True, support_agent_channel_ids=("444444444444444444",))
+        # PR URL in a support-only channel (review disabled) -> never misrouted to support_agent.
+        pr_only_cfg = _base_config(self.db_path, pr_review_enabled=False, support_agent_channel_ids=())
         pr_msg = {
             "id": "530000000000000002",
             "author": {"id": "3", "bot": False},
@@ -652,29 +661,32 @@ class SupportAgentKBTests(unittest.TestCase):
             "ANNOUNCEMENTS_CHANNEL_ID": "222",
         }
         default_cfg = get_config(base_env)
-        self.assertFalse(default_cfg.support_agent_enabled)
+        self.assertFalse(hasattr(default_cfg, "support_agent_enabled"))
         self.assertEqual(default_cfg.support_agent_channel_ids, ())
+        self.assertEqual(default_cfg.support_agent_exclude_channel_ids, ())
         self.assertEqual(default_cfg.support_kb_refresh_hours, 12)
         self.assertEqual(default_cfg.review_lifecycle_poll_seconds, 600)
 
-        enabled_cfg = get_config(
+        narrowed_cfg = get_config(
             base_env
             | {
-                "SUPPORT_AGENT_ENABLED": "true",
                 "SUPPORT_AGENT_CHANNEL_IDS": "444444444444444444, 555555555555555555",
+                "SUPPORT_AGENT_EXCLUDE_CHANNEL_IDS": "666666666666666666",
                 "SUPPORT_AGENT_MODEL": "anthropic/claude-haiku-4-5",
                 "SUPPORT_KB_REFRESH_HOURS": "6",
                 "REVIEW_LIFECYCLE_POLL_SECONDS": "300",
             }
         )
-        self.assertTrue(enabled_cfg.support_agent_enabled)
-        self.assertEqual(enabled_cfg.support_agent_channel_ids, ("444444444444444444", "555555555555555555"))
-        self.assertEqual(enabled_cfg.support_agent_model, "anthropic/claude-haiku-4-5")
-        self.assertEqual(enabled_cfg.support_kb_refresh_hours, 6)
-        self.assertEqual(enabled_cfg.review_lifecycle_poll_seconds, 300)
+        self.assertEqual(narrowed_cfg.support_agent_channel_ids, ("444444444444444444", "555555555555555555"))
+        self.assertEqual(narrowed_cfg.support_agent_exclude_channel_ids, ("666666666666666666",))
+        self.assertEqual(narrowed_cfg.support_agent_model, "anthropic/claude-haiku-4-5")
+        self.assertEqual(narrowed_cfg.support_kb_refresh_hours, 6)
+        self.assertEqual(narrowed_cfg.review_lifecycle_poll_seconds, 300)
 
         with self.assertRaisesRegex(ValueError, "SUPPORT_AGENT_CHANNEL_IDS"):
             get_config(base_env | {"SUPPORT_AGENT_CHANNEL_IDS": "not-a-channel-id"})
+        with self.assertRaisesRegex(ValueError, "SUPPORT_AGENT_EXCLUDE_CHANNEL_IDS"):
+            get_config(base_env | {"SUPPORT_AGENT_EXCLUDE_CHANNEL_IDS": "not-a-channel-id"})
 
 
 class PRReviewLifecycleTrackingTests(unittest.TestCase):
@@ -1333,7 +1345,6 @@ class LensObservabilityParityTests(unittest.TestCase):
 
         config = _base_config(
             self.db_path,
-            support_agent_enabled=True,
             support_agent_channel_ids=("444444444444444444",),
         )
         kb = _make_mock_kb(store=self.store)
@@ -1499,7 +1510,6 @@ class LensObservabilityParityTests(unittest.TestCase):
             discord_guild_id=guild_id,
             pr_review_enabled=True,
             review_channel_ids=("333333333333333333",),
-            support_agent_enabled=True,
             support_agent_channel_ids=("444444444444444444",),
         )
         long_review_msg = (

@@ -10,8 +10,9 @@ questions in Discord:
 - Answers briefly in a direct, casual, friendly maintainer voice (no AI fluff,
   no headings, no emojis), cites the doc link, and stays silent or flags a
   maintainer when not confident — never invents config
-- Gated behind ``SUPPORT_AGENT_ENABLED`` (default ``false``) and
-  ``SUPPORT_AGENT_CHANNEL_IDS`` allowlist
+- On by default in every readable guild text channel/thread, optionally
+  narrowed with ``SUPPORT_AGENT_CHANNEL_IDS`` or excluded with
+  ``SUPPORT_AGENT_EXCLUDE_CHANNEL_IDS`` (never responds in DMs)
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import json
 import logging
 import math
 import re
+import threading
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -39,6 +41,7 @@ from .api import (
 )
 from .config import Config
 from .poller import extract_pr_numbers
+from .review_llm import run_responses_pipeline
 from .reviews import discord_safe
 from .schedule import UTC, iso, parse_time
 from .store import Store
@@ -131,8 +134,12 @@ _AI_FLUFF_PREFIX_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+", flags=re.MULTILINE)
+_DM_CHANNEL_TYPES = frozenset({1, 3})
 
+_support_state_lock = threading.Lock()
 _recent_channel_reply: dict[str, float] = {}
+_replied_message_ids: set[str] = set()
+_inflight_support_messages: set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -162,12 +169,90 @@ class SupportOutcome:
     reason: str = ""
 
 
-def is_support_channel_allowed(config: Config, channel_id: str) -> bool:
-    """Support agent runs only when SUPPORT_AGENT_ENABLED=true and channel is allowlisted."""
-    if not getattr(config, "support_agent_enabled", False):
+def is_support_channel_allowed(
+    config: Config,
+    channel_id: str,
+    *,
+    parent_id: str | None = None,
+) -> bool:
+    """Support agent is on by default in all guild channels/threads unless narrowed or excluded."""
+    cid = str(channel_id or "").strip()
+    if not cid:
+        return False
+    pid = str(parent_id or "").strip()
+    exclude_ids = getattr(config, "support_agent_exclude_channel_ids", ()) or ()
+    if cid in exclude_ids or (pid and pid in exclude_ids):
         return False
     allowlist = getattr(config, "support_agent_channel_ids", ()) or ()
-    return bool(allowlist) and str(channel_id) in allowlist
+    if allowlist:
+        return cid in allowlist or (bool(pid) and pid in allowlist)
+    return True
+
+
+def is_dm_message(message: dict) -> bool:
+    """True when a Discord message payload comes from a DM or group DM channel."""
+    if message.get("is_dm"):
+        return True
+    channel_type = message.get("channel_type")
+    if isinstance(channel_type, int) and not isinstance(channel_type, bool):
+        return channel_type in _DM_CHANNEL_TYPES
+    return False
+
+
+def is_reply_to_other_human(message: dict) -> bool:
+    """True when a message replies to another human in an active conversation without pinging the bot."""
+    is_reply = (
+        message.get("type") == 19
+        or bool(message.get("referenced_message"))
+        or bool(message.get("message_reference"))
+    )
+    if not is_reply:
+        return False
+
+    author = message.get("author") or {}
+    author_id = str(author.get("id") or "").strip()
+    bot_user_id = str(message.get("bot_user_id") or "").strip()
+    mentions = message.get("mentions") or ()
+    if bot_user_id and any(
+        isinstance(m, dict) and str(m.get("id") or "").strip() == bot_user_id
+        for m in mentions
+    ):
+        return False
+
+    ref_author_id = ""
+    ref_author_bot: bool | None = None
+    ref_msg = message.get("referenced_message")
+    if isinstance(ref_msg, dict):
+        ref_author = ref_msg.get("author")
+        if isinstance(ref_author, dict):
+            ref_author_id = str(ref_author.get("id") or "").strip()
+            if "bot" in ref_author:
+                ref_author_bot = bool(ref_author.get("bot"))
+    ref_meta = message.get("message_reference")
+    if not ref_author_id and isinstance(ref_meta, dict):
+        ref_author_id = str(ref_meta.get("author_id") or "").strip()
+        if "author_bot" in ref_meta and ref_meta.get("author_bot") is not None:
+            ref_author_bot = bool(ref_meta.get("author_bot"))
+
+    if ref_author_id:
+        if bot_user_id and ref_author_id == bot_user_id:
+            return False
+        if author_id and ref_author_id == author_id:
+            return False
+        if ref_author_bot is True:
+            return False
+        return True
+
+    for mentioned in mentions:
+        if not isinstance(mentioned, dict):
+            continue
+        mid = str(mentioned.get("id") or "").strip()
+        if not mid or mid == author_id or (bot_user_id and mid == bot_user_id):
+            continue
+        if not mentioned.get("bot"):
+            return True
+
+    return True
 
 
 def is_support_question(text: str, repository: str) -> bool:
@@ -741,6 +826,55 @@ def answer_support_question(
     if not safe_question:
         return SupportOutcome(action="silent", reason="empty_question")
 
+    mid = str(message_id or "").strip()
+    if mid:
+        with _support_state_lock:
+            already = (
+                mid in _inflight_support_messages
+                or mid in _replied_message_ids
+                or (store is not None and store.has_support_reply(mid))
+            )
+            if not already:
+                _inflight_support_messages.add(mid)
+        if already:
+            return SupportOutcome(action="skipped", reason="already_replied")
+
+    try:
+        return _run_support_question(
+            config,
+            channel_id,
+            safe_question,
+            store=store,
+            kb=kb,
+            complete=complete,
+            poster=poster,
+            bypass_cooldown=bypass_cooldown,
+            fetch_pages=fetch_pages,
+            route_info=route_info,
+            guild_id=guild_id,
+            message_id=mid or None,
+        )
+    finally:
+        if mid:
+            with _support_state_lock:
+                _inflight_support_messages.discard(mid)
+
+
+def _run_support_question(
+    config: Config,
+    channel_id: str,
+    safe_question: str,
+    *,
+    store: Store | None = None,
+    kb: LiteLLMKnowledgeBase | None = None,
+    complete=None,
+    poster=None,
+    bypass_cooldown: bool = False,
+    fetch_pages: bool = True,
+    route_info: dict | None = None,
+    guild_id: str | None = None,
+    message_id: str | None = None,
+) -> SupportOutcome:
     session_id = f"{AGENT_NAME}:{channel_id}"
     effective_guild_id = str(guild_id or getattr(config, "discord_guild_id", None) or "")
     source_url = discord_source_url(effective_guild_id, channel_id, message_id)
@@ -752,7 +886,11 @@ def answer_support_question(
 
     if not bypass_cooldown:
         now = time.monotonic()
-        if now - _recent_channel_reply.get(str(channel_id), 0.0) < _CHANNEL_COOLDOWN_SECONDS:
+        with _support_state_lock:
+            in_cooldown = now - _recent_channel_reply.get(str(channel_id), 0.0) < _CHANNEL_COOLDOWN_SECONDS
+            if not in_cooldown:
+                _recent_channel_reply[str(channel_id)] = now
+        if in_cooldown:
             with agent_span(
                 AGENT_NAME,
                 session_id=session_id,
@@ -790,7 +928,6 @@ def answer_support_question(
                 )
                 span.set_output({"action": "skipped", "reason": "channel_cooldown"})
             return SupportOutcome(action="skipped", reason="channel_cooldown")
-        _recent_channel_reply[str(channel_id)] = now
 
     active_kb = kb or LiteLLMKnowledgeBase(
         store=store,
@@ -948,8 +1085,6 @@ def answer_support_question(
         ) as answer_span:
             try:
                 if complete is None:
-                    from .review_llm import run_responses_pipeline
-
                     model = _support_model(config)
                     metadata = build_trace_metadata(
                         AGENT_NAME,
@@ -1114,6 +1249,16 @@ def answer_support_question(
 
         posted = False
         posted_message_id = ""
+        if message_id and store is not None and store.has_support_reply(message_id):
+            outcome = SupportOutcome(action="skipped", reason="already_replied")
+            span.set_attributes({
+                "support.outcome": outcome.action,
+                "support.skip_reason": outcome.reason,
+                "support.posted": False,
+            })
+            span.set_output({"action": outcome.action, "reason": outcome.reason})
+            return outcome
+
         with tool_span("post_support_reply", input_value={"channel_id": str(channel_id), "chars": len(reply_text)}) as tspan:
             try:
                 if poster is not None:
@@ -1132,6 +1277,19 @@ def answer_support_question(
                 elif isinstance(post_res, str) and post_res.strip():
                     posted_message_id = post_res.strip()
                 posted = True
+                if message_id:
+                    replied_at = iso(datetime.now(UTC))
+                    if store is not None:
+                        store.record_support_reply(
+                            message_id,
+                            str(channel_id),
+                            action=action,
+                            posted_message_id=posted_message_id,
+                            replied_at=replied_at,
+                        )
+                    else:
+                        with _support_state_lock:
+                            _replied_message_ids.add(message_id)
                 tspan.set_attributes({
                     "discord.channel_id": str(channel_id),
                     "discord.message_id": posted_message_id,
@@ -1204,8 +1362,16 @@ def handle_routed_message(
     author = message.get("author") or {}
     if author.get("bot") or message.get("webhook_id"):
         return SupportOutcome(action="skipped", reason="bot_author")
-    if not is_support_channel_allowed(config, channel_id):
-        return SupportOutcome(action="skipped", reason="disabled_or_channel_not_allowed")
+    if is_dm_message(message):
+        return SupportOutcome(action="skipped", reason="dm_channel")
+    parent_id = str(message.get("parent_id") or "") or None
+    if not is_support_channel_allowed(config, channel_id, parent_id=parent_id):
+        return SupportOutcome(action="skipped", reason="channel_not_allowed")
+    if is_reply_to_other_human(message):
+        return SupportOutcome(action="skipped", reason="reply_to_human")
+    message_id = str(message.get("id") or "").strip() or None
+    if message_id and store is not None and store.has_support_reply(message_id):
+        return SupportOutcome(action="skipped", reason="already_replied")
     return answer_support_question(
         config,
         channel_id,
@@ -1216,14 +1382,12 @@ def handle_routed_message(
         poster=poster,
         route_info=route_info,
         guild_id=str(message.get("guild_id") or getattr(config, "discord_guild_id", None) or "") or None,
-        message_id=str(message.get("id") or "") or None,
+        message_id=message_id,
     )
 
 
 def refresh_knowledge_base(config: Config, store: Store | None) -> int:
-    """Periodically refresh the cached LiteLLM KB when ``SUPPORT_AGENT_ENABLED=true``."""
-    if not getattr(config, "support_agent_enabled", False):
-        return 0
+    """Periodically refresh the cached LiteLLM KB."""
     kb = LiteLLMKnowledgeBase(
         store=store,
         repository=config.github_repository,
@@ -1237,7 +1401,10 @@ def refresh_knowledge_base(config: Config, store: Store | None) -> int:
 
 def reset_support_cooldowns() -> None:
     """Test helper."""
-    _recent_channel_reply.clear()
+    with _support_state_lock:
+        _recent_channel_reply.clear()
+        _replied_message_ids.clear()
+        _inflight_support_messages.clear()
 
 
 __all__ = [
@@ -1253,6 +1420,8 @@ __all__ = [
     "answer_support_question",
     "format_support_reply",
     "handle_routed_message",
+    "is_dm_message",
+    "is_reply_to_other_human",
     "is_support_channel_allowed",
     "is_support_question",
     "parse_blog_rss",

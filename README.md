@@ -572,9 +572,12 @@ spans: `pr_review_agent` (multi-turn tool loop on the OpenAI Agents SDK with
 `litellm.responses()` calls with structured decision/lookup tools and
 `previous_response_id` chaining, wrapped in per-step child `CHAIN` spans:
 `role_matcher` / `match_contributor`, `grant_roles`, `announcement_decision`,
-`run_summary`, and `weekly_summary`), and `support_agent` (KB retrieval +
-`support_answer` `CHAIN` span running `litellm.responses()` with structured
-decision output and optional `fetch_doc_page` lookup via
+`run_summary`, and `weekly_summary`), and `support_agent` (on by default in
+every readable guild text channel and thread without any env var — optionally
+narrowed with `SUPPORT_AGENT_CHANNEL_IDS` or excluded with
+`SUPPORT_AGENT_EXCLUDE_CHANNEL_IDS`, never responding in DMs — running KB
+retrieval + `support_answer` `CHAIN` span via `litellm.responses()` with
+structured decision output and optional `fetch_doc_page` lookup via
 `previous_response_id`). Each root `AGENT` span carries `agent.source.*`
 attributes linking runs back to Discord.
 

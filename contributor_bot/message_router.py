@@ -2,8 +2,8 @@
 
 Decides which top-level agent handles an incoming Discord channel message:
 - PR review request -> ``pr_review_agent``
-- LiteLLM support question (in an allowlisted channel when enabled) -> ``support_agent``
-- Anything else (chit-chat, disabled feature, non-allowlisted channel, bot message) -> ``none``
+- LiteLLM support question (in any allowed guild channel/thread; on by default) -> ``support_agent``
+- Anything else (chit-chat, DMs, replies to other humans, excluded channel, bot/webhook) -> ``none``
 
 Tracing invariant:
 - Routing is NEVER emitted as its own top-level ``AGENT`` span.
@@ -24,6 +24,9 @@ from .routing import explicit_review, obvious_skip
 from .store import Store
 from .support_agent import (
     LiteLLMKnowledgeBase,
+    handle_routed_message as handle_support,
+    is_dm_message,
+    is_reply_to_other_human,
     is_support_channel_allowed,
     is_support_question,
 )
@@ -69,6 +72,9 @@ def classify_route(config: Config, channel_id: str, message: dict) -> RouteDecis
     if author.get("bot") or message.get("webhook_id"):
         return RouteDecision(ROUTE_NONE, "bot_or_webhook")
 
+    if is_dm_message(message):
+        return RouteDecision(ROUTE_NONE, "dm_channel")
+
     text = str(message.get("content") or "")
     if not text.strip():
         return RouteDecision(ROUTE_NONE, "empty_message")
@@ -99,8 +105,11 @@ def classify_route(config: Config, channel_id: str, message: dict) -> RouteDecis
     if pr_numbers or asks_for_review(text) or wants_recheck(text):
         return RouteDecision(ROUTE_NONE, "pr_review_not_enabled_for_channel", pr_numbers=pr_numbers)
 
-    # 2. Support questions (gated behind SUPPORT_AGENT_ENABLED + SUPPORT_AGENT_CHANNEL_IDS).
-    if is_support_channel_allowed(config, channel_id):
+    # 2. Support questions (on by default in readable guild channels/threads unless narrowed/excluded).
+    parent_id = str(message.get("parent_id") or "") or None
+    if is_support_channel_allowed(config, channel_id, parent_id=parent_id):
+        if is_reply_to_other_human(message):
+            return RouteDecision(ROUTE_NONE, "reply_to_human")
         if obvious_skip(text):
             return RouteDecision(ROUTE_NONE, "obvious_chatter")
         if is_support_question(text, repo):
@@ -159,8 +168,8 @@ def route_and_dispatch_message(
         return decision
 
     if decision.target == ROUTE_SUPPORT:
-        from .support_agent import handle_routed_message as handle_support
-
+        if store is not None and is_discord_id(message_id) and store.has_support_reply(message_id):
+            return RouteDecision(ROUTE_NONE, "already_replied")
         handle_support(
             config,
             store,

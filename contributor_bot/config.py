@@ -135,8 +135,8 @@ class Config:
     pr_board_status_field: str = "Status"
     roles_daily_time: str = "10:00"
     roles_backfill_on_boot: bool = False
-    support_agent_enabled: bool = False
     support_agent_channel_ids: tuple[str, ...] = ()
+    support_agent_exclude_channel_ids: tuple[str, ...] = ()
     support_agent_model: str = ""
     support_kb_refresh_hours: int = 12
     review_lifecycle_poll_seconds: int = 600
@@ -244,8 +244,8 @@ def get_config(env: dict[str, str] | None = None) -> Config:
     match_model = values.get("MATCH_MODEL", "").strip()
     if match_model and not re.fullmatch(r"[A-Za-z0-9_./:+-]{1,200}", match_model):
         raise ValueError("MATCH_MODEL must be a LiteLLM model name, like anthropic/claude-sonnet-4-5")
-    support_enabled = _flag(values, "SUPPORT_AGENT_ENABLED", False)
     support_channels = _optional_channel_ids(values, "SUPPORT_AGENT_CHANNEL_IDS")
+    support_exclude_channels = _optional_channel_ids(values, "SUPPORT_AGENT_EXCLUDE_CHANNEL_IDS")
     support_model = values.get("SUPPORT_AGENT_MODEL", "").strip()
     if support_model and not re.fullmatch(r"[A-Za-z0-9_./:+-]{1,200}", support_model):
         raise ValueError("SUPPORT_AGENT_MODEL must be a LiteLLM model name, like anthropic/claude-haiku-4-5")
@@ -333,8 +333,8 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         pr_board_status_field=board_status_field,
         roles_daily_time="10:00" if role_settings is None else role_settings["roles_daily_time"],
         roles_backfill_on_boot=False if role_settings is None else role_settings["roles_backfill_on_boot"],
-        support_agent_enabled=support_enabled,
         support_agent_channel_ids=support_channels,
+        support_agent_exclude_channel_ids=support_exclude_channels,
         support_agent_model=support_model,
         support_kb_refresh_hours=support_kb_refresh_hours,
         review_lifecycle_poll_seconds=review_lifecycle_poll_seconds,
