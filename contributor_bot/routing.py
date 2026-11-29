@@ -310,13 +310,18 @@ def _haiku_decision(
     if context:
         user_content = f"Context:\n{context[:700]}\n\nMessage:\n{user_content}"
     if complete is None:
-        try:
-            import litellm  # noqa: F401
-        except ImportError:
+        import importlib.util
+        import sys
+        from . import review_llm as _review_llm
+
+        if (
+            getattr(_review_llm.complete_litellm, "__module__", "") == _review_llm.__name__
+            and "litellm" not in sys.modules
+            and importlib.util.find_spec("litellm") is None
+        ):
             return Decision(False, "none", "COMPLEX", "classifier unavailable", "", "haiku")
         try:
             from contextlib import nullcontext
-            from .review_llm import complete_litellm
             from .tracing import (
                 AGENT_ROUTER,
                 agent_span,
@@ -337,7 +342,7 @@ def _haiku_decision(
                 else nullcontext()
             )
             with trace_agent_cm as span:
-                raw = complete_litellm(
+                raw = _review_llm.complete_litellm(
                     model,
                     [
                         {

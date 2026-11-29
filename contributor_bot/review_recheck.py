@@ -33,7 +33,12 @@ from .reviews import (
 )
 from .routing import ModelRoute, complete_with_fallback, select_review_model
 from .schedule import UTC, iso
-from .tracing import AGENT_PR_REVIEW, build_trace_metadata
+from .tracing import (
+    AGENT_PR_RECHECK,
+    agent_span,
+    build_trace_metadata,
+    make_run_session_id,
+)
 
 log = logging.getLogger(__name__)
 
@@ -376,57 +381,100 @@ def evaluate_recheck_llm(
         {"role": "user", "content": user_prompt},
     ]
 
-    if complete is not None:
-        raw = complete(messages)
-        return parse_recheck_response(str(raw or ""), raised_issues)
+    source_url = f"https://github.com/{repository}/pull/{number}" if "/" in str(repository or "") else None
+    session_id = make_run_session_id(AGENT_PR_RECHECK, f"{repository}#{number}", head_sha[:7])
 
-    route = _recheck_model_route(config)
-    if not route.primary:
-        log.warning("PR #%s recheck skipped: no review model configured", number)
-        return None
-
-    budget = min(
-        float(getattr(config, "review_max_cost_usd", _RECHECK_MAX_COST_USD) or _RECHECK_MAX_COST_USD),
-        _RECHECK_MAX_COST_USD,
-    )
-    metadata = build_trace_metadata(
-        AGENT_PR_REVIEW,
-        extra={
-            "step": "pr_recheck",
+    with agent_span(
+        AGENT_PR_RECHECK,
+        session_id=session_id,
+        source_type="github",
+        source_url=source_url,
+        source_title=f"PR #{number} recheck ({base_sha[:7]}..{head_sha[:7]})",
+        input_value={
             "repository": repository,
             "pr_number": number,
+            "base_sha": base_sha[:7],
+            "head_sha": head_sha[:7],
+            "raised_issue_count": len(raised_issues),
         },
-    )
+        attributes={
+            "recheck.repository": repository,
+            "recheck.pr_number": number,
+            "recheck.base_sha": base_sha[:7],
+            "recheck.head_sha": head_sha[:7],
+            "recheck.raised_issue_count": len(raised_issues),
+        },
+    ) as span:
+        if complete is not None:
+            raw = complete(messages)
+            parsed = parse_recheck_response(str(raw or ""), raised_issues)
+            if parsed is not None:
+                span.set_attributes({
+                    "recheck.resolved_count": len(parsed["resolved"]),
+                    "recheck.remaining_count": len(parsed["remaining"]),
+                })
+                span.set_output(parsed)
+            return parsed
 
-    def _call_model(
-        chosen_model: str,
-        call_messages: list[dict],
-        *,
-        temperature: float = 0.1,
-        max_tokens: int = 500,
-        metadata: dict | None = None,
-    ) -> str:
-        return complete_litellm(
-            chosen_model,
-            call_messages,
-            timeout=float(getattr(config, "review_timeout_seconds", 60.0) or 60.0),
-            metadata=metadata,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            enable_prompt_caching=True,
+        route = _recheck_model_route(config)
+        if not route.primary:
+            log.warning("PR #%s recheck skipped: no review model configured", number)
+            return None
+
+        budget = min(
+            float(getattr(config, "review_max_cost_usd", _RECHECK_MAX_COST_USD) or _RECHECK_MAX_COST_USD),
+            _RECHECK_MAX_COST_USD,
+        )
+        metadata = build_trace_metadata(
+            AGENT_PR_RECHECK,
+            session_id=session_id,
+            extra={
+                "step": "pr_recheck",
+                "repository": repository,
+                "pr_number": number,
+            },
         )
 
-    with cost_tracking_scope(budget_usd=budget):
-        raw, _used_model, _fb = complete_with_fallback(
-            config,
-            route,
-            messages,
-            metadata=metadata,
-            temperature=0.1,
-            max_tokens=500,
-            complete_fn=_call_model,
-        )
-    return parse_recheck_response(str(raw or ""), raised_issues)
+        def _call_model(
+            chosen_model: str,
+            call_messages: list[dict],
+            *,
+            temperature: float = 0.1,
+            max_tokens: int = 500,
+            metadata: dict | None = None,
+        ) -> str:
+            return complete_litellm(
+                chosen_model,
+                call_messages,
+                timeout=float(getattr(config, "review_timeout_seconds", 60.0) or 60.0),
+                metadata=metadata,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                enable_prompt_caching=True,
+            )
+
+        with cost_tracking_scope(budget_usd=budget) as tracker:
+            raw, used_model, fallback_used = complete_with_fallback(
+                config,
+                route,
+                messages,
+                metadata=metadata,
+                temperature=0.1,
+                max_tokens=500,
+                complete_fn=_call_model,
+            )
+        parsed = parse_recheck_response(str(raw or ""), raised_issues)
+        attrs: dict[str, object] = {
+            "recheck.model": used_model,
+            "recheck.fallback_used": bool(fallback_used),
+            "recheck.cost_usd": round(tracker.cost_usd, 6),
+        }
+        if parsed is not None:
+            attrs["recheck.resolved_count"] = len(parsed["resolved"])
+            attrs["recheck.remaining_count"] = len(parsed["remaining"])
+            span.set_output(parsed)
+        span.set_attributes(attrs)
+        return parsed
 
 
 def _post_recheck_message(

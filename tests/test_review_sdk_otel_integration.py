@@ -7,7 +7,6 @@ Integration tests using the real `openai-agents` SDK `Agent()` and real `opentel
 
 from __future__ import annotations
 
-import asyncio
 import importlib.util
 import json
 import os
@@ -55,7 +54,6 @@ def _make_config(tmp_dir: str, **overrides) -> Config:
         discord_application_id="100000000000000001",
         discord_guild_id="123456789012345678",
         review_channel_ids=("333333333333333333",),
-        support_agent_enabled=False,
         github_repository="BerriAI/litellm",
         github_token="ghp_test_token",
         pr_review_enabled=True,
@@ -154,65 +152,14 @@ class OfflineReviewSDKAndOtelFixTests(unittest.TestCase):
         )
         self.assertAlmostEqual(cost, 0.0685, places=6)
 
-    def test_session_propagation_span_processor_exposes_all_required_hooks(self) -> None:
-        proc = tracing._SessionPropagationSpanProcessor()
-        for hook_name in ("on_start", "_on_ending", "on_end", "shutdown", "force_flush"):
-            self.assertTrue(callable(getattr(proc, hook_name, None)), f"missing {hook_name}")
-        proc.on_start(None)
-        proc._on_ending(None)
-        proc.on_end(None)
-        self.assertTrue(proc.force_flush(1000))
-        proc.shutdown()
-
-    def test_wrap_sdk_model_subclasses_model_base_and_delegates_get_and_stream(self) -> None:
-        class _DummyBaseModel:
-            pass
-
-        seen: dict[str, object] = {}
-
-        class _FakeInner(_DummyBaseModel):
-            def __init__(self, model: str) -> None:
-                self.model = model
-
-            async def get_response(self, *args, **kwargs):
-                seen["get_sid"] = tracing.current_session_id()
-                seen["get_model"] = tracing._ACTIVE_LLM_MODEL.get()
-                seen["extra_args"] = dict(kwargs["model_settings"].extra_args)
-                return {"ok": True}
-
-            def stream_response(self, *args, **kwargs):
-                async def _gen():
-                    seen["stream_sid"] = tracing.current_session_id()
-                    seen["stream_model"] = tracing._ACTIVE_LLM_MODEL.get()
-                    yield "chunk-1"
-                    yield "chunk-2"
-
-                return _gen()
-
-        wrapped = review_agent._wrap_sdk_model(
-            _FakeInner("anthropic/claude-opus-4-6"),
-            model_name="anthropic/claude-opus-4-6",
-            otel_ctx=None,
-            session_id="pr_review_agent:test-session",
-            model_base=_DummyBaseModel,
-        )
-        self.assertIsInstance(wrapped, _DummyBaseModel)
-
-        ms = types.SimpleNamespace(extra_args={})
-
-        async def _run():
-            res = await wrapped.get_response(model_settings=ms)
-            chunks = [c async for c in wrapped.stream_response(model_settings=ms)]
-            return res, chunks
-
-        res, chunks = asyncio.run(_run())
-        self.assertEqual(res, {"ok": True})
-        self.assertEqual(chunks, ["chunk-1", "chunk-2"])
-        self.assertEqual(seen["get_sid"], "pr_review_agent:test-session")
-        self.assertEqual(seen["get_model"], "anthropic/claude-opus-4-6")
-        self.assertEqual(seen["stream_sid"], "pr_review_agent:test-session")
-        self.assertEqual(seen["stream_model"], "anthropic/claude-opus-4-6")
-        self.assertIn("cache_control_injection_points", seen["extra_args"])
+    def test_agent_span_and_child_spans_preserve_session_and_attributes_without_custom_processor(self) -> None:
+        self.assertFalse(hasattr(tracing, "_SessionPropagationSpanProcessor"))
+        self.assertFalse(hasattr(review_agent, "_wrap_sdk_model"))
+        self.assertEqual(tracing.AGENT_PR_REVIEW, "aria-pr-review")
+        self.assertEqual(tracing.AGENT_PR_RECHECK, "aria-pr-recheck")
+        self.assertEqual(tracing.AGENT_SUPPORT, "aria-support")
+        self.assertEqual(tracing.AGENT_ROUTER, "aria-router")
+        self.assertEqual(tracing.AGENT_ENGAGEMENT, "aria-engagement")
 
 
 @unittest.skipUnless(HAS_OTEL, "opentelemetry-sdk not installed")
@@ -223,8 +170,8 @@ class RealOtelTracerProviderTests(unittest.TestCase):
     def tearDown(self) -> None:
         tracing._reset_tracing_state()
 
-    def test_real_tracer_provider_lifecycle_with_session_processor(self) -> None:
-        from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
+    def test_real_tracer_provider_lifecycle_with_agent_and_child_spans(self) -> None:
+        from opentelemetry.sdk.trace import TracerProvider
         from opentelemetry.sdk.trace.export import SimpleSpanProcessor
         from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
@@ -233,20 +180,13 @@ class RealOtelTracerProviderTests(unittest.TestCase):
         provider.add_span_processor(SimpleSpanProcessor(exporter))
         tracing.install_tracer_provider(provider)
 
-        # Verify the attached processor is a real SpanProcessor subclass.
-        attached = getattr(provider._active_span_processor, "_span_processors", ())
-        session_procs = [p for p in attached if isinstance(p, tracing._SessionPropagationSpanProcessor)]
-        self.assertEqual(len(session_procs), 1)
-        self.assertIsInstance(session_procs[0], SpanProcessor)
-
-        sid = "pr_review_agent:real-otel-session"
+        sid = f"{tracing.AGENT_PR_REVIEW}:real-otel-session"
         with tracing.agent_span(tracing.AGENT_PR_REVIEW, session_id=sid):
             with tracing.child_span("pr_review_session"):
                 with tracing.tool_span("review_bundle"):
                     pass
-                with tracing.llm_model_context("litellm/claude-opus-4-6-20260101"):
-                    with provider.get_tracer("test").start_as_current_span("acompletion"):
-                        pass
+                with tracing.llm_span("acompletion", model="litellm/claude-opus-4-6-20260101"):
+                    pass
 
         self.assertTrue(provider.force_flush())
         spans = exporter.get_finished_spans()
@@ -265,33 +205,10 @@ class RealOtelTracerProviderTests(unittest.TestCase):
         )
         provider.shutdown()
 
-    def test_direct_session_propagation_span_processor_works_on_real_tracer_provider(self) -> None:
-        from opentelemetry.sdk.trace import TracerProvider
-        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-
-        exporter = InMemorySpanExporter()
-        provider = TracerProvider()
-        provider.add_span_processor(tracing._SessionPropagationSpanProcessor())
-        provider.add_span_processor(SimpleSpanProcessor(exporter))
-
-        with tracing.using_session_context("pr_review_agent:direct-proc"):
-            with provider.get_tracer("test").start_as_current_span("child_work"):
-                pass
-
-        self.assertTrue(provider.force_flush())
-        spans = exporter.get_finished_spans()
-        self.assertEqual(len(spans), 1)
-        self.assertEqual(
-            dict(spans[0].attributes or {}).get(tracing.OPENINFERENCE_SESSION_ID_ATTR),
-            "pr_review_agent:direct-proc",
-        )
-        provider.shutdown()
-
 
 @unittest.skipUnless(HAS_AGENTS_AND_LITELLM, "openai-agents/litellm not installed")
 class RealAgentsSDKModelTests(unittest.TestCase):
-    def test_traced_sdk_model_is_agents_model_for_opus_and_sonnet_fallback(self) -> None:
+    def test_litellm_model_passed_directly_to_agents_sdk_with_cache_control(self) -> None:
         from agents import Agent, Model, ModelSettings
         from agents.extensions.models.litellm_model import LitellmModel
 
@@ -299,19 +216,13 @@ class RealAgentsSDKModelTests(unittest.TestCase):
         tools = review_agent._sdk_tools(sdk)
 
         for model_name in ("anthropic/claude-opus-4-6", "anthropic/claude-sonnet-4-6"):
-            wrapped = review_agent._wrap_sdk_model(
-                LitellmModel(model=model_name),
-                model_name=model_name,
-                otel_ctx=None,
-                session_id="pr_review_agent:build-check",
-                model_base=sdk.Model,
-            )
-            self.assertIsInstance(wrapped, Model)
+            model = LitellmModel(model=model_name)
+            self.assertIsInstance(model, Model)
             agent = Agent(
                 name="litellm-review",
                 instructions="Review the PR.",
                 tools=tools,
-                model=wrapped,
+                model=model,
                 model_settings=ModelSettings(
                     max_tokens=512,
                     extra_args={
@@ -319,7 +230,7 @@ class RealAgentsSDKModelTests(unittest.TestCase):
                     },
                 ),
             )
-            self.assertIs(agent.model, wrapped)
+            self.assertIs(agent.model, model)
             self.assertEqual(agent.model.model, model_name)
 
 

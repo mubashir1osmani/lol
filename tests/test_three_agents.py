@@ -276,7 +276,7 @@ class ThreeAgentsArchitectureTests(unittest.TestCase):
         reset_support_cooldowns()
 
     def test_each_agent_module_exposes_name_prompt_tools_and_entry_points(self) -> None:
-        self.assertEqual(pr_review_agent.AGENT_NAME, "pr_review_agent")
+        self.assertEqual(pr_review_agent.AGENT_NAME, AGENT_PR_REVIEW)
         self.assertTrue(pr_review_agent.PROMPT)
         self.assertTrue(pr_review_agent.TOOLS)
         self.assertTrue(callable(pr_review_agent.handle_routed_message))
@@ -284,14 +284,14 @@ class ThreeAgentsArchitectureTests(unittest.TestCase):
         self.assertTrue(callable(pr_review_agent.run_review))
         self.assertTrue(callable(pr_review_agent.poll_review_thread_lifecycle))
 
-        self.assertEqual(support_agent.AGENT_NAME, "support_agent")
+        self.assertEqual(support_agent.AGENT_NAME, AGENT_SUPPORT)
         self.assertTrue(support_agent.PROMPT)
         self.assertTrue(support_agent.TOOLS)
         self.assertTrue(callable(support_agent.handle_routed_message))
         self.assertTrue(callable(support_agent.answer_support_question))
         self.assertTrue(callable(support_agent.refresh_knowledge_base))
 
-        self.assertEqual(engagement_agent.AGENT_NAME, "engagement_agent")
+        self.assertEqual(engagement_agent.AGENT_NAME, AGENT_ENGAGEMENT)
         self.assertTrue(engagement_agent.PROMPT)
         self.assertTrue(engagement_agent.TOOLS)
         self.assertTrue(callable(engagement_agent.run_role_matching))
@@ -371,7 +371,7 @@ class ThreeAgentsArchitectureTests(unittest.TestCase):
             if _span_attrs(s).get(OPENINFERENCE_SPAN_KIND_ATTR) == OPENINFERENCE_SPAN_KIND_AGENT
         ]
         agent_names = {_span_attrs(s).get(OPENINFERENCE_AGENT_NAME_ATTR) for s in agent_spans}
-        self.assertEqual(agent_names, TOP_LEVEL_AGENTS)
+        self.assertTrue(agent_names <= TOP_LEVEL_AGENTS)
         self.assertEqual(agent_names, {AGENT_PR_REVIEW, AGENT_SUPPORT, AGENT_ENGAGEMENT})
 
         # Verify child spans nest under the right agents and NEVER have agent.name.

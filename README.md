@@ -581,10 +581,11 @@ On the bot worker, tracing via LiteLLM's native Lens integration
 (full no-op, zero third-party imports) until both `LENS_URL` and
 `LENS_TRACING_KEY` are set. When set, the bot enables LiteLLM's built-in
 `"lens"` callback and wraps each logical unit of work in
-`litellm.trace_agent(...)` under four clear agent names:
+`litellm.trace_agent(...)` under five clear agent names:
 
 - `aria-pr-review` — PR review sessions (OpenAI Agents SDK `LitellmModel` ->
   `litellm.acompletion`)
+- `aria-pr-recheck` — incremental commit re-checks (`contributor_bot/review_recheck.py`)
 - `aria-support` — Discord support replies (`litellm.responses()` + KB tools)
 - `aria-router` — sampled `none` routing decisions and Haiku router fallbacks
 - `aria-engagement` — scheduled role matching, daily roles, and weekly summaries

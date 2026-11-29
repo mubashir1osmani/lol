@@ -193,21 +193,6 @@ class LensTracingAuditTests(unittest.TestCase):
         llm_sp = next(s for s in self.tracer.spans if s.name == "responses")
         self.assertEqual(llm_sp.attributes.get("llm.model_name"), "anthropic/claude-haiku-4-5")
 
-    def test_session_propagation_span_processor_stamps_session_and_model_on_llm_spans(self) -> None:
-        proc = tracing._SessionPropagationSpanProcessor()
-        llm_span = _FakeSpan("litellm_request")
-        tool_span = _FakeSpan("review_bundle")
-
-        with tracing.using_session_context("pr_review_agent:sess-99"):
-            with tracing.llm_model_context("litellm/claude-opus-4-6-20260115"):
-                proc.on_start(llm_span)
-                proc.on_start(tool_span)
-
-        self.assertEqual(llm_span.attributes.get(tracing.OPENINFERENCE_SESSION_ID_ATTR), "pr_review_agent:sess-99")
-        self.assertEqual(llm_span.attributes.get("llm.model_name"), "anthropic/claude-opus-4-6")
-        self.assertEqual(tool_span.attributes.get(tracing.OPENINFERENCE_SESSION_ID_ATTR), "pr_review_agent:sess-99")
-        self.assertNotIn("llm.model_name", tool_span.attributes)
-
     def test_normalize_model_name(self) -> None:
         self.assertEqual(tracing.normalize_model_name("litellm/claude-opus-4-6-20260115"), "anthropic/claude-opus-4-6")
         self.assertEqual(tracing.normalize_model_name("claude-haiku-4-5-20251001"), "anthropic/claude-haiku-4-5")
@@ -252,7 +237,7 @@ class LensTracingAuditTests(unittest.TestCase):
         ]
         self.assertEqual(len(roots_after_1), 1)
         sid1 = str(roots_after_1[0].attributes.get(tracing.OPENINFERENCE_SESSION_ID_ATTR))
-        self.assertTrue(sid1.startswith("engagement_agent:daily_roles:BerriAI/litellm:2026-11-29:"))
+        self.assertTrue(sid1.startswith(f"{tracing.AGENT_ENGAGEMENT}:daily_roles:BerriAI/litellm:2026-11-29:"))
         self.assertEqual(roots_after_1[0].attributes.get("engagement.phase"), "completed")
         self.assertEqual(roots_after_1[0].attributes.get(tracing.AGENT_SOURCE_TYPE_ATTR), "discord")
         self.assertIn("discord.com/channels/", str(roots_after_1[0].attributes.get(tracing.AGENT_SOURCE_URL_ATTR)))
@@ -277,7 +262,7 @@ class LensTracingAuditTests(unittest.TestCase):
         ]
         self.assertEqual(len(roots_after_2), 2)
         sid2 = str(roots_after_2[1].attributes.get(tracing.OPENINFERENCE_SESSION_ID_ATTR))
-        self.assertTrue(sid2.startswith("engagement_agent:daily_roles:BerriAI/litellm:2026-11-29:"))
+        self.assertTrue(sid2.startswith(f"{tracing.AGENT_ENGAGEMENT}:daily_roles:BerriAI/litellm:2026-11-29:"))
         self.assertNotEqual(sid1, sid2)
 
         # Held DB lease skips cleanly with ZERO spans emitted.
@@ -322,8 +307,8 @@ class LensTracingAuditTests(unittest.TestCase):
         self.assertEqual(len(roots), 2)
         sid1 = str(roots[0].attributes.get(tracing.OPENINFERENCE_SESSION_ID_ATTR))
         sid2 = str(roots[1].attributes.get(tracing.OPENINFERENCE_SESSION_ID_ATTR))
-        self.assertTrue(sid1.startswith("pr_review_agent:classifier:333333333333333333:"))
-        self.assertTrue(sid2.startswith("pr_review_agent:classifier:333333333333333333:"))
+        self.assertTrue(sid1.startswith(f"{tracing.AGENT_PR_REVIEW}:classifier:333333333333333333:"))
+        self.assertTrue(sid2.startswith(f"{tracing.AGENT_PR_REVIEW}:classifier:333333333333333333:"))
         self.assertNotEqual(sid1, sid2)
         self.assertEqual(roots[0].attributes.get(tracing.OPENINFERENCE_USER_ID_ATTR), "777000111")
         self.assertIn("channel:333333333333333333", roots[0].attributes.get(tracing.OPENINFERENCE_TAGS_ATTR) or [])
@@ -382,10 +367,10 @@ class LensTracingAuditTests(unittest.TestCase):
             if s.attributes.get(tracing.OPENINFERENCE_SPAN_KIND_ATTR) == tracing.OPENINFERENCE_SPAN_KIND_AGENT
         ]
         self.assertEqual(len(roots), 2)
-        self.assertEqual(roots[0].attributes.get(tracing.OPENINFERENCE_SESSION_ID_ATTR), "support_agent:444444444444444444:9001")
-        self.assertEqual(roots[1].attributes.get(tracing.OPENINFERENCE_SESSION_ID_ATTR), "support_agent:444444444444444444:9002")
-        self.assertEqual(roots[0].attributes.get(tracing.OPENINFERENCE_CONVERSATION_ID_ATTR), "support_agent:444444444444444444")
-        self.assertEqual(roots[1].attributes.get(tracing.OPENINFERENCE_CONVERSATION_ID_ATTR), "support_agent:444444444444444444")
+        self.assertEqual(roots[0].attributes.get(tracing.OPENINFERENCE_SESSION_ID_ATTR), f"{tracing.AGENT_SUPPORT}:444444444444444444:9001")
+        self.assertEqual(roots[1].attributes.get(tracing.OPENINFERENCE_SESSION_ID_ATTR), f"{tracing.AGENT_SUPPORT}:444444444444444444:9002")
+        self.assertEqual(roots[0].attributes.get(tracing.OPENINFERENCE_CONVERSATION_ID_ATTR), f"{tracing.AGENT_SUPPORT}:444444444444444444")
+        self.assertEqual(roots[1].attributes.get(tracing.OPENINFERENCE_CONVERSATION_ID_ATTR), f"{tracing.AGENT_SUPPORT}:444444444444444444")
         self.assertEqual(roots[0].attributes.get(tracing.OPENINFERENCE_USER_ID_ATTR), "888111222")
         # Child spans inside the first root inherit the per-answer session_id.
         child_sids = {
@@ -393,7 +378,7 @@ class LensTracingAuditTests(unittest.TestCase):
             for s in self.tracer.spans
             if s.parent is roots[0]
         }
-        self.assertEqual(child_sids, {"support_agent:444444444444444444:9001"})
+        self.assertEqual(child_sids, {f"{tracing.AGENT_SUPPORT}:444444444444444444:9001"})
 
     def test_engagement_agent_roots_carry_consistent_source_url_and_metadata(self) -> None:
         engagement_agent.run_role_matching(
@@ -658,7 +643,7 @@ class PromptCachingAndCostControlTests(unittest.TestCase):
                 self.model = model
 
             async def get_response(self, *args, **kwargs):
-                seen_in_get_response.append((tracing.current_session_id(), tracing._ACTIVE_LLM_MODEL.get()))
+                seen_in_get_response.append((tracing.current_session_id(), self.model))
                 return {"ok": True}
 
         class FakeModelSettings:

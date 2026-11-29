@@ -5,9 +5,10 @@ both ``LENS_URL`` and ``LENS_TRACING_KEY`` are set in the environment (or a
 test ``TracerProvider`` is installed explicitly via ``install_tracer_provider``).
 
 When configured, enables LiteLLM's built-in ``"lens"`` callback and wraps each
-logical unit of work in ``litellm.trace_agent(...)`` under one of four clear
+logical unit of work in ``litellm.trace_agent(...)`` under one of five clear
 agent names:
   - ``aria-pr-review``
+  - ``aria-pr-recheck``
   - ``aria-support``
   - ``aria-router``
   - ``aria-engagement``
@@ -55,11 +56,13 @@ AGENT_SOURCE_URL_ATTR = "agent.source.url"
 AGENT_SOURCE_TITLE_ATTR = "agent.source.title"
 
 AGENT_PR_REVIEW = "aria-pr-review"
+AGENT_PR_RECHECK = "aria-pr-recheck"
 AGENT_SUPPORT = "aria-support"
 AGENT_ROUTER = "aria-router"
 AGENT_ENGAGEMENT = "aria-engagement"
 TOP_LEVEL_AGENTS = frozenset({
     AGENT_PR_REVIEW,
+    AGENT_PR_RECHECK,
     AGENT_SUPPORT,
     AGENT_ROUTER,
     AGENT_ENGAGEMENT,
