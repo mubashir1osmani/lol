@@ -1079,6 +1079,170 @@ def benchmark_savings(files: list[dict], *, context: int = DEFAULT_HUNK_CONTEXT)
     }
 
 
+_COUNTERPART_NAME_RE = re.compile(
+    r"(?i)(?:update|patch|put|restore|unmask|decode|decrypt|deserialize|write|save|kept|without_masked|strip_masked|close|aclose|evict)"
+)
+_LINT_CODE_IN_OUTPUT_RE = re.compile(r"\b((?:LIT|TQ)\d{3}|[A-Z]{1,4}\d{3,4})\b")
+
+
+def extract_call_sites_and_counterparts(
+    source: str,
+    path: str,
+    symbol: str,
+    *,
+    max_sites: int = 8,
+    max_counterparts: int = 8,
+) -> dict[str, Any]:
+    """Find call sites of ``symbol`` in ``source`` with enclosing functions and sibling inverse helpers."""
+    short = (symbol or "").strip().split(".")[-1]
+    if not short or not source:
+        return {"path": path, "call_sites": [], "counterparts": []}
+
+    lines = source.splitlines()
+    enclosing_by_line: list[tuple[int, int, str]] = []
+    counterparts: list[dict[str, Any]] = []
+
+    if detect_language(path) == "python":
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    start = int(getattr(node, "lineno", 1) or 1)
+                    end = int(getattr(node, "end_lineno", start) or start)
+                    enclosing_by_line.append((start, end, node.name))
+                    if (
+                        node.name != short
+                        and _COUNTERPART_NAME_RE.search(node.name)
+                        and len(counterparts) < max_counterparts
+                    ):
+                        counterparts.append({"name": node.name, "line": start})
+
+    def _enclosing(lineno: int) -> str:
+        best_span = 10**9
+        best_name = ""
+        for start, end, name in enclosing_by_line:
+            if start <= lineno <= end and (end - start) < best_span:
+                best_span = end - start
+                best_name = name
+        return best_name
+
+    pat = re.compile(rf"\b{re.escape(short)}\b")
+    call_sites: list[dict[str, Any]] = []
+    for lineno, line in enumerate(lines, start=1):
+        if not pat.search(line):
+            continue
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        entry: dict[str, Any] = {
+            "path": path,
+            "line": lineno,
+            "snippet": stripped[:180],
+        }
+        enc = _enclosing(lineno)
+        if enc:
+            entry["enclosing"] = enc
+        call_sites.append(entry)
+        if len(call_sites) >= max_sites:
+            break
+
+    return {
+        "path": path,
+        "call_sites": call_sites,
+        "counterparts": counterparts,
+    }
+
+
+def extract_module_classes_and_functions(source: str, *, max_items: int = 20) -> dict[str, Any]:
+    """Extract top-level classes (with base classes) and decorated functions for sibling_layout."""
+    if not source:
+        return {"classes": [], "functions": []}
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {"classes": [], "functions": []}
+
+    classes: list[dict[str, Any]] = []
+    functions: list[dict[str, Any]] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and len(classes) < max_items:
+            bases: list[str] = []
+            for base in node.bases:
+                try:
+                    bases.append(ast.unparse(base))
+                except Exception:
+                    pass
+            methods = [
+                child.name
+                for child in node.body
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and not child.name.startswith("__")
+            ][:8]
+            classes.append({
+                "name": node.name,
+                "line": int(getattr(node, "lineno", 1) or 1),
+                "bases": bases,
+                "methods": methods,
+            })
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and len(functions) < max_items:
+            decs: list[str] = []
+            for dec in node.decorator_list:
+                try:
+                    decs.append(ast.unparse(dec))
+                except Exception:
+                    pass
+            functions.append({
+                "name": node.name,
+                "line": int(getattr(node, "lineno", 1) or 1),
+                "async": isinstance(node, ast.AsyncFunctionDef),
+                "decorators": decs,
+            })
+    return {"classes": classes, "functions": functions}
+
+
+def parse_lint_counts(output: str) -> dict[str, int]:
+    """Count per-rule lint codes (LIT###, TQ###, ruff codes) across lines of checker output."""
+    counts: dict[str, int] = {}
+    for line in (output or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        # Match diagnostic lines like `file.py:12:5: LIT006 ...` or `LIT006: ...`
+        matches = _LINT_CODE_IN_OUTPUT_RE.findall(stripped)
+        if not matches:
+            continue
+        # Ignore summary lines like `Found 5 errors` unless a real rule code appears.
+        code = matches[0]
+        if code in {"UTF8", "HTTP", "JSON", "YAML", "HTML"}:
+            continue
+        counts[code] = counts.get(code, 0) + 1
+    return counts
+
+
+def compute_lint_delta(base_counts: dict[str, int], head_counts: dict[str, int]) -> dict[str, Any]:
+    """Compute per-rule base -> head counts and split increased vs unchanged/decreased."""
+    all_codes = sorted(set(base_counts) | set(head_counts))
+    counts: dict[str, dict[str, int]] = {}
+    increased: dict[str, dict[str, int]] = {}
+    unchanged_or_decreased: dict[str, dict[str, int]] = {}
+    for code in all_codes:
+        b = int(base_counts.get(code, 0))
+        h = int(head_counts.get(code, 0))
+        entry = {"base": b, "head": h, "delta": h - b}
+        counts[code] = entry
+        if h > b:
+            increased[code] = entry
+        else:
+            unchanged_or_decreased[code] = entry
+    return {
+        "counts": counts,
+        "increased": increased,
+        "unchanged_or_decreased": unchanged_or_decreased,
+    }
+
+
 def _fetch_pr_files_readonly(repo: str, pr_number: int) -> tuple[list[dict], dict]:
     from .api import GITHUB_API, github_get_json
 
