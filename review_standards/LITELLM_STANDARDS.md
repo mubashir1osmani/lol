@@ -69,8 +69,8 @@ Severity is set by the worst realistic outcome for a LiteLLM user, mapped onto `
 - Define explicit FastAPI routes with typed Pydantic request/response models instead of catch-all `/{endpoint:path}` regex dispatchers with `response_model=dict[str, object]`.
 - Do not modify shared core pass-through signatures (`litellm/proxy/pass_through_endpoints/pass_through_endpoints.py`) for a single niche provider unless it genuinely generalizes.
 - **Auth and fallback branches**: Verify behavior for every special identity (`litellm-dashboard` `UI_TEAM_ID`, master key, JWT, no-team user, proxy-admin).
-- **SDK without proxy**: Any code reading `llm_router`, `proxy_server`, or proxy-only globals must stay safe when `llm_router is None`.
-- **Hot paths**: Request parsing, middleware, cost calculation, and per-call logging must avoid unbounded CPU/memory on adversarial inputs (e.g. escape-heavy large JSON bodies).
+- **SDK without proxy**: Any code reading `llm_router`, `proxy_server`, or proxy-only globals must stay safe when `llm_router is None`; breaking standalone SDK callers is a `bug` even when proxy callers still work.
+- **Hot paths**: Request parsing, middleware, cost calculation, and per-call logging must avoid unbounded CPU/memory on adversarial inputs — check per-request CPU and memory cost of any new regex, scanning loop, or compilation on every request (e.g. large escape-heavy JSON bodies).
 
 ## 6. Error Handling and Regression Safety
 - No bare `except:` and no blind `except Exception:` that hides failures (`BLE` in `.github/linters/ruff-strict.toml`).

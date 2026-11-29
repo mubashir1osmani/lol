@@ -8,6 +8,7 @@ unless submit_verdict has already decided the pull request is ready.
 import asyncio
 import base64
 import contextvars
+import inspect
 import json
 import logging
 import os
@@ -73,7 +74,9 @@ _BASE_SYSTEM_PROMPT = (
     "If masked or transformed data overwrites real data, that is a blocker. Never recommend narrowing a security fix in a way that reopens a leak it closed.\n"
     "   - provider_layout: call sibling_layout(endpoint) and compare against two siblings (transformation.py/handler.py, @client, HTTPHandler.post/get, _is_async, get_provider_*_config).\n"
     "   - lifetime: find who holds the resource beyond one request (guardrail __init__, closures, module globals) and check whether it survives eviction/close.\n"
-    "   - auth_identities / sdk_without_proxy / hot_path: state the outcome per identity (litellm-dashboard UI_TEAM_ID, master key, JWT, no-team user) / with llm_router None / worst adversarial input.\n"
+    "   - auth_identities / sdk_without_proxy / hot_path: state the outcome per identity (litellm-dashboard UI_TEAM_ID, master key, JWT, no-team user); "
+    "breaking SDK-only callers when llm_router is None is a bug even if proxy works; "
+    "on hot paths check per-request CPU and memory cost of any new regex, scanning loop, or compilation on large escape-heavy inputs.\n"
     "   - live_proof_in_body: check PR body for live-call proof on LLM translation PRs (AGENTS.md:49); put missing proof in summary only.\n"
     "   - If the PR patches around the root cause, mark that finding root_cause=true so it ranks first and name the exact file and function where the real fix belongs.\n"
     "3. Evidence rules (strict):\n"
@@ -133,7 +136,11 @@ MAX_READ_FILE_CHARS = 4500
 # mid tool-call. 8192 leaves room for a verdict without truncating the call.
 MODEL_OUTPUT_TOKENS = 8192
 # Unlimited steps still stop here so a tool loop cannot run forever or blow cost budget.
-STEP_SAFETY_CEILING = 12
+STEP_SAFETY_CEILING = 24
+_FINAL_TURN_SUBMIT_NOTICE = (
+    "FINAL TURN: you have reached the step limit. Stop investigating and call "
+    "submit_verdict right now with the evidence you already have."
+)
 _GENERATED_OR_LOCK_SUFFIXES = (
     ".lock",
     ".min.js",
@@ -369,6 +376,7 @@ def complete_with_tools(
     timeout: float,
     metadata: dict | None = None,
     enable_prompt_caching: bool = True,
+    tool_choice: str | dict | None = None,
 ) -> Completion:
     """One litellm.completion call with tools. Imported only when a review runs."""
     try:
@@ -385,11 +393,19 @@ def complete_with_tools(
         if enable_prompt_caching
         else messages
     )
+    resolved_choice: str | dict = "auto"
+    if isinstance(tool_choice, dict):
+        resolved_choice = tool_choice
+    elif isinstance(tool_choice, str) and tool_choice.strip():
+        if tool_choice in {"auto", "required", "none"}:
+            resolved_choice = tool_choice
+        else:
+            resolved_choice = {"type": "function", "function": {"name": tool_choice}}
     kwargs: dict = {
         "model": model,
         "messages": prepared_messages,
         "tools": tools,
-        "tool_choice": "auto",
+        "tool_choice": resolved_choice,
         "max_tokens": MODEL_OUTPUT_TOKENS,
         "timeout": max(5, int(timeout)),
     }
@@ -1961,6 +1977,25 @@ def shrink_tool_outputs(messages: list, limit: int) -> int:
     return changed
 
 
+def _accepts_kwarg(fn, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+            return True
+    return False
+
+
+def _submit_only_tool_defs(tools: list) -> list:
+    narrowed = [
+        t for t in tools
+        if isinstance(t, dict) and (t.get("function") or {}).get("name") == "submit_verdict"
+    ]
+    return narrowed if narrowed else tools
+
+
 def run_agent_loop(
     messages: list,
     *,
@@ -1974,6 +2009,7 @@ def run_agent_loop(
     degrade_model: str | None = None,
     degrade_ratio: float = 0.60,
     now=time.monotonic,
+    force_submit_on_last_turn: bool = True,
 ) -> AgentResult:
     """Call the model until it stops requesting tools, or a configured cap runs out.
 
@@ -1996,7 +2032,8 @@ def run_agent_loop(
     degraded = False
     steps = step_cap(max_steps)
     completed_steps = 0
-    for _step in range(steps):
+    supports_tool_choice = _accepts_kwarg(complete, "tool_choice")
+    for step_idx in range(steps):
         if timeout_seconds > 0 and now() >= start + timeout_seconds:
             return AgentResult(
                 "ran out of budget (time) before i finished. try /recheck in a bit.",
@@ -2012,10 +2049,25 @@ def run_agent_loop(
             )
         remaining = 180.0 if timeout_seconds <= 0 else max(5.0, start + timeout_seconds - now())
         shrink_tool_outputs(messages, TOOL_RESULT_CHARS)
+        is_final_turn = force_submit_on_last_turn and step_idx == steps - 1
+        turn_tools = _submit_only_tool_defs(TOOLS) if is_final_turn else TOOLS
+        if is_final_turn and (
+            not messages or messages[-1].get("content") != _FINAL_TURN_SUBMIT_NOTICE
+        ):
+            messages.append({"role": "user", "content": _FINAL_TURN_SUBMIT_NOTICE})
         completion = None
         for attempt in range(3):
             try:
-                completion = complete(current_model, messages, TOOLS, timeout=remaining)
+                if is_final_turn and supports_tool_choice:
+                    completion = complete(
+                        current_model,
+                        messages,
+                        turn_tools,
+                        timeout=remaining,
+                        tool_choice="submit_verdict",
+                    )
+                else:
+                    completion = complete(current_model, messages, turn_tools, timeout=remaining)
                 break
             except Exception as error:
                 if "not installed" in str(error):
@@ -2107,12 +2159,28 @@ def run_agent_loop(
                 for call in completion.tool_calls
             ],
         })
+        submitted_on_turn = False
         for call in completion.tool_calls:
+            tool_out = execute(call.name, call.arguments)
             messages.append({
                 "role": "tool",
                 "tool_call_id": call.id,
-                "content": execute(call.name, call.arguments),
+                "content": tool_out,
             })
+            if call.name == "submit_verdict":
+                submitted_on_turn = True
+        if is_final_turn and submitted_on_turn:
+            return AgentResult(
+                redact(completion.content or "").strip() or "verdict submitted on final turn.",
+                steps=completed_steps,
+                input_tokens=total_input,
+                output_tokens=total_output,
+                cache_read_tokens=total_cache_read,
+                cache_creation_tokens=total_cache_creation,
+                cost_usd=round(total_cost, 6),
+                budget_degraded=degraded,
+                model_used=normalize_model_name(current_model),
+            )
     return AgentResult(
         "ran out of budget (steps) before i finished. try /recheck in a bit.",
         exhausted="steps",
@@ -2219,6 +2287,38 @@ def _asks_for_tools(response) -> bool:
     return False
 
 
+def _force_agent_submit_only(sdk, agent) -> None:
+    """Restrict an SDK Agent to submit_verdict with forced tool_choice on the final turn."""
+    if agent is None:
+        return
+    tools = getattr(agent, "tools", None)
+    if isinstance(tools, list):
+        submit_tools = [t for t in tools if getattr(t, "name", "") == "submit_verdict"]
+        if submit_tools:
+            agent.tools = submit_tools
+    settings = getattr(agent, "model_settings", None)
+    if settings is None:
+        return
+    try:
+        from dataclasses import is_dataclass, replace as dc_replace
+
+        if is_dataclass(settings):
+            agent.model_settings = dc_replace(settings, tool_choice="submit_verdict")
+            return
+    except TypeError:
+        pass
+    if hasattr(settings, "resolve") and callable(getattr(sdk, "ModelSettings", None)):
+        try:
+            agent.model_settings = settings.resolve(sdk.ModelSettings(tool_choice="submit_verdict"))
+            return
+        except TypeError:
+            pass
+    try:
+        setattr(settings, "tool_choice", "submit_verdict")
+    except Exception:
+        pass
+
+
 def _usage_hooks(
     sdk,
     ctx: ReviewContext,
@@ -2226,8 +2326,9 @@ def _usage_hooks(
     *,
     active_model: str = "",
     can_degrade: bool = False,
+    max_turns: int = 0,
 ):
-    """Record every model call, cache usage, and USD cost; enforce token and cost guards."""
+    """Record every model call, cache usage, and USD cost; enforce token, cost, and final-turn guards."""
     from .review_llm import active_cost_tracker, estimate_cost_usd, extract_usage_tokens
 
     class _Hooks(sdk.RunHooks):
@@ -2235,10 +2336,30 @@ def _usage_hooks(
             self.limit = limit
             self.active_model = active_model
             self.can_degrade = can_degrade
+            self.max_turns = max_turns
+            self._turns_started = 0
             self._started = None
 
         async def on_llm_start(self, context, agent, system_prompt, input_items):
             self._started = time.monotonic()
+            self._turns_started += 1
+            if (
+                self.max_turns > 0
+                and self._turns_started >= self.max_turns
+                and getattr(ctx, "mode", "review") == "review"
+                and not ctx.verdict_posted
+            ):
+                # Do not bounce back for a word-count resubmit on the final allowed turn.
+                ctx.verdict_resubmits = max(ctx.verdict_resubmits, 1)
+                if isinstance(input_items, list):
+                    last_content = (
+                        input_items[-1].get("content")
+                        if input_items and isinstance(input_items[-1], dict)
+                        else None
+                    )
+                    if last_content != _FINAL_TURN_SUBMIT_NOTICE:
+                        input_items.append({"role": "user", "content": _FINAL_TURN_SUBMIT_NOTICE})
+                _force_agent_submit_only(sdk, agent)
 
         async def on_llm_end(self, context, agent, response):
             entered, left = _response_usage(response)
@@ -2560,7 +2681,7 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
         else FAST_MODEL
     )
 
-    def _build_agent(model_name: str):
+    def _build_agent(model_name: str, *, force_submit_only: bool = False):
         from .routing import supports_custom_temperature
 
         settings_kwargs: dict = {
@@ -2573,15 +2694,26 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
             settings_kwargs["extra_args"] = {
                 "cache_control_injection_points": anthropic_cache_injection_points(model_name),
             }
+        if force_submit_only:
+            settings_kwargs["tool_choice"] = "submit_verdict"
         try:
             model_settings = sdk.ModelSettings(**settings_kwargs)
         except TypeError:
             settings_kwargs.pop("extra_args", None)
-            model_settings = sdk.ModelSettings(**settings_kwargs)
+            try:
+                model_settings = sdk.ModelSettings(**settings_kwargs)
+            except TypeError:
+                settings_kwargs.pop("tool_choice", None)
+                model_settings = sdk.ModelSettings(**settings_kwargs)
+        tools_list = _sdk_tools(sdk)
+        if force_submit_only:
+            submit_only = [t for t in tools_list if getattr(t, "name", "") == "submit_verdict"]
+            if submit_only:
+                tools_list = submit_only
         return sdk.Agent(
             name="litellm-review",
             instructions=build_system_prompt(),
-            tools=_sdk_tools(sdk),
+            tools=tools_list,
             model=sdk.LitellmModel(model=model_name),
             model_settings=model_settings,
         )
@@ -2602,6 +2734,7 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
             cap,
             active_model=active_model,
             can_degrade=can_degrade,
+            max_turns=run_turns,
         )
         with ensure_otel_context(otel_ctx):
             run = sdk.Runner.run(agent_obj, run_prompt, context=ctx, max_turns=run_turns, hooks=hooks)
@@ -2615,8 +2748,9 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
         run_prompt: str = prompt,
         run_turns: int = turns,
         can_degrade: bool = True,
+        force_submit_only: bool = False,
     ):
-        agent_obj = _build_agent(model_name)
+        agent_obj = _build_agent(model_name, force_submit_only=force_submit_only)
         try:
             return run_coro_sync(
                 once(
@@ -2720,6 +2854,24 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
         ), ctx)
     except Exception as error:
         if type(error).__name__ == "MaxTurnsExceeded":
+            if ctx.verdict_posted:
+                return _stamp(AgentResult("verdict submitted on final turn."), ctx)
+            if getattr(ctx, "mode", mode) == "review":
+                ctx.verdict_resubmits = max(ctx.verdict_resubmits, 1)
+                forced_prompt = f"{prompt}\n\n{_FINAL_TURN_SUBMIT_NOTICE}"
+                try:
+                    _execute_with_model(
+                        ctx.model_used or route.primary,
+                        run_prompt=forced_prompt,
+                        run_turns=1,
+                        can_degrade=False,
+                        force_submit_only=True,
+                    )
+                except Exception as forced_error:
+                    if not ctx.verdict_posted:
+                        logging.warning("Forced final-turn submit_verdict failed for #%s: %s", ctx.number, forced_error)
+                if ctx.verdict_posted:
+                    return _stamp(AgentResult("verdict submitted on final turn."), ctx)
             return _stamp(AgentResult(
                 "ran out of budget (steps) before i finished. try /recheck in a bit.", exhausted="steps",
             ), ctx)

@@ -20,8 +20,16 @@ from contributor_bot.difftool import (
     parse_lint_counts,
 )
 from contributor_bot.review_agent import (
+    STEP_SAFETY_CEILING,
     SYSTEM_PROMPT,
+    AgentResult,
+    Completion,
     ReviewContext,
+    ToolCall,
+    _FINAL_TURN_SUBMIT_NOTICE,
+    _run_sdk_session,
+    run_agent_loop,
+    step_cap,
     tool_find_callers,
     tool_lint_delta,
     tool_repo_rules,
@@ -49,6 +57,7 @@ from contributor_bot.store import Store
 from evals.review_evals import (
     EVAL_CASES,
     EVAL_CASES_BY_PR,
+    _run_live_case,
     check_risk_map_coverage,
     estimate_cost_usd,
     score_eval_case,
@@ -787,6 +796,215 @@ class RiskPlannerAndEvalsTests(unittest.TestCase):
             output_tokens=1_200,
         )
         self.assertLess(cached_cost, 1.0)
+
+
+class LiveEvalAndForcedFinalTurnTests(unittest.TestCase):
+    """Regression tests for live eval config wiring, 24-step ceiling, forced final-turn submit, and rubric tuning."""
+
+    def test_live_eval_uses_get_config_and_runs_review_session(self) -> None:
+        case = EVAL_CASES_BY_PR[50744]
+        fake_result = AgentResult(
+            text="needs work",
+            verdict=VERDICT_NEEDS_WORK,
+            verdict_posted=True,
+            ready=False,
+            findings=[
+                {
+                    "severity": "blocker",
+                    "path": "litellm/proxy/credential_endpoints/endpoints.py",
+                    "line": 977,
+                    "text": "update_credential only restores top-level masked values so nested secrets are overwritten with literal '****' on edit.",
+                }
+            ],
+            bullets=["litellm/proxy/credential_endpoints/endpoints.py:977 nested secrets overwritten"],
+            cost_usd=0.29,
+            cache_read_tokens=18_000,
+            cache_creation_tokens=4_000,
+            head_sha=case.head_sha,
+        )
+        seen_repos: list[str] = []
+
+        def fake_session(cfg, _store, number, thread_id, *, mode, post_to_discord):
+            seen_repos.append(cfg.github_repository)
+            self.assertEqual(number, 50744)
+            self.assertEqual(mode, "review")
+            self.assertFalse(post_to_discord)
+            self.assertTrue(thread_id.startswith("eval-"))
+            return fake_result
+
+        with (
+            mock.patch("contributor_bot.config.get_config", return_value=_test_config(github_repository="other/repo")) as get_cfg,
+            mock.patch("contributor_bot.review_agent.run_review_session", side_effect=fake_session),
+        ):
+            out = _run_live_case(case)
+
+        get_cfg.assert_called_once()
+        self.assertEqual(seen_repos, ["BerriAI/litellm"])
+        self.assertTrue(out["passed"])
+        self.assertTrue(out["under_budget"])
+        self.assertEqual(out["cost_usd"], 0.29)
+
+    def test_step_safety_ceiling_is_24(self) -> None:
+        self.assertEqual(STEP_SAFETY_CEILING, 24)
+        self.assertEqual(step_cap(0), 24)
+        self.assertEqual(step_cap(50), 24)
+        self.assertEqual(step_cap(10), 10)
+
+    def test_run_agent_loop_forces_submit_verdict_on_final_turn(self) -> None:
+        calls: list[dict] = []
+        executed: list[tuple[str, dict]] = []
+
+        def fake_complete(model, messages, tools, timeout=1, tool_choice=None):
+            turn = len(calls) + 1
+            calls.append({
+                "turn": turn,
+                "tool_names": [t["function"]["name"] for t in tools],
+                "tool_choice": tool_choice,
+                "last_user": messages[-1]["content"] if messages else "",
+            })
+            if turn < 3:
+                return Completion(None, [ToolCall(f"c{turn}", "get_pr", {})], 10)
+            return Completion(
+                None,
+                [ToolCall("c3", "submit_verdict", {"verdict": VERDICT_NEEDS_WORK, "findings": []})],
+                12,
+            )
+
+        def fake_execute(name, args):
+            executed.append((name, args))
+            return json.dumps({"verdict": VERDICT_NEEDS_WORK, "ready": False})
+
+        res = run_agent_loop(
+            [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": "review"}],
+            model="anthropic/claude-opus-4-6",
+            complete=fake_complete,
+            execute=fake_execute,
+            max_steps=3,
+            max_tokens=10_000,
+            timeout_seconds=30,
+        )
+        self.assertIsNone(res.exhausted)
+        self.assertEqual(res.steps, 3)
+        self.assertEqual(calls[0]["tool_choice"], None)
+        self.assertGreater(len(calls[0]["tool_names"]), 1)
+        self.assertEqual(calls[2]["tool_choice"], "submit_verdict")
+        self.assertEqual(calls[2]["tool_names"], ["submit_verdict"])
+        self.assertEqual(calls[2]["last_user"], _FINAL_TURN_SUBMIT_NOTICE)
+        self.assertEqual(executed[-1][0], "submit_verdict")
+
+    def test_sdk_session_forces_submit_on_final_turn_and_recovers_from_max_turns(self) -> None:
+        class MaxTurnsExceeded(Exception):
+            pass
+
+        class FakeRunHooks:
+            pass
+
+        class FakeModelSettings:
+            def __init__(self, **kwargs):
+                self.kwargs = dict(kwargs)
+                self.tool_choice = kwargs.get("tool_choice")
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                self.name = kwargs["name"]
+                self.instructions = kwargs["instructions"]
+                self.tools = list(kwargs["tools"])
+                self.model = kwargs["model"]
+                self.model_settings = kwargs["model_settings"]
+
+        def make_sdk(runner_coro):
+            def function_tool(fn=None, *, name_override=None, description_override=None, **_kwargs):
+                def wrap(func):
+                    return SimpleNamespace(name=name_override or func.__name__, fn=func)
+                return wrap(fn) if fn is not None else wrap
+
+            return SimpleNamespace(
+                Agent=FakeAgent,
+                LitellmModel=lambda model: SimpleNamespace(model=model),
+                ModelSettings=FakeModelSettings,
+                RunHooks=FakeRunHooks,
+                RunContextWrapper=object,
+                Runner=SimpleNamespace(run=runner_coro),
+                function_tool=function_tool,
+                set_tracing_disabled=lambda _flag: None,
+                MaxTurnsExceeded=MaxTurnsExceeded,
+            )
+
+        # Case A: on turn == max_turns, on_llm_start forces submit_verdict and injects notice;
+        # submit_verdict posts and even if SDK raises MaxTurnsExceeded entering turn max_turns+1,
+        # _run_sdk_session returns cleanly with verdict_posted=True and exhausted=None.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = Store(Path(tmpdir) / "state.json")
+            cfg = _test_config(review_max_steps=2)
+            ctx = ReviewContext(config=cfg, store=store, number=50744, thread_id="1", post_to_discord=False)
+            seen_final: dict = {}
+
+            async def run_case_a(agent_obj, run_prompt, *, context, max_turns, hooks):
+                input_items = [{"role": "user", "content": run_prompt}]
+                await hooks.on_llm_start(None, agent_obj, "", input_items)
+                self.assertGreater(len(agent_obj.tools), 1)
+                await hooks.on_llm_start(None, agent_obj, "", input_items)
+                seen_final["tools"] = [t.name for t in agent_obj.tools]
+                seen_final["tool_choice"] = getattr(agent_obj.model_settings, "tool_choice", None)
+                seen_final["last_item"] = input_items[-1]
+                seen_final["resubmits"] = context.verdict_resubmits
+                context.verdict_posted = True
+                context.verdict = VERDICT_NEEDS_WORK
+                context.verdict_ready = False
+                raise MaxTurnsExceeded()
+
+            with mock.patch("contributor_bot.review_agent._load_sdk", return_value=make_sdk(run_case_a)):
+                res_a = _run_sdk_session(ctx, "review #50744", cfg)
+
+            self.assertIsNone(res_a.exhausted)
+            self.assertTrue(res_a.verdict_posted)
+            self.assertEqual(res_a.verdict, VERDICT_NEEDS_WORK)
+            self.assertEqual(seen_final["tools"], ["submit_verdict"])
+            self.assertEqual(seen_final["tool_choice"], "submit_verdict")
+            self.assertEqual(seen_final["last_item"]["content"], _FINAL_TURN_SUBMIT_NOTICE)
+            self.assertGreaterEqual(seen_final["resubmits"], 1)
+
+        # Case B: primary run raises MaxTurnsExceeded without posting -> recovery run forces submit_verdict.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = Store(Path(tmpdir) / "state.json")
+            cfg = _test_config(review_max_steps=3)
+            ctx = ReviewContext(config=cfg, store=store, number=36837, thread_id="1", post_to_discord=False)
+            run_calls: list[dict] = []
+
+            async def run_case_b(agent_obj, run_prompt, *, context, max_turns, hooks):
+                run_calls.append({
+                    "max_turns": max_turns,
+                    "tools": [t.name for t in agent_obj.tools],
+                    "tool_choice": getattr(agent_obj.model_settings, "tool_choice", None),
+                    "prompt": run_prompt,
+                })
+                if len(run_calls) == 1:
+                    raise MaxTurnsExceeded()
+                context.verdict_posted = True
+                context.verdict = VERDICT_NEEDS_WORK
+                context.verdict_ready = False
+                return SimpleNamespace(final_output="verdict submitted")
+
+            with mock.patch("contributor_bot.review_agent._load_sdk", return_value=make_sdk(run_case_b)):
+                res_b = _run_sdk_session(ctx, "review #36837", cfg)
+
+            self.assertIsNone(res_b.exhausted)
+            self.assertTrue(res_b.verdict_posted)
+            self.assertEqual(len(run_calls), 2)
+            self.assertEqual(run_calls[1]["max_turns"], 1)
+            self.assertEqual(run_calls[1]["tools"], ["submit_verdict"])
+            self.assertEqual(run_calls[1]["tool_choice"], "submit_verdict")
+            self.assertIn(_FINAL_TURN_SUBMIT_NOTICE, run_calls[1]["prompt"])
+
+    def test_rubric_tuning_covers_sdk_without_proxy_bug_and_hot_path_regex_cost(self) -> None:
+        standards_path = Path(__file__).resolve().parent.parent / "review_standards" / "LITELLM_STANDARDS.md"
+        standards_text = standards_path.read_text(encoding="utf-8")
+        for doc in (SYSTEM_PROMPT, standards_text):
+            low = doc.lower()
+            self.assertIn("llm_router", low)
+            self.assertIn("bug", low)
+            self.assertIn("regex", low)
+            self.assertIn("per-request", low)
 
 
 if __name__ == "__main__":

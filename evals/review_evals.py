@@ -472,11 +472,11 @@ def _live_prereq_error() -> str | None:
 def _run_live_case(case: EvalCase) -> dict:
     from dataclasses import replace
 
-    from contributor_bot.config import Config
+    from contributor_bot.config import get_config
     from contributor_bot.review_agent import run_review_session
     from contributor_bot.store import Store
 
-    config = replace(Config.from_env(), github_repository=case.repository)
+    config = replace(get_config(), github_repository=case.repository)
     with tempfile.TemporaryDirectory(prefix=f"aria-eval-{case.pr_number}-") as tmpdir:
         store = Store(Path(tmpdir) / "state.json")
         result = run_review_session(
