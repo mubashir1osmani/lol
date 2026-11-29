@@ -107,8 +107,9 @@ _BASE_SYSTEM_PROMPT = (
     "- Never ping the maintainer role yourself. ping_maintainer refuses unless submit_verdict marked the PR looks good.\n"
     "\n"
     "Cost and call efficiency (strict):\n"
-    "- Call review_bundle ONCE at the start; do NOT also call get_pr, list_files, or list_bot_reviews afterward (review_bundle already includes them). Only call get_ci if a check failed and you need failure annotations.\n"
-    "- Batch read_file_diff calls in parallel for the most relevant changed code files only (skip lockfiles, snapshots, and generated JSON). Never call the same read tool twice with identical arguments.\n"
+    "- Start with review_bundle and/or pr_summary ONCE (do NOT also call get_pr, list_files, or list_bot_reviews afterward). Only call get_ci if a check failed and you need failure annotations.\n"
+    "- NEVER pull full raw diffs or entire files by default. Pull minimal changed hunks on demand with pr_hunks (whitespace-only edits and large deletions are collapsed, and lockfiles/generated/vendor/snapshot/minified/binary files are skipped by default). Use symbol to inspect a single function or class at head or base instead of full read_file, and use grep to search across changed files. Fall back to read_file_diff or read_file only when needed.\n"
+    "- Batch parallel pr_hunks / symbol calls for the most relevant changed code files only. Never call the same read tool twice with identical arguments.\n"
     "- Aim to finish and call submit_verdict within 4 to 6 tool turns."
 )
 
@@ -160,6 +161,10 @@ _READ_ONLY_DEDUPE_TOOLS = frozenset({
     "get_pr",
     "get_issue",
     "list_files",
+    "pr_summary",
+    "pr_hunks",
+    "symbol",
+    "grep",
     "read_file_diff",
     "read_file",
     "search_code",
@@ -440,11 +445,46 @@ TOOLS = [
         {"number": {"type": "integer"}},
         ["number"],
     ),
+    _tool(
+        "pr_summary",
+        "Compact PR file overview with +/- counts, language, category (code/test/docs/config/lockfile/generated/vendor/snapshot/minified/binary), and skipped-by-default flags. Start here before pulling hunks.",
+        {},
+    ),
+    _tool(
+        "pr_hunks",
+        "Read only changed hunks for one PR file with minimal context (default 2 lines), collapsing whitespace-only changes and large deletions and skipping lockfiles/generated/vendor/snapshot/minified/binary by default.",
+        {
+            "path": {"type": "string"},
+            "context": {"type": "integer"},
+            "include_skipped": {"type": "boolean"},
+        },
+        ["path"],
+    ),
+    _tool(
+        "symbol",
+        "Fetch a single function, method (Class.method), or class from a file at head or base instead of reading the whole file.",
+        {
+            "path": {"type": "string"},
+            "name": {"type": "string"},
+            "ref": {"type": "string", "enum": ["head", "base"]},
+        },
+        ["path", "name"],
+    ),
+    _tool(
+        "grep",
+        "Search a regex or literal pattern across changed PR files (skipping lockfiles/generated/binary by default).",
+        {
+            "pattern": {"type": "string"},
+            "ignore_case": {"type": "boolean"},
+            "include_skipped": {"type": "boolean"},
+        },
+        ["pattern"],
+    ),
     _tool("list_files", "List files changed in the pull request.", {}),
-    _tool("read_file_diff", "Read one changed file's patch.", {"path": {"type": "string"}}, ["path"]),
+    _tool("read_file_diff", "Read one changed file's compacted patch (prefer pr_hunks).", {"path": {"type": "string"}}, ["path"]),
     _tool(
         "read_file",
-        "Read a full file at the pull request head or base. Use this to inspect surrounding code outside the diff for root-cause analysis.",
+        "Read a full file at the pull request head or base (prefer symbol for single functions/classes).",
         {"path": {"type": "string"}, "ref": {"type": "string", "enum": ["head", "base"]}},
         ["path", "ref"],
     ),
@@ -534,6 +574,7 @@ class ReviewContext:
     pr_title: str = ""
     dedupe_repeated_tool_outputs: bool = False
     file_contents_cache: dict = field(default_factory=dict)
+    raw_file_cache: dict = field(default_factory=dict)
     search_cache: dict = field(default_factory=dict)
     seen_tool_calls: set = field(default_factory=set)
 
@@ -671,14 +712,105 @@ def tool_list_files(ctx: ReviewContext, _args: dict) -> str:
     return _json({"files": files, "truncated": len(_files(ctx)) > 80})
 
 
-def tool_read_file_diff(ctx: ReviewContext, args: dict) -> str:
+def _raw_file_text(ctx: ReviewContext, path: str, ref_name: str) -> tuple[str | None, str | None]:
+    """Fetch and cache full decoded text of ``path`` at ``head`` or ``base`` once per review."""
+    cache_key = (path, ref_name)
+    if cache_key in ctx.raw_file_cache:
+        return ctx.raw_file_cache[cache_key]
+    pull = _snapshot(ctx)
+    sha = pull.head_sha if ref_name == "head" else pull.base_sha
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return None, "could not resolve that ref"
+    quoted = quote(path, safe="/")
+    payload = github_get_json(
+        f"{GITHUB_API}/repos/{ctx.config.github_repository}/contents/{quoted}?ref={sha}",
+        ctx.config.effective_github_token,
+        pace=True,
+    )
+    if not isinstance(payload, dict):
+        return None, "GitHub did not return a file"
+    if payload.get("encoding") != "base64" or not isinstance(payload.get("content"), str):
+        outcome = (None, "(file is too large or not text)")
+        ctx.raw_file_cache[cache_key] = outcome
+        return outcome
+    try:
+        text = base64.b64decode(payload["content"], validate=False).decode("utf-8", errors="replace")
+    except (ValueError, TypeError):
+        return None, "could not decode that file"
+    outcome = (text, None)
+    ctx.raw_file_cache[cache_key] = outcome
+    return outcome
+
+
+def tool_pr_summary(ctx: ReviewContext, _args: dict) -> str:
+    from .difftool import pr_summary
+
+    return _json(pr_summary(_files(ctx)))
+
+
+def tool_pr_hunks(ctx: ReviewContext, args: dict) -> str:
+    from .difftool import DEFAULT_HUNK_CONTEXT, pr_hunks
+
     path = _safe_path(args.get("path"))
-    for item in _files(ctx):
-        if item.get("filename") != path:
-            continue
-        patch = item.get("patch") if isinstance(item.get("patch"), str) else ""
-        return _json(summarize_large_diff(path, patch))
-    return _json({"error": "that file is not in the pull request diff"})
+    raw_ctx = args.get("context", DEFAULT_HUNK_CONTEXT)
+    try:
+        ctx_lines = int(raw_ctx) if raw_ctx is not None else DEFAULT_HUNK_CONTEXT
+    except (TypeError, ValueError):
+        ctx_lines = DEFAULT_HUNK_CONTEXT
+    include_skipped = bool(args.get("include_skipped", False))
+    return _json(pr_hunks(_files(ctx), path, context=ctx_lines, include_skipped=include_skipped))
+
+
+def tool_symbol(ctx: ReviewContext, args: dict) -> str:
+    from .difftool import extract_symbol
+
+    path = _safe_path(args.get("path"))
+    name = args.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return _json({"error": "symbol name is required"})
+    ref_name = str(args.get("ref") or "head").strip().lower()
+    if ref_name not in {"head", "base"}:
+        return _json({"error": "ref must be head or base"})
+    text, err = _raw_file_text(ctx, path, ref_name)
+    if text is None:
+        return _json({"path": path, "ref": ref_name, "error": err or "file unavailable"})
+    return _json(extract_symbol(text, path, name.strip(), ref=ref_name))
+
+
+def tool_grep(ctx: ReviewContext, args: dict) -> str:
+    from .difftool import grep_changed_files
+
+    pattern = args.get("pattern")
+    if not isinstance(pattern, str) or not pattern.strip():
+        return _json({"error": "pattern is required"})
+    ignore_case = bool(args.get("ignore_case", True))
+    include_skipped = bool(args.get("include_skipped", False))
+    cached_head = {
+        path: text
+        for (path, ref_name), (text, _err) in ctx.raw_file_cache.items()
+        if ref_name == "head" and isinstance(text, str)
+    }
+    return _json(
+        grep_changed_files(
+            _files(ctx),
+            pattern,
+            content_map=cached_head or None,
+            ignore_case=ignore_case,
+            include_skipped=include_skipped,
+        )
+    )
+
+
+def tool_read_file_diff(ctx: ReviewContext, args: dict) -> str:
+    from .difftool import pr_hunks
+
+    path = _safe_path(args.get("path"))
+    hunk_res = pr_hunks(_files(ctx), path)
+    if "error" in hunk_res:
+        return _json({"error": "that file is not in the pull request diff"})
+    payload = dict(hunk_res)
+    payload["patch"] = hunk_res.get("diff") or "(no patch text)"
+    return _json(payload)
 
 
 def tool_read_file(ctx: ReviewContext, args: dict) -> str:
@@ -689,26 +821,13 @@ def tool_read_file(ctx: ReviewContext, args: dict) -> str:
     cache_key = (path, ref_name)
     if cache_key in ctx.file_contents_cache:
         return _json(ctx.file_contents_cache[cache_key])
-    pull = _snapshot(ctx)
-    sha = pull.head_sha if ref_name == "head" else pull.base_sha
-    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-        return _json({"error": "could not resolve that ref"})
-    quoted = quote(path, safe="/")
-    payload = github_get_json(
-        f"{GITHUB_API}/repos/{ctx.config.github_repository}/contents/{quoted}?ref={sha}",
-        ctx.config.effective_github_token,
-        pace=True,
-    )
-    if not isinstance(payload, dict):
-        return _json({"error": "GitHub did not return a file"})
-    if payload.get("encoding") != "base64" or not isinstance(payload.get("content"), str):
-        result = {"path": path, "ref": ref_name, "text": "(file is too large or not text)"}
-        ctx.file_contents_cache[cache_key] = result
-        return _json(result)
-    try:
-        text = base64.b64decode(payload["content"], validate=False).decode("utf-8", errors="replace")
-    except (ValueError, TypeError):
-        return _json({"error": "could not decode that file"})
+    text, err = _raw_file_text(ctx, path, ref_name)
+    if text is None:
+        if err == "(file is too large or not text)":
+            result = {"path": path, "ref": ref_name, "text": err}
+            ctx.file_contents_cache[cache_key] = result
+            return _json(result)
+        return _json({"error": err or "GitHub did not return a file"})
     shown = text[:MAX_READ_FILE_CHARS]
     result = {"path": path, "ref": ref_name, "truncated": len(text) > len(shown), "text": shown}
     ctx.file_contents_cache[cache_key] = result
@@ -843,13 +962,25 @@ def tool_review_bundle(ctx: ReviewContext, _args: dict) -> str:
         logging.warning("File list for #%s is unavailable: %s", ctx.number, error)
         listed = []
         file_error = "file list unavailable"
+    from .difftool import classify_file, pr_summary
+
     for item in listed[:40]:
+        fname = item.get("filename")
+        finfo = classify_file(
+            str(fname or ""),
+            patch=item.get("patch") if isinstance(item.get("patch"), str) else None,
+            status=str(item.get("status") or ""),
+        )
         files.append({
-            "path": item.get("filename"),
+            "path": fname,
             "status": item.get("status"),
             "additions": item.get("additions"),
             "deletions": item.get("deletions"),
+            "category": finfo["category"],
+            "language": finfo["language"],
+            "skip_by_default": finfo["skip_by_default"],
         })
+    summary_overview = pr_summary(listed) if listed else {}
     signals = analyze_pr_files(listed) if listed else {}
     body = getattr(pull, "body", "") or ""
     linked_issues = extract_linked_issue_numbers(
@@ -871,6 +1002,12 @@ def tool_review_bundle(ctx: ReviewContext, _args: dict) -> str:
         "bots": bots,
         "files": files,
         "file_count": len(listed),
+        "pr_summary": {
+            "reviewable_files": summary_overview.get("reviewable_files", 0),
+            "skipped_files": summary_overview.get("skipped_files", 0),
+            "by_category": summary_overview.get("by_category", {}),
+            "by_language": summary_overview.get("by_language", {}),
+        },
         "linked_issues": linked_issues,
         "standards_signals": signals,
     }
@@ -1044,6 +1181,10 @@ def tool_ping_maintainer(ctx: ReviewContext, _args: dict) -> str:
 _HANDLERS = {
     "get_pr": tool_get_pr,
     "get_issue": tool_get_issue,
+    "pr_summary": tool_pr_summary,
+    "pr_hunks": tool_pr_hunks,
+    "symbol": tool_symbol,
+    "grep": tool_grep,
     "list_files": tool_list_files,
     "read_file_diff": tool_read_file_diff,
     "read_file": tool_read_file,
@@ -1586,6 +1727,26 @@ def _sdk_tools(sdk) -> list:
     def get_issue(ctx, number: int):
         return execute_tool(ctx.context, "get_issue", {"number": number})
 
+    def pr_summary(ctx):
+        return execute_tool(ctx.context, "pr_summary", {})
+
+    def pr_hunks(ctx, path: str, context: int = 2, include_skipped: bool = False):
+        return execute_tool(
+            ctx.context,
+            "pr_hunks",
+            {"path": path, "context": context, "include_skipped": include_skipped},
+        )
+
+    def symbol(ctx, path: str, name: str, ref: str = "head"):
+        return execute_tool(ctx.context, "symbol", {"path": path, "name": name, "ref": ref})
+
+    def grep(ctx, pattern: str, ignore_case: bool = True, include_skipped: bool = False):
+        return execute_tool(
+            ctx.context,
+            "grep",
+            {"pattern": pattern, "ignore_case": ignore_case, "include_skipped": include_skipped},
+        )
+
     def list_files(ctx):
         return execute_tool(ctx.context, "list_files", {})
 
@@ -1632,11 +1793,15 @@ def _sdk_tools(sdk) -> list:
         return execute_tool(ctx.context, "ping_maintainer", {})
 
     specs = [
+        (pr_summary, "pr_summary", "Compact PR file summary with +/- counts, language, classification (code/test/docs/config/lockfile/generated/vendor/snapshot/minified/binary), and skipped-by-default flags. Start here."),
+        (pr_hunks, "pr_hunks", "Read only changed hunks for one PR file with minimal context (default 2), collapsing whitespace-only edits and large deletions and skipping noisy files by default."),
+        (symbol, "symbol", "Fetch just one function, method (Class.method), or class from head or base instead of reading the full file."),
+        (grep, "grep", "Search a regex or literal pattern across changed PR files (skipping lockfiles/generated/binary by default)."),
         (get_pr, "get_pr", "Read pull request metadata: title, body preview, linked issues, draft, mergeability, head and base shas, author."),
         (get_issue, "get_issue", "Read a linked GitHub issue in this repository (title, body, labels, and recent comments) for root-cause analysis."),
         (list_files, "list_files", "List files changed in the pull request."),
-        (read_file_diff, "read_file_diff", "Read one changed file's patch."),
-        (read_file, "read_file", "Read a full file at the pull request head or base. Use this to inspect surrounding code outside the diff for root-cause analysis."),
+        (read_file_diff, "read_file_diff", "Read one changed file's compacted patch (prefer pr_hunks)."),
+        (read_file, "read_file", "Read a full file at the pull request head or base (prefer symbol for single functions/classes)."),
         (search_code, "search_code", "Search code in this repository only."),
         (list_bot_reviews, "list_bot_reviews", "List Bugbot, Greptile, and Veria review threads and whether they re-reviewed the latest commit."),
         (review_bundle, "review_bundle", "One call for the maintainer gate: bot re-reviews, unresolved findings, CI, linked issues, body preview, standards signals, and the file list. Prefer this over separate lookups."),
