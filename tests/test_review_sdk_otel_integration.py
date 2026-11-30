@@ -7,10 +7,15 @@ Integration tests using the real `openai-agents` SDK `Agent()` and real `opentel
 
 from __future__ import annotations
 
+import asyncio
+import copy
+import dataclasses
 import importlib.util
 import json
 import os
+import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -155,6 +160,83 @@ class OfflineReviewSDKAndOtelFixTests(unittest.TestCase):
         self.assertEqual(tracing.AGENT_SUPPORT, "aria-support")
         self.assertEqual(tracing.AGENT_ROUTER, "aria-router")
         self.assertEqual(tracing.AGENT_ENGAGEMENT, "aria-engagement")
+
+    def test_build_litellm_parent_metadata_converts_live_span_with_lock_to_non_recording_span(self) -> None:
+        """Offline regression test: lock-bearing live spans become deepcopy-safe NonRecordingSpans."""
+        tracing._reset_tracing_state()
+        self.addCleanup(tracing._reset_tracing_state)
+
+        @dataclasses.dataclass(frozen=True)
+        class _FakeSpanContext:
+            trace_id: int
+            span_id: int
+            is_valid: bool = True
+
+        class _FakeNonRecordingSpan:
+            def __init__(self, context: _FakeSpanContext) -> None:
+                self._context = context
+
+            def get_span_context(self) -> _FakeSpanContext:
+                return self._context
+
+        class _FakeLiveSpan:
+            def __init__(self, trace_id: int, span_id: int) -> None:
+                self._lock = threading.Lock()
+                self._context = _FakeSpanContext(trace_id=trace_id, span_id=span_id)
+
+            def get_span_context(self) -> _FakeSpanContext:
+                return self._context
+
+        @dataclasses.dataclass
+        class _FakeModelSettings:
+            metadata: dict[str, str] | None = None
+            extra_args: dict[str, object] | None = None
+
+        fake_trace_mod = types.ModuleType("opentelemetry.trace")
+        fake_trace_mod.NonRecordingSpan = _FakeNonRecordingSpan
+
+        live_span = _FakeLiveSpan(trace_id=0xABCDEF123456, span_id=0x11223344)
+        with self.assertRaises(TypeError):
+            copy.deepcopy(live_span)
+
+        sid = f"{tracing.AGENT_PR_REVIEW}:BerriAI/litellm#50"
+        trace_meta = tracing.build_sdk_trace_metadata(tracing.AGENT_PR_REVIEW, session_id=sid)
+
+        with mock.patch.dict(sys.modules, {"opentelemetry.trace": fake_trace_mod}):
+            parent_meta = tracing.build_litellm_parent_metadata(trace_meta, parent_span=live_span)
+            self.assertIsNotNone(parent_meta)
+            meta_span = parent_meta["litellm_parent_otel_span"]
+            self.assertIsInstance(meta_span, _FakeNonRecordingSpan)
+            self.assertEqual(meta_span.get_span_context().trace_id, live_span.get_span_context().trace_id)
+            self.assertEqual(meta_span.get_span_context().span_id, live_span.get_span_context().span_id)
+            self.assertEqual(tracing._lookup_trace_session(live_span.get_span_context().trace_id), sid)
+
+            settings = _FakeModelSettings(
+                metadata=trace_meta,
+                extra_args={"litellm_metadata": parent_meta},
+            )
+            copied = copy.deepcopy(settings)
+            as_dict = dataclasses.asdict(settings)
+            self.assertIsInstance(copied.extra_args["litellm_metadata"]["litellm_parent_otel_span"], _FakeNonRecordingSpan)
+            self.assertEqual(
+                as_dict["extra_args"]["litellm_metadata"]["litellm_parent_otel_span"].get_span_context(),
+                live_span.get_span_context(),
+            )
+
+            # Incoming live span already in metadata is converted the same way.
+            incoming_live = _FakeLiveSpan(trace_id=0x998877665544, span_id=0x55667788)
+            incoming_meta = tracing.build_litellm_parent_metadata(
+                {"session_id": "incoming:session", "litellm_parent_otel_span": incoming_live}
+            )
+            self.assertIsNotNone(incoming_meta)
+            converted = incoming_meta["litellm_parent_otel_span"]
+            self.assertIsInstance(converted, _FakeNonRecordingSpan)
+            self.assertEqual(converted.get_span_context(), incoming_live.get_span_context())
+            self.assertEqual(
+                tracing._lookup_trace_session(incoming_live.get_span_context().trace_id),
+                "incoming:session",
+            )
+            copy.deepcopy(incoming_meta)
 
 
 @unittest.skipUnless(HAS_OTEL, "opentelemetry-sdk not installed")
@@ -527,6 +609,123 @@ class RealSDKAndOtelEndToEndSmokeTests(unittest.TestCase):
         self.assertEqual(session_attrs["review.cache_creation_tokens"], 8_000)
         self.assertTrue(session_attrs["review.fallback_used"])
         self.assertIn("sonnet", str(session_attrs["review.model"]).lower())
+
+    def test_runner_run_with_real_otel_span_and_litellm_mock_response_succeeds(self) -> None:
+        """Regression test for PR #50 crash: real OTel SDK span + ModelSettings + Runner.run + LitellmModel."""
+        import agents
+        from agents import Agent, ModelSettings, Runner
+        from agents.extensions.models.litellm_model import LitellmModel
+        from opentelemetry import trace
+
+        agents.set_tracing_disabled(True)
+        model_name = "anthropic/claude-sonnet-4-5"
+        sid = f"{tracing.AGENT_PR_REVIEW}:BerriAI/litellm#55199"
+        tracer = self.provider.get_tracer("litellm")
+
+        with tracing.agent_span(tracing.AGENT_PR_REVIEW, session_id=sid):
+            with tracing.child_span("pr_review_session"):
+                real_span = tracing.current_otel_span()
+                self.assertIsNotNone(real_span)
+                with self.assertRaises(TypeError):
+                    copy.deepcopy(real_span)
+
+                trace_metadata = tracing.build_sdk_trace_metadata(
+                    tracing.AGENT_PR_REVIEW,
+                    session_id=sid,
+                    extra={"repository": "BerriAI/litellm", "pr_number": 55199, "thread_id": "1576292666428104899"},
+                )
+                parent_meta = tracing.build_litellm_parent_metadata(
+                    trace_metadata,
+                    parent_span=real_span,
+                )
+                self.assertIsNotNone(parent_meta)
+                meta_span = parent_meta["litellm_parent_otel_span"]
+                self.assertIsInstance(meta_span, trace.NonRecordingSpan)
+                self.assertEqual(
+                    meta_span.get_span_context().trace_id,
+                    real_span.get_span_context().trace_id,
+                )
+                self.assertEqual(
+                    meta_span.get_span_context().span_id,
+                    real_span.get_span_context().span_id,
+                )
+
+                # Incoming live span already in metadata is also converted to NonRecordingSpan.
+                incoming_meta = tracing.build_litellm_parent_metadata(
+                    {"session_id": sid, "litellm_parent_otel_span": real_span},
+                )
+                self.assertIsNotNone(incoming_meta)
+                incoming_span = incoming_meta["litellm_parent_otel_span"]
+                self.assertIsInstance(incoming_span, trace.NonRecordingSpan)
+                self.assertEqual(
+                    incoming_span.get_span_context().trace_id,
+                    real_span.get_span_context().trace_id,
+                )
+                self.assertEqual(
+                    incoming_span.get_span_context().span_id,
+                    real_span.get_span_context().span_id,
+                )
+
+                extra_args: dict[str, object] = {
+                    "cache_control_injection_points": review_llm.anthropic_cache_injection_points(model_name),
+                    "litellm_metadata": parent_meta,
+                    "mock_response": "looks good.",
+                }
+                model_settings = ModelSettings(
+                    max_tokens=review_agent.MODEL_OUTPUT_TOKENS,
+                    metadata=trace_metadata,
+                    temperature=0.2,
+                    extra_args=extra_args,
+                )
+
+                copied_settings = copy.deepcopy(model_settings)
+                copied_span = copied_settings.extra_args["litellm_metadata"]["litellm_parent_otel_span"]
+                self.assertIsInstance(copied_span, trace.NonRecordingSpan)
+                self.assertEqual(
+                    copied_span.get_span_context().trace_id,
+                    real_span.get_span_context().trace_id,
+                )
+                self.assertEqual(
+                    copied_span.get_span_context().span_id,
+                    real_span.get_span_context().span_id,
+                )
+                settings_dict = dataclasses.asdict(model_settings)
+                self.assertIn("litellm_metadata", settings_dict["extra_args"])
+
+                agent = Agent(
+                    name="litellm-review",
+                    instructions="Reply concisely.",
+                    model=LitellmModel(model=model_name),
+                    model_settings=model_settings,
+                )
+                clean_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.endswith(("_API_KEY", "_TOKEN")) and k not in {"LENS_URL", "LENS_TRACING_KEY"}
+                }
+                with mock.patch.dict(os.environ, clean_env, clear=True):
+                    result = asyncio.run(Runner.run(agent, "Check PR #55199", max_turns=2))
+                self.assertEqual(result.final_output, "looks good.")
+
+                # Confirm session.id inheritance (PR #64) still works when parenting off meta_span on a bare thread.
+                def _emit_child_on_bare_thread() -> None:
+                    self.assertFalse(trace.get_current_span().get_span_context().is_valid)
+                    child = tracer.start_span("litellm_request", context=trace.set_span_in_context(meta_span))
+                    child.set_attribute(tracing.OPENINFERENCE_SPAN_KIND_ATTR, "LLM")
+                    child.end()
+
+                t = threading.Thread(target=_emit_child_on_bare_thread)
+                t.start()
+                t.join(timeout=5.0)
+
+        self.assertTrue(self.provider.force_flush())
+        spans = self.exporter.get_finished_spans()
+        root = next(s for s in spans if s.parent is None)
+        session = next(s for s in spans if s.name == "pr_review_session")
+        llm = next(s for s in spans if s.name == "litellm_request")
+        self.assertEqual(llm.context.trace_id, root.context.trace_id)
+        self.assertEqual(llm.parent.span_id, session.context.span_id)
+        self.assertEqual(dict(llm.attributes or {}).get(tracing.OPENINFERENCE_SESSION_ID_ATTR), sid)
 
 
 if __name__ == "__main__":
