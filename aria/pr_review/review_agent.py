@@ -375,6 +375,9 @@ class AgentResult:
     escalated: bool = False
     author_id: int | None = None
     pr_title: str = ""
+    posted_body: str = ""
+    snapshot: object = None
+    files: list = field(default_factory=list)
 
 
 def _attr(obj, key):
@@ -713,6 +716,7 @@ class ReviewContext:
     verdict_bullets: list = field(default_factory=list)
     verdict_summary: str = ""
     verdict_praise: str = ""
+    verdict_posted_body: str = ""
     verdict_reviewer_notes: list = field(default_factory=list)
     verdict_resubmits: int = 0
     strict_rubric_verifier: bool = False
@@ -2032,6 +2036,8 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
     role_id = ctx.config.review_maintainer_role_id
     if ctx.post_to_discord:
         chunks = split_discord_messages(body)
+        if chunks:
+            ctx.verdict_posted_body = chunks[0]
         tag = tag_line(user_id, role_id, ready=ready)
         if tag:
             chunks.append(tag)
@@ -3420,6 +3426,9 @@ def run_review_session(
                 result.findings = list(ctx.verdict_findings)
                 result.bullets = list(ctx.verdict_bullets)
                 result.posted_message_ids = list(ctx.posted_ids)
+                result.posted_body = ctx.verdict_posted_body
+                result.snapshot = ctx.snapshot
+                result.files = list(ctx.files or ())
                 if ctx.snapshot is not None:
                     if isinstance(getattr(ctx.snapshot, "head_sha", ""), str):
                         result.head_sha = ctx.snapshot.head_sha

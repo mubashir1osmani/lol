@@ -143,6 +143,25 @@ class Config:
     review_lifecycle_poll_seconds: int = 600
     review_commit_poll_seconds: int = 180
     litellm_mirror_path: str = ""
+    e2e_sandbox_enabled: bool = False
+    render_api_key: str | None = field(default=None, repr=False)
+    render_workspace_id: str | None = field(default=None, repr=False)
+    e2e_sandbox_plan: str = "4c-8g"
+    e2e_max_concurrent: int = 2
+    e2e_sandbox_timeout_seconds: int = 900
+    e2e_install_timeout_seconds: int = 600
+    e2e_boot_timeout_seconds: int = 120
+    e2e_requests_timeout_seconds: int = 120
+    e2e_tests_timeout_seconds: int = 300
+    e2e_snapshot_name: str = "aria-e2e-base-main"
+    e2e_snapshot_time: str = "04:00"
+    e2e_snapshot_ttl_seconds: int = 604800
+    e2e_sweep_interval_seconds: int = 3600
+    e2e_judge_model: str = ""
+
+    @property
+    def e2e_sandbox_active(self) -> bool:
+        return bool(self.e2e_sandbox_enabled and self.render_api_key)
 
     @property
     def github_oauth_enabled(self) -> bool:
@@ -255,6 +274,25 @@ def get_config(env: dict[str, str] | None = None) -> Config:
     support_kb_refresh_hours = _bounded_int(values, "SUPPORT_KB_REFRESH_HOURS", 12, 1, 168)
     review_lifecycle_poll_seconds = _bounded_int(values, "REVIEW_LIFECYCLE_POLL_SECONDS", 600, 60, 86400)
     review_commit_poll_seconds = _bounded_int(values, "REVIEW_COMMIT_POLL_SECONDS", 180, 60, 86400)
+    e2e_sandbox_enabled = _flag(values, "E2E_SANDBOX_ENABLED", False)
+    render_api_key = values.get("RENDER_API_KEY", "").strip() or None
+    render_workspace_id = values.get("RENDER_WORKSPACE_ID", "").strip() or None
+    e2e_sandbox_plan = values.get("E2E_SANDBOX_PLAN", "").strip() or "4c-8g"
+    if e2e_sandbox_plan not in {"1c-2g", "2c-4g", "4c-8g", "8c-16g"}:
+        raise ValueError("E2E_SANDBOX_PLAN must be one of: 1c-2g, 2c-4g, 4c-8g, 8c-16g")
+    e2e_max_concurrent = _bounded_int(values, "E2E_MAX_CONCURRENT", 2, 1, 4)
+    e2e_sandbox_timeout_seconds = _bounded_int(values, "E2E_SANDBOX_TIMEOUT_SECONDS", 900, 120, 3600)
+    e2e_install_timeout_seconds = _bounded_int(values, "E2E_INSTALL_TIMEOUT_SECONDS", 600, 60, 2400)
+    e2e_boot_timeout_seconds = _bounded_int(values, "E2E_BOOT_TIMEOUT_SECONDS", 120, 30, 600)
+    e2e_requests_timeout_seconds = _bounded_int(values, "E2E_REQUESTS_TIMEOUT_SECONDS", 120, 30, 600)
+    e2e_tests_timeout_seconds = _bounded_int(values, "E2E_TESTS_TIMEOUT_SECONDS", 300, 30, 1200)
+    e2e_snapshot_name = values.get("E2E_SNAPSHOT_NAME", "").strip() or "aria-e2e-base-main"
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", e2e_snapshot_name) or e2e_snapshot_name.startswith("snp-"):
+        raise ValueError("E2E_SNAPSHOT_NAME must be 1-80 safe characters and cannot start with snp-")
+    e2e_snapshot_time = _clock(values, "E2E_SNAPSHOT_TIME", "04:00")
+    e2e_snapshot_ttl_seconds = _bounded_int(values, "E2E_SNAPSHOT_TTL_SECONDS", 604800, 3600, 2592000)
+    e2e_sweep_interval_seconds = _bounded_int(values, "E2E_SWEEP_INTERVAL_SECONDS", 3600, 300, 86400)
+    e2e_judge_model = _optional_model(values, "E2E_JUDGE_MODEL")
 
     return Config(
         discord_token=token,
@@ -345,6 +383,21 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         review_lifecycle_poll_seconds=review_lifecycle_poll_seconds,
         review_commit_poll_seconds=review_commit_poll_seconds,
         litellm_mirror_path=values.get("LITELLM_MIRROR_PATH", "").strip(),
+        e2e_sandbox_enabled=e2e_sandbox_enabled,
+        render_api_key=render_api_key,
+        render_workspace_id=render_workspace_id,
+        e2e_sandbox_plan=e2e_sandbox_plan,
+        e2e_max_concurrent=e2e_max_concurrent,
+        e2e_sandbox_timeout_seconds=e2e_sandbox_timeout_seconds,
+        e2e_install_timeout_seconds=e2e_install_timeout_seconds,
+        e2e_boot_timeout_seconds=e2e_boot_timeout_seconds,
+        e2e_requests_timeout_seconds=e2e_requests_timeout_seconds,
+        e2e_tests_timeout_seconds=e2e_tests_timeout_seconds,
+        e2e_snapshot_name=e2e_snapshot_name,
+        e2e_snapshot_time=e2e_snapshot_time,
+        e2e_snapshot_ttl_seconds=e2e_snapshot_ttl_seconds,
+        e2e_sweep_interval_seconds=e2e_sweep_interval_seconds,
+        e2e_judge_model=e2e_judge_model,
     )
 
 

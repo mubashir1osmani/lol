@@ -307,6 +307,12 @@ CREATE TABLE IF NOT EXISTS feedback_state (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS e2e_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -2697,6 +2703,34 @@ class Store:
             )
             self._conn.commit()
         return cursor.rowcount > 0
+
+    def get_e2e_meta(self, key: str) -> str | None:
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM e2e_meta WHERE key = ?",
+                (clean_key,),
+            ).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_e2e_meta(self, key: str, value: str, updated_at: str) -> None:
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            raise ValueError("e2e_meta key must be non-empty")
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO e2e_meta (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_key, str(value), str(updated_at)),
+            )
+            self._conn.commit()
 
     def reviewed_threads_since(
         self,

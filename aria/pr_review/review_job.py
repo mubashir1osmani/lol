@@ -253,6 +253,58 @@ def _record_request_outcome(
         logging.warning("Could not update review_requests status for #%s (msg %s)", number, message_id)
 
 
+def _trigger_e2e_if_enabled(
+    config: Config,
+    store: Store,
+    *,
+    pr_number: int,
+    thread_id: str,
+    review_message_id: str,
+    snapshot: object = None,
+    files: list | tuple | None = None,
+    verdict: str = "",
+    existing_content: str | None = None,
+) -> None:
+    """Invoke post-review E2E decision + sandbox runner when E2E_SANDBOX_ENABLED is active."""
+    if not getattr(config, "e2e_sandbox_enabled", False):
+        return
+    from aria.pr_review.e2e_sandbox import check_e2e_enabled, maybe_run_e2e_after_review
+    from aria.pr_review.reviews import files_from_unified_diff
+
+    active, _reason = check_e2e_enabled(config)
+    if not active:
+        return
+    try:
+        title = str(getattr(snapshot, "title", "") or "")
+        body = str(getattr(snapshot, "body", "") or "")
+        diff = str(getattr(snapshot, "diff", "") or "")
+        draft = bool(getattr(snapshot, "draft", False))
+        merged = bool(getattr(snapshot, "merged", False))
+        state = str(getattr(snapshot, "state", "open") or "open")
+        file_list = list(files or ())
+        if not file_list and diff:
+            file_list = [f.get("filename", "") for f in files_from_unified_diff(diff) if isinstance(f, dict)]
+        maybe_run_e2e_after_review(
+            config,
+            store,
+            pr_number=pr_number,
+            thread_id=thread_id,
+            review_message_id=review_message_id,
+            title=title,
+            body=body,
+            diff=diff,
+            files=file_list,
+            draft=draft,
+            merged=merged,
+            state=state,
+            verdict=verdict,
+            existing_content=existing_content,
+            background=True,
+        )
+    except Exception:
+        logging.exception("Post-review E2E trigger failed for #%s; review result preserved", pr_number)
+
+
 def perform_review(
     config: Config,
     store: Store,
@@ -571,6 +623,18 @@ def _perform_review(
             verdict=verdict or None,
         )
         _record_request_outcome(store, repository, number, request_message_id, status="done", increment_attempts=True)
+        if result.verdict_posted and primary_msg_id:
+            _trigger_e2e_if_enabled(
+                config,
+                store,
+                pr_number=number,
+                thread_id=thread_id,
+                review_message_id=primary_msg_id,
+                snapshot=getattr(result, "snapshot", None),
+                files=getattr(result, "files", None),
+                verdict=verdict,
+                existing_content=getattr(result, "posted_body", None) or None,
+            )
     if result.verdict_posted:
         log_decision(
             "review_verdict_posted" if post_to_discord else "review_verdict_collected",
@@ -632,6 +696,9 @@ def _perform_review(
         "exhausted": getattr(result, "exhausted", None),
         "posted_message_id": primary_msg_id,
         "posted_message_ids": posted_ids,
+        "posted_body": getattr(result, "posted_body", "") or "",
+        "snapshot": getattr(result, "snapshot", None),
+        "files": list(getattr(result, "files", ()) or ()),
         "detail": result.text,
     }
 
@@ -1580,6 +1647,8 @@ def _execute_review_plan_body(
                         fallback_used=bool(res.get("fallback_used", False)),
                         escalated=bool(res.get("escalated", False)),
                         thread_id=resolved_thread_id,
+                        snapshot=res.get("snapshot"),
+                        files=list(res.get("files") or ()),
                     )
             elif res_status == "cooldown":
                 outcome = PRReviewOutcome(
@@ -1670,6 +1739,18 @@ def _execute_review_plan_body(
                 store, repository, outcome.number, message_id or None,
                 status="done", increment_attempts=True,
             )
+            if posted_ids and not config.review_dry_run:
+                _trigger_e2e_if_enabled(
+                    config,
+                    store,
+                    pr_number=outcome.number,
+                    thread_id=resolved_thread_id,
+                    review_message_id=posted_ids[0],
+                    snapshot=getattr(outcome, "snapshot", None),
+                    files=getattr(outcome, "files", None),
+                    verdict=outcome.verdict or "",
+                    existing_content=chunks_to_post[0] if chunks_to_post else None,
+                )
         elif outcome.status in {"error", "budget"}:
             _record_request_outcome(
                 store, repository, outcome.number, message_id or None,

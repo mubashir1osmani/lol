@@ -133,7 +133,7 @@ def handle_routed_message(
                 plan_complete_fn=plan_complete_fn,
                 compose_complete_fn=compose_complete_fn,
             )
-            if cost_tracker.llm_calls > 0:
+            if cost_tracker.llm_calls > 0 or cost_tracker.sandbox_runs > 0:
                 span.set_attributes(cost_tracker.span_attributes())
             span.set_output(outcome or {"handled": True})
 
@@ -220,7 +220,7 @@ def handle_thread_followup(config: Config, store: Store, message: dict) -> None:
     ) as span:
         with cost_tracking_scope(getattr(config, "review_max_cost_usd", 1.0)) as cost_tracker:
             handle_thread_message(config, store, message)
-            if cost_tracker.llm_calls > 0:
+            if cost_tracker.llm_calls > 0 or cost_tracker.sandbox_runs > 0:
                 span.set_attributes(cost_tracker.span_attributes())
             span.set_output({"thread_id": channel_id, "pr_numbers": numbers})
 

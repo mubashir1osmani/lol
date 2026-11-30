@@ -289,6 +289,20 @@ def start_contributor_roles(config):
             "PR review agent is on for %s using %s. It only posts in Discord.",
             ", ".join(config.review_channel_ids), config.review_model,
         )
+    if config.e2e_sandbox_enabled:
+        if not config.render_api_key:
+            logging.warning(
+                "E2E_SANDBOX_ENABLED=true but RENDER_API_KEY is unset; E2E PR sandbox testing is disabled."
+            )
+        else:
+            logging.info(
+                "E2E PR sandbox testing is on (plan=%s, max_concurrent=%d, snapshot=%s at %s UTC, sweep every %ds).",
+                config.e2e_sandbox_plan,
+                config.e2e_max_concurrent,
+                config.e2e_snapshot_name,
+                config.e2e_snapshot_time,
+                config.e2e_sweep_interval_seconds,
+            )
     if config.support_agent_channel_ids:
         logging.info(
             "Support agent is on for allowlisted channels %s (KB refresh every %dh).",
@@ -315,10 +329,12 @@ def start_contributor_roles(config):
 
 
 def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> None:
+    from aria.pr_review.e2e_sandbox import run_nightly_snapshot_if_due, sweep_leftover_sandboxes
     from aria.pr_review.pr_review_agent import poll_review_thread_commits, poll_review_thread_lifecycle
     from aria.support.support_agent import refresh_knowledge_base
 
     reviews = bool(config.pr_review_enabled and store is not None)
+    e2e_active = bool(config.e2e_sandbox_active and store is not None)
     support_kb = store is not None
     weekly_watchdog = bool(config.merged_weekly_enabled and store is not None)
     roles_daily = bool(config.contributor_roles_enabled and store is not None)
@@ -382,6 +398,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
     next_commit_poll = 0.0
     next_feedback_poll = 0.0
     next_kb_refresh = 0.0
+    next_e2e_sweep = 0.0
     boot_backfill_started = False
     grants_rehydrated = False
     while not stop_event.is_set():
@@ -457,10 +474,21 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
                 sync_pr_board(config, store)
             except Exception:
                 logging.exception("Contributor PR board sync failed")
+        if e2e_active:
+            if time.monotonic() >= next_e2e_sweep:
+                next_e2e_sweep = time.monotonic() + float(config.e2e_sweep_interval_seconds)
+                try:
+                    sweep_leftover_sandboxes(config)
+                except Exception:
+                    logging.exception("E2E leftover sandbox sweep failed")
+            try:
+                run_nightly_snapshot_if_due(config, store, background=True)
+            except Exception:
+                logging.exception("E2E nightly snapshot check failed")
         delay = float(config.poll_interval_seconds)
         if reviews:
             delay = min(delay, max(1.0, next_commit_poll - time.monotonic()))
-        if weekly_watchdog or roles_daily:
+        if weekly_watchdog or roles_daily or e2e_active:
             delay = min(delay, 60.0)
         if pr_board_sync:
             delay = min(delay, max(1.0, next_board_sync - time.monotonic()))

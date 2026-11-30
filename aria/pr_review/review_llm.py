@@ -49,6 +49,22 @@ _MODEL_PRICING_PER_MTOK: tuple[tuple[str, tuple[float, float, float, float]], ..
     ("gpt-5", (2.00, 8.0, 0.20, 2.00)),
 )
 
+# Official Render Sandboxes upper-bound hourly USD rates:
+# active CPU ($0.12 / vCPU-hr) + provisioned RAM ($0.019 / GB-hr).
+SANDBOX_PLAN_HOURLY_USD: dict[str, float] = {
+    "1c-2g": 0.158,
+    "2c-4g": 0.316,
+    "4c-8g": 0.632,
+    "8c-16g": 1.264,
+}
+
+
+def estimate_sandbox_cost_usd(plan: str | None, duration_seconds: float) -> float:
+    """Estimate USD cost for one Render Sandbox run given compute plan and wall-clock seconds."""
+    secs = max(0.0, float(duration_seconds or 0.0))
+    rate = SANDBOX_PLAN_HOURLY_USD.get(str(plan or "4c-8g").strip().lower(), SANDBOX_PLAN_HOURLY_USD["4c-8g"])
+    return round((secs / 3600.0) * rate, 6)
+
 
 def is_anthropic_model(model: str | None) -> bool:
     """Return True when ``model`` routes to Anthropic Claude."""
@@ -292,6 +308,30 @@ class ReviewCostTracker:
     degraded: bool = False
     budget_exceeded: bool = False
     models_used: list[str] = field(default_factory=list)
+    sandbox_cost_usd: float = 0.0
+    sandbox_seconds: float = 0.0
+    sandbox_runs: int = 0
+
+    def record_sandbox(
+        self,
+        plan: str | None,
+        duration_seconds: float,
+        *,
+        cost_usd: float | None = None,
+    ) -> float:
+        secs = max(0.0, float(duration_seconds or 0.0))
+        run_cost = (
+            max(0.0, float(cost_usd))
+            if cost_usd is not None
+            else estimate_sandbox_cost_usd(plan, secs)
+        )
+        self.sandbox_runs += 1
+        self.sandbox_seconds += secs
+        self.sandbox_cost_usd += run_cost
+        self.cost_usd += run_cost
+        if self.budget_usd > 0 and self.cost_usd >= self.budget_usd:
+            self.budget_exceeded = True
+        return run_cost
 
     def record_call(
         self,
@@ -348,6 +388,10 @@ class ReviewCostTracker:
         }
         if self.budget_exceeded:
             attrs["review.budget_exceeded"] = True
+        if self.sandbox_runs > 0 or self.sandbox_cost_usd > 0.0:
+            attrs["review.sandbox_cost_usd"] = round(self.sandbox_cost_usd, 6)
+            attrs["review.sandbox_seconds"] = round(self.sandbox_seconds, 2)
+            attrs["review.sandbox_runs"] = int(self.sandbox_runs)
         return attrs
 
 
