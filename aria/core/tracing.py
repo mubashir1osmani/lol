@@ -1293,6 +1293,40 @@ def build_sdk_trace_metadata(
     return metadata
 
 
+def _to_non_recording_span(span):
+    """Wrap ``span``'s ``SpanContext`` in a lock-free ``NonRecordingSpan`` when OTel is loaded.
+
+    Live OTel SDK spans hold a ``threading.Lock`` and fail ``copy.deepcopy`` /
+    ``dataclasses.asdict(ModelSettings)`` in ``openai-agents``.
+    """
+    if span is None:
+        return None
+    get_ctx = getattr(span, "get_span_context", None)
+    if not callable(get_ctx):
+        return span
+    try:
+        span_ctx = get_ctx()
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return span
+    if span_ctx is None:
+        return span
+    otel_trace = sys.modules.get("opentelemetry.trace")
+    if otel_trace is None:
+        try:
+            from opentelemetry import trace as otel_trace
+        except ImportError:
+            return span
+    non_recording_cls = getattr(otel_trace, "NonRecordingSpan", None)
+    if not callable(non_recording_cls):
+        return span
+    if isinstance(non_recording_cls, type) and isinstance(span, non_recording_cls):
+        return span
+    try:
+        return non_recording_cls(span_ctx)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return span
+
+
 def build_litellm_parent_metadata(
     metadata: Mapping[str, object] | None = None,
     *,
@@ -1303,10 +1337,18 @@ def build_litellm_parent_metadata(
     LiteLLM's ``OpenTelemetry._get_span_context`` checks ``litellm_params["litellm_metadata"]``
     (Priority 1) before falling back to ambient ``trace.get_current_span()``, keeping LLM spans
     under the active ``trace_agent`` trace even when callbacks run on background threads or
-    executors that do not inherit ``contextvars``. Keeping the live span in ``litellm_metadata``
-    also leaves ``metadata`` JSON-serializable for providers such as OpenAI Responses.
+    executors that do not inherit ``contextvars``. Storing a ``NonRecordingSpan`` (rather than
+    the live recording span, which holds a ``threading.Lock``) keeps ``ModelSettings.extra_args``
+    safe for ``dataclasses.asdict`` / ``copy.deepcopy`` while keeping ``metadata``
+    JSON-serializable for providers such as OpenAI Responses.
     """
-    span = parent_span if _is_valid_otel_span(parent_span) else current_otel_span()
+    incoming = metadata.get("litellm_parent_otel_span") if isinstance(metadata, Mapping) else None
+    has_incoming = _is_valid_otel_span(incoming)
+    span = (
+        parent_span
+        if _is_valid_otel_span(parent_span)
+        else (current_otel_span() or (incoming if has_incoming else None))
+    )
     if span is None:
         return None
     _ensure_session_span_processor()
@@ -1315,11 +1357,15 @@ def build_litellm_parent_metadata(
         raw_sid = metadata.get("session_id")
         if isinstance(raw_sid, str) and raw_sid.strip():
             sid = raw_sid.strip()
+    if not sid:
+        sid = _span_session_id(span) or (_span_session_id(incoming) if has_incoming else "")
     if sid:
         _register_trace_session(span, sid)
+        if has_incoming and incoming is not span:
+            _register_trace_session(incoming, sid)
     merged: dict[str, object] = dict(metadata) if isinstance(metadata, Mapping) else {}
-    if not _is_valid_otel_span(merged.get("litellm_parent_otel_span")):
-        merged["litellm_parent_otel_span"] = span
+    target_span = incoming if has_incoming else span
+    merged["litellm_parent_otel_span"] = _to_non_recording_span(target_span)
     return merged
 
 
