@@ -140,7 +140,11 @@ def handle_routed_message(
 
 def handle_thread_followup(config: Config, store: Store, message: dict) -> None:
     """Entry point for a follow-up or recheck message inside an existing review thread."""
-    from aria.pr_review.review_job import handle_thread_message, rehydrate_review_thread
+    from aria.pr_review.review_job import (
+        handle_thread_message,
+        handle_untracked_thread_message,
+        resolve_thread_review_records,
+    )
     from aria.pr_review.review_llm import cost_tracking_scope
     from aria.pr_review.reviews import thread_message_skip_reason
 
@@ -160,22 +164,9 @@ def handle_thread_followup(config: Config, store: Store, message: dict) -> None:
             skip_reason,
         )
         return
-    records = [
-        rec for rec in (store.review_threads_by_discord(channel_id) if is_discord_id(channel_id) else [])
-        if rec["repository"].lower() == config.github_repository.lower()
-    ]
-    if not records and is_discord_id(channel_id):
-        records = rehydrate_review_thread(
-            config,
-            store,
-            channel_id,
-            parent_id=str(message.get("parent_id") or "") or None,
-        )
+    records = resolve_thread_review_records(config, store, message)
     if not records:
-        logging.info(
-            "Skipping message in thread %s: no review_threads record and could not rehydrate from Discord history",
-            channel_id or "unknown",
-        )
+        handle_untracked_thread_message(config, store, message)
         return
     numbers = [int(rec["number"]) for rec in records]
     primary = numbers[0]

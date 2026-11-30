@@ -42,6 +42,7 @@ from aria.core.message_router import (
     route_and_dispatch_message,
 )
 from aria.pr_review.pr_review_agent import handle_thread_followup
+from aria.pr_review.review_job import is_thread_review_request
 from aria.pr_review.review_feedback import (
     FEEDBACK_SLASH_COMMANDS,
     handle_reaction_feedback,
@@ -892,7 +893,13 @@ def _dispatch_gateway_message(
                 return None
             starter(handle_thread_followup, (config, store, payload), "review-followup")
             return "review-followup"
-        if is_support_channel_allowed(config, channel_id, parent_id=parent_id):
+        # Non-review threads go to the router when support covers them, or when PR review covers them
+        # (e.g. REVIEW_WATCH_ALL_CHANNELS) and the message is a review ask, so it is handled in-thread
+        # instead of dropped.
+        if is_support_channel_allowed(config, channel_id, parent_id=parent_id) or (
+            is_review_channel_allowed(config, parent_id or channel_id)
+            and is_thread_review_request(config, payload)
+        ):
             starter(route_and_dispatch_message, (config, store, channel_id, payload), "message-router")
             return "message-router"
         return None

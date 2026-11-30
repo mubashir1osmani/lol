@@ -1929,6 +1929,7 @@ class PRReviewThreadRehydrationAndRecheckTests(unittest.TestCase):
             mock.patch.object(review_job, "fetch_message", return_value={"id": unknown_thread_id, "content": "random chat"}),
             mock.patch.object(review_job, "fetch_recent_messages", return_value=[]),
             mock.patch.object(review_job, "perform_review") as mock_review,
+            mock.patch.object(message_router, "route_and_dispatch_message") as mock_router,
             self.assertLogs(level="INFO") as cm,
         ):
             review_job.handle_thread_message(
@@ -1942,7 +1943,197 @@ class PRReviewThreadRehydrationAndRecheckTests(unittest.TestCase):
                 },
             )
         mock_review.assert_not_called()
+        mock_router.assert_called_once()
         self.assertTrue(any(unknown_thread_id in line and "Skipping" in line for line in cm.output))
+
+    def _untracked_thread_patches(self, review_job, *, thread_id, parent_id, starter=None, history=(), name=""):
+        def _fetch_message(channel, message_id, _token):
+            if starter is not None and str(channel) == thread_id and str(message_id) == thread_id:
+                return starter
+            raise RuntimeError("HTTP 404")
+
+        posted: list[tuple[str, str]] = []
+        reviewed: list[tuple[int, str]] = []
+        patches = [
+            mock.patch.object(review_job, "fetch_channel", return_value={"id": thread_id, "parent_id": parent_id, "name": name}),
+            mock.patch.object(review_job, "fetch_message", side_effect=_fetch_message),
+            mock.patch.object(review_job, "fetch_recent_messages", return_value=list(history)),
+            mock.patch.object(review_job, "acknowledge_message"),
+            mock.patch.object(review_job, "_post", side_effect=lambda ch, _tok, content, **_kw: posted.append((ch, content))),
+            mock.patch.object(
+                review_job,
+                "perform_review",
+                side_effect=lambda _cfg, _st, num, **kw: reviewed.append((num, kw.get("source", ""))),
+            ),
+        ]
+        return patches, posted, reviewed
+
+    def test_untracked_thread_review_ask_with_pr_link_adopts_thread_and_reviews(self) -> None:
+        from contextlib import ExitStack
+        from aria.pr_review import review_job
+
+        config = _base_config(self.db_path, review_channel_ids=("1391835163780186154",), review_watch_all_channels=True)
+        thread_id = "1576940798963089419"
+        patches, posted, reviewed = self._untracked_thread_patches(
+            review_job, thread_id=thread_id, parent_id="1200000000000000001",
+        )
+        with ExitStack() as stack, mock.patch.object(message_router, "route_and_dispatch_message") as mock_router:
+            for patch in patches:
+                stack.enter_context(patch)
+            pr_review_agent.handle_thread_followup(config, self.store, {
+                "id": "1576950000000000001",
+                "channel_id": thread_id,
+                "parent_id": "1200000000000000001",
+                "author": {"id": "222000000000000001", "bot": False},
+                "content": "@Aria can you review https://github.com/BerriAI/litellm/pull/54147",
+            })
+        self.assertEqual([r["number"] for r in self.store.review_threads_by_discord(thread_id)], [54147])
+        self.assertEqual(reviewed, [(54147, "recheck")])
+        mock_router.assert_not_called()
+
+    def test_untracked_forum_thread_review_ask_uses_in_thread_starter_pr_link(self) -> None:
+        from contextlib import ExitStack
+        from aria.pr_review import review_job
+
+        config = _base_config(self.db_path, review_channel_ids=("1391835163780186154",), review_watch_all_channels=True)
+        thread_id = "1576940798963089420"
+        starter = {
+            "id": thread_id,
+            "author": {"id": "222000000000000002", "bot": False},
+            "content": "new provider PR https://github.com/BerriAI/litellm/pull/54805",
+        }
+        history = [
+            {"id": "1576950000000000009", "author": {"id": "222000000000000003", "bot": False}, "content": "nice"},
+        ]
+        patches, posted, reviewed = self._untracked_thread_patches(
+            review_job, thread_id=thread_id, parent_id="1200000000000000002", starter=starter, history=history,
+        )
+        with ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            pr_review_agent.handle_thread_followup(config, self.store, {
+                "id": "1576950000000000002",
+                "channel_id": thread_id,
+                "parent_id": "1200000000000000002",
+                "author": {"id": "222000000000000001", "bot": False},
+                "content": "@Aria please review this",
+            })
+        self.assertEqual([r["number"] for r in self.store.review_threads_by_discord(thread_id)], [54805])
+        self.assertEqual(reviewed, [(54805, "recheck")])
+
+    def test_untracked_thread_review_ask_without_any_pr_asks_for_link(self) -> None:
+        from contextlib import ExitStack
+        from aria.pr_review import review_job
+
+        config = _base_config(self.db_path, review_channel_ids=("1391835163780186154",), review_watch_all_channels=True)
+        thread_id = "1576940798963089421"
+        patches, posted, reviewed = self._untracked_thread_patches(
+            review_job, thread_id=thread_id, parent_id="1200000000000000003",
+        )
+        with ExitStack() as stack, mock.patch.object(message_router, "route_and_dispatch_message") as mock_router:
+            for patch in patches:
+                stack.enter_context(patch)
+            with self.assertLogs(level="INFO") as cm:
+                pr_review_agent.handle_thread_followup(config, self.store, {
+                    "id": "1576950000000000003",
+                    "channel_id": thread_id,
+                    "parent_id": "1200000000000000003",
+                    "author": {"id": "222000000000000001", "bot": False},
+                    "content": "@Aria can you review this?",
+                })
+        self.assertEqual(reviewed, [])
+        self.assertEqual(self.store.review_threads_by_discord(thread_id), [])
+        self.assertEqual(posted, [(thread_id, review_job._ASK_FOR_PR_LINK_TEXT)])
+        mock_router.assert_not_called()
+        self.assertTrue(any(thread_id in line and "asking for the PR link" in line for line in cm.output))
+
+    def test_untracked_thread_non_review_message_goes_to_message_router(self) -> None:
+        from contextlib import ExitStack
+        from aria.pr_review import review_job
+
+        config = _base_config(self.db_path, review_channel_ids=("1391835163780186154",), review_watch_all_channels=True)
+        thread_id = "1576940798963089422"
+        patches, posted, reviewed = self._untracked_thread_patches(
+            review_job, thread_id=thread_id, parent_id="1200000000000000004",
+        )
+        message = {
+            "id": "1576950000000000004",
+            "channel_id": thread_id,
+            "parent_id": "1200000000000000004",
+            "author": {"id": "222000000000000001", "bot": False},
+            "content": "how do i turn on redis caching for the proxy",
+        }
+        with ExitStack() as stack, mock.patch.object(message_router, "route_and_dispatch_message") as mock_router:
+            for patch in patches:
+                stack.enter_context(patch)
+            pr_review_agent.handle_thread_followup(config, self.store, message)
+        self.assertEqual(reviewed, [])
+        self.assertEqual(posted, [])
+        mock_router.assert_called_once_with(config, self.store, thread_id, message)
+
+    def test_gateway_non_review_thread_with_pr_link_reviews_in_that_thread_via_router(self) -> None:
+        from contextlib import ExitStack
+        from aria.core import gateway
+        from aria.pr_review import review_job
+
+        # Mirrors prod after c16a0be: watch-all on, thread parent is NOT an explicit review channel.
+        config = _base_config(self.db_path, review_channel_ids=("1391835163780186154",), review_watch_all_channels=True)
+        thread_id = "1576940798963089423"
+        parent_id = "1200000000000000005"
+        patches, posted, reviewed = self._untracked_thread_patches(review_job, thread_id=thread_id, parent_id=parent_id)
+        payload = {
+            "id": "1576950000000000005",
+            "channel_id": thread_id,
+            "parent_id": parent_id,
+            "guild_id": "1123360753068540065",
+            "author": {"id": "222000000000000001", "bot": False},
+            "content": "can you review https://github.com/BerriAI/litellm/pull/54147",
+        }
+        with ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            start_thread = stack.enter_context(mock.patch.object(review_job, "start_public_thread"))
+            classify = stack.enter_context(mock.patch.object(message_router, "classify_route"))
+            route = gateway._dispatch_gateway_message(
+                config,
+                self.store,
+                payload,
+                is_thread=True,
+                channel_type=11,
+                worker_starter=lambda fn, args, _name: fn(*args),
+            )
+        self.assertEqual(route, "message-router")
+        classify.assert_not_called()
+        start_thread.assert_not_called()
+        self.assertEqual([r["number"] for r in self.store.review_threads_by_discord(thread_id)], [54147])
+        self.assertEqual(reviewed, [(54147, "recheck")])
+
+    def test_router_pr_review_intent_in_thread_without_pr_asks_for_link_instead_of_nesting_thread(self) -> None:
+        from contextlib import ExitStack
+        from aria.pr_review import review_job
+
+        config = _base_config(self.db_path, review_channel_ids=("1391835163780186154",), review_watch_all_channels=True)
+        thread_id = "1576940798963089424"
+        parent_id = "1200000000000000006"
+        patches, posted, reviewed = self._untracked_thread_patches(review_job, thread_id=thread_id, parent_id=parent_id)
+        decision = message_router.RouteDecision(message_router.ROUTE_PR_REVIEW, "jev_pr_review", source="jev")
+        with ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            start_thread = stack.enter_context(mock.patch.object(review_job, "start_public_thread"))
+            stack.enter_context(mock.patch.object(message_router, "classify_route", return_value=decision))
+            handle_channel = stack.enter_context(mock.patch.object(pr_review_agent, "handle_routed_message"))
+            message_router.route_and_dispatch_message(config, self.store, thread_id, {
+                "id": "1576950000000000006",
+                "channel_id": thread_id,
+                "parent_id": parent_id,
+                "author": {"id": "222000000000000001", "bot": False},
+                "content": "could aria take a look at my pr please",
+            })
+        start_thread.assert_not_called()
+        handle_channel.assert_not_called()
+        self.assertEqual(reviewed, [])
+        self.assertEqual(posted, [(thread_id, review_job._ASK_FOR_PR_LINK_TEXT)])
 
     def test_wants_recheck_matches_review_again_and_rereview_variants(self) -> None:
         from aria.pr_review.reviews import wants_recheck
