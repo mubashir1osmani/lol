@@ -6,10 +6,12 @@ import base64
 import io
 import json
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 from urllib.error import HTTPError
 
+from aria.core.store import Store, normalize_claim_name
 from dashboard.server import auth, lens_client
+from dashboard.server.todo import format_age, load_discord_todo, public_text, resolve_db_path
 
 
 class _FakeHTTPResponse:
@@ -522,6 +524,121 @@ class DashboardLensLogicTests(unittest.TestCase):
         with self.assertRaises(lens_client.LensQueryError) as ctx:
             client.query_traces("SELECT 1")
         self.assertNotIn(secret, str(ctx.exception))
+
+
+class DashboardTodoTests(unittest.TestCase):
+    def test_claim_name_rejects_pings_and_blank(self) -> None:
+        self.assertEqual(normalize_claim_name("  Ishaan   J. "), "Ishaan J.")
+        self.assertEqual(normalize_claim_name("name\nwith  break"), "name with break")
+        for bad in ("", "   ", "unclaimed", "@everyone", "hey @here", "<@&123>", "a" * 41, "bad/name"):
+            with self.assertRaises(ValueError):
+                normalize_claim_name(bad)
+
+    def test_public_text_strips_pings_and_secrets(self) -> None:
+        cleaned = public_text("look @everyone sk-abcdefghijklmnopqrstuvwxyz")
+        self.assertNotIn("@everyone", cleaned)
+        self.assertIn("@\u200beveryone", cleaned)
+        self.assertNotIn("sk-abcdefghijklmnopqrstuvwxyz", cleaned)
+        self.assertIn("[redacted]", cleaned)
+
+    def test_format_age_buckets(self) -> None:
+        now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(format_age(datetime(2026, 11, 30, 11, 0, tzinfo=timezone.utc), now), "1h")
+        self.assertEqual(format_age(datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc), now), "2d")
+
+    def test_resolve_db_path_does_not_invent_a_database(self) -> None:
+        self.assertIsNone(resolve_db_path({}))
+        self.assertEqual(resolve_db_path({"DASHBOARD_DB_PATH": "/tmp/aria.db"}), "/tmp/aria.db")
+        self.assertEqual(resolve_db_path({"ROLES_DB_PATH": "/tmp/roles.db"}), "/tmp/roles.db")
+
+    def test_todo_uses_pr_link_posters_and_claims(self) -> None:
+        store = Store(":memory:")
+        repo = "BerriAI/litellm"
+        poster = "345678901234567890"
+        message = "234567890123456789"
+        store.record_pr_link_poster(
+            repo,
+            54722,
+            poster,
+            message,
+            "2026-11-28T12:00:00Z",
+            message_text="please look https://github.com/BerriAI/litellm/pull/54722",
+        )
+        store.record_pr_link_poster(
+            repo,
+            54722,
+            "456789012345678901",
+            "234567890123456790",
+            "2026-11-29T12:00:00Z",
+        )
+        store.link_account(poster, "octocat", 1001, "2026-11-01T00:00:00Z")
+        store.upsert_pull(
+            repository=repo,
+            number=54800,
+            github_user_id=1002,
+            github_login="hubber",
+            merged_at="2026-11-20T00:00:00Z",
+            title="Merged already @everyone",
+            labels=[],
+            files=[],
+        )
+        store.record_pr_link_poster(
+            repo,
+            54800,
+            "567890123456789012",
+            "234567890123456791",
+            "2026-11-20T00:00:00Z",
+        )
+        store.claim_pr(repo, 54800, "Krrish", "2026-11-21T00:00:00Z")
+
+        def lookup(_repository: str, number: int) -> dict | None:
+            if number == 54722:
+                return {
+                    "title": "Fix streaming @here",
+                    "state": "open",
+                    "merged": False,
+                    "draft": False,
+                    "created_at": "2026-11-25T12:00:00Z",
+                    "login": "octocat",
+                    "avatar_url": "https://avatars.githubusercontent.com/u/1001?v=4",
+                }
+            return None
+
+        payload = load_discord_todo(
+            store,
+            repo,
+            now=datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc),
+            github_lookup=lookup,
+        )
+        self.assertTrue(payload["available"])
+        self.assertEqual(payload["source"], "pr_link_posters")
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual(payload["unclaimed"], 1)
+        self.assertEqual(payload["open_count"], 1)
+        by_number = {item["pr_number"]: item for item in payload["items"]}
+        open_pr = by_number[54722]
+        self.assertEqual(open_pr["title"], "Fix streaming @\u200bhere")
+        self.assertEqual(open_pr["status"], "open")
+        self.assertEqual(open_pr["age"], "5d")
+        self.assertEqual(open_pr["github_login"], "octocat")
+        self.assertEqual(open_pr["github_url"], "https://github.com/octocat")
+        self.assertTrue(open_pr["avatar_url"].startswith("https://avatars.githubusercontent.com/"))
+        self.assertEqual(open_pr["discord_id"], poster)
+        self.assertEqual(open_pr["shared_at"], "2026-11-28T12:00:00Z")
+        self.assertEqual(open_pr["claimed_by"], "")
+        self.assertEqual(open_pr["pr_url"], "https://github.com/BerriAI/litellm/pull/54722")
+
+        merged = by_number[54800]
+        self.assertEqual(merged["status"], "merged")
+        self.assertNotIn("@everyone", merged["title"])
+        self.assertIn("Merged already", merged["title"])
+        self.assertEqual(merged["github_login"], "hubber")
+        self.assertEqual(merged["claimed_by"], "Krrish")
+        self.assertEqual(merged["discord_id"], "567890123456789012")
+
+        store.release_pr_claim(repo, 54800)
+        self.assertEqual(store.pr_claims(repo), [])
+        self.assertFalse(store.release_pr_claim(repo, 54800))
 
 
 if __name__ == "__main__":

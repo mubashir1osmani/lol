@@ -1,6 +1,6 @@
 # Aria PR Reviews Dashboard
 
-A lightweight Elm 0.19.1 + FastAPI dashboard for inspecting Aria's PR review spend, reliability, cost per PR, daily spend trends, recent reviews, and maintainer feedback dataset (`aria-pr-review-cases`) from LiteLLM Lens.
+A lightweight Elm 0.19.1 + FastAPI dashboard for inspecting Aria's PR review spend, reliability, cost per PR, daily spend trends, recent reviews, and maintainer feedback dataset (`aria-pr-review-cases`) from LiteLLM Lens. A second **Todo** tab lists every pull request that was shared in Discord.
 
 All Lens queries and dataset reads run server-side so `LENS_ADMIN_TOKEN` never reaches the browser. The bot worker's build/start commands and behavior are completely unchanged.
 
@@ -34,7 +34,9 @@ Deploy this as a **separate Render Web Service** connected to the same repositor
 | `LENS_SERVICE_NAME` | No | `aria-litellm-discord` | `ServiceName` filter applied to `otel_traces` (falls back to `OTEL_SERVICE_NAME` if set). |
 | `LENS_REVIEW_DATASET_ID` | No | `3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc` | Lens dataset ID for maintainer feedback cases. |
 | `LENS_REVIEW_DATASET_NAME` | No | `aria-pr-review-cases` | Fallback Lens dataset name when ID lookup returns 404. |
-| `GITHUB_REPOSITORY` | No | `BerriAI/litellm` | Repository used for clickable GitHub PR links. |
+| `GITHUB_REPOSITORY` | No | `BerriAI/litellm` | Repository used for clickable GitHub PR links and the Todo queue. |
+| `DASHBOARD_DB_PATH` | No | `ROLES_DB_PATH`, else `.data/contributor_roles.db` if that file exists | Bot SQLite file. The Todo tab reads `pr_link_posters` from this database and writes pickup claims to `pr_claims`. The server does not create a database when the path is unset and the default file is missing. |
+| `GITHUB_TOKEN` | No | `GITHUB_ACTOR_TOKEN` if set | Optional read-only token so Todo rows can show live title, status, author, and avatar. Without it the server uses anonymous GitHub reads, then falls back to merged-PR rows already in SQLite. At most 40 of the most recently shared PRs are fetched per load, and responses are cached for 10 minutes. |
 | `DASHBOARD_SESSION_SECRET` | No | *(derived from `DASHBOARD_PASSWORD`)* | Optional separate HMAC signing key for session cookies. |
 
 ## API Endpoints
@@ -45,6 +47,15 @@ Deploy this as a **separate Render Web Service** connected to the same repositor
 - `POST /api/auth/logout`: clears the session cookie.
 - `GET /api/dashboard?start=YYYY-MM-DD&end=YYYY-MM-DD`: requires session cookie or HTTP Basic auth; defaults to UTC month-to-date. Proxies Lens ClickHouse traces and dataset stats.
 - `GET /api/dataset`: requires session cookie or HTTP Basic auth; returns `aria-pr-review-cases` summary and recent cases.
+- `GET /api/todo`: requires session cookie or HTTP Basic auth. Lists every PR recorded in `pr_link_posters` (live Discord messages, review-thread backfill, and `/links-backfill`). Each item includes title, number, GitHub URL, status, age, the contributor GitHub profile when it can be resolved, the stored Discord id, and who claimed it (`claimed_by` empty means unclaimed).
+- `POST /api/todo/claim`: body `{"number": 123, "claimed_by": "Ishaan"}`. Records the maintainer who picked the PR up. There was no existing claim table, so this writes `pr_claims` (one row per PR; claiming again replaces the name).
+- `POST /api/todo/release`: body `{"number": 123}`. Clears that claim.
+
+The dashboard password is shared, so the claim name is whatever the signed-in maintainer types. Names cannot be blank, `Unclaimed`, or contain `@everyone`, `@here`, or role mentions.
+
+## Logo
+
+`dashboard/frontend/logo.png` (also served as `/favicon.png`) is a trimmed, 128×128 copy of the pixel-art robot. The header mark and the login card use it with `image-rendering: pixelated`. `dashboard/frontend/train.gif` is the blue-and-white train, used as a small accent on the login card and in the Todo empty state.
 
 ## Cost Attribution Note
 

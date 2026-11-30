@@ -1,7 +1,7 @@
 module Main exposing (main)
 
 import Browser
-import Html exposing (Html, a, button, div, form, h1, h2, h3, header, input, label, main_, p, section, span, table, tbody, td, text, th, thead, tr)
+import Html exposing (Html, a, button, div, form, h1, h2, h3, header, img, input, label, main_, p, section, span, table, tbody, td, text, th, thead, tr)
 import Html.Attributes exposing (attribute, class, disabled, for, href, id, placeholder, rel, target, type_, value)
 import Html.Events exposing (onClick, onInput, onMouseEnter, onMouseLeave, onSubmit)
 import Http
@@ -155,6 +155,45 @@ type alias DashboardData =
     }
 
 
+type alias TodoItem =
+    { number : Int
+    , title : String
+    , url : String
+    , status : String
+    , age : String
+    , sharedAt : String
+    , githubLogin : String
+    , githubUrl : String
+    , avatarUrl : String
+    , discordId : String
+    , claimedBy : String
+    , claimedAt : String
+    }
+
+
+type alias TodoPayload =
+    { available : Bool
+    , repository : String
+    , detail : String
+    , total : Int
+    , unclaimed : Int
+    , openCount : Int
+    , items : List TodoItem
+    }
+
+
+type TodoRemote
+    = TodoIdle
+    | TodoLoading
+    | TodoLoaded TodoPayload
+    | TodoFailed String
+
+
+type DashboardTab
+    = Reviews
+    | Todo
+
+
 type alias Model =
     { today : String
     , authState : AuthState
@@ -167,6 +206,12 @@ type alias Model =
     , dashboard : RemoteData
     , hoveredDayIndex : Maybe Int
     , prFilter : String
+    , tab : DashboardTab
+    , todo : TodoRemote
+    , todoFilter : String
+    , claimName : String
+    , claimBusy : Maybe Int
+    , todoError : Maybe String
     }
 
 
@@ -185,6 +230,13 @@ type Msg
     | HoverDay Int
     | ClearHoverDay
     | PrFilterChanged String
+    | SelectTab DashboardTab
+    | GotTodo (Result ApiError TodoPayload)
+    | TodoFilterChanged String
+    | ClaimNameChanged String
+    | ClaimPr Int
+    | ReleasePr Int
+    | GotClaim (Result ApiError TodoPayload)
 
 
 type ApiError
@@ -222,6 +274,12 @@ init flags =
             , dashboard = Loading
             , hoveredDayIndex = Nothing
             , prFilter = ""
+            , tab = Reviews
+            , todo = TodoIdle
+            , todoFilter = ""
+            , claimName = ""
+            , claimBusy = Nothing
+            , todoError = Nothing
             }
     in
     ( initialModel, fetchDashboard mtdStart today )
@@ -369,9 +427,14 @@ update msg model =
             )
 
         RefreshNow ->
-            ( { model | dashboard = Loading, hoveredDayIndex = Nothing }
-            , fetchDashboard model.startInput model.endInput
-            )
+            case model.tab of
+                Todo ->
+                    ( { model | todo = TodoLoading, todoError = Nothing }, fetchTodo )
+
+                Reviews ->
+                    ( { model | dashboard = Loading, hoveredDayIndex = Nothing }
+                    , fetchDashboard model.startInput model.endInput
+                    )
 
         HoverDay idx ->
             ( { model | hoveredDayIndex = Just idx }, Cmd.none )
@@ -381,6 +444,66 @@ update msg model =
 
         PrFilterChanged val ->
             ( { model | prFilter = val }, Cmd.none )
+
+        SelectTab tab ->
+            case tab of
+                Reviews ->
+                    ( { model | tab = Reviews }, Cmd.none )
+
+                Todo ->
+                    case model.todo of
+                        TodoIdle ->
+                            ( { model | tab = Todo, todo = TodoLoading, todoError = Nothing }, fetchTodo )
+
+                        TodoFailed _ ->
+                            ( { model | tab = Todo, todo = TodoLoading, todoError = Nothing }, fetchTodo )
+
+                        _ ->
+                            ( { model | tab = Todo }, Cmd.none )
+
+        GotTodo (Ok payload) ->
+            ( { model | authState = Authenticated, todo = TodoLoaded payload, claimBusy = Nothing }, Cmd.none )
+
+        GotTodo (Err Unauthorized) ->
+            ( { model | authState = Unauthenticated, todo = TodoIdle, claimBusy = Nothing, loginSubmitting = False }, Cmd.none )
+
+        GotTodo (Err (ServerMessage _ detail)) ->
+            ( { model | authState = Authenticated, todo = TodoFailed detail, claimBusy = Nothing }, Cmd.none )
+
+        GotTodo (Err (NetworkProblem detail)) ->
+            ( { model | authState = Authenticated, todo = TodoFailed detail, claimBusy = Nothing }, Cmd.none )
+
+        TodoFilterChanged val ->
+            ( { model | todoFilter = val }, Cmd.none )
+
+        ClaimNameChanged val ->
+            ( { model | claimName = val, todoError = Nothing }, Cmd.none )
+
+        ClaimPr number ->
+            let
+                name =
+                    String.trim model.claimName
+            in
+            if String.isEmpty name then
+                ( { model | todoError = Just "Enter your name before claiming a PR." }, Cmd.none )
+
+            else
+                ( { model | claimBusy = Just number, todoError = Nothing }, postClaim number name )
+
+        ReleasePr number ->
+            ( { model | claimBusy = Just number, todoError = Nothing }, postRelease number )
+
+        GotClaim (Ok payload) ->
+            ( { model | todo = TodoLoaded payload, claimBusy = Nothing, todoError = Nothing }, Cmd.none )
+
+        GotClaim (Err Unauthorized) ->
+            ( { model | authState = Unauthenticated, todo = TodoIdle, claimBusy = Nothing }, Cmd.none )
+
+        GotClaim (Err (ServerMessage _ detail)) ->
+            ( { model | claimBusy = Nothing, todoError = Just detail }, Cmd.none )
+
+        GotClaim (Err (NetworkProblem detail)) ->
+            ( { model | claimBusy = Nothing, todoError = Just detail }, Cmd.none )
 
 
 
@@ -417,6 +540,51 @@ postLogin password =
         , body = Http.jsonBody (Encode.object [ ( "password", Encode.string password ) ])
         , expect = expectApiJson GotLogin (Decode.field "authenticated" Decode.bool)
         , timeout = Just 15000
+        , tracker = Nothing
+        }
+
+
+fetchTodo : Cmd Msg
+fetchTodo =
+    Http.request
+        { method = "GET"
+        , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
+        , url = "/api/todo"
+        , body = Http.emptyBody
+        , expect = expectApiJson GotTodo todoDecoder
+        , timeout = Just 25000
+        , tracker = Nothing
+        }
+
+
+postClaim : Int -> String -> Cmd Msg
+postClaim number claimedBy =
+    Http.request
+        { method = "POST"
+        , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
+        , url = "/api/todo/claim"
+        , body =
+            Http.jsonBody
+                (Encode.object
+                    [ ( "number", Encode.int number )
+                    , ( "claimed_by", Encode.string claimedBy )
+                    ]
+                )
+        , expect = expectApiJson GotClaim todoDecoder
+        , timeout = Just 20000
+        , tracker = Nothing
+        }
+
+
+postRelease : Int -> Cmd Msg
+postRelease number =
+    Http.request
+        { method = "POST"
+        , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
+        , url = "/api/todo/release"
+        , body = Http.jsonBody (Encode.object [ ( "number", Encode.int number ) ])
+        , expect = expectApiJson GotClaim todoDecoder
+        , timeout = Just 20000
         , tracker = Nothing
         }
 
@@ -601,6 +769,35 @@ datasetDecoder =
         |> andMap (Decode.field "recent_cases" (Decode.list datasetCaseDecoder))
 
 
+todoDecoder : Decoder TodoPayload
+todoDecoder =
+    Decode.succeed TodoPayload
+        |> andMap (Decode.field "available" Decode.bool)
+        |> andMap (Decode.field "repository" Decode.string)
+        |> andMap (Decode.field "detail" Decode.string)
+        |> andMap (Decode.field "total" Decode.int)
+        |> andMap (Decode.field "unclaimed" Decode.int)
+        |> andMap (Decode.field "open_count" Decode.int)
+        |> andMap (Decode.field "items" (Decode.list todoItemDecoder))
+
+
+todoItemDecoder : Decoder TodoItem
+todoItemDecoder =
+    Decode.succeed TodoItem
+        |> andMap (Decode.field "pr_number" Decode.int)
+        |> andMap (Decode.field "title" Decode.string)
+        |> andMap (Decode.field "pr_url" Decode.string)
+        |> andMap (Decode.field "status" Decode.string)
+        |> andMap (Decode.field "age" Decode.string)
+        |> andMap (Decode.field "shared_at" Decode.string)
+        |> andMap (Decode.field "github_login" Decode.string)
+        |> andMap (Decode.field "github_url" Decode.string)
+        |> andMap (Decode.field "avatar_url" Decode.string)
+        |> andMap (Decode.field "discord_id" Decode.string)
+        |> andMap (Decode.field "claimed_by" Decode.string)
+        |> andMap (Decode.field "claimed_at" Decode.string)
+
+
 andMap : Decoder a -> Decoder (a -> b) -> Decoder b
 andMap =
     Decode.map2 (|>)
@@ -616,7 +813,8 @@ view model =
         CheckingAuth ->
             div [ class "login-shell" ]
                 [ div [ class "login-card" ]
-                    [ span [ class "login-badge" ] [ text "Aria Dashboard" ]
+                    [ viewLoginLogo
+                    , span [ class "login-badge" ] [ text "Aria Dashboard" ]
                     , h1 [ class "login-title" ] [ text "Connecting..." ]
                     , p [ class "login-desc" ] [ text "Checking session and loading PR review telemetry." ]
                     ]
@@ -633,7 +831,8 @@ viewLogin : Model -> Html Msg
 viewLogin model =
     div [ class "login-shell" ]
         [ div [ class "login-card" ]
-            [ span [ class "login-badge" ] [ text "Aria · LiteLLM Bot" ]
+            [ viewLoginLogo
+            , span [ class "login-badge" ] [ text "Aria · LiteLLM Bot" ]
             , h1 [ class "login-title" ] [ text "PR Reviews Dashboard" ]
             , p [ class "login-desc" ]
                 [ text "Sign in with the dashboard password to inspect spend, reliability, and review feedback." ]
@@ -669,7 +868,27 @@ viewLogin model =
                         )
                     ]
                 ]
+            , viewTrainAccent
             ]
+        ]
+
+
+viewLoginLogo : Html Msg
+viewLoginLogo =
+    img [ class "login-logo", Html.Attributes.src "/logo.png", Html.Attributes.alt "Aria" ] []
+
+
+viewTrainAccent : Html Msg
+viewTrainAccent =
+    div [ class "login-train-row" ]
+        [ img
+            [ class "login-train"
+            , Html.Attributes.src "/train.gif"
+            , Html.Attributes.alt ""
+            , attribute "aria-hidden" "true"
+            ]
+            []
+        , span [ class "login-train-caption" ] [ text "Community PR queue" ]
         ]
 
 
@@ -677,27 +896,33 @@ viewDashboardShell : Model -> Html Msg
 viewDashboardShell model =
     div [ class "page" ]
         [ viewTopbar model
+        , viewTabs model.tab
         , main_ []
-            [ case model.dashboard of
-                Loading ->
-                    div [ class "hero-panel" ]
-                        [ div [ class "hero-header" ]
-                            [ h2 [ class "hero-title" ] [ text "PR reviews" ]
-                            , span [ class "hero-meta" ] [ text (model.startInput ++ " to " ++ model.endInput) ]
-                            ]
-                        , div [ class "loading-state" ] [ text "Loading telemetry from Lens..." ]
-                        ]
+            [ case model.tab of
+                Reviews ->
+                    case model.dashboard of
+                        Loading ->
+                            div [ class "hero-panel" ]
+                                [ div [ class "hero-header" ]
+                                    [ h2 [ class "hero-title" ] [ text "PR reviews" ]
+                                    , span [ class "hero-meta" ] [ text (model.startInput ++ " to " ++ model.endInput) ]
+                                    ]
+                                , div [ class "loading-state" ] [ text "Loading telemetry from Lens..." ]
+                                ]
 
-                Failed errMsg ->
-                    div []
-                        [ div [ class "banner banner-error" ]
-                            [ span [] [ text errMsg ]
-                            , button [ class "btn btn-ghost", type_ "button", onClick RefreshNow ] [ text "Retry" ]
-                            ]
-                        ]
+                        Failed errMsg ->
+                            div []
+                                [ div [ class "banner banner-error" ]
+                                    [ span [] [ text errMsg ]
+                                    , button [ class "btn btn-ghost", type_ "button", onClick RefreshNow ] [ text "Retry" ]
+                                    ]
+                                ]
 
-                Loaded data ->
-                    viewLoadedDashboard model data
+                        Loaded data ->
+                            viewLoadedDashboard model data
+
+                Todo ->
+                    viewTodo model
             ]
         ]
 
@@ -706,41 +931,367 @@ viewTopbar : Model -> Html Msg
 viewTopbar model =
     header [ class "topbar" ]
         [ div [ class "brand" ]
-            [ div [ class "brand-mark" ] [ text "A" ]
+            [ div [ class "brand-mark" ]
+                [ img [ class "brand-mark-img", Html.Attributes.src "/logo.png", Html.Attributes.alt "Aria" ] [] ]
             , div []
                 [ h1 [ class "brand-title" ] [ text "Aria" ]
                 , p [ class "brand-subtitle" ] [ text "LiteLLM Contributor PR Review Telemetry" ]
                 ]
             ]
         , div [ class "controls" ]
-            [ div [ class "preset-group" ]
-                [ presetButton model.activePreset "mtd" "MTD"
-                , presetButton model.activePreset "7d" "7d"
-                , presetButton model.activePreset "14d" "14d"
-                , presetButton model.activePreset "30d" "30d"
-                ]
-            , form [ class "date-form", onSubmit ApplyCustomRange ]
-                [ input
-                    [ class "date-input"
-                    , type_ "date"
-                    , value model.startInput
-                    , onInput StartDateChanged
-                    ]
-                    []
-                , span [ class "date-sep" ] [ text "to" ]
-                , input
-                    [ class "date-input"
-                    , type_ "date"
-                    , value model.endInput
-                    , onInput EndDateChanged
-                    ]
-                    []
-                , button [ class "btn btn-primary", type_ "submit" ] [ text "Apply" ]
-                ]
+            [ case model.tab of
+                Reviews ->
+                    div [ class "preset-group" ]
+                        [ presetButton model.activePreset "mtd" "MTD"
+                        , presetButton model.activePreset "7d" "7d"
+                        , presetButton model.activePreset "14d" "14d"
+                        , presetButton model.activePreset "30d" "30d"
+                        ]
+
+                Todo ->
+                    text ""
+            , case model.tab of
+                Reviews ->
+                    dateRangeForm model
+
+                Todo ->
+                    text ""
             , button [ class "btn btn-ghost", type_ "button", onClick RefreshNow ] [ text "Refresh" ]
             , button [ class "btn btn-ghost", type_ "button", onClick ClickLogout ] [ text "Sign out" ]
             ]
         ]
+
+
+dateRangeForm : Model -> Html Msg
+dateRangeForm model =
+    form [ class "date-form", onSubmit ApplyCustomRange ]
+        [ input
+            [ class "date-input"
+            , type_ "date"
+            , value model.startInput
+            , onInput StartDateChanged
+            ]
+            []
+        , span [ class "date-sep" ] [ text "to" ]
+        , input
+            [ class "date-input"
+            , type_ "date"
+            , value model.endInput
+            , onInput EndDateChanged
+            ]
+            []
+        , button [ class "btn btn-primary", type_ "submit" ] [ text "Apply" ]
+        ]
+
+
+viewTabs : DashboardTab -> Html Msg
+viewTabs active =
+    div [ class "tab-row" ]
+        [ tabButton active Reviews "Reviews"
+        , tabButton active Todo "Todo"
+        ]
+
+
+tabButton : DashboardTab -> DashboardTab -> String -> Html Msg
+tabButton active tab labelText =
+    button
+        [ type_ "button"
+        , class
+            (if active == tab then
+                "tab-btn active"
+
+             else
+                "tab-btn"
+            )
+        , onClick (SelectTab tab)
+        ]
+        [ text labelText ]
+
+
+viewTodo : Model -> Html Msg
+viewTodo model =
+    case model.todo of
+        TodoIdle ->
+            div [ class "loading-state" ] [ text "Loading Discord PRs..." ]
+
+        TodoLoading ->
+            div [ class "loading-state" ] [ text "Loading Discord PRs..." ]
+
+        TodoFailed errMsg ->
+            div [ class "banner banner-error" ]
+                [ span [] [ text errMsg ]
+                , button [ class "btn btn-ghost", type_ "button", onClick RefreshNow ] [ text "Retry" ]
+                ]
+
+        TodoLoaded payload ->
+            viewTodoLoaded model payload
+
+
+viewTodoLoaded : Model -> TodoPayload -> Html Msg
+viewTodoLoaded model payload =
+    let
+        needle =
+            String.toLower (String.trim model.todoFilter)
+
+        filtered =
+            if String.isEmpty needle then
+                payload.items
+
+            else
+                List.filter (todoItemMatches needle) payload.items
+
+        nameMissing =
+            String.isEmpty (String.trim model.claimName)
+    in
+    div []
+        [ section [ class "hero-panel hero-panel-compact" ]
+            [ div [ class "hero-header" ]
+                [ h2 [ class "hero-title" ] [ text "Todo" ]
+                , div [ class "hero-meta" ]
+                    [ span [] [ text payload.repository ]
+                    , span [] [ text "·" ]
+                    , span [] [ text "Shared in Discord" ]
+                    ]
+                ]
+            , div [ class "hero-cards hero-cards-3" ]
+                [ todoKpi "In Discord" (String.fromInt payload.total) "Pull requests posted in the server"
+                , todoKpi "Unclaimed" (String.fromInt payload.unclaimed) "Nobody has picked these up"
+                , todoKpi "Open" (String.fromInt payload.openCount) "Still open or draft on GitHub"
+                ]
+            ]
+        , if not payload.available then
+            div [ class "banner banner-error" ]
+                [ text
+                    (if String.isEmpty payload.detail then
+                        "Contributor database is not configured."
+
+                     else
+                        payload.detail
+                    )
+                ]
+
+          else
+            text ""
+        , case model.todoError of
+            Just errMsg ->
+                div [ class "banner banner-error" ] [ text errMsg ]
+
+            Nothing ->
+                text ""
+        , section [ class "card" ]
+            [ div [ class "card-header" ]
+                [ div []
+                    [ h3 [ class "card-title" ] [ text "Discord PR queue" ]
+                    , p [ class "card-subtitle" ]
+                        [ text "Every pull request link posted in Discord, newest share first" ]
+                    ]
+                , div [ class "todo-tools" ]
+                    [ input
+                        [ class "text-input claim-name-input"
+                        , type_ "text"
+                        , placeholder "Your name"
+                        , Html.Attributes.maxlength 40
+                        , value model.claimName
+                        , onInput ClaimNameChanged
+                        ]
+                        []
+                    , input
+                        [ class "search-input"
+                        , type_ "search"
+                        , placeholder "Filter queue"
+                        , value model.todoFilter
+                        , onInput TodoFilterChanged
+                        ]
+                        []
+                    ]
+                ]
+            , if not payload.available then
+                viewTodoEmpty "The queue appears once the dashboard can read the bot database."
+
+              else if List.isEmpty payload.items then
+                viewTodoEmpty "No pull request links have been recorded from Discord yet."
+
+              else if List.isEmpty filtered then
+                div [ class "empty-state" ] [ text "No PRs match that filter." ]
+
+              else
+                div [ class "table-scroll" ]
+                    [ table [ class "data-table" ]
+                        [ thead []
+                            [ tr []
+                                [ th [] [ text "PR" ]
+                                , th [] [ text "Contributor" ]
+                                , th [] [ text "Status" ]
+                                , th [ class "num" ] [ text "Age" ]
+                                , th [] [ text "Picked up by" ]
+                                ]
+                            ]
+                        , tbody [] (List.map (viewTodoRow model.claimBusy nameMissing) filtered)
+                        ]
+                    ]
+            ]
+        ]
+
+
+todoKpi : String -> String -> String -> Html Msg
+todoKpi labelText valueText subText =
+    div [ class "kpi-card kpi-card-compact" ]
+        [ div []
+            [ p [ class "kpi-label" ] [ text labelText ]
+            , p [ class "kpi-value" ] [ text valueText ]
+            ]
+        , p [ class "kpi-sub" ] [ text subText ]
+        ]
+
+
+viewTodoEmpty : String -> Html Msg
+viewTodoEmpty message =
+    div [ class "todo-empty" ]
+        [ img
+            [ class "todo-empty-train"
+            , Html.Attributes.src "/train.gif"
+            , Html.Attributes.alt ""
+            , attribute "aria-hidden" "true"
+            ]
+            []
+        , p [ class "empty-state" ] [ text message ]
+        ]
+
+
+todoItemMatches : String -> TodoItem -> Bool
+todoItemMatches needle item =
+    String.contains needle (String.fromInt item.number)
+        || String.contains needle (String.toLower item.title)
+        || String.contains needle (String.toLower item.githubLogin)
+        || String.contains needle (String.toLower item.discordId)
+        || String.contains needle (String.toLower item.status)
+        || String.contains needle (String.toLower item.claimedBy)
+
+
+viewTodoRow : Maybe Int -> Bool -> TodoItem -> Html Msg
+viewTodoRow busy nameMissing item =
+    let
+        isBusy =
+            busy == Just item.number
+    in
+    tr []
+        [ td []
+            [ a
+                [ class "pr-title-link"
+                , href item.url
+                , target "_blank"
+                , rel "noopener noreferrer"
+                ]
+                [ span [ class "pr-num" ] [ text ("#" ++ String.fromInt item.number) ]
+                , span [ class "pr-title" ] [ text item.title ]
+                ]
+            ]
+        , td [] [ viewContributor item ]
+        , td [] [ statusPill item.status ]
+        , td [ class "num" ] [ text (if String.isEmpty item.age then "—" else item.age) ]
+        , td [] [ viewClaimCell isBusy nameMissing item ]
+        ]
+
+
+viewContributor : TodoItem -> Html Msg
+viewContributor item =
+    div [ class "contributor" ]
+        [ viewAvatar item
+        , div [ class "contributor-meta" ]
+            [ if String.isEmpty item.githubLogin then
+                span [ class "muted" ] [ text "GitHub unknown" ]
+
+              else
+                a
+                    [ href item.githubUrl
+                    , target "_blank"
+                    , rel "noopener noreferrer"
+                    ]
+                    [ text item.githubLogin ]
+            , if String.isEmpty item.discordId then
+                text ""
+
+              else
+                span [ class "contributor-discord" ] [ text ("Discord " ++ item.discordId) ]
+            ]
+        ]
+
+
+viewAvatar : TodoItem -> Html Msg
+viewAvatar item =
+    if String.isEmpty item.avatarUrl then
+        div [ class "avatar avatar-fallback" ] [ text "?" ]
+
+    else
+        img
+            [ class "avatar"
+            , Html.Attributes.src item.avatarUrl
+            , Html.Attributes.alt ""
+            ]
+            []
+
+
+viewClaimCell : Bool -> Bool -> TodoItem -> Html Msg
+viewClaimCell isBusy nameMissing item =
+    div [ class "claim-cell" ]
+        [ if String.isEmpty item.claimedBy then
+            span [ class "claim-unclaimed" ] [ text "Unclaimed" ]
+
+          else
+            span [ class "claim-name" ] [ text item.claimedBy ]
+        , if String.isEmpty item.claimedBy then
+            button
+                [ class "btn btn-primary btn-tiny"
+                , type_ "button"
+                , disabled (isBusy || nameMissing)
+                , onClick (ClaimPr item.number)
+                ]
+                [ text
+                    (if isBusy then
+                        "..."
+
+                     else
+                        "Claim"
+                    )
+                ]
+
+          else
+            div [ class "claim-actions" ]
+                [ button
+                    [ class "btn btn-ghost btn-tiny"
+                    , type_ "button"
+                    , disabled (isBusy || nameMissing)
+                    , onClick (ClaimPr item.number)
+                    ]
+                    [ text "Take over" ]
+                , button
+                    [ class "btn btn-ghost btn-tiny"
+                    , type_ "button"
+                    , disabled isBusy
+                    , onClick (ReleasePr item.number)
+                    ]
+                    [ text "Release" ]
+                ]
+        ]
+
+
+statusPill : String -> Html Msg
+statusPill status =
+    case status of
+        "open" ->
+            span [ class "pill pill-warn" ] [ text "open" ]
+
+        "draft" ->
+            span [ class "pill pill-neutral" ] [ text "draft" ]
+
+        "merged" ->
+            span [ class "pill pill-ok" ] [ text "merged" ]
+
+        "closed" ->
+            span [ class "pill pill-err" ] [ text "closed" ]
+
+        _ ->
+            span [ class "pill pill-neutral" ] [ text "unknown" ]
 
 
 presetButton : String -> String -> String -> Html Msg
