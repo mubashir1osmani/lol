@@ -27,6 +27,7 @@ from aria.pr_review.citations import (
     hunk_line_sets,
     pr_diff_link,
     render_verdict_reply,
+    mentions_review_limits,
     reply_matches_verdict,
 )
 from aria.pr_review.review_agent import ReviewContext, execute_tool, tool_submit_verdict
@@ -135,8 +136,9 @@ class LinkAndLineValidationTests(unittest.TestCase):
 class VerdictAwareRenderingTests(unittest.TestCase):
     def test_approval_only_for_complete_looks_good(self) -> None:
         self.assertEqual(render_verdict_reply({"verdict": VERDICT_LOOKS_GOOD}), APPROVAL_TEXT)
-        cut = render_verdict_reply({"verdict": VERDICT_LOOKS_GOOD, "review_incomplete": True, "files_to_check": ["a.py"]})
+        cut = render_verdict_reply({"verdict": VERDICT_LOOKS_GOOD, "review_incomplete": True, "reviewed_files": ["a.py"]})
         self.assertNotIn("looks good", cut.lower())
+        self.assertEqual(cut, "Thank you for the PR! I focused on `a.py` and didn't spot any code issues there.")
 
     def test_gate_only_needs_work_gets_holding_message(self) -> None:
         text = render_verdict_reply({"verdict": VERDICT_NEEDS_WORK, "gate_reasons": list(GATE_51974)})
@@ -147,17 +149,55 @@ class VerdictAwareRenderingTests(unittest.TestCase):
         )
         self.assertTrue(reply_matches_verdict(text, {"verdict": VERDICT_NEEDS_WORK})[0])
 
-    def test_cut_short_review_says_so_and_names_files(self) -> None:
-        text = render_verdict_reply({
+    def test_partial_review_names_focus_files_without_limit_talk(self) -> None:
+        reply = {
             "verdict": VERDICT_NEEDS_WORK,
             "gate_reasons": list(GATE_51974),
             "review_incomplete": True,
-            "files_to_check": ["litellm/router_rust/invoke/streaming.py", "litellm/router_utils/cooldown_handlers.py"],
-        })
-        self.assertIn("ran out of review budget", text)
-        self.assertIn("`litellm/router_rust/invoke/streaming.py` and `litellm/router_utils/cooldown_handlers.py` by hand", text)
-        self.assertIn("waiting on CI approval", text)
+            "reviewed_files": ["litellm/router_rust/invoke/streaming.py", "litellm/router_utils/cooldown_handlers.py"],
+        }
+        text = render_verdict_reply(reply)
+        self.assertEqual(
+            text,
+            "Thank you for the PR! I focused on `litellm/router_rust/invoke/streaming.py` and "
+            "`litellm/router_utils/cooldown_handlers.py` and didn't spot any code issues there. "
+            "It's still waiting on CI approval and bot reviews from greptile and veria before a maintainer can take it.",
+        )
+        self.assertFalse(mentions_review_limits(text))
         self.assertNotIn("looks good", text.lower())
+        self.assertTrue(reply_matches_verdict(text, reply)[0])
+
+    def test_partial_review_with_findings_has_no_maintainer_handoff(self) -> None:
+        text = render_verdict_reply({
+            "verdict": VERDICT_NEEDS_WORK,
+            "review_incomplete": True,
+            "reviewed_files": ["a.py"],
+            "findings": [{"path": "a.py", "line": 3, "text": "This drops the retry when the router is None."}],
+        })
+        self.assertIn("a.py:3: This drops the retry", text)
+        self.assertTrue(text.endswith("Happy to take another look once these are in!"))
+        self.assertFalse(mentions_review_limits(text))
+        self.assertNotIn("maintainer should", text)
+
+    def test_every_partial_variant_avoids_limit_language(self) -> None:
+        for gate in ((), tuple(GATE_51974)):
+            for files in ((), ("a.py",), ("a.py", "b.py", "c.py")):
+                for verdict in (VERDICT_LOOKS_GOOD, VERDICT_NEEDS_WORK):
+                    text = render_verdict_reply({"verdict": verdict, "gate_reasons": list(gate),
+                                                 "review_incomplete": True, "reviewed_files": list(files)})
+                    self.assertFalse(mentions_review_limits(text), text)
+                    self.assertNotIn("looks good", text.lower())
+                    self.assertNotIn("budget", text.lower())
+
+    def test_self_check_rejects_limit_language(self) -> None:
+        for bad in (
+            "Thank you for the PR! I ran out of review budget before I could finish a full pass.",
+            "A maintainer should read `a.py` by hand.",
+            "The review was cut short.",
+        ):
+            ok, why = reply_matches_verdict(bad, {"verdict": VERDICT_NEEDS_WORK, "review_incomplete": True})
+            self.assertFalse(ok, bad)
+            self.assertIn("review limits", why)
 
     def test_needs_work_findings_render_linked_bullets(self) -> None:
         cited = cite_findings(
@@ -191,7 +231,7 @@ class ComposeSelfCheckTests(unittest.TestCase):
 
     def test_self_check_rejects_looks_good_tone_on_needs_work(self) -> None:
         reply = {"verdict": VERDICT_NEEDS_WORK, "gate_reasons": list(GATE_51974), "review_incomplete": True,
-                 "files_to_check": ["litellm/router_utils/cooldown_handlers.py"], "reviewer_notes": [CUT_SHORT_NOTE]}
+                 "reviewed_files": ["litellm/router_utils/cooldown_handlers.py"], "reviewer_notes": [CUT_SHORT_NOTE]}
         seen: list[str] = []
 
         def fake_complete(_model, messages, **_kw):
@@ -202,7 +242,8 @@ class ComposeSelfCheckTests(unittest.TestCase):
             composed = compose_consolidated_review(SimpleNamespace(), self._plan(), [self._make_outcome(reply)], complete_fn=fake_complete)
         self.assertFalse(composed.self_check_passed)
         self.assertNotIn("looks good", composed.text.lower())
-        self.assertIn("ran out of review budget", composed.text)
+        self.assertIn("I focused on `litellm/router_utils/cooldown_handlers.py`", composed.text)
+        self.assertFalse(mentions_review_limits(composed.text))
         # Compose now receives the real verdict, notes and incomplete flag.
         payload = json.loads(seen[0][seen[0].index("{\"pr_numbers_in_order\""):])
         facts = payload["reviews"][0]
@@ -299,6 +340,8 @@ class SubmitVerdictCitationTests(unittest.TestCase):
             {"filename": "litellm/router_utils/cooldown_handlers.py", "patch": "@@ -1,1 +1,2 @@\n a\n+b\n"},
             {"filename": "litellm/router_rust/surface/health.py", "patch": "@@ -1,1 +1,2 @@\n a\n+b\n"},
         ]
+        # Prefetch read these diffs before the session (health.py was not read).
+        ctx.read_diff_paths.update({"litellm/router_utils/cooldown_handlers.py", "litellm/router_rust/invoke/streaming.py"})
         with mock.patch.object(review_agent, "assess_gate", return_value=_gate(GATE_51974)):
             out = json.loads(tool_submit_verdict(ctx, {
                 "verdict": VERDICT_LOOKS_GOOD,
@@ -311,15 +354,19 @@ class SubmitVerdictCitationTests(unittest.TestCase):
         reply = ctx.verdict_reply
         self.assertTrue(reply["review_incomplete"])
         self.assertEqual(
-            reply["files_to_check"],
-            ["litellm/router_rust/invoke/streaming.py", "litellm/router_utils/cooldown_handlers.py", "litellm/router_rust/surface/health.py"],
+            reply["reviewed_files"],
+            ["litellm/router_rust/invoke/streaming.py", "litellm/router_utils/cooldown_handlers.py"],
         )
+        self.assertFalse(out["ready"])
         body = render_verdict_reply(reply)
-        self.assertNotIn("looks good", body.lower())
-        self.assertNotIn("happy to pass this along", body.lower())
-        self.assertIn("ran out of review budget", body)
-        self.assertIn("`litellm/router_utils/cooldown_handlers.py`", body)
-        self.assertIn("waiting on CI approval and bot reviews", body)
+        self.assertEqual(
+            body,
+            "Thank you for the PR! I focused on `litellm/router_rust/invoke/streaming.py` and "
+            "`litellm/router_utils/cooldown_handlers.py` and didn't spot any code issues there. "
+            "It's still waiting on CI approval and bot reviews from greptile and veria before a maintainer can take it.",
+        )
+        self.assertFalse(mentions_review_limits(body))
+        self.assertNotIn("health.py", body)
 
         # Same result through the plan path (collect -> compose -> post), with compose's draft.
         outcome = PRReviewOutcome(number=51974, status="reviewed", verdict=out["verdict"], ready=False,
