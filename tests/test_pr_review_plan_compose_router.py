@@ -129,7 +129,7 @@ class AutorouterModelSelectionTests(unittest.TestCase):
         self.assertEqual(compose_route.fallback, FALLBACK_REVIEW_MODEL)
         self.assertTrue(compose_route.escalated)
 
-    def test_standard_override_auto_escalates_to_opus_for_complex_or_multi_pr_diffs(self) -> None:
+    def test_standard_override_is_ignored_review_always_starts_on_opus(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _config(
                 os.path.join(tmp, "bot.db"),
@@ -138,7 +138,7 @@ class AutorouterModelSelectionTests(unittest.TestCase):
             )
 
         small = select_review_model(cfg, "review", diff_lines=40, changed_files=2, pr_count=1, file_paths=["tests/test_a.py"])
-        self.assertEqual(small.primary, "anthropic/claude-sonnet-5-5")
+        self.assertEqual(small.primary, STRONG_REVIEW_MODEL)
         self.assertFalse(small.escalated)
 
         big_diff = select_review_model(cfg, "review", diff_lines=320, changed_files=2, pr_count=1)
@@ -182,7 +182,7 @@ class AutorouterModelSelectionTests(unittest.TestCase):
         })
         self.assertEqual(select_review_model(custom, "review", diff_lines=300).primary, "anthropic/claude-opus-4-6")
         self.assertEqual(select_review_model(custom, "review", diff_lines=300).fallback, "anthropic/claude-sonnet-5")
-        self.assertEqual(select_review_model(custom, "review", diff_lines=10).primary, "anthropic/claude-sonnet-4-6")
+        self.assertEqual(select_review_model(custom, "review", diff_lines=10).primary, "anthropic/claude-opus-4-6")
 
     def test_complete_with_fallback_falls_back_from_opus_to_sonnet_on_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -240,7 +240,8 @@ class AutorouterModelSelectionTests(unittest.TestCase):
             set_tracing_disabled=lambda _d: None,
         )
         ctx = ReviewContext(config=cfg, store=None, number=54805, thread_id="900", post_to_discord=False)
-        with mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk):
+        with mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk), \
+                mock.patch("aria.pr_review.review_agent._prefetch_review_context", return_value=""):
             result = _run_sdk_session(ctx, "review #54805", cfg)
 
         self.assertEqual(seen_models, [STRONG_REVIEW_MODEL, FALLBACK_REVIEW_MODEL])
@@ -463,8 +464,8 @@ class EndToEndMultiPrPlanExecuteComposeTests(unittest.TestCase):
                     if t.name == "pr-review":
                         t.join(timeout=5.0)
 
-            # 1) Model routing verified: Haiku for plan, Opus 5.5 for compose.
-            self.assertEqual(plan_models, [FAST_MODEL])
+            # 1) Model routing verified: Opus 5.5 for both plan and compose.
+            self.assertEqual(plan_models, [STRONG_REVIEW_MODEL])
             self.assertEqual(compose_models, [STRONG_REVIEW_MODEL])
 
             # 2) Both PRs reviewed in exact requested order, deduped, with specific_asks forwarded.

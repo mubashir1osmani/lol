@@ -325,6 +325,7 @@ class ThreeAgentsArchitectureTests(unittest.TestCase):
             set_tracing_disabled=lambda _flag: None,
         )
         with mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk), \
+             mock.patch("aria.pr_review.review_agent._prefetch_review_context", return_value=""), \
              mock.patch("aria.pr_review.review_agent._post_text"), \
              mock.patch("aria.pr_review.review_agent.tool_lookup_contributor", return_value='{"github_login":"octocat"}'), \
              mock.patch.dict("aria.pr_review.review_agent._HANDLERS", {"lookup_contributor": lambda _ctx, _args: '{"github_login":"octocat"}'}):

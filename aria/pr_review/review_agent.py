@@ -167,6 +167,12 @@ _WRAP_UP_NOTICE = (
     "investigation, record any confirmed defects with note_finding if not already noted, "
     "and call submit_verdict soon with what you have."
 )
+_COST_WRAP_UP_NOTICE = (
+    "COST NOTICE: this review is close to its USD budget. Stop investigating now and call "
+    "submit_verdict with the evidence you already have. Do not call any other tool."
+)
+# Room for the notice turn + one forced submit turn (+25% context growth) before the hard cap.
+_COST_WRAP_UP_CALLS_RESERVE = 2.5
 _FINAL_TURN_SUBMIT_NOTICE = (
     "FINAL TURN: you have reached the step limit. Stop investigating and call "
     "submit_verdict right now with the evidence you already have."
@@ -808,6 +814,7 @@ class ReviewContext:
     rules_corpus: str = ""
     risk_map: dict | None = None
     seen_tool_calls: set = field(default_factory=set)
+    prefetched_diff_paths: list = field(default_factory=list)
     noted_findings: list = field(default_factory=list)
     last_input_items: list = field(default_factory=list)
     forced_final_turn: bool = False
@@ -2655,6 +2662,81 @@ def _asks_for_tools(response) -> bool:
     return False
 
 
+def _wrap_up_stop_behavior(ctx):
+    """End the SDK run right after a cost wrap-up verdict is posted (no extra paid turn)."""
+    try:
+        from agents import ToolsToFinalOutputResult
+    except ImportError:
+        return None
+
+    def _behavior(_context, _tool_results):
+        if ctx.budget_degraded and ctx.verdict_posted:
+            return ToolsToFinalOutputResult(is_final_output=True, final_output="verdict submitted.")
+        return ToolsToFinalOutputResult(is_final_output=False, final_output=None)
+
+    return _behavior
+
+
+# Deterministic (no-LLM) prefetch put into the first prompt so every review reads the real
+# diffs plus CI/bot state before any model turn; it sits in the cached stable prefix.
+PREFETCH_DIFF_CHARS = 60_000
+
+
+def _prefetch_review_context(ctx: ReviewContext, *, max_chars: int = PREFETCH_DIFF_CHARS) -> str:
+    try:
+        files = list(_files(ctx) or [])
+    except Exception as error:
+        logging.warning("Review prefetch could not list files for #%s: %s", ctx.number, error)
+        return ""
+    sections: list[str] = []
+    try:
+        sections.append("review_bundle (already called):\n" + execute_tool(ctx, "review_bundle", {}))
+    except Exception as error:
+        logging.warning("Review prefetch review_bundle failed for #%s: %s", ctx.number, error)
+    ranked = sorted(
+        (f for f in files if isinstance(f, dict) and isinstance(f.get("filename"), str)),
+        key=lambda f: (_is_generated_or_lock_path(f["filename"]), -int(f.get("changes") or 0)),
+    )
+    used = 0
+    skipped: list[str] = []
+    for entry in ranked:
+        path = entry["filename"]
+        if _is_generated_or_lock_path(path):
+            skipped.append(path)
+            continue
+        out = execute_tool(ctx, "read_file_diff", {"path": path})
+        if used and used + len(out) > max_chars:
+            skipped.append(path)
+            continue
+        out = out[: max(2000, max_chars - used)]
+        used += len(out)
+        ctx.prefetched_diff_paths.append(path)
+        sections.append(f"read_file_diff {path} (already called):\n{out}")
+    # The model did not make these calls itself; let an explicit re-read return real content.
+    ctx.seen_tool_calls -= {key for key in set(ctx.seen_tool_calls) if key[0] in {"review_bundle", "read_file_diff"}}
+    if not sections:
+        return ""
+    note = (
+        "PREFETCHED CONTEXT (deterministic, already read for you; do not re-request these): "
+        f"{len(ctx.prefetched_diff_paths)} of {len(ranked)} changed file diffs plus review_bundle."
+    )
+    if skipped:
+        note += " Not prefetched (read with read_file_diff if relevant): " + ", ".join(skipped[:20])
+    return note + "\n\n" + "\n\n".join(sections)
+
+
+def _only_submits_verdict(response) -> bool:
+    output = getattr(response, "output", None)
+    if output is None and isinstance(response, dict):
+        output = response.get("output")
+    names = [
+        (item.get("name") if isinstance(item, dict) else getattr(item, "name", None))
+        for item in output or []
+        if (item.get("type") if isinstance(item, dict) else getattr(item, "type", None)) in {"function_call", "tool_call"}
+    ]
+    return bool(names) and all(name == "submit_verdict" for name in names)
+
+
 def _force_agent_submit_only(sdk, agent) -> None:
     """Restrict an SDK Agent to submit_verdict with forced tool_choice on the final turn."""
     if agent is None:
@@ -2754,6 +2836,9 @@ def _usage_hooks(
             self._turns_started = 0
             self._wrap_up_sent = False
             self._started = None
+            self._last_call_cost = 0.0
+            self._cost_wrap_up = False
+            self._cost_notice_sent = False
 
         async def on_llm_start(self, context, agent, system_prompt, input_items):
             self._started = time.monotonic()
@@ -2772,6 +2857,17 @@ def _usage_hooks(
                     ):
                         input_items.append({"role": "user", "content": ctx.examples_block})
                 ctx.last_input_items = list(input_items[-24:])
+            if self._cost_wrap_up and not ctx.verdict_posted:
+                if not self._cost_notice_sent:
+                    # Append-only: keeps the cached system/tools/history prefix intact.
+                    self._cost_notice_sent = True
+                    digest = _format_noted_findings_digest(ctx.noted_findings)
+                    if isinstance(input_items, list):
+                        input_items.append({
+                            "role": "user",
+                            "content": _COST_WRAP_UP_NOTICE + (f"\n\n{digest}" if digest else ""),
+                        })
+                return
             if getattr(ctx, "mode", "review") != "review" or ctx.verdict_posted or self.max_turns <= 0:
                 return
             wrap_up_turn = (self.max_turns * 3) // 4 if self.max_turns >= 4 else 0
@@ -2841,23 +2937,44 @@ def _usage_hooks(
                 tracker.budget_usd if (tracker is not None and tracker.budget_usd > 0) else ctx.budget_usd
             )
             wants_tools = _asks_for_tools(response)
-            if effective_budget > 0 and effective_cost >= effective_budget and wants_tools:
+            # A submit_verdict-only response is the wrap-up we asked for: let it post.
+            wants_more_tools = wants_tools and not _only_submits_verdict(response)
+            self._last_call_cost = max(self._last_call_cost, float(call_cost))
+            if effective_budget > 0 and effective_cost >= effective_budget and wants_more_tools:
                 ctx.budget_exceeded = True
                 if tracker is not None:
                     tracker.budget_exceeded = True
                 raise CostBudgetExceeded(f"review cost ${effective_cost:.4f} >= ${effective_budget:.2f}")
+            if self._cost_notice_sent and wants_more_tools and not ctx.verdict_posted:
+                # The model ignored the cost notice: the next turn may only call submit_verdict.
+                # (Set here, not in on_llm_start, so the SDK uses it for the very next call.)
+                ctx.forced_final_turn = True
+                ctx.verdict_resubmits = max(ctx.verdict_resubmits, 1)
+                _force_agent_submit_only(sdk, agent)
+                try:
+                    # The SDK resets tool_choice after a tool turn; keep submit_verdict forced.
+                    agent.reset_tool_choice = False
+                except Exception:
+                    pass
+            projected = effective_cost + _COST_WRAP_UP_CALLS_RESERVE * self._last_call_cost
             if (
                 effective_budget > 0
                 and self.can_degrade
-                and not ctx.budget_degraded
+                and not self._cost_wrap_up
                 and not ctx.verdict_posted
-                and effective_cost >= effective_budget * 0.60
-                and wants_tools
+                and wants_more_tools
+                and (bool(ctx.prefetched_diff_paths) or not ctx.files)
+                and (effective_cost >= effective_budget * 0.60 or projected >= effective_budget)
             ):
+                # Stay on the same (review-capable) model and force an early submit.
+                self._cost_wrap_up = True
                 ctx.budget_degraded = True
                 if tracker is not None:
                     tracker.degraded = True
-                raise CostDegradeRequested(f"review cost ${effective_cost:.4f} crossed soft threshold")
+                logging.warning(
+                    "Review #%s near cost budget ($%.4f, projected $%.4f of $%.2f); forcing submit_verdict on %s",
+                    ctx.number, effective_cost, projected, effective_budget, self.active_model,
+                )
             if self.limit > 0 and ctx.output_tokens > self.limit and wants_tools:
                 raise TokenBudgetExceeded()
 
@@ -3136,7 +3253,6 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
     with Anthropic prompt caching, session propagation, and hard USD budget guard."""
     from aria.core.async_loop import run_coro_sync
     from aria.pr_review.review_llm import anthropic_cache_injection_points, is_anthropic_model
-    from aria.core.routing import FAST_MODEL
     from aria.core.tracing import (
         AGENT_PR_REVIEW,
         build_litellm_parent_metadata,
@@ -3159,6 +3275,10 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
     ctx.dedupe_repeated_tool_outputs = True
     ctx.strict_rubric_verifier = True
     ctx.budget_usd = float(getattr(config, "review_max_cost_usd", 1.0) or 0.0)
+    if (getattr(ctx, "mode", mode) or mode) == "review" and not ctx.prefetched_diff_paths:
+        prefetched = _prefetch_review_context(ctx)
+        if prefetched:
+            prompt = f"{prompt}\n\n{prefetched}"
     route = _select_session_route(ctx, config, getattr(ctx, "mode", mode) or mode)
     ctx.model_used = route.primary
     ctx.fallback_used = False
@@ -3181,11 +3301,6 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
     turns = step_cap(config.review_max_steps)
     timeout = float(config.review_timeout_seconds or 0)
     cap = config.review_usage_cap
-    degrade_target = (
-        route.fallback
-        if (route.fallback and route.fallback != route.primary)
-        else FAST_MODEL
-    )
 
     def _build_agent(model_name: str, *, force_submit_only: bool = False):
         from aria.core.routing import supports_custom_temperature
@@ -3221,13 +3336,20 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
             submit_only = [t for t in tools_list if getattr(t, "name", "") == "submit_verdict"]
             if submit_only:
                 tools_list = submit_only
-        return sdk.Agent(
-            name="litellm-review",
-            instructions=build_system_prompt(kg_enabled=kg_on),
-            tools=tools_list,
-            model=sdk.LitellmModel(model=model_name),
-            model_settings=model_settings,
-        )
+        agent_kwargs: dict = {
+            "name": "litellm-review",
+            "instructions": build_system_prompt(kg_enabled=kg_on),
+            "tools": tools_list,
+            "model": sdk.LitellmModel(model=model_name),
+            "model_settings": model_settings,
+        }
+        stop_behavior = _wrap_up_stop_behavior(ctx)
+        if stop_behavior is not None:
+            try:
+                return sdk.Agent(**agent_kwargs, tool_use_behavior=stop_behavior)
+            except TypeError:
+                pass
+        return sdk.Agent(**agent_kwargs)
 
     async def once(
         agent_obj,
@@ -3290,65 +3412,7 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
 
     try:
         try:
-            can_degrade = bool(degrade_target and degrade_target != route.primary)
-            result = _execute_with_model(route.primary, can_degrade=can_degrade)
-        except CostDegradeRequested as degrade_err:
-            logging.warning(
-                "Review #%s approaching cost budget (%s); degrading %s -> %s",
-                ctx.number,
-                degrade_err,
-                route.primary,
-                degrade_target,
-            )
-            ctx.model_used = degrade_target
-            ctx.fallback_used = True
-            ctx.budget_degraded = True
-            current_span().set_attributes({
-                "review.model": normalize_model_name(degrade_target),
-                "review.budget_degraded": True,
-                "review.degraded_from": normalize_model_name(route.primary),
-            })
-            noted_digest = _format_noted_findings_digest(ctx.noted_findings)
-            finalize_prompt = (
-                f"{prompt}\n\n"
-                "Cost budget notice: finish immediately using already-gathered evidence "
-                "(or one review_bundle call if needed) and call submit_verdict now."
-                + (f"\n\n{noted_digest}" if noted_digest else "")
-            )
-            try:
-                result = _execute_with_model(
-                    degrade_target,
-                    run_prompt=finalize_prompt,
-                    run_turns=min(3, turns),
-                    can_degrade=False,
-                )
-            except (TokenBudgetExceeded, CostBudgetExceeded, TimeoutError):
-                raise
-            except Exception as degrade_error:
-                # A retired/unavailable degrade model must not throw away the evidence
-                # already gathered: finish on the fast model instead.
-                if (
-                    ctx.verdict_posted
-                    or not FAST_MODEL
-                    or FAST_MODEL == degrade_target
-                    or type(degrade_error).__name__ == "MaxTurnsExceeded"
-                ):
-                    raise
-                logging.warning(
-                    "Review degrade model %s failed for #%s (%s); finishing on %s",
-                    degrade_target,
-                    ctx.number,
-                    degrade_error,
-                    FAST_MODEL,
-                )
-                ctx.model_used = FAST_MODEL
-                current_span().set_attributes({"review.model": normalize_model_name(FAST_MODEL)})
-                result = _execute_with_model(
-                    FAST_MODEL,
-                    run_prompt=finalize_prompt,
-                    run_turns=min(3, turns),
-                    can_degrade=False,
-                )
+            result = _execute_with_model(route.primary, can_degrade=True)
         except (TokenBudgetExceeded, CostBudgetExceeded, TimeoutError):
             raise
         except Exception as primary_error:
@@ -3377,7 +3441,7 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
             })
             result = _execute_with_model(
                 route.fallback,
-                can_degrade=bool(FAST_MODEL and FAST_MODEL != route.fallback),
+                can_degrade=True,
             )
     except CostBudgetExceeded:
         if ctx.verdict_posted:

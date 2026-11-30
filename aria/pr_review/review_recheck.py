@@ -316,20 +316,13 @@ def format_recheck_status(
 
 
 def _recheck_model_route(config) -> ModelRoute:
-    """Pick a low-cost model route (fast primary, standard/fallback secondary) for incremental re-checks."""
-    fast_route = select_review_model(config, "triage")
-    fallback = (
-        getattr(config, "review_fallback_model", None)
-        or getattr(config, "review_standard_model", None)
-        or None
-    )
-    if fallback == fast_route.primary:
-        fallback = None
+    """Incremental re-check route: review-capable models only (Opus primary, Sonnet fallback)."""
+    route = select_review_model(config, "triage")
     return ModelRoute(
         task="recheck",
-        primary=fast_route.primary,
-        fallback=fallback,
-        tier="fast",
+        primary=route.primary,
+        fallback=route.fallback,
+        tier=route.tier,
         reason="incremental_recheck",
         escalated=False,
     )
