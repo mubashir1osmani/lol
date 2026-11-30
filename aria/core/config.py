@@ -108,7 +108,7 @@ class Config:
     review_boot_recovery: bool = False
     review_require_ask: bool = False
     review_classify: bool = False
-    review_watch_all_channels: bool = False
+    review_watch_all_channels: bool = True
     review_max_steps: int = 0
     review_usage_cap: int = 0
     review_max_cost_usd: float = 1.0
@@ -170,7 +170,7 @@ class Config:
     e2e_judge_model: str = ""
     internal_api_token: str | None = field(default=None, repr=False)
     internal_api_port: int = 10000
-    kg_enabled: bool | None = None
+    kg_enabled: bool = False
     kg_db_path: str = ".data/litellm_kg.db"
     kg_refresh_hours: int = 24
     kg_branch: str = "main"
@@ -180,7 +180,7 @@ class Config:
 
     @property
     def kg_active(self) -> bool:
-        return self.kg_enabled is not False and Path(self.kg_db_path).is_file()
+        return bool(self.kg_enabled) and Path(self.kg_db_path).is_file()
 
     @property
     def e2e_sandbox_active(self) -> bool:
@@ -323,7 +323,7 @@ def get_config(env: dict[str, str] | None = None) -> Config:
     internal_api_port = _bounded_int(values, "INTERNAL_API_PORT", 10000, 1, 65535)
     if internal_api_token and bind_port == internal_api_port:
         bind_port = _resolve_http_port_collision(values, internal_api_port)
-    kg_enabled = _optional_flag(values, "KG_ENABLED")
+    kg_enabled = _flag(values, "KG_ENABLED", False)
     kg_db_path = values.get("KG_DB_PATH", "").strip() or ".data/litellm_kg.db"
     if kg_db_path == ":memory:" or "\x00" in kg_db_path:
         raise ValueError("KG_DB_PATH must be a file path")
@@ -387,7 +387,7 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         review_boot_recovery=_flag(values, "REVIEW_BOOT_RECOVERY", False),
         review_require_ask=False if review_settings is None else review_settings["review_require_ask"],
         review_classify=False if review_settings is None else review_settings["review_classify"],
-        review_watch_all_channels=False if review_settings is None else review_settings["review_watch_all_channels"],
+        review_watch_all_channels=True if review_settings is None else review_settings["review_watch_all_channels"],
         review_max_steps=0 if review_settings is None else review_settings["review_max_steps"],
         review_usage_cap=0 if review_settings is None else review_settings["review_usage_cap"],
         review_max_cost_usd=_optional_cost_usd(values, "REVIEW_MAX_COST_USD", 1.0) if review_settings is None else review_settings["review_max_cost_usd"],
@@ -761,7 +761,7 @@ def _review_settings(values: dict[str, str]) -> dict:
         "review_webhook_recheck": webhook_recheck,
         "review_require_ask": _flag(values, "REVIEW_REQUIRE_ASK", False),
         "review_classify": _flag(values, "REVIEW_CLASSIFY_MESSAGES", True),
-        "review_watch_all_channels": _flag(values, "REVIEW_WATCH_ALL_CHANNELS", False),
+        "review_watch_all_channels": _flag(values, "REVIEW_WATCH_ALL_CHANNELS", True),
         "review_max_steps": _optional_cap(values, "REVIEW_AGENT_MAX_STEPS"),
         "review_usage_cap": _optional_cap(values, "REVIEW_AGENT_MAX_TOKENS"),
         "review_max_cost_usd": _optional_cost_usd(values, "REVIEW_MAX_COST_USD", 1.0),

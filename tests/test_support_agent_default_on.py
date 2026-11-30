@@ -213,10 +213,39 @@ class SupportAgentDefaultOnTests(unittest.TestCase):
         )
         self.assertEqual(res_review_thread, "review-followup")
 
-        # 4. Excluded channel and thread under excluded channel -> ignored
-        self.assertIsNone(
+        # 4. Support-excluded channel: still routed for PR reviews when
+        # REVIEW_WATCH_ALL_CHANNELS defaults to true, while threads under it are ignored.
+        # When REVIEW_WATCH_ALL_CHANNELS=false, both are ignored.
+        self.assertEqual(
             _dispatch_gateway_message(
                 cfg,
+                self.store,
+                {
+                    "id": "700000000000000004",
+                    "guild_id": "123456789012345678",
+                    "channel_id": "666666666666666666",
+                    "author": {"id": "42", "bot": False},
+                    "content": "how do i set virtual keys?",
+                },
+                is_thread=False,
+                channel_type=0,
+                worker_starter=fake_worker,
+            ),
+            "message-router",
+        )
+        cfg_narrow_review = get_config(
+            _minimal_env(
+                self.tmp.name,
+                PR_REVIEW_ENABLED="true",
+                REVIEW_CHANNEL_IDS="333333333333333333",
+                REVIEW_WATCH_ALL_CHANNELS="false",
+                REVIEW_MODEL="anthropic/claude-sonnet-4-5",
+                SUPPORT_AGENT_EXCLUDE_CHANNEL_IDS="666666666666666666",
+            )
+        )
+        self.assertIsNone(
+            _dispatch_gateway_message(
+                cfg_narrow_review,
                 self.store,
                 {
                     "id": "700000000000000004",
@@ -322,9 +351,23 @@ class SupportAgentDefaultOnTests(unittest.TestCase):
         self.assertEqual(d_review.target, message_router.ROUTE_PR_REVIEW)
         self.assertEqual(d_review.pr_numbers, (999,))
 
-        # PR link in another channel is never misrouted to support_agent either.
+        # REVIEW_WATCH_ALL_CHANNELS defaults to true, so PR links in other channels also route to PR review.
         d_other = message_router.classify_route(cfg, "999999999999999999", pr_msg)
-        self.assertEqual(d_other.target, message_router.ROUTE_NONE)
+        self.assertEqual(d_other.target, message_router.ROUTE_PR_REVIEW)
+        self.assertEqual(d_other.pr_numbers, (999,))
+
+        # With REVIEW_WATCH_ALL_CHANNELS=false, PR link in another channel is never misrouted to support_agent.
+        cfg_narrow = get_config(
+            _minimal_env(
+                self.tmp.name,
+                PR_REVIEW_ENABLED="true",
+                REVIEW_CHANNEL_IDS="333333333333333333",
+                REVIEW_WATCH_ALL_CHANNELS="false",
+                REVIEW_MODEL="anthropic/claude-sonnet-4-5",
+            )
+        )
+        d_other_narrow = message_router.classify_route(cfg_narrow, "999999999999999999", pr_msg)
+        self.assertEqual(d_other_narrow.target, message_router.ROUTE_NONE)
 
     def test_skips_dm_and_replies_to_other_humans_while_allowing_replies_to_bot_or_self(self) -> None:
         cfg = get_config(_minimal_env(self.tmp.name))

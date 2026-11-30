@@ -646,6 +646,7 @@ def replay_case_mock(case: dict, *, kg_enabled: bool, kg_db_path: str | Path) ->
                     max_steps=6,
                     max_tokens=0,
                     timeout_seconds=30,
+                    kg_enabled=kg_enabled,
                 )
         finally:
             store.close()

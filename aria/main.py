@@ -295,9 +295,10 @@ def start_contributor_roles(config):
     if config.pr_review_enabled:
         logging.info(
             "PR review agent is on for %s using %s. It only posts in Discord.",
-            ", ".join(config.review_channel_ids), config.review_model,
+            "all channels" if config.review_watch_all_channels else ", ".join(config.review_channel_ids),
+            config.review_model,
         )
-        if config.kg_enabled is False:
+        if not config.kg_enabled:
             logging.info("LiteLLM codebase knowledge graph is disabled (KG_ENABLED=false).")
         else:
             logging.info(
@@ -352,7 +353,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
     from aria.support.support_agent import refresh_knowledge_base
 
     reviews = bool(config.pr_review_enabled and store is not None)
-    kg_refresh_active = bool(config.pr_review_enabled and config.kg_enabled is not False)
+    kg_refresh_active = bool(config.pr_review_enabled and config.kg_enabled)
     e2e_active = bool(config.e2e_sandbox_active and store is not None)
     support_kb = store is not None
     weekly_watchdog = bool(config.merged_weekly_enabled and store is not None)

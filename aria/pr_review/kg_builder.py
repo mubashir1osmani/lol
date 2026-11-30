@@ -1735,8 +1735,7 @@ def refresh_knowledge_graph(
     """
     global _kg_refresh_inflight
 
-    kg_enabled = getattr(config, "kg_enabled", None)
-    if kg_enabled is False:
+    if not getattr(config, "kg_enabled", False):
         return False
 
     db_path = Path(getattr(config, "kg_db_path", DEFAULT_KG_DB_PATH) or DEFAULT_KG_DB_PATH)
