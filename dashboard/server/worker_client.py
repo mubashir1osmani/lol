@@ -6,9 +6,11 @@ All credentials stay server-side and are redacted from any error messages.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import socket
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -19,9 +21,35 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from aria.pr_review.reviews import discord_safe, redact_secrets
 
 DEFAULT_WORKER_API_TIMEOUT_SECONDS = 8.0
+DEFAULT_WORKER_RESTARTING_RETRY_AFTER = 10
 MAX_RESPONSE_BYTES = 2_000_000
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _USER_AGENT = "aria-dashboard-worker-client"
+
+_DNS_REASON_MARKERS = (
+    "name or service not known",
+    "temporary failure in name resolution",
+    "nodename nor servname",
+    "getaddrinfo failed",
+    "no address associated with hostname",
+)
+_REFUSED_REASON_MARKERS = (
+    "connection refused",
+    "econnrefused",
+)
+_TIMEOUT_REASON_MARKERS = (
+    "timed out",
+    "connect timeout",
+    "connection timed out",
+)
+_UNREACHABLE_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "EHOSTUNREACH", None),
+        getattr(errno, "ENETUNREACH", None),
+    )
+    if code is not None
+)
 
 
 class _NoRedirects(HTTPRedirectHandler):
@@ -38,6 +66,87 @@ class WorkerApiConfigError(ValueError):
 
 class WorkerApiError(RuntimeError):
     """Raised when the worker internal API is unreachable or returns an error."""
+
+    status: str = "error"
+
+
+class WorkerRestartingError(WorkerApiError):
+    """Raised when the worker API appears to be restarting (DNS/connect failure)."""
+
+    status: str = "worker_restarting"
+
+    def __init__(
+        self,
+        message: str = "Worker API is restarting.",
+        *,
+        retry_after: int = DEFAULT_WORKER_RESTARTING_RETRY_AFTER,
+        reason_code: str = "connect_failed",
+    ) -> None:
+        super().__init__(_sanitize_error(message) or "Worker API is restarting.")
+        self.retry_after = max(1, int(retry_after))
+        self.reason_code = reason_code
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "retry_after": self.retry_after,
+        }
+
+
+def classify_worker_restarting_error(err: BaseException) -> str | None:
+    """Return a safe reason code when ``err`` indicates the worker is restarting.
+
+    Classifies DNS resolution failures, connection refused, and connect timeouts
+    as restarting conditions, distinct from HTTP auth errors or 5xx responses.
+    """
+    if isinstance(err, HTTPError):
+        return None
+
+    queue: list[object] = [err]
+    seen: set[int] = set()
+    while queue:
+        current = queue.pop(0)
+        if current is None:
+            continue
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+
+        if isinstance(current, HTTPError):
+            return None
+        if isinstance(current, socket.gaierror):
+            return "dns_error"
+        if isinstance(current, ConnectionRefusedError):
+            return "connection_refused"
+        if isinstance(current, (TimeoutError, socket.timeout)):
+            return "connect_timeout"
+        if isinstance(current, OSError):
+            err_no = getattr(current, "errno", None)
+            if err_no == getattr(errno, "ECONNREFUSED", None):
+                return "connection_refused"
+            if err_no == getattr(errno, "ETIMEDOUT", None):
+                return "connect_timeout"
+            if err_no in _UNREACHABLE_ERRNOS:
+                return "network_unreachable"
+        if isinstance(current, str):
+            lower = current.lower()
+            if any(marker in lower for marker in _DNS_REASON_MARKERS):
+                return "dns_error"
+            if any(marker in lower for marker in _REFUSED_REASON_MARKERS):
+                return "connection_refused"
+            if any(marker in lower for marker in _TIMEOUT_REASON_MARKERS):
+                return "connect_timeout"
+
+        if isinstance(current, URLError):
+            queue.append(current.reason)
+        if isinstance(current, BaseException):
+            if current.__cause__ is not None:
+                queue.append(current.__cause__)
+            if current.__context__ is not None and not current.__suppress_context__:
+                queue.append(current.__context__)
+
+    return None
 
 
 @dataclass(frozen=True)
@@ -143,9 +252,7 @@ class WorkerApiClient:
             headers["Content-Type"] = "application/json"
         request = Request(url, data=data, headers=headers, method=method)
         try:
-            with self._opener(request, timeout=self.settings.timeout_seconds) as response:
-                status = getattr(response, "status", None) or response.getcode()
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
+            response = self._opener(request, timeout=self.settings.timeout_seconds)
         except HTTPError as err:
             raw_err = b""
             try:
@@ -159,6 +266,21 @@ class WorkerApiClient:
                 raise WorkerApiError("Worker API rejected INTERNAL_API_TOKEN (HTTP 401).") from err
             suffix = f": {detail}" if detail else ""
             raise WorkerApiError(f"Worker API returned HTTP {err.code}{suffix}") from err
+        except (URLError, TimeoutError, OSError, RuntimeError) as err:
+            reason_code = classify_worker_restarting_error(err)
+            if reason_code is not None:
+                raise WorkerRestartingError(
+                    retry_after=DEFAULT_WORKER_RESTARTING_RETRY_AFTER,
+                    reason_code=reason_code,
+                ) from err
+            reason = getattr(err, "reason", err)
+            cleaned = _sanitize_error(str(reason), secret=self.settings.token)
+            raise WorkerApiError(f"Could not reach worker API ({cleaned or 'connection failed'}).") from err
+
+        try:
+            with response:
+                status = getattr(response, "status", None) or response.getcode()
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
         except (URLError, TimeoutError, OSError, RuntimeError) as err:
             reason = getattr(err, "reason", err)
             cleaned = _sanitize_error(str(reason), secret=self.settings.token)

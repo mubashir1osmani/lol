@@ -3,15 +3,25 @@
 from __future__ import annotations
 
 import base64
+import errno
 import io
 import json
+import socket
 import unittest
 from datetime import date, datetime, timezone
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from aria.core.store import Store, normalize_claim_name
 from dashboard.server import auth, lens_client
 from dashboard.server.todo import format_age, load_discord_todo, public_text, resolve_db_path
+from dashboard.server.worker_client import (
+    DEFAULT_WORKER_RESTARTING_RETRY_AFTER,
+    WorkerApiClient,
+    WorkerApiError,
+    WorkerApiSettings,
+    WorkerRestartingError,
+    classify_worker_restarting_error,
+)
 
 
 class _FakeHTTPResponse:
@@ -639,6 +649,106 @@ class DashboardTodoTests(unittest.TestCase):
         store.release_pr_claim(repo, 54800)
         self.assertEqual(store.pr_claims(repo), [])
         self.assertFalse(store.release_pr_claim(repo, 54800))
+
+
+class WorkerRestartingClassificationTests(unittest.TestCase):
+    def test_classifies_dns_refused_and_connect_timeout_as_worker_restarting(self) -> None:
+        token = "worker-secret-token-classify-123"
+        cases = [
+            (URLError(socket.gaierror(-2, f"Name or service not known {token}")), "dns_error"),
+            (socket.gaierror(-2, "Name or service not known"), "dns_error"),
+            (URLError(f"[Errno -2] Name or service not known ({token})"), "dns_error"),
+            (URLError(ConnectionRefusedError(111, f"Connection refused {token}")), "connection_refused"),
+            (ConnectionRefusedError(111, "Connection refused"), "connection_refused"),
+            (URLError(OSError(errno.ECONNREFUSED, "Connection refused")), "connection_refused"),
+            (URLError(f"connection refused with {token}"), "connection_refused"),
+            (URLError(TimeoutError(f"timed out {token}")), "connect_timeout"),
+            (TimeoutError("timed out"), "connect_timeout"),
+            (URLError(OSError(errno.ETIMEDOUT, "Connection timed out")), "connect_timeout"),
+            (URLError("connect timed out"), "connect_timeout"),
+        ]
+        for err, expected_reason in cases:
+            with self.subTest(err=repr(err)):
+                self.assertEqual(classify_worker_restarting_error(err), expected_reason)
+
+                def _opener(_req, timeout=8.0, exc=err):
+                    raise exc
+
+                client = WorkerApiClient(
+                    WorkerApiSettings("http://lol-worker:10000", token),
+                    opener=_opener,
+                )
+                with self.assertRaises(WorkerRestartingError) as todo_ctx:
+                    client.fetch_pr_queue("BerriAI/litellm")
+                self.assertEqual(todo_ctx.exception.status, "worker_restarting")
+                self.assertEqual(todo_ctx.exception.retry_after, DEFAULT_WORKER_RESTARTING_RETRY_AFTER)
+                self.assertEqual(todo_ctx.exception.reason_code, expected_reason)
+                self.assertEqual(
+                    todo_ctx.exception.to_payload(),
+                    {"status": "worker_restarting", "retry_after": DEFAULT_WORKER_RESTARTING_RETRY_AFTER},
+                )
+                self.assertNotIn(token, str(todo_ctx.exception))
+                self.assertNotIn("Errno -2", str(todo_ctx.exception))
+
+                with self.assertRaises(WorkerRestartingError) as insights_ctx:
+                    client.fetch_insights(days=30)
+                self.assertEqual(insights_ctx.exception.reason_code, expected_reason)
+                self.assertNotIn(token, str(insights_ctx.exception))
+
+    def test_auth_5xx_and_non_connect_errors_are_not_worker_restarting(self) -> None:
+        token = "worker-secret-token-nonrestart-456"
+        http_errors = [
+            HTTPError("http://lol-worker:10000/internal/pr-queue", 401, "Unauthorized", {}, io.BytesIO(f"bad {token}".encode())),
+            HTTPError("http://lol-worker:10000/internal/pr-queue", 403, "Forbidden", {}, io.BytesIO(b"forbidden")),
+            HTTPError("http://lol-worker:10000/internal/pr-queue", 500, "Internal Server Error", {}, io.BytesIO(f"err {token}".encode())),
+            HTTPError("http://lol-worker:10000/internal/pr-queue", 502, "Bad Gateway", {}, io.BytesIO(b"bad gateway")),
+            HTTPError("http://lol-worker:10000/internal/pr-queue", 503, "Service Unavailable", {}, io.BytesIO(b"overloaded")),
+            HTTPError("http://lol-worker:10000/internal/pr-queue", 504, "Gateway Timeout", {}, io.BytesIO(b"gateway timeout")),
+        ]
+        other_errors = [
+            RuntimeError("Worker API redirects are disabled"),
+            URLError(f"unexpected TLS certificate failure {token}"),
+            URLError(f"boom {token}"),
+        ]
+        for err in [*http_errors, *other_errors]:
+            with self.subTest(err=repr(err)):
+                self.assertIsNone(classify_worker_restarting_error(err))
+
+                def _opener(_req, timeout=8.0, exc=err):
+                    raise exc
+
+                client = WorkerApiClient(
+                    WorkerApiSettings("http://lol-worker:10000", token),
+                    opener=_opener,
+                )
+                with self.assertRaises(WorkerApiError) as ctx:
+                    client.fetch_pr_queue("BerriAI/litellm")
+                self.assertNotIsInstance(ctx.exception, WorkerRestartingError)
+                self.assertNotIn(token, str(ctx.exception))
+
+    def test_mid_body_read_timeout_is_not_classified_as_worker_restarting(self) -> None:
+        token = "worker-secret-token-read-789"
+
+        class _SlowReadResponse:
+            status = 200
+
+            def read(self, _limit: int = -1) -> bytes:
+                raise TimeoutError(f"read timed out {token}")
+
+            def __enter__(self) -> _SlowReadResponse:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        client = WorkerApiClient(
+            WorkerApiSettings("http://lol-worker:10000", token),
+            opener=lambda _req, timeout=8.0: _SlowReadResponse(),
+        )
+        with self.assertRaises(WorkerApiError) as ctx:
+            client.fetch_insights(days=7)
+        self.assertNotIsInstance(ctx.exception, WorkerRestartingError)
+        self.assertNotIn(token, str(ctx.exception))
 
 
 if __name__ == "__main__":
