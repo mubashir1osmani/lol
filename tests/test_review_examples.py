@@ -763,7 +763,8 @@ class PromptInjectionAcrossPathsTests(unittest.TestCase):
                 self.assertIn("REFERENCE EXAMPLES FROM PAST MAINTAINER REVIEWS", seen_followup_prompts[0])
                 self.assertIn("deployment routing", seen_followup_prompts[0])
 
-                # 5. PR review hook injects matched examples once review_bundle populates snapshot/files
+                # 5. PR review examples go in the first prompt (see test_review_cache_prefix); the
+                #    per-call hook never appends them, or every turn would miss the prompt cache.
                 class _BaseHooks:
                     pass
 
@@ -797,12 +798,10 @@ class PromptInjectionAcrossPathsTests(unittest.TestCase):
                 hooks = review_agent._usage_hooks(fake_sdk_mod, ctx, 0, active_model="test", max_turns=10)
                 turn2_items: list[dict] = [{"role": "user", "content": "Review PR #50200"}]
                 asyncio.run(hooks.on_llm_start(None, None, "sys", turn2_items))
-                self.assertEqual(len(turn2_items), 2)
-                self.assertIn("REFERENCE EXAMPLES FROM PAST MAINTAINER REVIEWS", turn2_items[1]["content"])
-                self.assertIn("bypasses llm_router", turn2_items[1]["content"])
-                # Calling again on the same list must not duplicate.
-                asyncio.run(hooks.on_llm_start(None, None, "sys", turn2_items))
-                self.assertEqual(len(turn2_items), 2)
+                self.assertEqual(turn2_items, [{"role": "user", "content": "Review PR #50200"}])
+                block = review_agent._build_session_examples_block(ctx, mode="review")
+                self.assertIn("REFERENCE EXAMPLES FROM PAST MAINTAINER REVIEWS", block)
+                self.assertIn("bypasses llm_router", block)
 
 
 class ThreadNoReReviewAndDistilledLessonsTests(unittest.TestCase):

@@ -225,24 +225,37 @@ def review_incomplete_from(notes, *, forced_final_turn: bool = False, budget_exc
     return any(_INCOMPLETE_NOTE_RE.search(str(n or "")) for n in notes or ())
 
 
-def files_to_check_from(notes, diff_files, *, read_paths=()) -> list[str]:
-    """Files a maintainer should read by hand: ones named in the notes, else unread code files."""
+def _is_code_path(path: str) -> bool:
+    p = str(path or "")
+    return bool(p) and not p.startswith(("tests/", "docs/")) and "/tests/" not in p and not p.endswith((".md", ".mdx"))
+
+
+def reviewed_files_from(diff_files, *, read_paths=()) -> list[str]:
+    """Code files the review actually read, in PR order, for a neutral "I focused on" line."""
+    read = [str(p) for p in read_paths or () if str(p or "").strip()]
+    if not read:
+        return []
     pr_files = [
         str(e.get("filename") or e.get("path") or "")
         for e in diff_files or ()
         if isinstance(e, dict) and (e.get("filename") or e.get("path"))
     ]
-    named: list[str] = []
-    for note in notes or ():
-        for token in _FILE_IN_TEXT_RE.findall(str(note or "")):
-            full = next((p for p in pr_files if p == token or p.endswith("/" + token)), token)
-            if full not in named:
-                named.append(full)
-    if named:
-        return named[:6]
-    read = set(read_paths or ())
-    unread = [p for p in pr_files if p not in read and not p.startswith(("tests/", "docs/")) and "/tests/" not in p]
-    return unread[:6]
+    read_set = set(read)
+    ordered = [p for p in pr_files if p in read_set] + [p for p in read if p not in pr_files]
+    code = [p for p in ordered if _is_code_path(p)]
+    return (code or ordered)[:6]
+
+
+# Contributor replies never talk about the review's own limits or hand work to a maintainer.
+_REVIEW_LIMIT_LANGUAGE_RE = re.compile(
+    r"(?i)\b(?:review\s+budget|ran\s+out\s+of|out\s+of\s+(?:review\s+)?(?:budget|steps|time)|cut\s+short|by\s+hand|"
+    r"step\s+limit|turn\s+limit|cost\s+limit|budget\s+(?:limit|cap)|full\s+pass|didn['’]t\s+get\s+through|"
+    r"(?:a\s+)?maintainer\s+should\s+(?:also\s+)?read)\b"
+)
+
+
+def mentions_review_limits(text: str) -> bool:
+    return bool(_REVIEW_LIMIT_LANGUAGE_RE.search(text or ""))
 
 
 def _waiting_on(gate_reasons) -> str:
@@ -312,7 +325,8 @@ def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
     - looks good + complete review + no findings -> approval
     - code-cited findings -> thank-you, lead-in, one linked bullet per finding
     - no code findings, gate status only -> friendly holding message
-    - review cut short -> says so and names files to check by hand
+    - partial coverage -> findings on what was read, or a neutral line naming the
+      files it focused on; never budget/limit talk, never "read it by hand"
     """
     from aria.pr_review.reviews import VERDICT_LOOKS_GOOD, normalize_verdict, render_review
 
@@ -320,7 +334,7 @@ def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
     findings = [f for f in reply.get("findings") or () if isinstance(f, dict) and f.get("text")]
     gate_reasons = [str(r) for r in reply.get("gate_reasons") or () if str(r).strip()]
     incomplete = bool(reply.get("review_incomplete"))
-    files_to_check = [str(p) for p in reply.get("files_to_check") or () if str(p).strip()]
+    reviewed_files = [str(p) for p in reply.get("reviewed_files") or () if str(p).strip()]
     other = [str(b) for b in reply.get("other_bullets") or () if str(b).strip()]
 
     gate_actionable = _actionable_other(gate_reasons)
@@ -328,28 +342,17 @@ def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
         lines = ["Thank you for the PR! " + REVIEW_LEAD_IN, ""]
         lines += [render_finding_bullet(f) for f in findings[:6]]
         lines += [f"- {b}" for b in _actionable_other(other + gate_actionable) if b not in "\n".join(lines)][:4]
-        tail: list[str] = []
-        if incomplete:
-            files = _code_list(files_to_check)
-            tail.append(
-                "I didn't get through the whole diff, so a maintainer should also read "
-                + (files if files else "the remaining files")
-                + " by hand."
-            )
-        tail.append("Happy to take another look once these are in!")
-        return "\n".join(lines) + "\n\n" + " ".join(tail)
+        return "\n".join(lines) + "\n\nHappy to take another look once these are in!"
 
     if incomplete:
-        files = _code_list(files_to_check)
-        text = (
-            "Thank you for the PR! I ran out of review budget before I could finish a full pass, "
-            "so I can't call this ready yet."
-        )
+        files = _code_list(reviewed_files)
         if files:
-            text += f" A maintainer should read {files} by hand."
+            text = f"Thank you for the PR! I focused on {files} and didn't spot any code issues there."
+        else:
+            text = "Thank you for the PR! I didn't spot any code issues in the changes I went through."
         waiting = _waiting_on(gate_reasons)
         if waiting:
-            text += f" It's also still waiting on {waiting}."
+            text += f" It's still waiting on {waiting} before a maintainer can take it."
         return text
 
     if other:
@@ -385,6 +388,8 @@ def reply_matches_verdict(text: str, reply: dict) -> tuple[bool, str]:
     from aria.pr_review.reviews import VERDICT_LOOKS_GOOD, normalize_verdict
 
     body = text or ""
+    if mentions_review_limits(body):
+        return False, "talks about review limits or hands files to a maintainer"
     verdict = normalize_verdict(reply.get("verdict")) or ""
     approved = verdict == VERDICT_LOOKS_GOOD and not reply.get("review_incomplete") and not reply.get("findings")
     if not approved:

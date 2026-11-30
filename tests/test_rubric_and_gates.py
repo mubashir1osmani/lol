@@ -1154,7 +1154,9 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
             items: list = [{"role": "user", "content": "review #36837"}]
             for _ in range(6):
                 asyncio.run(hooks.on_llm_start(None, agent_obj, "", items))
-            self.assertEqual(items[-1]["content"], _WRAP_UP_NOTICE)
+            # The notice rides on the next tool result, never as a new user message.
+            self.assertEqual(items, [{"role": "user", "content": "review #36837"}])
+            self.assertEqual(ctx2.pending_tool_notice, _WRAP_UP_NOTICE)
             # Recovery prompt includes both noted findings and recent history.
             rec = _build_recovery_prompt("review #36837", ctx2.noted_findings, [{"role": "assistant", "content": "Found TeamNotFoundError on UI_TEAM_ID."}])
             self.assertIn("TeamNotFoundError", rec)

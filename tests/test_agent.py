@@ -143,7 +143,8 @@ class AgentLoopTests(unittest.TestCase):
             max_steps=1, max_tokens=1000, timeout_seconds=30,
         )
         self.assertEqual(steps.exhausted, "steps")
-        self.assertIn("ran out of budget", steps.text)
+        self.assertIn("couldn't finish", steps.text)
+        self.assertNotIn("budget", steps.text)
 
         def expensive(model, messages, tools, timeout=1):
             return Completion(None, [ToolCall("1", "get_pr", {})], 500)

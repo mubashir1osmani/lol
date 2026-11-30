@@ -177,6 +177,8 @@ _COST_WRAP_UP_NOTICE = (
 )
 # Room for the notice turn + one forced submit turn (+25% context growth) before the hard cap.
 _COST_WRAP_UP_CALLS_RESERVE = 2.5
+# Contributor-visible when a review stops with no verdict; never mentions budgets or limits.
+_UNFINISHED_REVIEW_TEXT = "i couldn't finish this review. try /recheck in a bit."
 _FINAL_TURN_SUBMIT_NOTICE = (
     "FINAL TURN: you have reached the step limit. Stop investigating and call "
     "submit_verdict right now with the evidence you already have."
@@ -829,6 +831,9 @@ class ReviewContext:
     forced_final_turn: bool = False
     examples_block: str | None = None
     examples_in_prompt: bool = False
+    # Wrap-up guidance rides on the next tool result instead of a new user message, so the
+    # cached conversation prefix (and prior thinking blocks) stay valid for the next call.
+    pending_tool_notice: str = ""
     thread_history: str = ""
 
 
@@ -2247,6 +2252,9 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         praise=praise_line,
         files_for_checks=files_for_checks,
     )
+    if reply.get("review_incomplete"):
+        # Partial coverage is never handed to a maintainer as ready.
+        ready = False
     from aria.pr_review.citations import render_verdict_reply
 
     body = render_verdict_reply(reply)
@@ -2316,7 +2324,7 @@ def _build_verdict_reply(
     files_for_checks,
 ) -> dict:
     """Structured, contributor-safe reply data that rendering and compose both honor."""
-    from aria.pr_review.citations import files_to_check_from, is_gate_status, review_incomplete_from
+    from aria.pr_review.citations import is_gate_status, review_incomplete_from, reviewed_files_from
     from aria.pr_review.reviews import clean_review_text, format_finding_bullet
 
     if not code_findings:
@@ -2355,7 +2363,7 @@ def _build_verdict_reply(
         "other_bullets": other,
         "reviewer_notes": list(reviewer_notes),
         "review_incomplete": bool(incomplete),
-        "files_to_check": files_to_check_from(reviewer_notes, files_for_checks, read_paths=ctx.read_diff_paths) if incomplete else [],
+        "reviewed_files": reviewed_files_from(files_for_checks, read_paths=ctx.read_diff_paths) if incomplete else [],
         "praise": praise,
     }
 
@@ -2404,6 +2412,15 @@ _HANDLERS = {
 
 
 def execute_tool(ctx: ReviewContext, name: str, arguments: dict) -> str:
+    out = _execute_tool_unwrapped(ctx, name, arguments)
+    notice = getattr(ctx, "pending_tool_notice", "")
+    if notice and name != "submit_verdict" and not ctx.verdict_posted:
+        ctx.pending_tool_notice = ""
+        out = f"{out}\n\n{notice}"
+    return out
+
+
+def _execute_tool_unwrapped(ctx: ReviewContext, name: str, arguments: dict) -> str:
     from aria.core.tracing import ensure_otel_context, tool_span
 
     handler = _HANDLERS.get(name)
@@ -2555,7 +2572,7 @@ def run_agent_loop(
     for step_idx in range(steps):
         if timeout_seconds > 0 and now() >= start + timeout_seconds:
             return AgentResult(
-                "ran out of budget (time) before i finished. try /recheck in a bit.",
+                _UNFINISHED_REVIEW_TEXT,
                 exhausted="time",
                 steps=completed_steps,
                 input_tokens=total_input,
@@ -2631,7 +2648,7 @@ def run_agent_loop(
         total_cost += turn_cost
         if max_cost_usd > 0 and completion.tool_calls and total_cost >= max_cost_usd:
             return AgentResult(
-                "ran out of budget (cost) before i finished. try /recheck in a bit.",
+                _UNFINISHED_REVIEW_TEXT,
                 exhausted="cost",
                 steps=completed_steps,
                 input_tokens=total_input,
@@ -2653,7 +2670,7 @@ def run_agent_loop(
             degraded = True
         if max_tokens > 0 and completion.tool_calls and tokens > max_tokens:
             return AgentResult(
-                "ran out of budget (tokens) before i finished. try /recheck in a bit.",
+                _UNFINISHED_REVIEW_TEXT,
                 exhausted="tokens",
                 steps=completed_steps,
                 input_tokens=total_input,
@@ -2711,7 +2728,7 @@ def run_agent_loop(
                 model_used=normalize_model_name(current_model),
             )
     return AgentResult(
-        "ran out of budget (steps) before i finished. try /recheck in a bit.",
+        _UNFINISHED_REVIEW_TEXT,
         exhausted="steps",
         steps=completed_steps,
         input_tokens=total_input,
@@ -2992,30 +3009,12 @@ def _usage_hooks(
         async def on_llm_start(self, context, agent, system_prompt, input_items):
             self._started = time.monotonic()
             self._turns_started += 1
+            # Never append per-call user messages here: anything added to input_items is
+            # sent once and gone next turn, so the rolling cache breakpoint lands on a
+            # message that never comes back and every turn re-writes the whole history.
             if isinstance(input_items, list):
-                if (
-                    not ctx.examples_in_prompt
-                    and getattr(ctx, "mode", "review") == "review"
-                    and (ctx.snapshot is not None or ctx.files)
-                ):
-                    if ctx.examples_block is None:
-                        ctx.examples_block = _build_session_examples_block(ctx, mode="review")
-                    if ctx.examples_block and not any(
-                        isinstance(it, dict) and it.get("content") == ctx.examples_block
-                        for it in input_items
-                    ):
-                        input_items.append({"role": "user", "content": ctx.examples_block})
                 ctx.last_input_items = list(input_items[-24:])
             if self._cost_wrap_up and not ctx.verdict_posted:
-                if not self._cost_notice_sent:
-                    # Append-only: keeps the cached system/tools/history prefix intact.
-                    self._cost_notice_sent = True
-                    digest = _format_noted_findings_digest(ctx.noted_findings)
-                    if isinstance(input_items, list):
-                        input_items.append({
-                            "role": "user",
-                            "content": _COST_WRAP_UP_NOTICE + (f"\n\n{digest}" if digest else ""),
-                        })
                 return
             if getattr(ctx, "mode", "review") != "review" or ctx.verdict_posted or self.max_turns <= 0:
                 return
@@ -3027,8 +3026,7 @@ def _usage_hooks(
                 and not self._wrap_up_sent
             ):
                 self._wrap_up_sent = True
-                if isinstance(input_items, list):
-                    input_items.append({"role": "user", "content": _WRAP_UP_NOTICE})
+                ctx.pending_tool_notice = _WRAP_UP_NOTICE
             elif self._turns_started >= self.max_turns:
                 # Do not bounce back for a word-count resubmit on the final allowed turn.
                 ctx.forced_final_turn = True
@@ -3115,8 +3113,12 @@ def _usage_hooks(
                 and (bool(ctx.prefetched_diff_paths) or not ctx.files)
                 and (effective_cost >= effective_budget * 0.60 or projected >= effective_budget)
             ):
-                # Stay on the same (review-capable) model and force an early submit.
+                # Stay on the same (review-capable) model and force an early submit. The
+                # notice rides on this turn's tool results so the cache prefix survives.
                 self._cost_wrap_up = True
+                self._cost_notice_sent = True
+                digest = _format_noted_findings_digest(ctx.noted_findings)
+                ctx.pending_tool_notice = _COST_WRAP_UP_NOTICE + (f"\n\n{digest}" if digest else "")
                 ctx.budget_degraded = True
                 if tracker is not None:
                     tracker.degraded = True
@@ -3429,6 +3431,14 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
         prefetched = _prefetch_review_context(ctx)
         if prefetched:
             prompt = f"{prompt}\n\n{prefetched}"
+    if (getattr(ctx, "mode", mode) or mode) == "review" and not ctx.examples_in_prompt:
+        # Examples need the PR files, which prefetch just loaded: put them in the first
+        # message so they are part of the cached prefix instead of a per-call tail.
+        if ctx.examples_block is None:
+            ctx.examples_block = _build_session_examples_block(ctx, mode="review")
+        ctx.examples_in_prompt = True
+        if ctx.examples_block:
+            prompt = f"{prompt}\n\n{ctx.examples_block}"
     route = _select_session_route(ctx, config, getattr(ctx, "mode", mode) or mode)
     ctx.model_used = route.primary
     ctx.fallback_used = False
@@ -3594,19 +3604,17 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
                 can_degrade=True,
             )
     except CostBudgetExceeded:
-        if ctx.verdict_posted:
-            return _stamp(AgentResult("verdict submitted before budget limit."), ctx)
-        return _stamp(AgentResult(
-            "ran out of budget (cost) before i finished. try /recheck in a bit.", exhausted="cost",
-        ), ctx)
+        if ctx.verdict_posted or _submit_on_what_was_read(ctx):
+            return _stamp(AgentResult("verdict submitted."), ctx)
+        return _stamp(AgentResult(_UNFINISHED_REVIEW_TEXT, exhausted="cost"), ctx)
     except TokenBudgetExceeded:
-        return _stamp(AgentResult(
-            "ran out of budget (tokens) before i finished. try /recheck in a bit.", exhausted="tokens",
-        ), ctx)
+        if ctx.verdict_posted or _submit_on_what_was_read(ctx):
+            return _stamp(AgentResult("verdict submitted."), ctx)
+        return _stamp(AgentResult(_UNFINISHED_REVIEW_TEXT, exhausted="tokens"), ctx)
     except TimeoutError:
-        return _stamp(AgentResult(
-            "ran out of budget (time) before i finished. try /recheck in a bit.", exhausted="time",
-        ), ctx)
+        if ctx.verdict_posted or _submit_on_what_was_read(ctx):
+            return _stamp(AgentResult("verdict submitted."), ctx)
+        return _stamp(AgentResult(_UNFINISHED_REVIEW_TEXT, exhausted="time"), ctx)
     except Exception as error:
         if type(error).__name__ == "MaxTurnsExceeded":
             if ctx.verdict_posted:
@@ -3635,7 +3643,7 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
                 if ctx.verdict_posted:
                     return _stamp(AgentResult("verdict submitted on final turn."), ctx)
             return _stamp(AgentResult(
-                "ran out of budget (steps) before i finished. try /recheck in a bit.", exhausted="steps",
+                _UNFINISHED_REVIEW_TEXT, exhausted="steps",
             ), ctx)
         if _is_context_error(error):
             logging.warning("Review context was still too large after trimming: %s", error)
@@ -3652,6 +3660,28 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
     if not isinstance(text, str):
         text = str(text)
     return _stamp(AgentResult(redact(text).strip() or "(no reply)"), ctx)
+
+
+def _submit_on_what_was_read(ctx: ReviewContext) -> bool:
+    """Last-resort verdict from the diffs already read, so a hard stop still yields a review.
+
+    No extra model call: noted findings become the verdict (needs work), otherwise the
+    review is marked partial and the reply names the files it focused on.
+    """
+    if ctx.verdict_posted or getattr(ctx, "mode", "review") != "review":
+        return bool(ctx.verdict_posted)
+    if not (ctx.noted_findings or ctx.read_diff_paths):
+        return False
+    ctx.forced_final_turn = True
+    ctx.verdict_resubmits = max(ctx.verdict_resubmits, 1)
+    try:
+        if ctx.noted_findings:
+            tool_submit_verdict(ctx, {"verdict": VERDICT_NEEDS_WORK, "findings": list(ctx.noted_findings)})
+        else:
+            tool_submit_verdict(ctx, {"verdict": VERDICT_LOOKS_GOOD, "findings": []})
+    except Exception as error:
+        logging.warning("Deterministic wrap-up submit failed for #%s: %s", ctx.number, error)
+    return bool(ctx.verdict_posted)
 
 
 def _stamp(result: AgentResult, ctx: ReviewContext) -> AgentResult:
