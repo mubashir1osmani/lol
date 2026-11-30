@@ -43,9 +43,9 @@ from aria.pr_review.reviews import (
     files_from_unified_diff,
     findings_missing_suggestions,
     is_reviewer_note_text,
+    normalize_verdict,
     load_review_standards,
     plain,
-    render_review,
     resolve_verdict,
     split_discord_messages,
     summarize_workflow_runs,
@@ -120,6 +120,10 @@ _BASE_SYSTEM_PROMPT_BODY = (
     "   - Every item in findings MUST be ONE concrete PR defect with a real file path, line number, and concrete fix (1-2 concise sentences, roughly 15-35 words, never cut off mid-sentence), written like a friendly, constructive LiteLLM maintainer ('I'd...', direct, concrete fix, ask a question when unsure; contributor-facing output always opens with a warm thank-you like 'Thank you for the PR!'). NEVER start a defect bullet with praise (like 'The X change looks fine: ...') or pack multiple topics into one bullet.\n"
     "   - NEVER put verdict labels ('doesn't meet standards', 'doesn't meet our standards', 'needs work', 'rejected'), severity tags ([blocker]/[bug]), rubric jargon, bot-speak, harsh wording, all-caps, no headings, no emojis, and no em-dashes, internal GitHub/CI/Actions status lines, or tool-failure caveats into findings, summary, or follow-up replies.\n"
     "   - Put ANY tool-failure caveat, search error, file-too-large limit, or reviewer uncertainty in reviewer_notes (or tag an item kind='reviewer_note') — NEVER as a defect in findings and NEVER in summary. Reviewer notes go to maintainer-only status and are never shown to the contributor.\n"
+    "5b. Code citations (required): raise the concrete issues you actually read in the diff (unnecessary or out-of-scope changes such as edits under deploy/ or unrelated files, new env variables or config the change doesn't need, missing or weak tests for new behavior, and real bugs). "
+    "Every finding MUST cite path plus a line inside a changed hunk: use a RIGHT-side (new file) line from the citable_lines.right ranges that read_file_diff/pr_hunks return, or side='LEFT' with a citable_lines.left line for a deleted line. "
+    "Keep the explanation short and specific. For a judgment call (scope, folder placement, design preference) set maintainer_call=true; it may cite a folder or file without a line. "
+    "Do not submit needs work with zero cited findings unless the only blockers are CI/bot gate status.\n"
     "6. Call submit_verdict once with verdict, findings (concrete PR defects only), optional summary (at most ONE short positive sentence for after 'Thank you for the PR!', or empty), and optional reviewer_notes (maintainer-only caveats such as tool errors or incomplete checks). "
     "   - For a new third-party provider, note plainly that we do not have credentials to test it and ask for e2e proof.\n"
     "   - For a follow-up question in the thread, answer concisely with post_message. Call submit_verdict on a follow-up only when explicitly asked to recheck (never re-review on pure thanks like 'thanks.' or maintainer instructions to the contributor like 'hey can you fix these comments ^').\n"
@@ -408,6 +412,7 @@ class AgentResult:
     posted_body: str = ""
     snapshot: object = None
     files: list = field(default_factory=list)
+    reply: dict | None = None
 
 
 def _attr(obj, key):
@@ -677,7 +682,8 @@ TOOLS = [
         "Post the review verdict. verdict must be one of: looks good, needs work, doesn't meet our standards. "
         "findings is a list of at most 5 concrete PR defects (max 1 nit; drop nit/suggestions if 2+ blockers). "
         "Each defect has kind ('defect' default, or 'reviewer_note' for tool-failure/uncertainty caveats which stay maintainer-only), "
-        "severity (blocker|bug|suggestion|nit), path, line, text (15-35 words, 1-2 complete concise sentences: one concrete defect + fix, no praise lead-in), "
+        "severity (blocker|bug|suggestion|nit), path, line (a changed line from citable_lines; RIGHT side by default), side ('RIGHT' or 'LEFT' for a deleted line), "
+        "maintainer_call (true for a judgment call to leave to a maintainer), text (15-35 words, 1-2 complete concise sentences: one concrete defect + fix, no praise lead-in), "
         "evidence ({quote, rule, callers, lint_delta, sibling}), and root_cause. "
         "summary is OPTIONAL one-line positive praise ONLY (placed after 'Thank you for the PR!'). "
         "reviewer_notes is an OPTIONAL list of maintainer-only caveats (tool failures, search errors, unverified checks) never shown to the contributor. "
@@ -780,6 +786,9 @@ class ReviewContext:
     verdict_posted_body: str = ""
     verdict_reviewer_notes: list = field(default_factory=list)
     verdict_resubmits: int = 0
+    citation_resubmits: int = 0
+    verdict_reply: dict | None = None
+    read_diff_paths: set = field(default_factory=set)
     strict_rubric_verifier: bool = False
     pinged: bool = False
     verdict_posted: bool = False
@@ -1002,7 +1011,7 @@ def tool_pr_hunks(ctx: ReviewContext, args: dict) -> str:
     except (TypeError, ValueError):
         ctx_lines = DEFAULT_HUNK_CONTEXT
     include_skipped = bool(args.get("include_skipped", False))
-    return _json(pr_hunks(_files(ctx), path, context=ctx_lines, include_skipped=include_skipped))
+    return _json(_with_citable_lines(ctx, path, pr_hunks(_files(ctx), path, context=ctx_lines, include_skipped=include_skipped)))
 
 
 def tool_symbol(ctx: ReviewContext, args: dict) -> str:
@@ -1054,7 +1063,28 @@ def tool_read_file_diff(ctx: ReviewContext, args: dict) -> str:
         return _json({"error": "that file is not in the pull request diff"})
     payload = dict(hunk_res)
     payload["patch"] = hunk_res.get("diff") or "(no patch text)"
-    return _json(payload)
+    return _json(_with_citable_lines(ctx, path, payload))
+
+
+def _with_citable_lines(ctx: ReviewContext, path: str, payload: dict) -> dict:
+    """Add the line numbers a finding may cite, and note that the reviewer read this file."""
+    from aria.pr_review.citations import citable_lines
+
+    if not isinstance(payload, dict) or "error" in payload:
+        return payload
+    ctx.read_diff_paths.add(path)
+    if payload.get("skipped"):
+        return payload
+    patch = ""
+    for item in _files(ctx) or ():
+        if isinstance(item, dict) and str(item.get("filename") or item.get("path") or "") == path:
+            patch = item.get("patch") if isinstance(item.get("patch"), str) else ""
+            break
+    if patch:
+        out = dict(payload)
+        out["citable_lines"] = citable_lines(patch)
+        return out
+    return payload
 
 
 def tool_read_file(ctx: ReviewContext, args: dict) -> str:
@@ -2119,6 +2149,54 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         })
 
     kept_findings = verified["kept"]
+    from aria.pr_review.citations import cite_findings
+
+    cited = cite_findings(
+        kept_findings,
+        repository=ctx.config.github_repository,
+        number=int(ctx.number),
+        diff_files=files_for_checks,
+        strict=True,
+    )
+    have_patches = any(isinstance(f, dict) and isinstance(f.get("patch"), str) and f.get("patch") for f in files_for_checks or ())
+    code_findings = sorted(cited.cited + cited.uncited, key=lambda f: int(f.get("index", 0)))
+    unjustified_needs_work = (
+        normalize_verdict(requested_verdict) in {VERDICT_NEEDS_WORK, VERDICT_BELOW_STANDARDS}
+        and not code_findings
+        and bool(gate.ready)
+        and not verified["summary_items"]
+    )
+    if (
+        have_patches
+        and not ctx.forced_final_turn
+        and ctx.citation_resubmits == 0
+        and (unjustified_needs_work or (cited.problems and not cited.cited))
+    ):
+        ctx.citation_resubmits += 1
+        logging.info(
+            "Review #%s submit_verdict sent back for citations (%s problem(s), needs_work_without_findings=%s)",
+            ctx.number, len(cited.problems), unjustified_needs_work,
+        )
+        return _json({
+            "resubmit_required": True,
+            "citation_problems": cited.problems,
+            "note": (
+                "Each finding must cite path + a changed line from citable_lines (RIGHT side, or side='LEFT' for a deleted line) "
+                "with a short explanation; judgment calls may set maintainer_call=true. "
+                + (
+                    "You asked for needs work but gave no cited findings: raise the concrete issues you read in the diff "
+                    "(unnecessary or out-of-scope changes, env var additions, missing tests, bugs) with line citations, "
+                    "or submit looks good. "
+                    if unjustified_needs_work
+                    else ""
+                )
+                + "Resubmit submit_verdict once; findings that still fail are dropped."
+            ),
+        })
+    if cited.problems:
+        logging.warning("Review #%s dropped/downgraded %s uncitable finding(s): %s", ctx.number, len(cited.problems), cited.problems[:5])
+    surviving = {int(f.get("index", -1)) for f in code_findings}
+    kept_findings = [f for i, f in enumerate(kept_findings) if i in surviving or not have_patches]
     summary_items = list(verified["summary_items"])
     reviewer_notes: list[str] = list(verified.get("reviewer_notes") or ())
     raw_notes = args.get("reviewer_notes")
@@ -2158,7 +2236,21 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         deterministic_findings=deterministic,
         summary_items=summary_items,
     )
-    body = render_review(verdict, bullets, praise=praise_line)
+    reply = _build_verdict_reply(
+        ctx,
+        verdict=verdict,
+        code_findings=code_findings if have_patches else [],
+        kept_findings=kept_findings,
+        bullets=bullets,
+        gate_reasons=list(gate.reasons),
+        reviewer_notes=reviewer_notes,
+        praise=praise_line,
+        files_for_checks=files_for_checks,
+    )
+    from aria.pr_review.citations import render_verdict_reply
+
+    body = render_verdict_reply(reply)
+    ctx.verdict_reply = reply
     link = ctx.store.link_for_github_user(pull.author_id) if pull.author_id else None
     user_id = link["discord_id"] if link else None
     role_id = ctx.config.review_maintainer_role_id
@@ -2209,6 +2301,63 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         "dropped": verified["dropped"],
         "posted_message_ids": list(ctx.posted_ids),
     })
+
+
+def _build_verdict_reply(
+    ctx: ReviewContext,
+    *,
+    verdict: str,
+    code_findings: list,
+    kept_findings: list,
+    bullets,
+    gate_reasons: list,
+    reviewer_notes: list,
+    praise: str,
+    files_for_checks,
+) -> dict:
+    """Structured, contributor-safe reply data that rendering and compose both honor."""
+    from aria.pr_review.citations import files_to_check_from, is_gate_status, review_incomplete_from
+    from aria.pr_review.reviews import clean_review_text, format_finding_bullet
+
+    if not code_findings:
+        # No diff to validate against (or legacy path): keep findings, unlinked.
+        from aria.pr_review.citations import finding_text
+
+        code_findings = [
+            {
+                "path": str(f.get("path") or ""),
+                "line": f.get("line") if isinstance(f.get("line"), int) and f.get("line") > 0 else None,
+                "text": finding_text(f),
+                "maintainer_call": bool(f.get("maintainer_call")),
+            }
+            for f in kept_findings
+            if isinstance(f, dict) and finding_text(f)
+        ]
+    finding_bullets = {format_finding_bullet(f).lower() for f in kept_findings}
+    gate_set = {clean_review_text(str(r), limit=400).lower() for r in gate_reasons}
+    other = [
+        str(b)
+        for b in bullets or ()
+        if str(b).lower() not in finding_bullets and str(b).lower() not in gate_set and not is_gate_status(str(b))
+    ]
+    incomplete = review_incomplete_from(reviewer_notes, budget_exceeded=bool(ctx.budget_exceeded)) or (
+        bool(ctx.forced_final_turn) and not code_findings
+    )
+    return {
+        "repository": ctx.config.github_repository,
+        "number": int(ctx.number),
+        "verdict": verdict,
+        "findings": [
+            {k: f.get(k) for k in ("path", "line", "side", "text", "maintainer_call", "link") if f.get(k) not in (None, "")}
+            for f in code_findings
+        ],
+        "gate_reasons": [str(r) for r in gate_reasons],
+        "other_bullets": other,
+        "reviewer_notes": list(reviewer_notes),
+        "review_incomplete": bool(incomplete),
+        "files_to_check": files_to_check_from(reviewer_notes, files_for_checks, read_paths=ctx.read_diff_paths) if incomplete else [],
+        "praise": praise,
+    }
 
 
 def tool_ping_maintainer(ctx: ReviewContext, _args: dict) -> str:
@@ -3176,7 +3325,8 @@ def _sdk_tools(sdk, *, kg_enabled: bool = False) -> list:
             "submit_verdict",
             "Post the verdict. verdict must be one of: looks good, needs work, doesn't meet our standards. "
             "findings_json is a JSON list of at most 5 concrete PR defects (max 1 nit; drop nit/suggestions if 2+ blockers), each with "
-            "{kind ('defect'|'reviewer_note'), severity, path, line, text (15-35 words, 1-2 complete sentences: one concrete defect + fix, no praise lead-in), "
+            "{kind ('defect'|'reviewer_note'), severity, path, line (changed line from citable_lines; RIGHT side unless side='LEFT' for a deleted line), side, "
+            "maintainer_call (true = judgment call for a maintainer), text (15-35 words, 1-2 complete sentences: one concrete defect + fix, no praise lead-in), "
             "evidence: {quote, rule, callers, lint_delta, sibling}, root_cause}. "
             "summary is OPTIONAL one-line positive praise ONLY (shown after 'Thank you for the PR!'). "
             "reviewer_notes_json is an OPTIONAL JSON list of maintainer-only caveats (tool failures, search errors, unverified checks) never shown to the contributor. "
@@ -3672,6 +3822,7 @@ def run_review_session(
                 result.verdict = ctx.verdict
                 result.findings = list(ctx.verdict_findings)
                 result.bullets = list(ctx.verdict_bullets)
+                result.reply = dict(ctx.verdict_reply) if ctx.verdict_reply else None
                 result.posted_message_ids = list(ctx.posted_ids)
                 result.posted_body = ctx.verdict_posted_body
                 result.snapshot = ctx.snapshot

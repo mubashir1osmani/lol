@@ -619,16 +619,22 @@ class PR54805UglyCodeFixtureTests(unittest.TestCase):
         bullets = [line for line in lines if line.startswith("- ")]
         self.assertEqual(len(bullets), MAX_REVIEW_BULLETS)
         self.assertTrue(all(line.startswith("- ") for line in bullets))
-        self.assertIn("litellm/__init__.py:1694:", bullets[0])
+        self.assertIn("litellm/__init__.py", bullets[0])
         self.assertIn("BaseBatchesConfig", bullets[0])
         self.assertIn("litellm/llms/gnani/batches/transformation.py", bullets[0])
-        self.assertIn("litellm/llms/gnani/batches/jobs.py:11:", bullets[1])
+        self.assertIn("litellm/llms/gnani/batches/jobs.py", bullets[1])
         self.assertIn("HTTPHandler/AsyncHTTPHandler", bullets[1])
-        self.assertIn("litellm/proxy/pass_through_endpoints/gnani_batch.py:22:", bullets[2])
+        self.assertIn("litellm/proxy/pass_through_endpoints/gnani_batch.py", bullets[2])
         self.assertIn("explicit FastAPI routes", bullets[2])
-        self.assertIn("litellm/proxy/pass_through_endpoints/pass_through_endpoints.py:1734:", bullets[3])
+        # Validated citations render as GitHub PR diff links anchored on sha256(path).
+        from aria.pr_review.citations import diff_anchor
+
+        self.assertIn(
+            "/pull/54805/changes#diff-" + diff_anchor("litellm/proxy/pass_through_endpoints/pass_through_endpoints.py") + "R1734",
+            bullets[3],
+        )
         self.assertIn("Revert pass_through_endpoints.py", bullets[3])
-        self.assertIn("litellm/llms/gnani/batches/jobs.py:24:", bullets[4])
+        self.assertIn("litellm/llms/gnani/batches/jobs.py", bullets[4])
         self.assertIn("litellm/llms/gnani/common_utils.py", bullets[4])
         # Every bullet must pair the problem with a concrete fix sentence (no truncation).
         for bullet in bullets:

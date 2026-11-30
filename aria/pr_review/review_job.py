@@ -690,8 +690,11 @@ def _perform_review(
         "review.verdict_posted": bool(result.verdict_posted),
         "review.findings_count": len(findings),
         "review.findings": findings[:10],
-        "review.posted_message_id": primary_msg_id,
-        "review.posted_message_ids": posted_ids,
+        **(
+            {"review.posted_message_id": primary_msg_id, "review.posted_message_ids": posted_ids}
+            if post_to_discord
+            else {"review.post_deferred_to_plan": True}
+        ),
     })
     return {
         "status": status_label,
@@ -713,6 +716,7 @@ def _perform_review(
         "posted_message_id": primary_msg_id,
         "posted_message_ids": posted_ids,
         "posted_body": getattr(result, "posted_body", "") or "",
+        "reply": getattr(result, "reply", None),
         "snapshot": getattr(result, "snapshot", None),
         "files": list(getattr(result, "files", ()) or ()),
         "detail": result.text,
@@ -1570,6 +1574,55 @@ def _ensure_plan_thread(
     return thread_id
 
 
+def _post_chunks_verified(
+    config: Config,
+    chunks: list[str],
+    *,
+    target_id: str,
+    fallback_id: str | None,
+) -> tuple[list[str], str, str]:
+    """Post every chunk and return ``(message_ids, channel_posted_in, error)``.
+
+    A chunk only counts as posted when Discord hands back a message id. If nothing
+    landed in ``target_id`` (missing/deleted/archived thread, no perms, bad receipt),
+    retry the whole reply once in ``fallback_id`` (where the ask was made).
+    """
+    def _attempt(destination: str) -> tuple[list[str], str]:
+        ids: list[str] = []
+        for index, chunk in enumerate(chunks):
+            try:
+                msg = _post(destination, config.discord_token, chunk)
+            except Exception as error:
+                logging.error(
+                    "Discord rejected review chunk %s/%s in %s: %s", index + 1, len(chunks), destination, error,
+                )
+                return ids, str(error) or type(error).__name__
+            msg_id = msg.get("id") if isinstance(msg, dict) else None
+            if not is_discord_id(str(msg_id or "")):
+                logging.error(
+                    "Discord returned no message id for review chunk %s/%s in %s", index + 1, len(chunks), destination,
+                )
+                return ids, "discord returned no message id"
+            ids.append(str(msg_id))
+        return ids, ""
+
+    if not chunks:
+        return [], target_id, "nothing to post"
+    ids, error = _attempt(target_id)
+    if ids or not error:
+        if error:
+            logging.error("Review reply in %s is incomplete (%s/%s chunks): %s", target_id, len(ids), len(chunks), error)
+        return ids, target_id, error
+    fallback = str(fallback_id or "").strip()
+    if not is_discord_id(fallback) or fallback == str(target_id):
+        return [], target_id, error
+    logging.error("Posting review in thread %s failed (%s); falling back to channel %s", target_id, error, fallback)
+    fb_ids, fb_error = _attempt(fallback)
+    if fb_ids:
+        return fb_ids, fallback, fb_error
+    return [], target_id, f"thread: {error}; fallback: {fb_error}"
+
+
 def _append_tag_line_to_chunks(chunks: list[str], tag: str) -> list[str]:
     """Attach a concise Discord mention/role tag without exceeding the 2000-char limit."""
     clean_tag = (tag or "").strip()
@@ -1891,6 +1944,7 @@ def _execute_review_plan_body(
                         thread_id=resolved_thread_id,
                         snapshot=res.get("snapshot"),
                         files=list(res.get("files") or ()),
+                        reply=res.get("reply") if isinstance(res.get("reply"), dict) else None,
                     )
             elif res_status == "cooldown":
                 outcome = PRReviewOutcome(
@@ -1925,7 +1979,8 @@ def _execute_review_plan_body(
             pr_span.set_attributes({
                 "review.status": outcome.status,
                 "review.verdict": outcome.verdict,
-                "review.findings_count": len(outcome.findings or outcome.bullets),
+                "review.findings_count": len(outcome.findings),
+                "review.status_items_count": max(0, len(outcome.bullets) - len(outcome.findings)),
                 "review.model_used": outcome.model_used,
                 "review.fallback_used": outcome.fallback_used,
                 "review.escalated": outcome.escalated,
@@ -1934,7 +1989,7 @@ def _execute_review_plan_body(
                 "pr_number": number,
                 "status": outcome.status,
                 "verdict": outcome.verdict,
-                "findings_count": len(outcome.findings or outcome.bullets),
+                "findings_count": len(outcome.findings),
                 "error": outcome.error_detail[:200] if outcome.error_detail else "",
             })
 
@@ -1955,11 +2010,59 @@ def _execute_review_plan_body(
     chunks_to_post = _append_tag_line_to_chunks(list(composed.chunks), tag)
 
     posted_ids: list[str] = []
-    if not config.review_dry_run:
-        for chunk in chunks_to_post:
-            msg = _post(resolved_thread_id, config.discord_token, chunk)
-            if isinstance(msg, dict) and msg.get("id"):
-                posted_ids.append(str(msg["id"]))
+    posted_channel_id = resolved_thread_id
+    if config.review_dry_run:
+        log_decision(
+            "review_plan_dry_run",
+            "Dry run: would post consolidated review for %s in thread %s (%s chunk(s))",
+            ", ".join(f"#{n}" for n in ordered_prs),
+            resolved_thread_id,
+            len(chunks_to_post),
+            attributes={
+                "discord.thread_id": resolved_thread_id,
+                "review.pr_numbers": ordered_prs,
+                "review.chunks_planned": len(chunks_to_post),
+                "review.dry_run": True,
+            },
+        )
+    else:
+        posted_ids, posted_channel_id, post_error = _post_chunks_verified(
+            config, chunks_to_post, target_id=resolved_thread_id, fallback_id=channel_id,
+        )
+        if not posted_ids:
+            logging.error(
+                "Consolidated review for %s was NOT posted (thread %s, fallback %s): %s",
+                ", ".join(f"#{n}" for n in ordered_prs),
+                resolved_thread_id,
+                channel_id or "none",
+                post_error or "no message id returned",
+            )
+            for outcome in outcomes:
+                if outcome.status == "reviewed":
+                    _record_request_outcome(
+                        store, repository, outcome.number, message_id or None,
+                        status="failed", error=f"post failed: {post_error}"[:500], increment_attempts=True,
+                    )
+            # Let a re-delivery or /recheck retry instead of treating this message as handled.
+            _unclaim_plan_post_key(store, channel_id, message_id)
+            current_span().set_attributes({
+                "discord.thread_id": resolved_thread_id,
+                "review.pr_numbers": ordered_prs,
+                "review.status": "post_failed",
+                "review.post_error": (post_error or "no message id returned")[:300],
+                "review.posted_message_ids": [],
+                "review.chunks_posted": 0,
+            })
+            return {
+                "status": "post_failed",
+                "thread_id": resolved_thread_id,
+                "pr_numbers": ordered_prs,
+                "outcomes": outcomes,
+                "composed": composed,
+                "posted_chunks": [],
+                "posted_message_ids": [],
+                "error": post_error or "no message id returned",
+            }
 
     now_iso = iso(datetime.now(UTC))
     for outcome in outcomes:
@@ -1986,7 +2089,7 @@ def _execute_review_plan_body(
                     config,
                     store,
                     pr_number=outcome.number,
-                    thread_id=resolved_thread_id,
+                    thread_id=posted_channel_id,
                     review_message_id=posted_ids[0],
                     snapshot=getattr(outcome, "snapshot", None),
                     files=getattr(outcome, "files", None),
@@ -1999,30 +2102,37 @@ def _execute_review_plan_body(
                 status="failed", error=outcome.error_detail or outcome.status, increment_attempts=True,
             )
 
-    log_decision(
-        "review_plan_posted",
-        "Posted consolidated review for %s in thread %s (%s chunk(s))",
-        ", ".join(f"#{n}" for n in ordered_prs),
-        resolved_thread_id,
-        len(chunks_to_post),
-        attributes={
-            "discord.thread_id": resolved_thread_id,
-            "review.pr_numbers": ordered_prs,
-            "review.chunks_posted": len(chunks_to_post),
-            "review.posted_message_ids": posted_ids,
-            "review.compose_model": composed.model_used,
-            "review.compose_fallback_used": composed.fallback_used,
-        },
-    )
+    if posted_ids:
+        log_decision(
+            "review_plan_posted",
+            "Posted consolidated review for %s in %s %s (%s/%s chunk(s), message ids %s)",
+            ", ".join(f"#{n}" for n in ordered_prs),
+            "thread" if posted_channel_id == resolved_thread_id else "fallback channel",
+            posted_channel_id,
+            len(posted_ids),
+            len(chunks_to_post),
+            ", ".join(posted_ids),
+            attributes={
+                "discord.thread_id": resolved_thread_id,
+                "discord.posted_channel_id": posted_channel_id,
+                "review.pr_numbers": ordered_prs,
+                "review.chunks_posted": len(posted_ids),
+                "review.posted_message_ids": posted_ids,
+                "review.post_fallback_used": posted_channel_id != resolved_thread_id,
+                "review.compose_model": composed.model_used,
+                "review.compose_fallback_used": composed.fallback_used,
+            },
+        )
     current_span().set_attributes({
         "discord.thread_id": resolved_thread_id,
+        "discord.posted_channel_id": posted_channel_id,
         "review.pr_numbers": ordered_prs,
         "review.posted_message_ids": posted_ids,
-        "review.chunks_posted": len(chunks_to_post),
+        "review.chunks_posted": len(posted_ids),
     })
     return {
-        "status": "posted",
-        "thread_id": resolved_thread_id,
+        "status": "dry_run" if config.review_dry_run else "posted",
+        "thread_id": posted_channel_id,
         "pr_numbers": ordered_prs,
         "outcomes": outcomes,
         "composed": composed,
