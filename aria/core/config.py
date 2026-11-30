@@ -158,6 +158,8 @@ class Config:
     e2e_snapshot_ttl_seconds: int = 604800
     e2e_sweep_interval_seconds: int = 3600
     e2e_judge_model: str = ""
+    internal_api_token: str | None = field(default=None, repr=False)
+    internal_api_port: int = 10000
 
     @property
     def e2e_sandbox_active(self) -> bool:
@@ -293,6 +295,11 @@ def get_config(env: dict[str, str] | None = None) -> Config:
     e2e_snapshot_ttl_seconds = _bounded_int(values, "E2E_SNAPSHOT_TTL_SECONDS", 604800, 3600, 2592000)
     e2e_sweep_interval_seconds = _bounded_int(values, "E2E_SWEEP_INTERVAL_SECONDS", 3600, 300, 86400)
     e2e_judge_model = _optional_model(values, "E2E_JUDGE_MODEL")
+    raw_internal_token = values.get("INTERNAL_API_TOKEN", "").strip()
+    internal_api_token = (
+        _secret("INTERNAL_API_TOKEN", values, minimum=8) if raw_internal_token else None
+    )
+    internal_api_port = _bounded_int(values, "INTERNAL_API_PORT", 10000, 1, 65535)
 
     return Config(
         discord_token=token,
@@ -398,6 +405,8 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         e2e_snapshot_ttl_seconds=e2e_snapshot_ttl_seconds,
         e2e_sweep_interval_seconds=e2e_sweep_interval_seconds,
         e2e_judge_model=e2e_judge_model,
+        internal_api_token=internal_api_token,
+        internal_api_port=internal_api_port,
     )
 
 

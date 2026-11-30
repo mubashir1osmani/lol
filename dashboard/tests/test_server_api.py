@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from aria.core.store import Store
 from dashboard.server.app import create_app
 from dashboard.server.lens_client import LensClient, LensQueryError, LensSettings
+from dashboard.server.worker_client import WorkerApiClient, WorkerApiSettings
 
 
 class _MockHTTPResponse:
@@ -388,6 +389,143 @@ class DashboardServerApiTests(unittest.TestCase):
         self.assertEqual(listed.json()["items"], [])
         claim = client.post("/api/todo/claim", json={"number": 1, "claimed_by": "Ishaan"}, headers=basic)
         self.assertEqual(claim.status_code, 503)
+
+    def test_todo_uses_worker_api_instead_of_sqlite_when_configured(self) -> None:
+        from aria.core.config import Config
+        from aria.core.internal_api import start_internal_api_server, stop_internal_api_server
+
+        worker_token = "worker-secret-token-99999"
+        worker_store = Store(":memory:")
+        self.addCleanup(worker_store.close)
+        local_store = Store(":memory:")
+        self.addCleanup(local_store.close)
+        repo = "BerriAI/litellm"
+        worker_store.record_pr_link_poster(
+            repo, 55001, "345678901234567890", "234567890123456789", "2026-11-29T12:00:00Z"
+        )
+        local_store.record_pr_link_poster(
+            repo, 99999, "111111111111111111", "222222222222222222", "2026-11-20T12:00:00Z"
+        )
+
+        cfg = Config(
+            "discord-tok",
+            "111",
+            "222",
+            github_repository=repo,
+            internal_api_token=worker_token,
+            internal_api_port=0,
+        )
+        worker_server = start_internal_api_server(
+            cfg,
+            store=worker_store,
+            host="127.0.0.1",
+            port=0,
+            prefer_aiohttp=False,
+        )
+        self.addCleanup(stop_internal_api_server, worker_server)
+
+        app = create_app(
+            env={
+                "DASHBOARD_PASSWORD": "test-pass",
+                "LENS_ADMIN_TOKEN": "lens-secret-token-xyz",
+                "GITHUB_REPOSITORY": repo,
+                "WORKER_API_URL": f"http://127.0.0.1:{worker_server.port}",
+                "INTERNAL_API_TOKEN": worker_token,
+            },
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            store_factory=lambda: local_store,
+            github_pr_lookup=lambda *_args: None,
+            clock=lambda: datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc),
+        )
+        client = TestClient(app)
+        basic = {"Authorization": "Basic " + base64.b64encode(b":test-pass").decode("ascii")}
+
+        listed = client.get("/api/todo", headers=basic)
+        self.assertEqual(listed.status_code, 200)
+        body = listed.json()
+        self.assertTrue(body["available"])
+        self.assertEqual([item["pr_number"] for item in body["items"]], [55001])
+        self.assertNotIn(worker_token, listed.text)
+
+        claimed = client.post(
+            "/api/todo/claim",
+            json={"number": 55001, "claimed_by": "Ishaan"},
+            headers=basic,
+        )
+        self.assertEqual(claimed.status_code, 200)
+        self.assertEqual(claimed.json()["items"][0]["claimed_by"], "Ishaan")
+        self.assertEqual(worker_store.pr_claims(repo)[0]["claimed_by"], "Ishaan")
+        self.assertEqual(local_store.pr_claims(repo), [])
+
+        replaced = client.post(
+            "/api/todo/claim",
+            json={"number": 55001, "claimed_by": "Mubashir"},
+            headers=basic,
+        )
+        self.assertEqual(replaced.status_code, 200)
+        self.assertEqual(replaced.json()["items"][0]["claimed_by"], "Mubashir")
+
+        released = client.post("/api/todo/release", json={"number": 55001}, headers=basic)
+        self.assertEqual(released.status_code, 200)
+        self.assertEqual(released.json()["items"][0]["claimed_by"], "")
+        self.assertEqual(worker_store.pr_claims(repo), [])
+
+    def test_todo_shows_clear_error_state_when_worker_is_unreachable_or_misconfigured(self) -> None:
+        from urllib.error import URLError
+
+        worker_token = "worker-secret-token-77777"
+
+        def failing_opener(_req, timeout=8.0):
+            raise URLError(f"connection refused with {worker_token}")
+
+        failing_worker = WorkerApiClient(
+            WorkerApiSettings("http://lol-lm61:10000", worker_token),
+            opener=failing_opener,
+        )
+        app = create_app(
+            env={"DASHBOARD_PASSWORD": "test-pass"},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            worker_client_factory=lambda: failing_worker,
+            github_pr_lookup=lambda *_args: None,
+        )
+        client = TestClient(app)
+        basic = {"Authorization": "Basic " + base64.b64encode(b":test-pass").decode("ascii")}
+
+        listed = client.get("/api/todo", headers=basic)
+        self.assertEqual(listed.status_code, 200)
+        body = listed.json()
+        self.assertFalse(body["available"])
+        self.assertEqual(body["items"], [])
+        self.assertIn("Worker API unavailable", body["detail"])
+        self.assertNotIn(worker_token, listed.text)
+
+        claim = client.post(
+            "/api/todo/claim",
+            json={"number": 55001, "claimed_by": "Ishaan"},
+            headers=basic,
+        )
+        self.assertEqual(claim.status_code, 503)
+        self.assertNotIn(worker_token, claim.text)
+
+        release = client.post("/api/todo/release", json={"number": 55001}, headers=basic)
+        self.assertEqual(release.status_code, 503)
+        self.assertNotIn(worker_token, release.text)
+
+        partial_app = create_app(
+            env={
+                "DASHBOARD_PASSWORD": "test-pass",
+                "WORKER_API_URL": "http://lol-lm61:10000",
+            },
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+        )
+        partial_client = TestClient(partial_app)
+        partial_resp = partial_client.get("/api/todo", headers=basic)
+        self.assertEqual(partial_resp.status_code, 200)
+        self.assertFalse(partial_resp.json()["available"])
+        self.assertIn("INTERNAL_API_TOKEN", partial_resp.json()["detail"])
 
     def test_logo_assets_are_served_when_present(self) -> None:
         (self.frontend_dir / "logo.png").write_bytes(b"\x89PNG\r\nlogo")

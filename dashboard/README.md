@@ -35,7 +35,9 @@ Deploy this as a **separate Render Web Service** connected to the same repositor
 | `LENS_REVIEW_DATASET_ID` | No | `3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc` | Lens dataset ID for maintainer feedback cases. |
 | `LENS_REVIEW_DATASET_NAME` | No | `aria-pr-review-cases` | Fallback Lens dataset name when ID lookup returns 404. |
 | `GITHUB_REPOSITORY` | No | `BerriAI/litellm` | Repository used for clickable GitHub PR links and the Todo queue. |
-| `DASHBOARD_DB_PATH` | No | `ROLES_DB_PATH`, else `.data/contributor_roles.db` if that file exists | Bot SQLite file. The Todo tab reads `pr_link_posters` from this database and writes pickup claims to `pr_claims`. The server does not create a database when the path is unset and the default file is missing. |
+| `WORKER_API_URL` | No | *(none)* | Base URL of the bot's internal HTTP API over Render's private network (for example `http://lol-xxxx:10000`). When set together with `INTERNAL_API_TOKEN`, the Todo tab reads the PR queue and persists claims via this API instead of opening `DASHBOARD_DB_PATH`. |
+| `INTERNAL_API_TOKEN` | No | *(none)* | Shared bearer token sent as `Authorization: Bearer <INTERNAL_API_TOKEN>` to `WORKER_API_URL`. Must match `INTERNAL_API_TOKEN` on the bot service. Never exposed to the browser. |
+| `DASHBOARD_DB_PATH` | No | `ROLES_DB_PATH`, else `.data/contributor_roles.db` if that file exists | Local bot SQLite file used for dev/tests when `WORKER_API_URL` is unset. The Todo tab reads `pr_link_posters` from this database and writes pickup claims to `pr_claims`. The server does not create a database when the path is unset and the default file is missing. |
 | `GITHUB_TOKEN` | No | `GITHUB_ACTOR_TOKEN` if set | Optional read-only token so Todo rows can show live title, status, author, and avatar. Without it the server uses anonymous GitHub reads, then falls back to merged-PR rows already in SQLite. At most 40 of the most recently shared PRs are fetched per load, and responses are cached for 10 minutes. |
 | `DASHBOARD_SESSION_SECRET` | No | *(derived from `DASHBOARD_PASSWORD`)* | Optional separate HMAC signing key for session cookies. |
 

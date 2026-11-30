@@ -39,6 +39,7 @@ from aria.engagement.roles_sync import (
     run_roles_backfill,
     should_run_boot_backfill,
 )
+from aria.core.internal_api import start_internal_api_if_configured, stop_internal_api_server
 from aria.core.store import Store
 from aria.core.server import start_http_server, stop_http_server
 from aria.core.signatures import ed25519_public_key_ok
@@ -186,6 +187,9 @@ def main(argv: list[str] | None = None) -> None:
         return
     server = start_contributor_roles(config)
     store = getattr(server, "store", None) if server is not None else None
+    internal_api = start_internal_api_if_configured(config, store)
+    if store is None and internal_api is not None:
+        store = internal_api.store
     gateway = start_gateway(config, store)
     stop_event = threading.Event()
 
@@ -199,6 +203,8 @@ def main(argv: list[str] | None = None) -> None:
         _run_loop(config, stop_event, store, gateway)
     finally:
         stop_gateway(gateway)
+        if internal_api is not None:
+            stop_internal_api_server(internal_api)
         if server is not None:
             stop_http_server(server)
         shutdown_shared_loop()
