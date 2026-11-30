@@ -750,6 +750,24 @@ def route_and_dispatch_message(
         except Exception:
             logging.warning("Could not advance review cursor for channel %s", channel_id)
 
+    in_thread = _is_thread_message(message)
+    parent_id = str(message.get("parent_id") or "") or None
+    thread_review_allowed = in_thread and (
+        is_review_channel_allowed(config, str(channel_id))
+        or (parent_id is not None and is_review_channel_allowed(config, parent_id))
+    )
+    if (
+        thread_review_allowed
+        and store is not None
+        and _prefilter_message(config, str(channel_id), message, store=store) is None
+    ):
+        from aria.pr_review.review_job import handle_thread_review_request, is_thread_review_request
+
+        if is_thread_review_request(config, message):
+            action = handle_thread_review_request(config, store, message)
+            logging.info("Thread %s review request handled in-thread (%s)", channel_id, action)
+            return RouteDecision(ROUTE_PR_REVIEW, f"thread_review_request:{action}", source="prefilter")
+
     decision = classify_route(
         config,
         str(channel_id),
@@ -763,6 +781,13 @@ def route_and_dispatch_message(
         if store is None:
             logging.warning("PR review message routed without a Store; skipping")
             return RouteDecision(ROUTE_NONE, "missing_store", source=decision.source)
+        if in_thread:
+            # Never open a review thread from inside a thread: review in this thread or ask for the PR link.
+            from aria.pr_review.review_job import handle_thread_review_request
+
+            action = handle_thread_review_request(config, store, message)
+            logging.info("Thread %s review request handled in-thread (%s)", channel_id, action)
+            return decision
         from aria.pr_review.pr_review_agent import handle_routed_message as handle_pr_review
 
         handle_pr_review(

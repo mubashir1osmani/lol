@@ -1216,6 +1216,15 @@ def rehydrate_review_thread(
                 thread_id, resolved_parent, error,
             )
 
+    if starter_msg is None:
+        # Forum posts (and some thread types) keep the starter message inside the thread itself.
+        try:
+            fetched = fetch_message(thread_id, thread_id, config.discord_token)
+            if isinstance(fetched, dict) and fetched.get("id"):
+                starter_msg = fetched
+        except Exception as error:
+            logging.debug("Could not fetch in-thread starter message %s during rehydration: %s", thread_id, error)
+
     bot_reviews = _bot_review_messages(thread_messages)
     numbers: list[int] = []
     if starter_msg is not None:
@@ -1260,6 +1269,198 @@ def rehydrate_review_thread(
         thread_messages=thread_messages,
         fallback_reviewed_at_iso=now_iso,
     )
+
+
+_ASK_FOR_PR_LINK_TEXT = "which pr? drop the berriai/litellm pull url and i'll review it."
+
+
+def _is_thread_review_ask(config: Config, message: dict) -> bool:
+    text = str(message.get("content") or "")
+    return asks_for_review(text) or wants_recheck(text) or mentions_bot_in_text(config, message)
+
+
+def adopt_thread_for_review(
+    config: Config,
+    store: Store,
+    thread_id: str,
+    message: dict,
+    *,
+    parent_id: str | None = None,
+    now: datetime | None = None,
+) -> list[dict]:
+    """Adopt an untracked thread as the review thread for the PR(s) the message (or thread) names.
+
+    Used when ``rehydrate_review_thread`` finds no prior Aria review. PR numbers come from, in order:
+    the message itself (``#123`` too when it asks Aria for a review), then (only for review asks)
+    the thread starter and human messages in the thread history, then the thread name.
+    A PR that already has a review thread elsewhere is only moved here on an explicit review ask.
+    """
+    from aria.core.tracing import log_decision
+
+    if not is_discord_id(thread_id):
+        return []
+    repo = config.github_repository
+    text = str(message.get("content") or "")
+    review_ask = _is_thread_review_ask(config, message)
+    numbers = _extract_pr_numbers_from_text(text, repo, allow_hash=review_ask)
+    found_in = "message"
+    token = config.discord_token
+    if not numbers and review_ask and token:
+        candidates: list[dict] = []
+        starter_ids = [pid for pid in (parent_id, thread_id) if is_discord_id(pid)]
+        for channel in starter_ids:
+            try:
+                fetched = fetch_message(str(channel), thread_id, token)
+            except Exception as error:
+                logging.debug("No starter message %s in %s while adopting thread: %s", thread_id, channel, error)
+                continue
+            if isinstance(fetched, dict) and fetched.get("id"):
+                candidates.append(fetched)
+                break
+        try:
+            history = fetch_recent_messages(thread_id, token, limit=50)
+        except Exception as error:
+            logging.warning("Could not read thread %s history while adopting it for review: %s", thread_id, error)
+            history = []
+        candidates.extend(reversed(history))  # oldest first, so the thread's original PR wins
+        for msg in candidates:
+            if not isinstance(msg, dict) or (msg.get("author") or {}).get("bot"):
+                continue
+            for num in _extract_pr_numbers_from_text(str(msg.get("content") or ""), repo, allow_hash=False):
+                if num not in numbers:
+                    numbers.append(num)
+        found_in = "thread_history"
+        if not numbers:
+            try:
+                info = fetch_channel(thread_id, token)
+                name = str(info.get("name") or "") if isinstance(info, dict) else ""
+            except Exception:
+                name = ""
+            numbers = _extract_pr_numbers_from_text(name, repo, allow_hash=True)
+            found_in = "thread_name"
+    numbers = numbers[:3]
+    if not numbers:
+        return []
+
+    now_iso = iso(now or datetime.now(UTC))
+    save_channel_id = str(parent_id) if is_discord_id(parent_id) else thread_id
+    adopted: list[int] = []
+    for number in numbers:
+        existing = store.review_thread(repo, number)
+        if existing and str(existing.get("thread_id") or "") != thread_id and not review_ask:
+            continue
+        store.save_review_thread(
+            repository=repo,
+            number=number,
+            channel_id=save_channel_id,
+            message_id=thread_id,
+            thread_id=thread_id,
+            created_at=now_iso,
+        )
+        adopted.append(number)
+    if not adopted:
+        return []
+    log_decision(
+        "review_thread_adopted",
+        "Adopted thread %s as the review thread for %s (found in %s)",
+        thread_id,
+        ", ".join(f"#{n}" for n in adopted),
+        found_in,
+        attributes={
+            "discord.thread_id": str(thread_id),
+            "discord.channel_id": save_channel_id,
+            "review.pr_numbers": adopted,
+            "review.adopted_from": found_in,
+        },
+    )
+    return [
+        rec for rec in store.review_threads_by_discord(thread_id)
+        if rec["repository"].lower() == repo.lower()
+    ]
+
+
+def resolve_thread_review_records(config: Config, store: Store, message: dict) -> list[dict]:
+    """Review records for the message's thread: stored, rehydrated from history, or adopted."""
+    channel_id = str(message.get("channel_id") or "")
+    if not is_discord_id(channel_id):
+        return []
+    repo = config.github_repository.lower()
+    records = [rec for rec in store.review_threads_by_discord(channel_id) if rec["repository"].lower() == repo]
+    parent_id = str(message.get("parent_id") or "") or None
+    if not records:
+        records = rehydrate_review_thread(config, store, channel_id, parent_id=parent_id)
+    if not records:
+        records = adopt_thread_for_review(config, store, channel_id, message, parent_id=parent_id)
+    return records
+
+
+def _ask_for_pr_link(config: Config, message: dict) -> None:
+    from aria.core.tracing import log_decision
+
+    channel_id = str(message.get("channel_id") or "")
+    message_id = str(message.get("id") or "")
+    log_decision(
+        "review_thread_needs_pr",
+        "Skipping review in thread %s: no PR on record or in thread history; asking for the PR link (message %s)",
+        channel_id or "unknown",
+        message_id or "unknown",
+        attributes={"discord.thread_id": channel_id, "review.skip_reason": "missing_pr_url"},
+    )
+    if is_discord_id(channel_id) and config.discord_token:
+        _ack(config, channel_id, message_id or None, message)
+        _post(channel_id, config.discord_token, _ASK_FOR_PR_LINK_TEXT)
+
+
+def is_thread_review_request(config: Config, message: dict) -> bool:
+    """Deterministic: a thread message that names a BerriAI/litellm PR or explicitly asks Aria to (re)review."""
+    text = str(message.get("content") or "")
+    if _extract_pr_numbers_from_text(text, config.github_repository, allow_hash=False):
+        return True
+    if wants_recheck(text):
+        return True
+    return mentions_bot_in_text(config, message) and asks_for_review(text)
+
+
+def handle_thread_review_request(config: Config, store: Store, message: dict) -> str:
+    """Review ask inside a thread Aria may not track yet (any channel).
+
+    Reuses the thread as the review thread (stored, rehydrated, or adopted from the message /
+    thread history) and runs the normal thread follow-up/recheck flow there. It never starts a
+    nested thread. If no PR can be found it replies asking for the PR link. Never calls the router.
+    """
+    records = resolve_thread_review_records(config, store, message)
+    if records:
+        handle_thread_message(config, store, message)
+        return "handled_in_thread"
+    _ask_for_pr_link(config, message)
+    return "asked_for_pr_link"
+
+
+def handle_untracked_thread_message(config: Config, store: Store, message: dict) -> str:
+    """Never drop a thread message silently when no PR is known for the thread.
+
+    A review ask gets a reply asking for the PR link; anything else goes to the message router
+    (support agent / review router) like a normal channel message. Returns the action taken.
+    """
+    from aria.core.tracing import log_decision
+
+    channel_id = str(message.get("channel_id") or "")
+    message_id = str(message.get("id") or "")
+    text = str(message.get("content") or "")
+    if asks_for_review(text) or wants_recheck(text):
+        _ask_for_pr_link(config, message)
+        return "asked_for_pr_link"
+    log_decision(
+        "review_thread_routed",
+        "Skipping review follow-up in thread %s: not a review thread; handing message %s to the message router",
+        channel_id or "unknown",
+        message_id or "unknown",
+        attributes={"discord.thread_id": channel_id, "review.skip_reason": "not_a_review_thread"},
+    )
+    from aria.core.message_router import route_and_dispatch_message
+
+    route_and_dispatch_message(config, store, channel_id, message)
+    return "routed"
 
 
 def _thread_name_for_plan(pr_numbers: tuple[int, ...] | list[int]) -> str:
@@ -1817,27 +2018,9 @@ def handle_thread_message(config: Config, store: Store, message: dict) -> None:
             },
         )
         return
-    records = [
-        rec for rec in (store.review_threads_by_discord(channel_id) if is_discord_id(channel_id) else [])
-        if rec["repository"].lower() == config.github_repository.lower()
-    ]
-    if not records and is_discord_id(channel_id):
-        records = rehydrate_review_thread(
-            config,
-            store,
-            channel_id,
-            parent_id=str(message.get("parent_id") or "") or None,
-        )
+    records = resolve_thread_review_records(config, store, message)
     if not records:
-        log_decision(
-            "review_thread_skipped",
-            "Skipping message in thread %s: no review_threads record and could not rehydrate from Discord history",
-            channel_id or "unknown",
-            attributes={
-                "discord.thread_id": channel_id,
-                "review.skip_reason": "unknown_review_thread",
-            },
-        )
+        handle_untracked_thread_message(config, store, message)
         return
     text = message.get("content") or ""
     message_id = str(message.get("id") or "")
