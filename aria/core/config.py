@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -300,6 +301,8 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         _secret("INTERNAL_API_TOKEN", values, minimum=8) if raw_internal_token else None
     )
     internal_api_port = _bounded_int(values, "INTERNAL_API_PORT", 10000, 1, 65535)
+    if internal_api_token and bind_port == internal_api_port:
+        bind_port = _resolve_http_port_collision(values, internal_api_port)
 
     return Config(
         discord_token=token,
@@ -632,6 +635,19 @@ def _http_bind(values: dict[str, str]) -> tuple[str, int]:
     if not re.fullmatch(r"[A-Za-z0-9._:-]{1,253}", host):
         raise ValueError("HTTP_HOST is not a valid bind address")
     return host, port
+
+
+def _resolve_http_port_collision(values: dict[str, str], internal_api_port: int) -> int:
+    """Keep the contributor HTTP server off the internal API port."""
+    if values.get("HTTP_PORT", "").strip():
+        raise ValueError("HTTP_PORT and INTERNAL_API_PORT must be different ports")
+    fallback = 8080 if internal_api_port != 8080 else 8081
+    logging.warning(
+        "PORT=%s collides with INTERNAL_API_PORT; contributor HTTP server will listen on %s instead",
+        internal_api_port,
+        fallback,
+    )
+    return fallback
 
 
 def _review_bots(values: dict[str, str]) -> tuple[str, ...]:

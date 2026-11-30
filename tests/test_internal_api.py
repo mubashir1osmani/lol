@@ -81,6 +81,29 @@ class InternalApiConfigAndAuthTests(unittest.TestCase):
             with self.subTest(bad_port=bad_port), self.assertRaises(ValueError):
                 get_config(_base_env(INTERNAL_API_PORT=bad_port))
 
+    def test_render_port_does_not_collide_with_internal_api(self) -> None:
+        with self.assertLogs(level="WARNING") as logs:
+            cfg = get_config(_base_env(INTERNAL_API_TOKEN=_TOKEN, PORT="10000"))
+        self.assertEqual(cfg.internal_api_port, 10000)
+        self.assertEqual(cfg.http_port, 8080)
+        self.assertTrue(any("PORT=10000" in line and "8080" in line for line in logs.output))
+
+        without_token = get_config(_base_env(PORT="10000"))
+        self.assertEqual(without_token.http_port, 10000)
+
+        distinct_port = get_config(_base_env(INTERNAL_API_TOKEN=_TOKEN, PORT="9000"))
+        self.assertEqual(distinct_port.http_port, 9000)
+
+        with self.assertRaises(ValueError):
+            get_config(_base_env(INTERNAL_API_TOKEN=_TOKEN, HTTP_PORT="10000"))
+
+        with self.assertLogs(level="WARNING"):
+            fallback_8081 = get_config(
+                _base_env(INTERNAL_API_TOKEN=_TOKEN, INTERNAL_API_PORT="8080", PORT="8080")
+            )
+        self.assertEqual(fallback_8081.internal_api_port, 8080)
+        self.assertEqual(fallback_8081.http_port, 8081)
+
     def test_verify_bearer_token_rejects_everything_except_exact_bearer(self) -> None:
         self.assertTrue(verify_bearer_token(f"Bearer {_TOKEN}", _TOKEN))
         for bad in (
