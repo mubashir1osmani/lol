@@ -8,8 +8,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from datetime import datetime, timezone
+
 from fastapi.testclient import TestClient
 
+from aria.core.store import Store
 from dashboard.server.app import create_app
 from dashboard.server.lens_client import LensClient, LensQueryError, LensSettings
 
@@ -145,12 +148,26 @@ class DashboardServerApiTests(unittest.TestCase):
         )
         client = TestClient(app)
 
-        for path in ("/", "/main.js", "/styles.css", "/healthz", "/api/auth/status", "/api/dashboard", "/api/dataset"):
+        for path in (
+            "/",
+            "/main.js",
+            "/styles.css",
+            "/logo.png",
+            "/favicon.png",
+            "/train.gif",
+            "/healthz",
+            "/api/auth/status",
+            "/api/dashboard",
+            "/api/dataset",
+            "/api/todo",
+        ):
             resp = client.get(path)
             self.assertEqual(resp.status_code, 503, f"Expected 503 for {path}")
 
         login_resp = client.post("/api/auth/login", json={"password": "anything"})
         self.assertEqual(login_resp.status_code, 503)
+        claim_resp = client.post("/api/todo/claim", json={"number": 1, "claimed_by": "Aria"})
+        self.assertEqual(claim_resp.status_code, 503)
 
     def test_static_assets_and_healthz_when_password_configured(self) -> None:
         app = create_app(
@@ -279,6 +296,120 @@ class DashboardServerApiTests(unittest.TestCase):
 
         # Sanity-check LensQueryError export
         self.assertTrue(issubclass(LensQueryError, Exception))
+
+    def test_todo_requires_auth_lists_discord_prs_and_records_claims(self) -> None:
+        store = Store(":memory:")
+        repo = "BerriAI/litellm"
+        poster = "345678901234567890"
+        store.record_pr_link_poster(repo, 54722, poster, "234567890123456789", "2026-11-28T12:00:00Z")
+        store.link_account(poster, "octocat", 42, "2026-11-01T00:00:00Z")
+
+        def lookup(_repository: str, number: int) -> dict | None:
+            if number != 54722:
+                return None
+            return {
+                "title": "Fix streaming timeout",
+                "state": "open",
+                "merged": False,
+                "draft": False,
+                "created_at": "2026-11-25T12:00:00Z",
+                "user": {
+                    "login": "octocat",
+                    "avatar_url": "https://avatars.githubusercontent.com/u/42?v=4",
+                },
+            }
+
+        app = create_app(
+            env={
+                "DASHBOARD_PASSWORD": "test-pass",
+                "LENS_ADMIN_TOKEN": "lens-secret-token-xyz",
+                "GITHUB_REPOSITORY": repo,
+            },
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            store_factory=lambda: store,
+            github_pr_lookup=lookup,
+            clock=lambda: datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc),
+        )
+        client = TestClient(app)
+        basic = {"Authorization": "Basic " + base64.b64encode(b"aria:test-pass").decode("ascii")}
+
+        unauth = client.get("/api/todo", headers={"X-Requested-With": "ElmDashboard"})
+        self.assertEqual(unauth.status_code, 401)
+
+        listed = client.get("/api/todo", headers=basic)
+        self.assertEqual(listed.status_code, 200)
+        body = listed.json()
+        self.assertEqual(body["source"], "pr_link_posters")
+        self.assertEqual(body["total"], 1)
+        self.assertEqual(body["unclaimed"], 1)
+        item = body["items"][0]
+        self.assertEqual(item["pr_number"], 54722)
+        self.assertEqual(item["title"], "Fix streaming timeout")
+        self.assertEqual(item["github_login"], "octocat")
+        self.assertEqual(item["discord_id"], poster)
+        self.assertEqual(item["claimed_by"], "")
+        self.assertEqual(item["status"], "open")
+        self.assertNotIn("lens-secret-token-xyz", listed.text)
+
+        missing_name = client.post("/api/todo/claim", json={"number": 54722, "claimed_by": "  "}, headers=basic)
+        self.assertEqual(missing_name.status_code, 400)
+
+        ping = client.post("/api/todo/claim", json={"number": 54722, "claimed_by": "@everyone"}, headers=basic)
+        self.assertEqual(ping.status_code, 400)
+
+        claimed = client.post(
+            "/api/todo/claim",
+            json={"number": 54722, "claimed_by": "Ishaan"},
+            headers=basic,
+        )
+        self.assertEqual(claimed.status_code, 200)
+        self.assertEqual(claimed.json()["unclaimed"], 0)
+        self.assertEqual(claimed.json()["items"][0]["claimed_by"], "Ishaan")
+
+        released = client.post("/api/todo/release", json={"number": 54722}, headers=basic)
+        self.assertEqual(released.status_code, 200)
+        self.assertEqual(released.json()["items"][0]["claimed_by"], "")
+        self.assertEqual(released.json()["unclaimed"], 1)
+
+    def test_todo_without_database_is_empty_and_claim_is_refused(self) -> None:
+        app = create_app(
+            env={"DASHBOARD_PASSWORD": "test-pass", "LENS_ADMIN_TOKEN": "lens-secret-token-xyz"},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            store_factory=lambda: None,
+            github_pr_lookup=lambda *_args: None,
+        )
+        client = TestClient(app)
+        basic = {"Authorization": "Basic " + base64.b64encode(b":test-pass").decode("ascii")}
+        listed = client.get("/api/todo", headers=basic)
+        self.assertEqual(listed.status_code, 200)
+        self.assertFalse(listed.json()["available"])
+        self.assertEqual(listed.json()["items"], [])
+        claim = client.post("/api/todo/claim", json={"number": 1, "claimed_by": "Ishaan"}, headers=basic)
+        self.assertEqual(claim.status_code, 503)
+
+    def test_logo_assets_are_served_when_present(self) -> None:
+        (self.frontend_dir / "logo.png").write_bytes(b"\x89PNG\r\nlogo")
+        (self.frontend_dir / "favicon.png").write_bytes(b"\x89PNG\r\nfav")
+        (self.frontend_dir / "train.gif").write_bytes(b"GIF89a-train")
+        app = create_app(
+            env={"DASHBOARD_PASSWORD": "test-pass"},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+        )
+        client = TestClient(app)
+        logo = client.get("/logo.png")
+        favicon = client.get("/favicon.png")
+        train = client.get("/train.gif")
+        self.assertEqual(logo.status_code, 200)
+        self.assertIn("image/png", logo.headers["content-type"])
+        self.assertEqual(logo.content, b"\x89PNG\r\nlogo")
+        self.assertEqual(favicon.status_code, 200)
+        self.assertEqual(favicon.content, b"\x89PNG\r\nfav")
+        self.assertEqual(train.status_code, 200)
+        self.assertIn("image/gif", train.headers["content-type"])
+        self.assertEqual(train.content, b"GIF89a-train")
 
 
 if __name__ == "__main__":

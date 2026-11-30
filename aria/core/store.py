@@ -313,6 +313,14 @@ CREATE TABLE IF NOT EXISTS e2e_meta (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS pr_claims (
+    repository TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    claimed_by TEXT NOT NULL,
+    claimed_at TEXT NOT NULL,
+    PRIMARY KEY (repository, number)
+);
 """
 
 
@@ -2031,6 +2039,61 @@ class Store:
                 ).fetchone()
         return int(row["n"]) if row else 0
 
+    def claim_pr(self, repository: str, number: int, claimed_by: str, claimed_at: str) -> None:
+        """Record the maintainer who picked up a Discord-shared pull request.
+
+        One claim per PR. Claiming again replaces the previous name.
+        """
+        norm = (repository or "").strip().lower()
+        if not _REPO.fullmatch(norm) or not isinstance(number, int) or number <= 0:
+            raise ValueError("Invalid pull request")
+        name = normalize_claim_name(claimed_by)
+        when = str(claimed_at or "").strip()
+        if not when or len(when) > 40:
+            raise ValueError("Missing claim timestamp")
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO pr_claims (repository, number, claimed_by, claimed_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(repository, number) DO UPDATE SET
+                    claimed_by = excluded.claimed_by,
+                    claimed_at = excluded.claimed_at
+                """,
+                (norm, number, name, when),
+            )
+            self._conn.commit()
+
+    def release_pr_claim(self, repository: str, number: int) -> bool:
+        """Clear a pickup claim. Returns True when a row was removed."""
+        norm = (repository or "").strip().lower()
+        if not _REPO.fullmatch(norm) or not isinstance(number, int) or number <= 0:
+            return False
+        with self._lock:
+            cursor = self._conn.execute(
+                "DELETE FROM pr_claims WHERE repository = ? AND number = ?",
+                (norm, number),
+            )
+            self._conn.commit()
+        return cursor.rowcount > 0
+
+    def pr_claims(self, repository: str) -> list[dict]:
+        """Return pickup claims for ``repository``."""
+        norm = (repository or "").strip().lower()
+        if not norm:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT repository, number, claimed_by, claimed_at
+                FROM pr_claims
+                WHERE repository = ?
+                ORDER BY number ASC
+                """,
+                (norm,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def all_review_threads(self, repository: str | None = None) -> list[dict]:
         with self._lock:
             if repository is None:
@@ -2762,6 +2825,24 @@ class Store:
 
 
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_CLAIM_FORBIDDEN = ("@everyone", "@here", "<@")
+
+
+def normalize_claim_name(raw: object) -> str:
+    """Validate a maintainer pickup name. Raises ValueError when it is unusable."""
+    text = " ".join(str(raw or "").split())
+    if not text or len(text) > 40:
+        raise ValueError("Claim name must be 1-40 characters")
+    if text.casefold() == "unclaimed":
+        raise ValueError("Claim name cannot be Unclaimed")
+    lowered = text.casefold()
+    if any(token in lowered for token in _CLAIM_FORBIDDEN) or any(ord(ch) < 32 for ch in text):
+        raise ValueError("Claim name cannot mention a role or everyone")
+    for ch in text:
+        if ch.isalnum() or ch in " ._'()-":
+            continue
+        raise ValueError("Claim name has unsupported characters")
+    return text
 
 
 def _pull_dict(row: sqlite3.Row) -> dict:

@@ -27,6 +27,14 @@ from dashboard.server.lens_client import (
     load_lens_settings,
     resolve_date_range,
 )
+from dashboard.server.todo import (
+    caching_github_lookup,
+    github_token_from_env,
+    load_discord_todo,
+    repository_from_env,
+    resolve_db_path,
+    unavailable_todo,
+)
 
 log = logging.getLogger(__name__)
 
@@ -57,6 +65,9 @@ def create_app(
     env: Mapping[str, str] | None = None,
     lens_client_factory: Callable[[], LensClient] | None = None,
     frontend_dir: Path | None = None,
+    store_factory: Callable[[], Any] | None = None,
+    github_pr_lookup: Callable[[str, int], Mapping[str, Any] | None] | None = None,
+    clock: Callable[[], Any] | None = None,
 ) -> Any:
     """Build and configure the FastAPI dashboard application."""
     from fastapi import FastAPI, Query, Request
@@ -72,6 +83,50 @@ def create_app(
             return lens_client_factory()
         settings = load_lens_settings(_current_env())
         return LensClient(settings)
+
+    store_cache: dict[str, Any] = {}
+
+    def _open_store() -> Any:
+        if store_factory is not None:
+            return store_factory()
+        path = resolve_db_path(_current_env())
+        if not path or not Path(path).is_file():
+            return None
+        cached = store_cache.get(path)
+        if cached is not None:
+            return cached
+        from aria.core.store import Store
+
+        opened = Store(path)
+        store_cache[path] = opened
+        return opened
+
+    def _github_lookup() -> Callable[[str, int], Mapping[str, Any] | None] | None:
+        if github_pr_lookup is not None:
+            return github_pr_lookup
+        return caching_github_lookup(github_token_from_env(_current_env()))
+
+    def _todo_now() -> Any:
+        if clock is not None:
+            return clock()
+        from datetime import datetime, timezone
+
+        return datetime.now(timezone.utc)
+
+    def _load_todo() -> dict[str, Any]:
+        repo = repository_from_env(_current_env())
+        store = _open_store()
+        if store is None:
+            return unavailable_todo(
+                repo,
+                "No contributor database found. Set DASHBOARD_DB_PATH to the bot SQLite file (ROLES_DB_PATH).",
+            )
+        return load_discord_todo(
+            store,
+            repo,
+            now=_todo_now(),
+            github_lookup=_github_lookup(),
+        )
 
     def _require_password_configured(request: Request) -> JSONResponse | HTMLResponse | None:
         if is_password_configured(_current_env()):
@@ -251,6 +306,138 @@ def create_app(
             )
 
         return _add_security_headers(JSONResponse(payload), is_api=True)
+
+    @app.get("/api/todo")
+    async def get_todo(request: Request) -> Any:
+        unauthorized = _require_auth(request)
+        if unauthorized is not None:
+            return unauthorized
+        try:
+            payload = await asyncio.to_thread(_load_todo)
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        return _add_security_headers(JSONResponse(payload), is_api=True)
+
+    async def _read_claim_body(request: Request) -> Any:
+        try:
+            body = await request.json()
+        except ValueError:
+            return _add_security_headers(
+                JSONResponse({"detail": "Expected JSON body."}, status_code=400),
+                is_api=True,
+            )
+        if not isinstance(body, dict):
+            return _add_security_headers(
+                JSONResponse({"detail": "Expected JSON body."}, status_code=400),
+                is_api=True,
+            )
+        return body
+
+    def _claim_number(body: Mapping[str, Any]) -> int | None:
+        raw = body.get("number")
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+            return None
+        return raw
+
+    @app.post("/api/todo/claim")
+    async def claim_todo(request: Request) -> Any:
+        unauthorized = _require_auth(request)
+        if unauthorized is not None:
+            return unauthorized
+        body = await _read_claim_body(request)
+        if not isinstance(body, dict):
+            return body
+        number = _claim_number(body)
+        if number is None:
+            return _add_security_headers(
+                JSONResponse({"detail": "Pull request number is required."}, status_code=400),
+                is_api=True,
+            )
+        store = _open_store()
+        repo = repository_from_env(_current_env())
+        if store is None:
+            return _add_security_headers(
+                JSONResponse(
+                    {"detail": "No contributor database found. Set DASHBOARD_DB_PATH to record a claim."},
+                    status_code=503,
+                ),
+                is_api=True,
+            )
+        from aria.core.store import normalize_claim_name
+
+        try:
+            claimed_by = normalize_claim_name(body.get("claimed_by"))
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        when = _todo_now()
+        claimed_at = when.isoformat() if hasattr(when, "isoformat") else str(when)
+        try:
+            await asyncio.to_thread(store.claim_pr, repo, number, claimed_by, claimed_at)
+            payload = await asyncio.to_thread(_load_todo)
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        return _add_security_headers(JSONResponse(payload), is_api=True)
+
+    @app.post("/api/todo/release")
+    async def release_todo(request: Request) -> Any:
+        unauthorized = _require_auth(request)
+        if unauthorized is not None:
+            return unauthorized
+        body = await _read_claim_body(request)
+        if not isinstance(body, dict):
+            return body
+        number = _claim_number(body)
+        if number is None:
+            return _add_security_headers(
+                JSONResponse({"detail": "Pull request number is required."}, status_code=400),
+                is_api=True,
+            )
+        store = _open_store()
+        repo = repository_from_env(_current_env())
+        if store is None:
+            return _add_security_headers(
+                JSONResponse(
+                    {"detail": "No contributor database found. Set DASHBOARD_DB_PATH to release a claim."},
+                    status_code=503,
+                ),
+                is_api=True,
+            )
+        await asyncio.to_thread(store.release_pr_claim, repo, number)
+        payload = await asyncio.to_thread(_load_todo)
+        return _add_security_headers(JSONResponse(payload), is_api=True)
+
+    def _static_file(request: Request, filename: str, media_type: str) -> Any:
+        disabled = _require_password_configured(request)
+        if disabled is not None:
+            return disabled
+        asset = static_root / filename
+        if not asset.is_file():
+            return _add_security_headers(
+                PlainTextResponse(f"{filename} is missing.", status_code=404),
+                is_api=False,
+            )
+        return _add_security_headers(FileResponse(asset, media_type=media_type), is_api=False)
+
+    @app.get("/logo.png")
+    async def logo_png(request: Request) -> Any:
+        return _static_file(request, "logo.png", "image/png")
+
+    @app.get("/favicon.png")
+    async def favicon_png(request: Request) -> Any:
+        return _static_file(request, "favicon.png", "image/png")
+
+    @app.get("/train.gif")
+    async def train_gif(request: Request) -> Any:
+        return _static_file(request, "train.gif", "image/gif")
 
     @app.get("/")
     async def index(request: Request) -> Any:
