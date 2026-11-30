@@ -297,6 +297,14 @@ def start_contributor_roles(config):
             "PR review agent is on for %s using %s. It only posts in Discord.",
             ", ".join(config.review_channel_ids), config.review_model,
         )
+        if config.kg_enabled is False:
+            logging.info("LiteLLM codebase knowledge graph is disabled (KG_ENABLED=false).")
+        else:
+            logging.info(
+                "LiteLLM codebase knowledge graph enabled (path=%s, refresh every %dh).",
+                config.kg_db_path,
+                config.kg_refresh_hours,
+            )
     if config.e2e_sandbox_enabled:
         if not config.render_api_key:
             logging.warning(
@@ -338,10 +346,12 @@ def start_contributor_roles(config):
 
 def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> None:
     from aria.pr_review.e2e_sandbox import run_nightly_snapshot_if_due, sweep_leftover_sandboxes
+    from aria.pr_review.kg_builder import refresh_knowledge_graph
     from aria.pr_review.pr_review_agent import poll_review_thread_commits, poll_review_thread_lifecycle
     from aria.support.support_agent import refresh_knowledge_base
 
     reviews = bool(config.pr_review_enabled and store is not None)
+    kg_refresh_active = bool(config.pr_review_enabled and config.kg_enabled is not False)
     e2e_active = bool(config.e2e_sandbox_active and store is not None)
     support_kb = store is not None
     weekly_watchdog = bool(config.merged_weekly_enabled and store is not None)
@@ -406,6 +416,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
     next_commit_poll = 0.0
     next_feedback_poll = 0.0
     next_kb_refresh = 0.0
+    next_kg_refresh = 0.0
     next_e2e_sweep = 0.0
     boot_backfill_started = False
     grants_rehydrated = False
@@ -447,6 +458,12 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
                 refresh_knowledge_base(config, store)
             except Exception:
                 logging.exception("Support KB refresh failed")
+        if kg_refresh_active and time.monotonic() >= next_kg_refresh:
+            next_kg_refresh = time.monotonic() + 3600.0
+            try:
+                refresh_knowledge_graph(config, background=True)
+            except Exception:
+                logging.exception("LiteLLM knowledge graph refresh scheduling failed")
         # Give a freshly started gateway one brief cycle to connect and use its
         # cached guild member list; thereafter run a 60s watchdog regardless so
         # a dead gateway or stopped tasks.loop can never silence scheduled jobs.
