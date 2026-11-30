@@ -1,0 +1,402 @@
+"""Code citations for PR review findings, and the verdict-aware contributor reply.
+
+Every contributor-facing finding points at a changed line through a GitHub PR diff
+link: ``https://github.com/{repo}/pull/{n}/changes#diff-{sha256(path)}R{line}``
+(``L{line}`` for a deleted line). Citations are validated against the PR's own
+patch hunks so a broken link is never posted.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+from dataclasses import dataclass, field
+
+_HUNK_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
+SIDE_RIGHT = "RIGHT"
+SIDE_LEFT = "LEFT"
+
+_INCOMPLETE_NOTE_RE = re.compile(
+    r"(?i)\b(?:cut\s+short|not\s+a\s+full\s+review|ran\s+out\s+of\s+(?:steps|budget|time)|"
+    r"step\s+and\s+cost\s+limit|cost\s+limit|budget\s+(?:limit|cap)|incomplete\s+review|did\s+not\s+read\s+the\s+diffs?)\b"
+)
+_FILE_IN_TEXT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:py|ts|tsx|js|jsx|json|ya?ml|toml|sql|prisma|sh|go|rs)\b")
+_BOT_STATUS_RE = re.compile(r"(?i)^([^\s:]+)\[bot\]\s+has\s+not\s+(?:reviewed|re-reviewed)")
+_CI_APPROVAL_RE = re.compile(
+    r"(?i)github\s+actions\s+awaiting\s+maintainer\s+approval|\baction_required\b|workflows?\s+(?:require|awaiting)"
+)
+_GATE_STATUS_RE = re.compile(
+    r"(?i)^(?:github\s+actions|ci\b|checks?\b|[^\s:]+\[bot\]\s+has\s+not|mergeab|merge\s+conflict|draft\b|"
+    r"pr\s+is\s+(?:a\s+)?draft|couldn['’]t\s+read|no\s+github\s+actions)"
+)
+
+APPROVAL_PHRASES_RE = re.compile(
+    r"(?i)\b(?:looks\s+good|lgtm|everything\s+looks|good\s+to\s+(?:go|merge)|ready\s+(?:to\s+merge|for\s+(?:a\s+)?maintainer)|"
+    r"happy\s+to\s+pass\s+(?:this|it)\s+along|ship\s+it|approve[ds]?)\b"
+)
+
+REVIEW_LEAD_IN = "Here are some things that can be done differently:"
+APPROVAL_TEXT = "Thank you for the PR! Everything looks good on my end, happy to pass this along to a maintainer."
+
+
+def diff_anchor(path: str) -> str:
+    """GitHub's file anchor in the PR "Files changed" view: sha256 of the file path."""
+    return hashlib.sha256((path or "").encode("utf-8")).hexdigest()
+
+
+def pr_diff_link(repository: str, number: int, path: str, line: int, side: str = SIDE_RIGHT) -> str:
+    marker = "L" if str(side).upper() == SIDE_LEFT else "R"
+    return f"https://github.com/{repository}/pull/{int(number)}/changes#diff-{diff_anchor(path)}{marker}{int(line)}"
+
+
+def hunk_line_sets(patch: str) -> tuple[set[int], set[int]]:
+    """Return (right, left) line numbers covered by the patch's hunks.
+
+    RIGHT is new-file lines (added + context), LEFT is old-file lines (deleted + context).
+    """
+    right: set[int] = set()
+    left: set[int] = set()
+    old_ln = new_ln = 0
+    in_hunk = False
+    for raw in (patch or "").splitlines():
+        m = _HUNK_RE.match(raw)
+        if m:
+            old_ln, new_ln = int(m.group(1)), int(m.group(3))
+            in_hunk = True
+            continue
+        if not in_hunk or raw.startswith(("+++", "---", "\\")):
+            continue
+        if raw.startswith("+"):
+            right.add(new_ln)
+            new_ln += 1
+        elif raw.startswith("-"):
+            left.add(old_ln)
+            old_ln += 1
+        else:
+            right.add(new_ln)
+            left.add(old_ln)
+            new_ln += 1
+            old_ln += 1
+    return right, left
+
+
+def compress_ranges(lines: set[int], *, limit: int = 40) -> str:
+    """``{1,2,3,7}`` -> ``"1-3, 7"`` so the model can cite valid lines."""
+    out: list[str] = []
+    start = prev = None
+    for n in sorted(lines):
+        if start is None:
+            start = prev = n
+        elif n == prev + 1:
+            prev = n
+        else:
+            out.append(f"{start}-{prev}" if prev != start else f"{start}")
+            start = prev = n
+    if start is not None:
+        out.append(f"{start}-{prev}" if prev != start else f"{start}")
+    shown = out[:limit]
+    return ", ".join(shown) + (f", ... (+{len(out) - limit} more ranges)" if len(out) > limit else "")
+
+
+def citable_lines(patch: str) -> dict[str, str]:
+    right, left = hunk_line_sets(patch)
+    return {"right": compress_ranges(right), "left": compress_ranges(left)}
+
+
+def _diff_index(diff_files) -> dict[str, tuple[set[int], set[int]]]:
+    index: dict[str, tuple[set[int], set[int]]] = {}
+    for entry in diff_files or ():
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("filename") or entry.get("path") or "").strip()
+        if not name:
+            continue
+        patch = entry.get("patch") if isinstance(entry.get("patch"), str) else ""
+        index[name] = hunk_line_sets(patch)
+    return index
+
+
+def _as_line(raw) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, str) and raw.strip().isdigit():
+        value = int(raw.strip())
+        return value if value > 0 else None
+    return None
+
+
+def finding_text(item: dict) -> str:
+    from aria.pr_review.reviews import _combine_reason_and_suggestion, _strip_severity_tag, clean_review_text
+
+    text = str(item.get("text") or "").strip()
+    if not text:
+        reason = str(item.get("reason") or item.get("message") or item.get("issue") or "").strip()
+        suggestion = str(item.get("suggestion") or item.get("fix") or "").strip()
+        text = _combine_reason_and_suggestion(reason, suggestion)
+    return _strip_severity_tag(clean_review_text(text, limit=360))
+
+
+@dataclass
+class CitationResult:
+    cited: list[dict] = field(default_factory=list)
+    uncited: list[dict] = field(default_factory=list)
+    problems: list[dict] = field(default_factory=list)
+
+
+def cite_findings(findings, *, repository: str, number: int, diff_files, strict: bool = True) -> CitationResult:
+    """Attach a validated PR diff link to each finding.
+
+    A finding is cited when its ``path`` is in the PR and ``line`` sits inside a hunk
+    on the requested side (RIGHT by default, LEFT for deletions; RIGHT falls back
+    to LEFT when only the old side matches). Maintainer judgment calls
+    (``maintainer_call``) may cite a path or folder without a line. Everything else
+    lands in ``problems`` and, unless the path is in the PR, is dropped.
+    """
+    index = _diff_index(diff_files)
+    have_diff = bool(index)
+    result = CitationResult()
+    for idx, item in enumerate(findings or ()):
+        if not isinstance(item, dict):
+            continue
+        text = finding_text(item)
+        if not text:
+            result.problems.append({"index": idx, "reason": "finding has no explanation text"})
+            continue
+        path = str(item.get("path") or item.get("file") or "").strip()
+        line = _as_line(item.get("line"))
+        side = SIDE_LEFT if str(item.get("side") or "").strip().upper() in {"LEFT", "L", "OLD", "BASE"} else SIDE_RIGHT
+        maintainer_call = bool(item.get("maintainer_call"))
+        base = {
+            "index": idx,
+            "path": path,
+            "line": line,
+            "side": side,
+            "text": text,
+            "maintainer_call": maintainer_call,
+            "severity": item.get("severity"),
+        }
+        if path and line is not None and path in index:
+            right, left = index[path]
+            chosen = None
+            if side == SIDE_RIGHT and line in right:
+                chosen = SIDE_RIGHT
+            elif side == SIDE_LEFT and line in left:
+                chosen = SIDE_LEFT
+            elif side == SIDE_RIGHT and line in left and line not in right:
+                chosen = SIDE_LEFT
+            if chosen:
+                result.cited.append({**base, "side": chosen, "link": pr_diff_link(repository, number, path, line, chosen)})
+                continue
+            problem = f"{path}:{line} ({side}) is not inside a changed hunk; valid RIGHT lines: {compress_ranges(right, limit=12)}"
+            result.problems.append({"index": idx, "path": path, "line": line, "reason": problem})
+            logging.warning("Review citation downgraded to an unlinked file note for #%s: %s", number, problem)
+            result.uncited.append({**base, "line": None, "downgraded": True})
+            continue
+        if path and path not in index and have_diff:
+            in_pr_folder = any(name.startswith(path.rstrip("/") + "/") for name in index)
+            if maintainer_call and in_pr_folder:
+                result.uncited.append({**base, "line": None})
+                continue
+            reason = f"{path} is not a file in this PR"
+            result.problems.append({"index": idx, "path": path, "line": line, "reason": reason})
+            logging.warning("Review citation dropped for #%s: %s", number, reason)
+            continue
+        if maintainer_call:
+            result.uncited.append({**base, "line": None})
+            continue
+        reason = "finding needs path and a changed line number" if have_diff else "no diff data to verify the citation"
+        result.problems.append({"index": idx, "path": path, "line": line, "reason": reason})
+        if not strict or not have_diff:
+            result.uncited.append({**base, "line": None})
+    return result
+
+
+def is_gate_status(text: str) -> bool:
+    cleaned = (text or "").strip()
+    return bool(cleaned) and bool(_GATE_STATUS_RE.search(cleaned) or _CI_APPROVAL_RE.search(cleaned))
+
+
+def review_incomplete_from(notes, *, forced_final_turn: bool = False, budget_exceeded: bool = False) -> bool:
+    if budget_exceeded:
+        return True
+    return any(_INCOMPLETE_NOTE_RE.search(str(n or "")) for n in notes or ())
+
+
+def files_to_check_from(notes, diff_files, *, read_paths=()) -> list[str]:
+    """Files a maintainer should read by hand: ones named in the notes, else unread code files."""
+    pr_files = [
+        str(e.get("filename") or e.get("path") or "")
+        for e in diff_files or ()
+        if isinstance(e, dict) and (e.get("filename") or e.get("path"))
+    ]
+    named: list[str] = []
+    for note in notes or ():
+        for token in _FILE_IN_TEXT_RE.findall(str(note or "")):
+            full = next((p for p in pr_files if p == token or p.endswith("/" + token)), token)
+            if full not in named:
+                named.append(full)
+    if named:
+        return named[:6]
+    read = set(read_paths or ())
+    unread = [p for p in pr_files if p not in read and not p.startswith(("tests/", "docs/")) and "/tests/" not in p]
+    return unread[:6]
+
+
+def _waiting_on(gate_reasons) -> str:
+    ci = any(_CI_APPROVAL_RE.search(str(r)) or str(r).lower().startswith(("ci", "github actions", "checks")) for r in gate_reasons)
+    bots: list[str] = []
+    for r in gate_reasons:
+        m = _BOT_STATUS_RE.search(str(r).strip())
+        if m:
+            name = m.group(1).split("-")[0]
+            if name not in bots:
+                bots.append(name)
+    parts: list[str] = []
+    if ci:
+        parts.append("CI approval")
+    if bots:
+        parts.append(("bot reviews from " + " and ".join(bots)) if len(bots) <= 2 else "bot reviews")
+    if not parts and gate_reasons:
+        parts.append("the PR checks")
+    return " and ".join(parts)
+
+
+def _code_list(paths) -> str:
+    shown = [f"`{p}`" for p in list(paths)[:4]]
+    if not shown:
+        return ""
+    if len(shown) == 1:
+        return shown[0]
+    return ", ".join(shown[:-1]) + " and " + shown[-1]
+
+
+def render_finding_bullet(item: dict) -> str:
+    text = str(item.get("text") or "").strip().rstrip()
+    if item.get("maintainer_call") and "maintainer" not in text.lower():
+        text = f"{text.rstrip('.')}, but I'd let a maintainer make the call."
+    link = item.get("link")
+    if link:
+        return f"- {link} {text}"
+    path = str(item.get("path") or "").strip()
+    line = item.get("line")
+    if path and isinstance(line, int) and line > 0:
+        # Only reachable when there was no diff to validate against (no link possible).
+        return f"- {path}:{line}: {text}"
+    if path and path not in text:
+        return f"- {path}: {text}"
+    return f"- {text}"
+
+
+def _actionable_other(items) -> list[str]:
+    """Non-code bullets a contributor can act on (e.g. stray .md files, draft, merge conflicts, failing CI)."""
+    from aria.pr_review.reviews import _is_actions_approval_bullet, _is_internal_status_bullet, is_reviewer_note_text
+
+    out: list[str] = []
+    for raw in items or ():
+        text = str(raw or "").strip()
+        if not text or _is_actions_approval_bullet(text) or _is_internal_status_bullet(text) or is_reviewer_note_text(text):
+            continue
+        if _BOT_STATUS_RE.search(text):
+            continue
+        if text not in out:
+            out.append(text)
+    return out
+
+
+def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
+    """Contributor-facing reply that always matches the verdict.
+
+    - looks good + complete review + no findings -> approval
+    - code-cited findings -> thank-you, lead-in, one linked bullet per finding
+    - no code findings, gate status only -> friendly holding message
+    - review cut short -> says so and names files to check by hand
+    """
+    from aria.pr_review.reviews import VERDICT_LOOKS_GOOD, normalize_verdict, render_review
+
+    verdict = normalize_verdict(reply.get("verdict")) or ""
+    findings = [f for f in reply.get("findings") or () if isinstance(f, dict) and f.get("text")]
+    gate_reasons = [str(r) for r in reply.get("gate_reasons") or () if str(r).strip()]
+    incomplete = bool(reply.get("review_incomplete"))
+    files_to_check = [str(p) for p in reply.get("files_to_check") or () if str(p).strip()]
+    other = [str(b) for b in reply.get("other_bullets") or () if str(b).strip()]
+
+    gate_actionable = _actionable_other(gate_reasons)
+    if findings:
+        lines = ["Thank you for the PR! " + REVIEW_LEAD_IN, ""]
+        lines += [render_finding_bullet(f) for f in findings[:6]]
+        lines += [f"- {b}" for b in _actionable_other(other + gate_actionable) if b not in "\n".join(lines)][:4]
+        tail: list[str] = []
+        if incomplete:
+            files = _code_list(files_to_check)
+            tail.append(
+                "I didn't get through the whole diff, so a maintainer should also read "
+                + (files if files else "the remaining files")
+                + " by hand."
+            )
+        tail.append("Happy to take another look once these are in!")
+        return "\n".join(lines) + "\n\n" + " ".join(tail)
+
+    if incomplete:
+        files = _code_list(files_to_check)
+        text = (
+            "Thank you for the PR! I ran out of review budget before I could finish a full pass, "
+            "so I can't call this ready yet."
+        )
+        if files:
+            text += f" A maintainer should read {files} by hand."
+        waiting = _waiting_on(gate_reasons)
+        if waiting:
+            text += f" It's also still waiting on {waiting}."
+        return text
+
+    if other:
+        # Non-code actionable items (e.g. stray .md files) keep the existing renderer,
+        # unless every item was filtered out and it would fall back to an approval.
+        rendered = render_review(verdict or "needs work", other + gate_actionable, praise=str(reply.get("praise") or ""))
+        if verdict == VERDICT_LOOKS_GOOD or not APPROVAL_PHRASES_RE.search(rendered):
+            return rendered
+
+    if verdict == VERDICT_LOOKS_GOOD and not gate_reasons:
+        return APPROVAL_TEXT
+
+    if gate_actionable:
+        bullets = "\n".join(f"- {b}" for b in gate_actionable[:4])
+        text = (
+            "Thank you for the PR! I didn't spot any code issues in what I read. "
+            "A couple of things before a maintainer can take it:\n\n" + bullets
+        )
+        waiting = _waiting_on([r for r in gate_reasons if r not in gate_actionable])
+        if waiting:
+            text += f"\n\nIt's also waiting on {waiting}."
+        return text
+
+    waiting = _waiting_on(gate_reasons) or "the remaining checks"
+    return (
+        "Thank you for the PR! I didn't spot any code issues in what I read. "
+        f"It's waiting on {waiting} before a maintainer can take it."
+    )
+
+
+def reply_matches_verdict(text: str, reply: dict) -> tuple[bool, str]:
+    """Self-check for an edited reply: no approval tone unless approved, no dropped findings."""
+    from aria.pr_review.reviews import VERDICT_LOOKS_GOOD, normalize_verdict
+
+    body = text or ""
+    verdict = normalize_verdict(reply.get("verdict")) or ""
+    approved = verdict == VERDICT_LOOKS_GOOD and not reply.get("review_incomplete") and not reply.get("findings")
+    if not approved:
+        scrubbed = re.sub(r"(?i)didn['’]t\s+spot\s+any\s+code\s+issues", "", body)
+        if APPROVAL_PHRASES_RE.search(scrubbed):
+            return False, "approval tone on a non-approved verdict"
+    for item in reply.get("findings") or ():
+        if not isinstance(item, dict):
+            continue
+        link = item.get("link")
+        if link and link not in body:
+            return False, f"dropped finding link for {item.get('path')}:{item.get('line')}"
+        if not link and item.get("path") and str(item.get("path")) not in body:
+            return False, f"dropped finding for {item.get('path')}"
+    return True, ""

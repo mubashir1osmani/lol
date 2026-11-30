@@ -1,0 +1,383 @@
+"""The contributor reply must match the verdict and cite real changed lines.
+
+Regression for #51974 (2026-11-30): the reviewer submitted "looks good" with no findings
+and a "cut short" note, the gate turned it into "needs work" (CI approval + bot reviews),
+and Discord still got "Everything looks good on my end".
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest import mock
+
+from aria.core.config import Config
+from aria.core.store import Store
+from aria.pr_review import review_agent, review_job
+from aria.pr_review.citations import (
+    APPROVAL_TEXT,
+    cite_findings,
+    citable_lines,
+    diff_anchor,
+    hunk_line_sets,
+    pr_diff_link,
+    render_verdict_reply,
+    reply_matches_verdict,
+)
+from aria.pr_review.review_agent import ReviewContext, execute_tool, tool_submit_verdict
+from aria.pr_review.review_planner import PRReviewOutcome, ReviewPlan, compose_consolidated_review
+from aria.pr_review.reviews import VERDICT_LOOKS_GOOD, VERDICT_NEEDS_WORK
+
+REPO = "BerriAI/litellm"
+NO_KEYS = {"ANTHROPIC_API_KEY": "", "OPENAI_API_KEY": ""}
+
+ENV_PATCH = (
+    "@@ -20,4 +20,7 @@ def load():\n"
+    "     cfg = {}\n"
+    "+    cfg['A'] = os.getenv('LITELLM_EXTRA_A')\n"
+    "+    cfg['B'] = os.getenv('LITELLM_EXTRA_B')\n"
+    "-    cfg['old'] = 1\n"
+    "     return cfg\n"
+    "+\n"
+    "+# trailing\n"
+)
+DEPLOY_PATCH = "@@ -1,2 +1,3 @@\n replicas: 1\n+image: custom\n tag: x\n"
+FILES = [
+    {"filename": "litellm/proxy/config_loader.py", "status": "modified", "additions": 4, "deletions": 1, "changes": 5, "patch": ENV_PATCH},
+    {"filename": "deploy/charts/litellm/values.yaml", "status": "modified", "additions": 1, "deletions": 0, "changes": 1, "patch": DEPLOY_PATCH},
+]
+GATE_51974 = (
+    "github actions awaiting maintainer approval (11 workflow runs action_required: Conventional PR Title, "
+    "Keep Handwritten PR Description, smoke, Terraform Provider, lint (+6 more))",
+    "greptile-apps[bot] has not reviewed this pr",
+    "veria-ai[bot] has not re-reviewed the latest commit",
+)
+CUT_SHORT_NOTE = (
+    "Review was cut short by the step and cost limit. I only read the PR file summary. I did not read the diffs, "
+    "linked issues, CI state or bot reviews, and I did not run lint_delta or the risk_map checks. I found no confirmed "
+    "defects, but this is not a full review. A maintainer should check CI and bot status and read the streaming.py, "
+    "cooldown_handlers.py and health.py changes by hand before merging."
+)
+
+
+def _config(db_path: str) -> Config:
+    return replace(
+        Config("tok", "111111111111111111", "222222222222222222", github_token="gh"),
+        github_repository=REPO,
+        pr_review_enabled=True,
+        review_channel_ids=("1391835163780186154",),
+        review_model="anthropic/claude-opus-5-5",
+        roles_db_path=db_path,
+    )
+
+
+def _snapshot(number: int):
+    return SimpleNamespace(
+        number=number, title="t", head_sha="ab" * 20, base_sha="cd" * 20, draft=False, merged=False, state="open",
+        mergeable=True, mergeable_state="clean", reviews=[], comments=[], threads=[], check_runs=[],
+        combined_state=None, workflow_runs=None, equivalent_head_shas=(), author_id=None, diff="",
+        pr_template_kept_lines=(),
+    )
+
+
+def _gate(reasons=()):
+    return SimpleNamespace(ready=not reasons, reasons=tuple(reasons), bots=(), ci="green" if not reasons else "pending")
+
+
+class LinkAndLineValidationTests(unittest.TestCase):
+    def test_link_uses_sha256_of_path_and_side_marker(self) -> None:
+        path = "litellm/proxy/config_loader.py"
+        anchor = hashlib.sha256(path.encode()).hexdigest()
+        self.assertEqual(diff_anchor(path), anchor)
+        self.assertEqual(
+            pr_diff_link(REPO, 50839, path, 25),
+            f"https://github.com/BerriAI/litellm/pull/50839/changes#diff-{anchor}R25",
+        )
+        self.assertTrue(pr_diff_link(REPO, 50839, path, 22, "LEFT").endswith(f"#diff-{anchor}L22"))
+
+    def test_hunk_lines_split_right_and_left_sides(self) -> None:
+        right, left = hunk_line_sets(ENV_PATCH)
+        self.assertEqual(right, {20, 21, 22, 23, 24, 25})
+        self.assertEqual(left, {20, 21, 22})
+        self.assertEqual(citable_lines(ENV_PATCH), {"right": "20-25", "left": "20-22"})
+
+    def test_citations_validate_against_changed_hunks(self) -> None:
+        findings = [
+            {"path": "litellm/proxy/config_loader.py", "line": 21, "text": "These env variables are unnecessary for this fix."},
+            {"path": "litellm/proxy/config_loader.py", "line": 22, "side": "LEFT", "text": "Removing cfg['old'] breaks callers."},
+            {"path": "litellm/proxy/config_loader.py", "line": 300, "text": "Out-of-hunk line."},
+            {"path": "litellm/not_in_pr.py", "line": 3, "text": "Not in the PR."},
+            {"path": "deploy/", "text": "I'd argue the deploy/ folder should not be changed in this PR", "maintainer_call": True},
+            {"path": "litellm/proxy/config_loader.py", "text": "No line at all."},
+        ]
+        with self.assertLogs(level="WARNING") as logs:
+            res = cite_findings(findings, repository=REPO, number=50839, diff_files=FILES)
+        self.assertEqual([f["index"] for f in res.cited], [0, 1])
+        self.assertTrue(res.cited[0]["link"].endswith("R21"))
+        self.assertTrue(res.cited[1]["link"].endswith("L22"))
+        # Out-of-hunk line is downgraded to an unlinked file note, never a broken link.
+        downgraded = [f for f in res.uncited if f["index"] == 2][0]
+        self.assertIsNone(downgraded["line"])
+        self.assertNotIn("link", downgraded)
+        # Folder judgment call is kept; a file outside the PR is dropped.
+        self.assertIn(4, [f["index"] for f in res.uncited])
+        self.assertNotIn(3, [f["index"] for f in res.cited + res.uncited])
+        self.assertEqual({p["index"] for p in res.problems}, {2, 3, 5})
+        self.assertTrue(any("not inside a changed hunk" in line for line in logs.output))
+        self.assertTrue(any("not a file in this PR" in line for line in logs.output))
+
+
+class VerdictAwareRenderingTests(unittest.TestCase):
+    def test_approval_only_for_complete_looks_good(self) -> None:
+        self.assertEqual(render_verdict_reply({"verdict": VERDICT_LOOKS_GOOD}), APPROVAL_TEXT)
+        cut = render_verdict_reply({"verdict": VERDICT_LOOKS_GOOD, "review_incomplete": True, "files_to_check": ["a.py"]})
+        self.assertNotIn("looks good", cut.lower())
+
+    def test_gate_only_needs_work_gets_holding_message(self) -> None:
+        text = render_verdict_reply({"verdict": VERDICT_NEEDS_WORK, "gate_reasons": list(GATE_51974)})
+        self.assertEqual(
+            text,
+            "Thank you for the PR! I didn't spot any code issues in what I read. "
+            "It's waiting on CI approval and bot reviews from greptile and veria before a maintainer can take it.",
+        )
+        self.assertTrue(reply_matches_verdict(text, {"verdict": VERDICT_NEEDS_WORK})[0])
+
+    def test_cut_short_review_says_so_and_names_files(self) -> None:
+        text = render_verdict_reply({
+            "verdict": VERDICT_NEEDS_WORK,
+            "gate_reasons": list(GATE_51974),
+            "review_incomplete": True,
+            "files_to_check": ["litellm/router_rust/invoke/streaming.py", "litellm/router_utils/cooldown_handlers.py"],
+        })
+        self.assertIn("ran out of review budget", text)
+        self.assertIn("`litellm/router_rust/invoke/streaming.py` and `litellm/router_utils/cooldown_handlers.py` by hand", text)
+        self.assertIn("waiting on CI approval", text)
+        self.assertNotIn("looks good", text.lower())
+
+    def test_needs_work_findings_render_linked_bullets(self) -> None:
+        cited = cite_findings(
+            [
+                {"path": "litellm/proxy/config_loader.py", "line": 21, "text": "These env variables are unnecessary, the loader already reads LITELLM_* settings."},
+                {"path": "deploy/", "text": "I'd argue the deploy/ folder should not be changed in this PR", "maintainer_call": True},
+            ],
+            repository=REPO, number=50839, diff_files=FILES,
+        )
+        text = render_verdict_reply({"verdict": VERDICT_NEEDS_WORK, "findings": cited.cited + cited.uncited})
+        link = pr_diff_link(REPO, 50839, "litellm/proxy/config_loader.py", 21)
+        self.assertEqual(
+            text,
+            "Thank you for the PR! Here are some things that can be done differently:\n\n"
+            f"- {link} These env variables are unnecessary, the loader already reads LITELLM_* settings.\n"
+            "- I'd argue the deploy/ folder should not be changed in this PR, but I'd let a maintainer make the call.\n\n"
+            "Happy to take another look once these are in!",
+        )
+
+
+class ComposeSelfCheckTests(unittest.TestCase):
+    def _plan(self) -> ReviewPlan:
+        return ReviewPlan(
+            intent="review", pr_numbers=(51974,), specific_asks=(), should_act=True, reason="t",
+            model_id="t", source="t", raw_text="review 51974", user_id="",
+        )
+
+    def _make_outcome(self, reply: dict) -> PRReviewOutcome:
+        return PRReviewOutcome(number=51974, status="reviewed", verdict=VERDICT_NEEDS_WORK, ready=False,
+                               bullets=tuple(GATE_51974), reply=reply)
+
+    def test_self_check_rejects_looks_good_tone_on_needs_work(self) -> None:
+        reply = {"verdict": VERDICT_NEEDS_WORK, "gate_reasons": list(GATE_51974), "review_incomplete": True,
+                 "files_to_check": ["litellm/router_utils/cooldown_handlers.py"], "reviewer_notes": [CUT_SHORT_NOTE]}
+        seen: list[str] = []
+
+        def fake_complete(_model, messages, **_kw):
+            seen.append(messages[-1]["content"])
+            return "Thank you for the PR! This looks good to me, and I'm happy to pass it along to a maintainer for the next look."
+
+        with mock.patch.dict(os.environ, NO_KEYS):
+            composed = compose_consolidated_review(SimpleNamespace(), self._plan(), [self._make_outcome(reply)], complete_fn=fake_complete)
+        self.assertFalse(composed.self_check_passed)
+        self.assertNotIn("looks good", composed.text.lower())
+        self.assertIn("ran out of review budget", composed.text)
+        # Compose now receives the real verdict, notes and incomplete flag.
+        payload = json.loads(seen[0][seen[0].index("{\"pr_numbers_in_order\""):])
+        facts = payload["reviews"][0]
+        self.assertEqual(facts["verdict"], VERDICT_NEEDS_WORK)
+        self.assertTrue(facts["review_incomplete"])
+        self.assertEqual(facts["reviewer_notes"], [CUT_SHORT_NOTE])
+
+    def test_self_check_rejects_dropped_finding_link(self) -> None:
+        link = pr_diff_link(REPO, 51974, "litellm/proxy/config_loader.py", 21)
+        reply = {"verdict": VERDICT_NEEDS_WORK, "findings": [
+            {"path": "litellm/proxy/config_loader.py", "line": 21, "text": "Drop the env vars.", "link": link},
+        ]}
+        with mock.patch.dict(os.environ, NO_KEYS):
+            composed = compose_consolidated_review(
+                SimpleNamespace(), self._plan(), [self._make_outcome(reply)],
+                complete_fn=lambda *_a, **_k: "Thank you for the PR! I'd drop the env vars. Happy to take another look!",
+            )
+        self.assertFalse(composed.self_check_passed)
+        self.assertIn(link, composed.text)
+
+
+class SubmitVerdictCitationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(os.path.join(self.tmp.name, "t.db"))
+        self.config = _config(os.path.join(self.tmp.name, "t.db"))
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _ctx(self, number: int = 50839) -> ReviewContext:
+        ctx = ReviewContext(config=self.config, store=self.store, number=number, thread_id="900", post_to_discord=False)
+        ctx.files = list(FILES)
+        ctx.snapshot = _snapshot(number)
+        return ctx
+
+    def test_diff_tools_feed_citable_lines_and_track_reads(self) -> None:
+        ctx = self._ctx()
+        out = json.loads(execute_tool(ctx, "read_file_diff", {"path": "litellm/proxy/config_loader.py"}))
+        self.assertIn("os.getenv('LITELLM_EXTRA_A')", out["patch"])
+        self.assertEqual(out["citable_lines"], {"right": "20-25", "left": "20-22"})
+        hunks = json.loads(execute_tool(ctx, "pr_hunks", {"path": "deploy/charts/litellm/values.yaml"}))
+        self.assertEqual(hunks["citable_lines"]["right"], "1-3")
+        self.assertEqual(ctx.read_diff_paths, {"litellm/proxy/config_loader.py", "deploy/charts/litellm/values.yaml"})
+
+    def test_prefetch_puts_diffs_with_citable_lines_in_first_prompt(self) -> None:
+        ctx = self._ctx()
+        with mock.patch.object(review_agent, "tool_review_bundle", return_value=json.dumps({"files": []})):
+            prefetched = review_agent._prefetch_review_context(ctx)
+        self.assertIn("read_file_diff litellm/proxy/config_loader.py (already called)", prefetched)
+        self.assertIn("LITELLM_EXTRA_A", prefetched)
+        self.assertIn('"citable_lines"', prefetched)
+        self.assertIn("litellm/proxy/config_loader.py", ctx.read_diff_paths)
+
+    def test_needs_work_without_cited_findings_is_sent_back_once(self) -> None:
+        ctx = self._ctx()
+        with mock.patch.object(review_agent, "assess_gate", return_value=_gate()):
+            first = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_NEEDS_WORK, "findings": []}))
+            self.assertTrue(first["resubmit_required"])
+            self.assertIn("raise the concrete issues you read in the diff", first["note"])
+            self.assertFalse(ctx.verdict_posted)
+            second = json.loads(tool_submit_verdict(ctx, {
+                "verdict": VERDICT_NEEDS_WORK,
+                "findings": [{
+                    "path": "litellm/proxy/config_loader.py", "line": 21, "severity": "suggestion",
+                    "text": "These two new env variables are unnecessary for this fix; I'd drop them and reuse the existing settings.",
+                    "suggestion": "Drop them.",
+                }],
+            }))
+        self.assertEqual(second["verdict"], VERDICT_NEEDS_WORK)
+        self.assertTrue(ctx.verdict_posted)
+        self.assertEqual(len(ctx.verdict_reply["findings"]), 1)
+        self.assertTrue(ctx.verdict_reply["findings"][0]["link"].endswith("#diff-" + diff_anchor("litellm/proxy/config_loader.py") + "R21"))
+        body = render_verdict_reply(ctx.verdict_reply)
+        self.assertIn(ctx.verdict_reply["findings"][0]["link"], body)
+
+    def test_only_bad_citations_are_sent_back_with_valid_ranges(self) -> None:
+        ctx = self._ctx()
+        with mock.patch.object(review_agent, "assess_gate", return_value=_gate()):
+            first = json.loads(tool_submit_verdict(ctx, {
+                "verdict": VERDICT_NEEDS_WORK,
+                "findings": [{"path": "litellm/proxy/config_loader.py", "line": 400, "severity": "bug",
+                              "text": "This loader change drops the old key and breaks callers that still read cfg['old'] today.",
+                              "suggestion": "Keep it."}],
+            }))
+        self.assertTrue(first["resubmit_required"])
+        self.assertIn("valid RIGHT lines: 20-25", first["citation_problems"][0]["reason"])
+
+    def test_51974_replay_no_longer_renders_approval(self) -> None:
+        ctx = self._ctx(51974)
+        ctx.files = [
+            {"filename": "litellm/router_rust/invoke/streaming.py", "patch": "@@ -1,1 +1,2 @@\n a\n+b\n"},
+            {"filename": "litellm/router_utils/cooldown_handlers.py", "patch": "@@ -1,1 +1,2 @@\n a\n+b\n"},
+            {"filename": "litellm/router_rust/surface/health.py", "patch": "@@ -1,1 +1,2 @@\n a\n+b\n"},
+        ]
+        with mock.patch.object(review_agent, "assess_gate", return_value=_gate(GATE_51974)):
+            out = json.loads(tool_submit_verdict(ctx, {
+                "verdict": VERDICT_LOOKS_GOOD,
+                "findings": [],
+                "summary": "The change comes with unit tests across the router, cooldown, streaming and pre-call paths.",
+                "reviewer_notes": [CUT_SHORT_NOTE],
+                "blocking": [],
+            }))
+        self.assertEqual(out["verdict"], VERDICT_NEEDS_WORK)
+        reply = ctx.verdict_reply
+        self.assertTrue(reply["review_incomplete"])
+        self.assertEqual(
+            reply["files_to_check"],
+            ["litellm/router_rust/invoke/streaming.py", "litellm/router_utils/cooldown_handlers.py", "litellm/router_rust/surface/health.py"],
+        )
+        body = render_verdict_reply(reply)
+        self.assertNotIn("looks good", body.lower())
+        self.assertNotIn("happy to pass this along", body.lower())
+        self.assertIn("ran out of review budget", body)
+        self.assertIn("`litellm/router_utils/cooldown_handlers.py`", body)
+        self.assertIn("waiting on CI approval and bot reviews", body)
+
+        # Same result through the plan path (collect -> compose -> post), with compose's draft.
+        outcome = PRReviewOutcome(number=51974, status="reviewed", verdict=out["verdict"], ready=False,
+                                  bullets=tuple(out["reasons"]), findings=[], reply=reply)
+        from aria.pr_review.review_planner import build_structured_review_draft
+
+        plan = ReviewPlan(intent="review", pr_numbers=(51974,), specific_asks=(), should_act=True, reason="t",
+                          model_id="t", source="t", raw_text="", user_id="")
+        self.assertEqual(build_structured_review_draft(plan, [outcome]), body)
+
+
+class FindingsCountTests(unittest.TestCase):
+    def test_review_pr_span_counts_real_findings_not_gate_bullets(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(os.path.join(tmp.name, "t.db"))
+        self.addCleanup(store.close)
+        cfg = _config(os.path.join(tmp.name, "t.db"))
+        review_job.reset_plan_dedupe_for_tests()
+        recorded: list[dict] = []
+
+        class _Span:
+            def set_attributes(self, attrs):
+                recorded.append(dict(attrs))
+
+            def set_output(self, _o):
+                pass
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def fake_child_span(*_a, **_k):
+            yield _Span()
+
+        def fake_perform(_cfg, _store, number, **_kw):
+            return {"status": "reviewed", "verdict": VERDICT_NEEDS_WORK, "verdict_posted": True, "ready": False,
+                    "bullets": list(GATE_51974), "findings": [], "reply": {"verdict": VERDICT_NEEDS_WORK, "gate_reasons": list(GATE_51974)}}
+
+        plan = ReviewPlan(intent="review", pr_numbers=(51974,), specific_asks=(), should_act=True, reason="t",
+                          model_id="t", source="t", raw_text="", user_id="")
+        with (
+            mock.patch.dict(os.environ, NO_KEYS),
+            mock.patch("aria.core.tracing.child_span", fake_child_span),
+            mock.patch.object(review_job, "start_public_thread", return_value={"id": "1577065169773928458"}),
+            mock.patch.object(review_job, "perform_review", side_effect=fake_perform),
+            mock.patch.object(review_job, "post_message", side_effect=lambda ch, _t, p, **_k: {"id": "1577065402721374260", "channel_id": ch, "content": p["content"]}) as post,
+        ):
+            result = review_job.execute_review_plan(cfg, store, plan, channel_id="1391835163780186154",
+                                                    message_id="1577065169773928458",
+                                                    compose_complete_fn=lambda *_a, **_k: "Thank you for the PR! Looks good!")
+        pr_attrs = [a for a in recorded if "review.findings_count" in a]
+        self.assertEqual(pr_attrs[0]["review.findings_count"], 0)
+        self.assertEqual(pr_attrs[0]["review.status_items_count"], 3)
+        posted = post.call_args_list[0].args[2]["content"]
+        self.assertNotIn("looks good", posted.lower())
+        self.assertIn("waiting on CI approval", posted)
+        self.assertEqual(result["status"], "posted")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -133,9 +133,15 @@ _COMPOSE_SYSTEM_PROMPT = (
     "promises to approve CI workflows, severity tags ([blocker]/[bug]/[suggestion]/[nit]), verdict labels, rubric jargon, "
     "all-caps, harsh wording, bot-speak ('Great question', 'I hope this helps', 'Overall,', 'In summary,'), "
     "emoji, markdown headings (# / ## / ###), or em-dashes (—).\n"
-    "- If there are no actionable findings, use a short warm approval instead of a 'do better' list (never promise to "
-    "approve CI workflows, since Aria cannot approve GitHub Actions).\n"
+    "- If there are no actionable findings AND the verdict is 'looks good' with a complete review, use a short warm approval "
+    "instead of a 'do better' list (never promise to approve CI workflows, since Aria cannot approve GitHub Actions).\n"
     "- Do NOT invent new findings or drop real findings. Preserve any failure or cooldown status accurately.\n"
+    "- The input's `reviews` list holds each PR's real verdict, findings, reviewer_notes and review_incomplete flag. "
+    "The reply MUST match that verdict: only sound approving ('looks good', 'happy to pass this along') when the verdict is "
+    "'looks good', review_incomplete is false and there are no findings. If review_incomplete is true, say plainly the review "
+    "was cut short and name files_to_check for a maintainer. If the only blockers are CI/bot status, say no code issues were "
+    "spotted and it is waiting on CI approval/bot reviews.\n"
+    "- Keep every finding bullet's GitHub diff link (https://github.com/.../changes#diff-...) exactly as written, at the start of its bullet.\n"
     "- End with a warm closing like 'Happy to take another look once these are in!' (or a warm short approval if clean).\n"
     "- Output ONLY the final message text."
 )
@@ -190,6 +196,7 @@ class PRReviewOutcome:
     thread_id: str | None = None
     snapshot: object = None
     files: list = field(default_factory=list)
+    reply: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -663,7 +670,12 @@ def _format_single_pr_section(outcome: PRReviewOutcome, *, include_header: bool)
         return f"{prefix}already reviewed in this thread."
 
     verdict = normalize_verdict(outcome.verdict) or VERDICT_NEEDS_WORK
-    rendered = render_review(verdict, outcome.bullets, max_bullets=MAX_REVIEW_BULLETS, praise=outcome.praise)
+    if isinstance(outcome.reply, dict):
+        from aria.pr_review.citations import render_verdict_reply
+
+        rendered = render_verdict_reply(outcome.reply)
+    else:
+        rendered = render_review(verdict, outcome.bullets, max_bullets=MAX_REVIEW_BULLETS, praise=outcome.praise)
     if include_header:
         return f"**PR #{outcome.number}**\n{rendered}"
     return rendered
@@ -686,6 +698,55 @@ def build_structured_review_draft(
         )
         sections.append(_format_single_pr_section(outcome, include_header=multi_pr))
     return "\n\n".join(s for s in sections if s.strip()).strip()
+
+
+def _compose_review_facts(outcome: PRReviewOutcome) -> dict:
+    """What the compose model must stay faithful to for one reviewed PR."""
+    reply = outcome.reply if isinstance(outcome.reply, dict) else {}
+    return {
+        "pr_number": outcome.number,
+        "verdict": outcome.verdict,
+        "findings": list(reply.get("findings") or [
+            {"path": f.get("path"), "line": f.get("line"), "text": f.get("text") or f.get("reason")}
+            for f in outcome.findings
+            if isinstance(f, dict)
+        ]),
+        "reviewer_notes": list(reply.get("reviewer_notes") or ()),
+        "review_incomplete": bool(reply.get("review_incomplete")),
+        "files_to_check": list(reply.get("files_to_check") or ()),
+        "waiting_on_gate": bool(reply.get("gate_reasons")),
+    }
+
+
+def _verify_reply_matches_verdicts(text: str, outcomes: list[PRReviewOutcome]) -> tuple[bool, str]:
+    from aria.pr_review.citations import reply_matches_verdict
+
+    numbers = [o.number for o in outcomes]
+    for outcome in outcomes:
+        if outcome.status != "reviewed":
+            continue
+        section = _pr_section(text, outcome.number, numbers) if len(numbers) > 1 else text
+        reply = outcome.reply if isinstance(outcome.reply, dict) else {
+            "verdict": outcome.verdict,
+            "findings": [f for f in outcome.findings if isinstance(f, dict)],
+        }
+        ok, problem = reply_matches_verdict(section, reply)
+        if not ok:
+            return False, f"#{outcome.number}: {problem}"
+    return True, ""
+
+
+def _pr_section(text: str, number: int, numbers: list[int]) -> str:
+    """The slice of a multi-PR reply that talks about ``number`` (up to the next PR marker)."""
+    def _pos(num: int) -> int:
+        match = re.search(rf"(?i)(?:\bPR\s*#?{num}\b|#{num}\b)", text)
+        return match.start() if match else -1
+
+    start = _pos(number)
+    if start < 0:
+        return text
+    later = [p for p in (_pos(n) for n in numbers if n != number) if p > start]
+    return text[start: min(later)] if later else text[start:]
 
 
 def _verify_all_prs_covered(
@@ -853,6 +914,7 @@ def compose_consolidated_review(
                 "pr_numbers_in_order": list(ordered_nums),
                 "multi_pr": multi_pr,
                 "user_specific_asks": list(plan.specific_asks),
+                "reviews": [_compose_review_facts(o) for o in outcomes if o.status == "reviewed"],
                 "draft": draft,
             }
             outcome_titles = " ".join(o.title for o in outcomes if o.title).strip()
@@ -895,7 +957,16 @@ def compose_consolidated_review(
                 model_used = normalize_model_name(used_model)
                 fallback_used = fb
                 scrubbed = scrub_ai_tells(edited_raw)
-                if _verify_all_prs_covered(scrubbed, ordered_nums, multi_pr=multi_pr, failed_prs=failed_prs):
+                verdict_ok, verdict_problem = _verify_reply_matches_verdicts(scrubbed, outcomes)
+                if not verdict_ok:
+                    logging.warning(
+                        "Compose self-check rejected rewrite for %s (%s); using verified draft",
+                        list(ordered_nums), verdict_problem,
+                    )
+                    final_text = scrub_ai_tells(draft)
+                    rewritten = False
+                    self_check_passed = False
+                elif _verify_all_prs_covered(scrubbed, ordered_nums, multi_pr=multi_pr, failed_prs=failed_prs):
                     final_text = scrubbed
                     rewritten = True
                     self_check_passed = True
