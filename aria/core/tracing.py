@@ -28,6 +28,8 @@ import re
 import sys
 import threading
 import uuid
+import weakref
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from urllib.parse import urlsplit, urlunsplit
@@ -80,6 +82,11 @@ _native_lens_enabled = False
 _tracer_provider = None
 _tracer = None
 _atexit_registered = False
+
+_MAX_TRACE_SESSIONS = 2048
+_trace_sessions_lock = threading.Lock()
+_trace_sessions: OrderedDict[int, str] = OrderedDict()
+_session_processor_providers: weakref.WeakSet = weakref.WeakSet()
 
 _ACTIVE_AGENT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "contributor_bot_active_agent", default=None
@@ -266,16 +273,21 @@ def _resolve_lens_logger():
     if not _native_lens_enabled:
         return None
     logging_mod = sys.modules.get("litellm.litellm_core_utils.litellm_logging")
-    if logging_mod is None:
-        return None
-    getter = getattr(logging_mod, "get_custom_logger_compatible_class", None)
-    if callable(getter):
-        try:
-            logger = getter("lens")
-            if logger is not None:
-                return logger
-        except Exception:
-            logging.warning("Could not resolve cached LiteLLM Lens logger", exc_info=True)
+    if logging_mod is not None:
+        getter = getattr(logging_mod, "get_custom_logger_compatible_class", None)
+        if callable(getter):
+            try:
+                logger = getter("lens")
+                if logger is not None:
+                    return logger
+            except Exception:
+                logging.warning("Could not resolve cached LiteLLM Lens logger", exc_info=True)
+    litellm_mod = sys.modules.get("litellm")
+    callbacks = getattr(litellm_mod, "callbacks", None) if litellm_mod is not None else None
+    if isinstance(callbacks, (list, tuple)):
+        for cb in callbacks:
+            if getattr(cb, "callback_name", None) == "lens" and hasattr(cb, "_tracer_provider"):
+                return cb
     return None
 
 
@@ -286,6 +298,167 @@ def _active_tracer_provider():
     if logger is not None:
         return getattr(logger, "_tracer_provider", None)
     return None
+
+
+def _span_trace_id(span) -> int | None:
+    if span is None:
+        return None
+    get_ctx = getattr(span, "get_span_context", None)
+    if not callable(get_ctx):
+        return None
+    try:
+        span_ctx = get_ctx()
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return None
+    if span_ctx is None:
+        return None
+    if hasattr(span_ctx, "is_valid") and not span_ctx.is_valid:
+        return None
+    trace_id = getattr(span_ctx, "trace_id", None)
+    return int(trace_id) if isinstance(trace_id, int) and trace_id > 0 else None
+
+
+def _span_session_id(span) -> str:
+    if span is None:
+        return ""
+    for attr_name in ("attributes", "_attributes"):
+        attrs = getattr(span, attr_name, None)
+        if isinstance(attrs, Mapping):
+            raw = attrs.get(OPENINFERENCE_SESSION_ID_ATTR)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    return ""
+
+
+def _register_trace_session(span, session_id: str) -> None:
+    sid = (session_id or "").strip()
+    if not sid:
+        return
+    trace_id = _span_trace_id(span)
+    if trace_id is None:
+        return
+    with _trace_sessions_lock:
+        _trace_sessions[trace_id] = sid
+        _trace_sessions.move_to_end(trace_id)
+        while len(_trace_sessions) > _MAX_TRACE_SESSIONS:
+            _trace_sessions.popitem(last=False)
+
+
+def _lookup_trace_session(trace_id: int | None) -> str:
+    if trace_id is None:
+        return ""
+    with _trace_sessions_lock:
+        return _trace_sessions.get(trace_id, "")
+
+
+def _extract_parent_span(parent_context):
+    if parent_context is None:
+        return None
+    otel_trace = sys.modules.get("opentelemetry.trace")
+    if otel_trace is not None:
+        get_current_span = getattr(otel_trace, "get_current_span", None)
+        if callable(get_current_span):
+            try:
+                parent_span = get_current_span(parent_context)
+                if _is_valid_otel_span(parent_span):
+                    return parent_span
+            except TypeError:
+                pass
+            except (AttributeError, RuntimeError, ValueError):
+                logging.debug("Failed to extract parent span from OTel context", exc_info=True)
+    if isinstance(parent_context, Mapping):
+        candidate = parent_context.get("span")
+        if _is_valid_otel_span(candidate):
+            return candidate
+    return None
+
+
+def _propagate_session_id_on_start(span, parent_context=None) -> None:
+    """Propagate the trace's ``session.id`` onto every child span before export.
+
+    Lens derives ``TraceId`` from ``session.id`` when present and keeps the raw OTel
+    ``trace_id`` when absent. LiteLLM's ``LensLogger`` creates ``litellm_request`` and
+    ``raw_gen_ai_request`` spans without setting ``session.id``, which splits LLM spans
+    out of their parent agent trace in Lens even when ``litellm_parent_otel_span`` gives
+    them the matching OTel ``trace_id`` and ``parent_span_id``.
+    """
+    if span is None:
+        return
+    existing_sid = _span_session_id(span)
+    if existing_sid:
+        _register_trace_session(span, existing_sid)
+        return
+
+    trace_id = _span_trace_id(span)
+    sid = _lookup_trace_session(trace_id)
+    if not sid and parent_context is not None:
+        parent_span = _extract_parent_span(parent_context)
+        if parent_span is not None:
+            sid = _span_session_id(parent_span) or _lookup_trace_session(_span_trace_id(parent_span))
+            if sid and trace_id is not None:
+                _register_trace_session(span, sid)
+    if not sid:
+        return
+
+    set_attr = getattr(span, "set_attribute", None)
+    if callable(set_attr):
+        try:
+            set_attr(OPENINFERENCE_SESSION_ID_ATTR, sid)
+        except Exception:
+            logging.debug("Failed to propagate session.id onto span", exc_info=True)
+
+
+def _make_session_span_processor():
+    sdk_trace = sys.modules.get("opentelemetry.sdk.trace")
+    base_cls = getattr(sdk_trace, "SpanProcessor", object) if sdk_trace is not None else object
+    if not isinstance(base_cls, type):
+        base_cls = object
+
+    class _SessionInheritanceSpanProcessor(base_cls):  # type: ignore[misc,valid-type]
+        def on_start(self, span, parent_context=None) -> None:
+            _propagate_session_id_on_start(span, parent_context)
+
+        def on_end(self, span) -> None:
+            return None
+
+        def shutdown(self) -> None:
+            return None
+
+        def force_flush(self, timeout_millis: int = _AGENT_FLUSH_TIMEOUT_MS) -> bool:
+            return True
+
+    return _SessionInheritanceSpanProcessor()
+
+
+def _ensure_session_span_processor(provider=None) -> bool:
+    """Attach the session-inheritance SpanProcessor at most once per TracerProvider."""
+    target = provider if provider is not None else _active_tracer_provider()
+    if target is None:
+        return False
+    add_proc = getattr(target, "add_span_processor", None)
+    if not callable(add_proc):
+        return False
+    with _trace_sessions_lock:
+        try:
+            if target in _session_processor_providers:
+                return True
+        except TypeError:
+            if getattr(target, "_aria_session_processor_installed", False):
+                return True
+        processor = _make_session_span_processor()
+        try:
+            add_proc(processor)
+        except Exception:
+            logging.warning("Could not attach session-inheritance SpanProcessor", exc_info=True)
+            return False
+        try:
+            _session_processor_providers.add(target)
+        except TypeError:
+            try:
+                target._aria_session_processor_installed = True
+            except (AttributeError, TypeError):
+                pass
+        return True
 
 
 def flush_tracing(timeout_millis: int = _AGENT_FLUSH_TIMEOUT_MS) -> bool:
@@ -343,6 +516,9 @@ def _reset_tracing_state() -> None:
         _native_lens_enabled = False
         _tracer_provider = None
         _tracer = None
+    with _trace_sessions_lock:
+        _trace_sessions.clear()
+        _session_processor_providers.clear()
 
 
 def get_tracer():
@@ -375,6 +551,7 @@ def install_tracer_provider(provider) -> None:
         _tracer = provider.get_tracer("contributor_bot")
         _native_lens_enabled = False
         _configured = True
+    _ensure_session_span_processor(provider)
 
 
 def disable_openai_agents_tracing() -> bool:
@@ -461,7 +638,8 @@ def configure_litellm_tracing(env: Mapping[str, str] | None = None) -> bool:
             service_name,
             _safe_endpoint_for_log(url),
         )
-        return True
+    _ensure_session_span_processor()
+    return True
 
 
 def _serialize_span_value(value: object) -> tuple[str, str]:
@@ -702,6 +880,8 @@ def child_span(
         handle_token = _ACTIVE_SPAN_HANDLE.set(handle)
         span.set_attribute(OPENINFERENCE_SPAN_KIND_ATTR, span_kind)
         if active_sid:
+            _ensure_session_span_processor()
+            _register_trace_session(span, active_sid)
             span.set_attribute(OPENINFERENCE_SESSION_ID_ATTR, active_sid)
         if input_value is not None:
             handle.set_input(input_value)
@@ -865,6 +1045,8 @@ def agent_span(
     uid_token = _ACTIVE_USER_ID.set(clean_uid)
     try:
         with root_cm as span:
+            _ensure_session_span_processor()
+            _register_trace_session(span, sid)
             handle = _SpanHandle(span, sid)
             agent_handle_token = _ACTIVE_AGENT_SPAN_HANDLE.set(handle)
             handle_token = _ACTIVE_SPAN_HANDLE.set(handle)
@@ -1127,8 +1309,17 @@ def build_litellm_parent_metadata(
     span = parent_span if _is_valid_otel_span(parent_span) else current_otel_span()
     if span is None:
         return None
+    _ensure_session_span_processor()
+    sid = current_session_id()
+    if not sid and isinstance(metadata, Mapping):
+        raw_sid = metadata.get("session_id")
+        if isinstance(raw_sid, str) and raw_sid.strip():
+            sid = raw_sid.strip()
+    if sid:
+        _register_trace_session(span, sid)
     merged: dict[str, object] = dict(metadata) if isinstance(metadata, Mapping) else {}
-    merged.setdefault("litellm_parent_otel_span", span)
+    if not _is_valid_otel_span(merged.get("litellm_parent_otel_span")):
+        merged["litellm_parent_otel_span"] = span
     return merged
 
 

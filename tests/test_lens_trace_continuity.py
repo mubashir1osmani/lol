@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
 import importlib.util
 import json
 import os
@@ -36,6 +37,7 @@ from aria.core.tracing import (
     AGENT_ROUTER,
     AGENT_SUPPORT,
     GEN_AI_AGENT_NAME_ATTR,
+    OPENINFERENCE_SESSION_ID_ATTR,
     OPENINFERENCE_SPAN_KIND_AGENT,
     OPENINFERENCE_SPAN_KIND_ATTR,
     OPENINFERENCE_SPAN_KIND_CHAIN,
@@ -48,6 +50,21 @@ from aria.core.tracing import (
     submit_with_context,
 )
 from aria.pr_review import review_agent, review_job, review_llm
+from aria.support import support_agent
+
+
+def _lens_ingested_trace_id(trace_id: int, attributes: dict[str, object] | None) -> str:
+    """Mirror BerriAI/lens ``otlp/span.rs`` ``decoded_span`` TraceId derivation.
+
+    Lens rewrites ``TraceId`` to ``sha256("litellm.claude.session.v1\\0" + session.id)[:16]``
+    when a span carries a non-empty ``session.id`` attribute, and leaves the raw OTel
+    ``trace_id`` untouched when ``session.id`` is absent.
+    """
+    attrs = attributes or {}
+    session = attrs.get(OPENINFERENCE_SESSION_ID_ATTR)
+    if isinstance(session, str) and session:
+        return hashlib.sha256(f"litellm.claude.session.v1\0{session}".encode()).hexdigest()[:32]
+    return f"{trace_id:032x}"
 
 def _has_module(name: str) -> bool:
     try:
@@ -97,10 +114,14 @@ class _RecordedSpan:
 class _InMemoryOtelAndLensHarness:
     """In-memory OTel runtime + fake LiteLLM ``LensLogger`` with background callback execution."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, lazy_lens_init: bool = False, emit_raw_request_span: bool = False) -> None:
         self._id_lock = threading.Lock()
         self._next_trace = 0x1000
         self._next_span = 0x100
+        self.lazy_lens_init = lazy_lens_init
+        self.emit_raw_request_span = emit_raw_request_span
+        self._lens_initialized = not lazy_lens_init
+        self.span_processors: list[object] = []
         self.exported_spans: list[_RecordedSpan] = []
         self.attach_calls: list[tuple[int, object]] = []
         self.detach_calls: list[int] = []
@@ -159,10 +180,10 @@ class _InMemoryOtelAndLensHarness:
         otel_ctx_mod.attach = attach
         otel_ctx_mod.detach = detach
 
-        def get_current_span():
-            cur = harness._ctx_var.get()
-            if isinstance(cur, dict) and cur.get("span") is not None:
-                return cur["span"]
+        def get_current_span(ctx=None):
+            source = ctx if isinstance(ctx, dict) else harness._ctx_var.get()
+            if isinstance(source, dict) and source.get("span") is not None:
+                return source["span"]
             return invalid_span
 
         def set_span_in_context(span, ctx=None) -> _FakeContext:
@@ -178,6 +199,7 @@ class _InMemoryOtelAndLensHarness:
 
         class _InMemoryTracer:
             def start_span(self, name: str, *, context=None, attributes=None) -> _RecordedSpan:
+                effective_ctx = context if isinstance(context, dict) else get_current()
                 parent_span = None
                 if isinstance(context, dict):
                     parent_span = context.get("span")
@@ -199,6 +221,10 @@ class _InMemoryOtelAndLensHarness:
                     parent_span_id=parent_id,
                     attributes=dict(attributes or {}),
                 )
+                for proc in tuple(harness.span_processors):
+                    on_start = getattr(proc, "on_start", None)
+                    if callable(on_start):
+                        on_start(span, effective_ctx)
                 return span
 
             @contextmanager
@@ -209,12 +235,19 @@ class _InMemoryOtelAndLensHarness:
                     yield span
                 finally:
                     span.end()
+                    for proc in tuple(harness.span_processors):
+                        on_end = getattr(proc, "on_end", None)
+                        if callable(on_end):
+                            on_end(span)
                     harness.exported_spans.append(span)
                     detach(tok)
 
         tracer = _InMemoryTracer()
 
         class _Provider:
+            def add_span_processor(self, processor) -> None:
+                harness.span_processors.append(processor)
+
             def get_tracer(self, _name: str):
                 return tracer
 
@@ -268,6 +301,14 @@ class _InMemoryOtelAndLensHarness:
                 )
                 span.end()
                 harness.exported_spans.append(span)
+                if harness.emit_raw_request_span:
+                    raw_span = self.tracer.start_span(
+                        "raw_gen_ai_request",
+                        context=set_span_in_context(span),
+                        attributes={"gen_ai.request.model": model},
+                    )
+                    raw_span.end()
+                    harness.exported_spans.append(raw_span)
                 return span
 
         lens_logger = _FakeLensLogger()
@@ -292,6 +333,7 @@ class _InMemoryOtelAndLensHarness:
             fut.result(timeout=5.0)
 
         def trace_agent(name: str):
+            harness._lens_initialized = True
             return tracer.start_as_current_span(
                 name,
                 attributes={
@@ -364,7 +406,9 @@ class _InMemoryOtelAndLensHarness:
 
         core_utils_pkg = types.ModuleType("litellm.litellm_core_utils")
         logging_mod = types.ModuleType("litellm.litellm_core_utils.litellm_logging")
-        logging_mod.get_custom_logger_compatible_class = lambda name: lens_logger if name == "lens" else None
+        logging_mod.get_custom_logger_compatible_class = (
+            lambda name: lens_logger if (name == "lens" and harness._lens_initialized) else None
+        )
         integrations_pkg = types.ModuleType("litellm.integrations")
         agent_tracing_mod = types.ModuleType("litellm.integrations.agent_tracing")
         agent_tracing_mod._get_agent_tracer = lambda: tracer
@@ -566,12 +610,26 @@ class LensTraceContinuityTests(unittest.TestCase):
         root = roots[0]
         self.assertEqual(root.name, AGENT_PR_REVIEW)
 
-        # Every single span (child, tool, sync LLM, async SDK LLM) shares the root's trace_id.
+        # Every single span (child, tool, sync LLM, async SDK LLM) shares the root's trace_id,
+        # session.id, and Lens ingested TraceId.
+        root_sid = root.attributes.get(OPENINFERENCE_SESSION_ID_ATTR)
+        self.assertEqual(root_sid, "aria-pr-review:test#42")
+        root_lens_tid = _lens_ingested_trace_id(root.trace_id, root.attributes)
         for sp in spans:
             self.assertEqual(
                 sp.trace_id,
                 root.trace_id,
                 f"Span {sp.name!r} split into trace {sp.trace_id:#x} != root {root.trace_id:#x}",
+            )
+            self.assertEqual(
+                sp.attributes.get(OPENINFERENCE_SESSION_ID_ATTR),
+                root_sid,
+                f"Span {sp.name!r} missing session.id={root_sid!r} (got {sp.attributes!r})",
+            )
+            self.assertEqual(
+                _lens_ingested_trace_id(sp.trace_id, sp.attributes),
+                root_lens_tid,
+                f"Span {sp.name!r} split in Lens ingest",
             )
 
         plan_span = next(s for s in spans if s.name == "pr_review_plan")
@@ -721,12 +779,227 @@ class LensTraceContinuityTests(unittest.TestCase):
             f"Expected single root {expected_agent_name!r}, got: {[(s.name, s.trace_id, s.parent_span_id) for s in spans]}",
         )
         root = roots[0]
+        root_sid = root.attributes.get(OPENINFERENCE_SESSION_ID_ATTR)
+        self.assertTrue(root_sid)
+        root_lens_tid = _lens_ingested_trace_id(root.trace_id, root.attributes)
         llm_spans = [s for s in spans if s.attributes.get(OPENINFERENCE_SPAN_KIND_ATTR) == "LLM"]
         self.assertEqual(len(llm_spans), expected_llm_count)
         for sp in spans:
             self.assertEqual(sp.trace_id, root.trace_id)
+            self.assertEqual(sp.attributes.get(OPENINFERENCE_SESSION_ID_ATTR), root_sid)
+            self.assertEqual(_lens_ingested_trace_id(sp.trace_id, sp.attributes), root_lens_tid)
         for llm in llm_spans:
             self.assertIsNotNone(llm.parent_span_id)
+
+    def test_negative_control_missing_session_id_splits_lens_trace_despite_parent_span(self) -> None:
+        """Reproduce the Nov 30 Lens incident: matching wire trace_id + parent_span_id still splits without session.id."""
+        with mock.patch.dict(sys.modules, self.harness.modules):
+            with mock.patch.dict(os.environ, _lens_env(), clear=True):
+                self.assertTrue(configure_litellm_tracing())
+                with agent_span(AGENT_SUPPORT, session_id="aria-support:chan:msg"):
+                    # Simulate pre-fix state where the TracerProvider has no session-inheritance SpanProcessor.
+                    self.harness.span_processors.clear()
+                    review_llm.complete_litellm(
+                        "anthropic/claude-haiku-4-5",
+                        [{"role": "user", "content": "rerank"}],
+                        metadata=build_trace_metadata(AGENT_SUPPORT, extra={"step": "kb_rerank"}),
+                    )
+                    with child_span("support_answer"):
+                        review_llm.responses_litellm(
+                            "openai/gpt-4o-mini",
+                            "how do I configure lens?",
+                            metadata=build_trace_metadata(AGENT_SUPPORT),
+                        )
+
+        spans = self.harness.exported_spans
+        root = next(s for s in spans if s.name == AGENT_SUPPORT and s.parent_span_id is None)
+        answer = next(s for s in spans if s.name == "support_answer")
+        llm_spans = [s for s in spans if s.attributes.get(OPENINFERENCE_SPAN_KIND_ATTR) == "LLM"]
+        self.assertEqual(len(llm_spans), 2)
+        # Wire OTel trace_id and parent_span_id are valid, matching the Nov 30 evidence...
+        self.assertEqual(llm_spans[0].trace_id, root.trace_id)
+        self.assertEqual(llm_spans[0].parent_span_id, root.span_id)
+        self.assertEqual(llm_spans[1].trace_id, root.trace_id)
+        self.assertEqual(llm_spans[1].parent_span_id, answer.span_id)
+        # ...yet Lens rewrites root & support_answer via session.id while leaving LLM spans on original_trace_id.
+        root_lens_tid = _lens_ingested_trace_id(root.trace_id, root.attributes)
+        self.assertEqual(_lens_ingested_trace_id(answer.trace_id, answer.attributes), root_lens_tid)
+        self.assertEqual(
+            _lens_ingested_trace_id(llm_spans[0].trace_id, llm_spans[0].attributes),
+            _lens_ingested_trace_id(llm_spans[1].trace_id, llm_spans[1].attributes),
+        )
+        self.assertNotEqual(_lens_ingested_trace_id(llm_spans[0].trace_id, llm_spans[0].attributes), root_lens_tid)
+
+    def test_support_agent_rerank_and_support_answer_unify_in_lens(self) -> None:
+        """End-to-end aria-support: lazy LensLogger init + KB rerank + support_answer + raw_gen_ai_request share one Lens TraceId."""
+        lazy_harness = _InMemoryOtelAndLensHarness(lazy_lens_init=True, emit_raw_request_span=True)
+        self.addCleanup(lazy_harness.close)
+
+        def _support_responses(**kwargs):
+            if kwargs.get("metadata") is not None:
+                json.dumps(kwargs["metadata"])
+            lazy_harness.responses_kwargs.append(dict(kwargs))
+            litellm_params = {
+                "metadata": kwargs["litellm_metadata"] if "litellm_metadata" in kwargs else kwargs.get("metadata"),
+                "litellm_metadata": kwargs.get("litellm_metadata"),
+            }
+            if "lens" in lazy_harness.litellm_mod.callbacks:
+                fut = lazy_harness.callback_executor.submit(
+                    lazy_harness.lens_logger.log_success_event,
+                    {"litellm_params": litellm_params},
+                    str(kwargs.get("model") or "openai/gpt-4o-mini"),
+                )
+                fut.result(timeout=5.0)
+            return {
+                "id": "resp_support_1",
+                "output": [
+                    {
+                        "type": "function_call",
+                        "call_id": "call_support_1",
+                        "name": "submit_support_decision",
+                        "arguments": json.dumps({
+                            "action": "reply",
+                            "confidence": 0.92,
+                            "reply": "Set LENS_URL and LENS_TRACING_KEY to enable Lens tracing.",
+                            "citations": ["https://docs.litellm.ai/docs/observability/lens"],
+                        }),
+                    }
+                ],
+                "usage": {"input_tokens": 120, "output_tokens": 40},
+            }
+
+        def _support_completion(**kwargs):
+            lazy_harness.completion_kwargs.append(dict(kwargs))
+            litellm_params = {
+                "metadata": kwargs.get("metadata"),
+                "litellm_metadata": kwargs.get("litellm_metadata"),
+            }
+            if "lens" in lazy_harness.litellm_mod.callbacks:
+                fut = lazy_harness.callback_executor.submit(
+                    lazy_harness.lens_logger.log_success_event,
+                    {"litellm_params": litellm_params},
+                    str(kwargs.get("model") or "anthropic/claude-haiku-4-5"),
+                )
+                fut.result(timeout=5.0)
+            return {
+                "model": kwargs.get("model"),
+                "choices": [{"message": {"content": '{"indices": [1, 2, 3]}'}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+            }
+
+        lazy_harness.litellm_mod.responses = _support_responses
+        lazy_harness.litellm_mod.completion = _support_completion
+
+        docs = [
+            support_agent.KBDocument(
+                doc_id=f"doc-{i}",
+                source="docs",
+                title=f"LiteLLM Lens Guide {i}",
+                url=f"https://docs.litellm.ai/docs/observability/lens{'' if i == 1 else f'-{i}'}",
+                content="Configure LENS_URL and LENS_TRACING_KEY for native Lens tracing.",
+                fetched_at="2026-11-30T00:00:00Z",
+            )
+            for i in range(1, 5)
+        ]
+        hits = [support_agent.KBSearchHit(doc=d, score=10.0 - idx) for idx, d in enumerate(docs)]
+
+        class _FakeKB:
+            def search(self, _query: str, *, limit: int = 5, refresh_if_needed: bool = True):
+                return hits[:limit]
+
+            def fetch_doc_markdown(self, _url: str, *, emit_span: bool = True):
+                return "Configure LENS_URL and LENS_TRACING_KEY."
+
+        posted: list[str] = []
+        with mock.patch.dict(sys.modules, lazy_harness.modules):
+            with mock.patch.dict(os.environ, _lens_env(), clear=True):
+                self.assertTrue(configure_litellm_tracing())
+                # LensLogger is lazily initialized on first trace_agent, so no processor yet.
+                self.assertEqual(len(lazy_harness.span_processors), 0)
+                outcome = support_agent.answer_support_question(
+                    self.config,
+                    "999999999999999999",
+                    "How do I configure LiteLLM Lens tracing?",
+                    store=self.store,
+                    kb=_FakeKB(),
+                    poster=lambda _chan, text: (posted.append(text), "msg_out_1")[1],
+                    bypass_cooldown=True,
+                    fetch_pages=False,
+                    guild_id="123456789012345678",
+                    message_id="888888888888888888",
+                    user_id="777777777777777777",
+                )
+
+        self.assertEqual(outcome.action, "reply")
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(len(lazy_harness.span_processors), 1)
+
+        spans = lazy_harness.exported_spans
+        roots = [s for s in spans if s.parent_span_id is None]
+        self.assertEqual([r.name for r in roots], [AGENT_SUPPORT])
+        root = roots[0]
+        expected_sid = f"{AGENT_SUPPORT}:999999999999999999:888888888888888888"
+        self.assertEqual(root.attributes.get(OPENINFERENCE_SESSION_ID_ATTR), expected_sid)
+        expected_lens_tid = _lens_ingested_trace_id(root.trace_id, root.attributes)
+
+        answer_span = next(s for s in spans if s.name == "support_answer")
+        llm_spans = [s for s in spans if s.attributes.get(OPENINFERENCE_SPAN_KIND_ATTR) == "LLM"]
+        raw_spans = [s for s in spans if s.name == "raw_gen_ai_request"]
+        self.assertEqual(len(llm_spans), 2)
+        self.assertEqual(len(raw_spans), 2)
+
+        # Rerank LLM span parents directly under aria-support; answer LLM span parents under support_answer.
+        self.assertEqual(llm_spans[0].parent_span_id, root.span_id)
+        self.assertEqual(llm_spans[1].parent_span_id, answer_span.span_id)
+        self.assertEqual(raw_spans[0].parent_span_id, llm_spans[0].span_id)
+        self.assertEqual(raw_spans[1].parent_span_id, llm_spans[1].span_id)
+
+        # Every single span (root, support_answer, post_support_reply, both LLM spans, both raw_gen_ai_request)
+        # shares the root's OTel trace_id, session.id, and Lens ingested TraceId.
+        for sp in spans:
+            self.assertEqual(sp.trace_id, root.trace_id, f"OTel trace split on {sp.name!r}")
+            self.assertEqual(
+                sp.attributes.get(OPENINFERENCE_SESSION_ID_ATTR),
+                expected_sid,
+                f"Missing session.id on {sp.name!r}",
+            )
+            self.assertEqual(
+                _lens_ingested_trace_id(sp.trace_id, sp.attributes),
+                expected_lens_tid,
+                f"Lens TraceId split on {sp.name!r}",
+            )
+
+    def test_span_processor_idempotent_and_isolated_across_runs(self) -> None:
+        """SpanProcessor registers once per provider and never leaks session.id across separate traces."""
+        with mock.patch.dict(sys.modules, self.harness.modules):
+            with mock.patch.dict(os.environ, _lens_env(), clear=True):
+                self.assertTrue(configure_litellm_tracing())
+                for idx in (1, 2):
+                    with agent_span(AGENT_SUPPORT, session_id=f"iso:{idx}"):
+                        review_llm.complete_litellm(
+                            "anthropic/claude-haiku-4-5",
+                            [{"role": "user", "content": f"q{idx}"}],
+                            metadata=build_trace_metadata(AGENT_SUPPORT),
+                        )
+
+        self.assertEqual(len(self.harness.span_processors), 1)
+        roots = [s for s in self.harness.exported_spans if s.parent_span_id is None]
+        llms = [s for s in self.harness.exported_spans if s.attributes.get(OPENINFERENCE_SPAN_KIND_ATTR) == "LLM"]
+        self.assertEqual(len(roots), 2)
+        self.assertEqual(len(llms), 2)
+        self.assertNotEqual(roots[0].trace_id, roots[1].trace_id)
+        for idx, (root, llm) in enumerate(zip(roots, llms, strict=True), start=1):
+            self.assertEqual(llm.trace_id, root.trace_id)
+            self.assertEqual(llm.parent_span_id, root.span_id)
+            self.assertEqual(llm.attributes.get(OPENINFERENCE_SESSION_ID_ATTR), f"iso:{idx}")
+            self.assertEqual(
+                _lens_ingested_trace_id(llm.trace_id, llm.attributes),
+                _lens_ingested_trace_id(root.trace_id, root.attributes),
+            )
+        self.assertNotEqual(
+            _lens_ingested_trace_id(roots[0].trace_id, roots[0].attributes),
+            _lens_ingested_trace_id(roots[1].trace_id, roots[1].attributes),
+        )
 
 
 @unittest.skipUnless(HAS_OTEL, "opentelemetry-sdk not installed")
@@ -790,13 +1063,80 @@ class RealOtelInMemoryExporterTraceContinuityTests(unittest.TestCase):
         roots = [s for s in spans if s.parent is None]
         self.assertEqual([r.name for r in roots], [AGENT_PR_REVIEW])
         root_tid = roots[0].context.trace_id
+        root_attrs = dict(roots[0].attributes or {})
+        root_sid = root_attrs.get(OPENINFERENCE_SESSION_ID_ATTR)
+        self.assertEqual(root_sid, "real-otel:1")
+        root_lens_tid = _lens_ingested_trace_id(root_tid, root_attrs)
         for sp in spans:
             self.assertEqual(sp.context.trace_id, root_tid)
+            sp_attrs = dict(sp.attributes or {})
+            self.assertEqual(sp_attrs.get(OPENINFERENCE_SESSION_ID_ATTR), root_sid)
+            self.assertEqual(_lens_ingested_trace_id(sp.context.trace_id, sp_attrs), root_lens_tid)
         plan_span = next(s for s in spans if s.name == "pr_review_plan")
         session_span = next(s for s in spans if s.name == "pr_review_session")
         llm_spans = [s for s in spans if dict(s.attributes or {}).get(OPENINFERENCE_SPAN_KIND_ATTR) == "LLM"]
         self.assertEqual(len(llm_spans), 2)
         self.assertEqual({s.parent.span_id for s in llm_spans}, {plan_span.context.span_id, session_span.context.span_id})
+        provider.shutdown()
+
+    def test_real_in_memory_exporter_support_rerank_and_answer_unify_in_lens(self) -> None:
+        from opentelemetry import trace
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+        from aria.core.tracing import attach_litellm_parent_span, install_tracer_provider
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        install_tracer_provider(provider)
+        tracer = provider.get_tracer("litellm")
+
+        def _simulate_litellm_llm_span(call_kwargs: dict[str, object], span_name: str) -> None:
+            def _worker() -> None:
+                self.assertFalse(trace.get_current_span().get_span_context().is_valid)
+                parent_span = (call_kwargs.get("litellm_metadata") or {}).get("litellm_parent_otel_span")
+                ctx = trace.set_span_in_context(parent_span) if parent_span is not None else None
+                span = tracer.start_span(span_name, context=ctx)
+                span.set_attribute(OPENINFERENCE_SPAN_KIND_ATTR, "LLM")
+                span.end()
+
+            t = threading.Thread(target=_worker)
+            t.start()
+            t.join(timeout=5.0)
+
+        with agent_span(AGENT_SUPPORT, session_id="aria-support:real:1"):
+            rerank_kw: dict[str, object] = {"metadata": build_trace_metadata(AGENT_SUPPORT, extra={"step": "kb_rerank"})}
+            attach_litellm_parent_span(rerank_kw)
+            _simulate_litellm_llm_span(rerank_kw, "litellm_request_rerank")
+
+            with child_span("support_answer"):
+                answer_kw: dict[str, object] = {"metadata": build_trace_metadata(AGENT_SUPPORT)}
+                attach_litellm_parent_span(answer_kw)
+                _simulate_litellm_llm_span(answer_kw, "litellm_request_answer")
+
+        self.assertTrue(provider.force_flush())
+        spans = exporter.get_finished_spans()
+        roots = [s for s in spans if s.parent is None]
+        self.assertEqual([r.name for r in roots], [AGENT_SUPPORT])
+        root = roots[0]
+        root_tid = root.context.trace_id
+        root_attrs = dict(root.attributes or {})
+        self.assertEqual(root_attrs.get(OPENINFERENCE_SESSION_ID_ATTR), "aria-support:real:1")
+        root_lens_tid = _lens_ingested_trace_id(root_tid, root_attrs)
+
+        answer_span = next(s for s in spans if s.name == "support_answer")
+        rerank_llm = next(s for s in spans if s.name == "litellm_request_rerank")
+        answer_llm = next(s for s in spans if s.name == "litellm_request_answer")
+
+        self.assertEqual(rerank_llm.parent.span_id, root.context.span_id)
+        self.assertEqual(answer_llm.parent.span_id, answer_span.context.span_id)
+        for sp in spans:
+            sp_attrs = dict(sp.attributes or {})
+            self.assertEqual(sp.context.trace_id, root_tid)
+            self.assertEqual(sp_attrs.get(OPENINFERENCE_SESSION_ID_ATTR), "aria-support:real:1")
+            self.assertEqual(_lens_ingested_trace_id(sp.context.trace_id, sp_attrs), root_lens_tid)
         provider.shutdown()
 
 
