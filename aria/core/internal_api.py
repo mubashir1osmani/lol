@@ -25,6 +25,12 @@ from urllib.parse import parse_qs, urlsplit
 
 from aria.core.async_loop import get_shared_loop
 from aria.core.config import Config, is_discord_id
+from aria.core.insights import (
+    DEFAULT_INSIGHTS_GUILD_ID,
+    build_insights_snapshot,
+    parse_insights_days,
+    target_guild_id,
+)
 from aria.core.store import Store, normalize_claim_name
 from aria.pr_review.reviews import discord_safe, redact_secrets
 
@@ -312,6 +318,9 @@ def dispatch_internal_request(
     authorization: str | None,
     body: bytes = b"",
     now: Callable[[], datetime] | None = None,
+    default_guild_id: str | None = None,
+    default_members_intent: bool = False,
+    channel_resolver: Callable[[str, str], str | None] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Authenticate, validate, and execute one internal API request."""
     if not verify_bearer_token(authorization, expected_token):
@@ -327,6 +336,26 @@ def dispatch_internal_request(
     now_fn = now or (lambda: datetime.now(timezone.utc))
 
     try:
+        if path == "/internal/insights":
+            if verb != "GET":
+                return 405, {"error": "method not allowed"}
+            days = parse_insights_days(_single_query_param(query, "days"))
+            raw_gid = _single_query_param(query, "guild_id")
+            if raw_gid is not None and raw_gid.strip():
+                gid = raw_gid.strip()
+                if not is_discord_id(gid):
+                    raise ValueError("guild_id must be a Discord guild ID")
+            else:
+                gid = default_guild_id or DEFAULT_INSIGHTS_GUILD_ID
+            return 200, build_insights_snapshot(
+                store,
+                guild_id=gid,
+                days=days,
+                now=now_fn(),
+                default_members_intent=default_members_intent,
+                channel_resolver=channel_resolver,
+            )
+
         if path == "/internal/pr-queue":
             if verb != "GET":
                 return 405, {"error": "method not allowed"}
@@ -447,6 +476,9 @@ async def _handle_asyncio_connection(
     store: Store,
     default_repository: str,
     expected_token: str,
+    default_guild_id: str | None = None,
+    default_members_intent: bool = False,
+    channel_resolver_getter: Callable[[], Callable[[str, str], str | None] | None] | None = None,
 ) -> None:
     try:
         try:
@@ -551,6 +583,7 @@ async def _handle_asyncio_connection(
                     return
 
         try:
+            resolver = channel_resolver_getter() if channel_resolver_getter is not None else None
             status, payload = await asyncio.to_thread(
                 dispatch_internal_request,
                 store,
@@ -560,6 +593,9 @@ async def _handle_asyncio_connection(
                 target=target,
                 authorization=auth_header,
                 body=body,
+                default_guild_id=default_guild_id,
+                default_members_intent=default_members_intent,
+                channel_resolver=resolver,
             )
         except Exception:
             log.exception("Internal API request failed")
@@ -579,6 +615,10 @@ def _build_aiohttp_app(
     store: Store,
     default_repository: str,
     expected_token: str,
+    *,
+    default_guild_id: str | None = None,
+    default_members_intent: bool = False,
+    channel_resolver_getter: Callable[[], Callable[[str, str], str | None] | None] | None = None,
 ) -> Any:
     from aiohttp import web
 
@@ -626,6 +666,7 @@ def _build_aiohttp_app(
                 headers=_SECURITY_HEADERS,
             )
         try:
+            resolver = channel_resolver_getter() if channel_resolver_getter is not None else None
             status, payload = await asyncio.to_thread(
                 dispatch_internal_request,
                 store,
@@ -635,6 +676,9 @@ def _build_aiohttp_app(
                 target=request.raw_path,
                 authorization=auth_header,
                 body=body,
+                default_guild_id=default_guild_id,
+                default_members_intent=default_members_intent,
+                channel_resolver=resolver,
             )
         except Exception:
             log.exception("Internal API request failed")
@@ -662,7 +706,12 @@ class InternalAPIServer:
     store: Store
     _owns_store: bool
     _stop_coro: Callable[[], Any]
+    _channel_resolver_holder: list[Callable[[str, str], str | None] | None] | None = None
     _stopped: bool = False
+
+    def set_channel_resolver(self, resolver: Callable[[str, str], str | None] | None) -> None:
+        if self._channel_resolver_holder is not None:
+            self._channel_resolver_holder[0] = resolver
 
     def stop(self, *, timeout: float = 5.0) -> None:
         if self._stopped:
@@ -696,6 +745,7 @@ def start_internal_api_server(
     port: int | None = None,
     loop: asyncio.AbstractEventLoop | None = None,
     prefer_aiohttp: bool = True,
+    channel_resolver: Callable[[str, str], str | None] | None = None,
 ) -> InternalAPIServer:
     """Start the internal HTTP API on the worker's asyncio loop."""
     token = (config.internal_api_token or "").strip()
@@ -706,13 +756,23 @@ def start_internal_api_server(
     target_loop = loop or get_shared_loop()
     owns_store = store is None
     active_store = store if store is not None else Store(config.roles_db_path)
+    default_guild_id = target_guild_id(config)
+    default_members_intent = bool(config.discord_members_intent)
+    resolver_holder: list[Callable[[str, str], str | None] | None] = [channel_resolver]
 
     use_aiohttp = bool(prefer_aiohttp and _aiohttp_available())
 
     async def _start_aiohttp() -> tuple[int, Callable[[], Any]]:
         from aiohttp import web
 
-        app = _build_aiohttp_app(active_store, config.github_repository, token)
+        app = _build_aiohttp_app(
+            active_store,
+            config.github_repository,
+            token,
+            default_guild_id=default_guild_id,
+            default_members_intent=default_members_intent,
+            channel_resolver_getter=lambda: resolver_holder[0],
+        )
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         try:
@@ -743,6 +803,9 @@ def start_internal_api_server(
                 store=active_store,
                 default_repository=config.github_repository,
                 expected_token=token,
+                default_guild_id=default_guild_id,
+                default_members_intent=default_members_intent,
+                channel_resolver_getter=lambda: resolver_holder[0],
             )
 
         server = await asyncio.start_server(
@@ -786,6 +849,7 @@ def start_internal_api_server(
         store=active_store,
         _owns_store=owns_store,
         _stop_coro=stop_coro,
+        _channel_resolver_holder=resolver_holder,
     )
 
 

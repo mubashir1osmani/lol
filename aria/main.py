@@ -191,6 +191,8 @@ def main(argv: list[str] | None = None) -> None:
     if store is None and internal_api is not None:
         store = internal_api.store
     gateway = start_gateway(config, store)
+    if internal_api is not None and gateway is not None and hasattr(gateway, "resolve_channel_name"):
+        internal_api.set_channel_resolver(gateway.resolve_channel_name)
     stop_event = threading.Event()
 
     def stop(_signal_number: int, _frame: object) -> None:

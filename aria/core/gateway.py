@@ -16,6 +16,15 @@ import threading
 from typing import Literal
 
 from aria.core.config import Config, is_discord_id
+from aria.core.insights import (
+    record_channel_update_event,
+    record_gateway_ready,
+    record_member_count_snapshot,
+    record_member_join_event,
+    record_member_remove_event,
+    record_message_event,
+    target_guild_id,
+)
 from aria.engagement.engagement_agent import run_daily_roles, run_weekly_summary
 from aria.core.interactions import (
     LINKS_BACKFILL_SLASH_COMMANDS,
@@ -76,6 +85,8 @@ class Gateway:
         self._commands_synced = False
         self._weekly_task = None
         self._status_task = None
+        self._insights_task = None
+        self._members_intent_override: bool | None = None
 
     def start(self, config: Config, store: Store | None) -> None:
         self._thread = threading.Thread(
@@ -101,6 +112,25 @@ class Gateway:
                 guild = None
         return guild, loop
 
+    def resolve_channel_name(self, guild_id: str, channel_id: str) -> str | None:
+        """Resolve a live channel or thread name from the gateway cache, if connected."""
+        if not self.connected.is_set():
+            return None
+        client = self.client
+        if client is None or not hasattr(client, "get_guild"):
+            return None
+        try:
+            guild = client.get_guild(int(guild_id))
+            if guild is None:
+                return None
+            channel = guild.get_channel(int(channel_id)) if hasattr(guild, "get_channel") else None
+            if channel is None and hasattr(guild, "get_thread"):
+                channel = guild.get_thread(int(channel_id))
+        except (TypeError, ValueError):
+            return None
+        name = getattr(channel, "name", None) if channel is not None else None
+        return str(name) if name else None
+
     def stop(self) -> None:
         self._stop.set()
         client, loop = self.client, self.loop
@@ -122,19 +152,41 @@ class Gateway:
                 "pip install -r requirements.txt to show it online."
             )
             return
+        privileged_error = getattr(discord, "PrivilegedIntentsRequired", None)
+        self._members_intent_override = None
         backoff = 5.0
         while not self._stop.is_set():
             had_connected = False
+            effective_members = (
+                bool(config.discord_members_intent)
+                if self._members_intent_override is None
+                else bool(self._members_intent_override)
+            )
             try:
                 had_connected = asyncio.run(self._serve(discord, config, store))
-            except Exception:
-                logging.exception("Discord gateway stopped unexpectedly")
+            except Exception as err:
+                if (
+                    privileged_error is not None
+                    and isinstance(err, privileged_error)
+                    and effective_members
+                ):
+                    logging.warning(
+                        "Discord rejected privileged Server Members Intent (%s); "
+                        "retrying gateway with members intent disabled. "
+                        "Member joins and leaves will show as unavailable.",
+                        err,
+                    )
+                    self._members_intent_override = False
+                    backoff = 1.0
+                else:
+                    logging.exception("Discord gateway stopped unexpectedly")
             finally:
                 self.connected.clear()
                 self.client = None
                 self.loop = None
                 self._weekly_task = None
                 self._status_task = None
+                self._insights_task = None
             if self._stop.is_set():
                 return
             if had_connected:
@@ -149,7 +201,12 @@ class Gateway:
 
     async def _serve(self, discord, config: Config, store: Store | None) -> bool:
         install_gateway_patches(discord)
-        intents = build_intents(discord, members=config.discord_members_intent)
+        effective_members = (
+            bool(config.discord_members_intent)
+            if self._members_intent_override is None
+            else bool(self._members_intent_override)
+        )
+        intents = build_intents(discord, members=effective_members)
         client = discord.Client(intents=intents)
         self.client = client
         self._commands_synced = False
@@ -183,13 +240,34 @@ class Gateway:
                 "Discord gateway connected as %s, status %s, members_intent=%s%s",
                 client.user,
                 text,
-                config.discord_members_intent,
+                effective_members,
                 guild_info,
             )
+            insights_guild = None
+            insights_gid = target_guild_id(config)
+            if hasattr(client, "get_guild"):
+                try:
+                    insights_guild = client.get_guild(int(insights_gid))
+                except (TypeError, ValueError):
+                    insights_guild = None
+            try:
+                await asyncio.to_thread(
+                    record_gateway_ready,
+                    config,
+                    store,
+                    guild=insights_guild,
+                    members_intent=effective_members,
+                    guild_messages_intent=bool(getattr(intents, "guild_messages", True)),
+                    guilds_intent=bool(getattr(intents, "guilds", True)),
+                )
+            except Exception:
+                logging.exception("Could not initialize Discord insights on gateway ready")
             if self._weekly_task is None or not self._weekly_task.is_running():
                 self._weekly_task = _start_weekly_task(discord, client, config, store)
             if self._status_task is None or not self._status_task.is_running():
                 self._status_task = _start_status_rotation_task(discord, client, config)
+            if self._insights_task is None or not self._insights_task.is_running():
+                self._insights_task = _start_insights_snapshot_task(client, config, store)
             if self._commands_synced or self._stop.is_set():
                 return
 
@@ -213,6 +291,61 @@ class Gateway:
             self.connected.clear()
 
         @client.event
+        async def on_member_join(member):
+            if self._stop.is_set() or store is None:
+                return
+            try:
+                await asyncio.to_thread(record_member_join_event, config, store, member)
+            except Exception:
+                logging.exception("Could not record member join for insights")
+
+        @client.event
+        async def on_raw_member_remove(payload):
+            if self._stop.is_set() or store is None:
+                return
+            guild_id = getattr(payload, "guild_id", None)
+            if guild_id is None:
+                return
+            member_count = None
+            if hasattr(client, "get_guild"):
+                try:
+                    guild = client.get_guild(int(guild_id))
+                    raw_count = getattr(guild, "member_count", None) if guild is not None else None
+                    if not isinstance(raw_count, bool) and isinstance(raw_count, int) and raw_count >= 0:
+                        member_count = raw_count
+                except (TypeError, ValueError):
+                    member_count = None
+            try:
+                await asyncio.to_thread(
+                    record_member_remove_event,
+                    config,
+                    store,
+                    guild_id=str(guild_id),
+                    user=getattr(payload, "user", None),
+                    member_count=member_count,
+                )
+            except Exception:
+                logging.exception("Could not record member leave for insights")
+
+        @client.event
+        async def on_guild_channel_create(channel):
+            if self._stop.is_set() or store is None:
+                return
+            try:
+                await asyncio.to_thread(record_channel_update_event, config, store, channel)
+            except Exception:
+                logging.exception("Could not record created channel name for insights")
+
+        @client.event
+        async def on_guild_channel_update(_before, after):
+            if self._stop.is_set() or store is None:
+                return
+            try:
+                await asyncio.to_thread(record_channel_update_event, config, store, after)
+            except Exception:
+                logging.exception("Could not record updated channel name for insights")
+
+        @client.event
         async def on_message(message):
             if self._stop.is_set() or message.guild is None:
                 return
@@ -231,6 +364,10 @@ class Gateway:
                 return
             record_recent_poster(str(message.guild.id), str(message.author.id))
             if store is not None:
+                try:
+                    record_message_event(config, store, message)
+                except Exception:
+                    logging.exception("Could not record message stats for insights")
                 try:
                     store.note_member_activity(str(message.author.id), str(message.id))
                 except Exception:
@@ -323,7 +460,7 @@ class Gateway:
         try:
             await client.start(config.discord_token)
         finally:
-            for task in (self._weekly_task, self._status_task):
+            for task in (self._weekly_task, self._status_task, self._insights_task):
                 if task is not None and task.is_running():
                     task.cancel()
         return had_connected
@@ -378,6 +515,44 @@ def _start_status_rotation_task(discord, client, config: Config):
         return rotate_status
     except Exception:
         logging.exception("Could not start Discord status rotation")
+        return None
+
+
+def _start_insights_snapshot_task(client, config: Config, store: Store | None):
+    """Take hourly member-count snapshots so every UTC day records a guild count."""
+    if store is None:
+        return None
+    try:
+        from discord.ext import tasks
+    except ImportError:
+        return None
+
+    gid = target_guild_id(config)
+
+    @tasks.loop(minutes=60)
+    async def snapshot_member_count():
+        guild = None
+        if hasattr(client, "get_guild"):
+            try:
+                guild = client.get_guild(int(gid))
+            except (TypeError, ValueError):
+                guild = None
+        if guild is None:
+            return
+        try:
+            await asyncio.to_thread(record_member_count_snapshot, store, gid, guild)
+        except Exception:
+            logging.exception("Discord insights member-count snapshot tick failed")
+
+    @snapshot_member_count.before_loop
+    async def wait_until_ready():
+        await client.wait_until_ready()
+
+    try:
+        snapshot_member_count.start()
+        return snapshot_member_count
+    except Exception:
+        logging.exception("Could not start Discord insights snapshot task")
         return None
 
 

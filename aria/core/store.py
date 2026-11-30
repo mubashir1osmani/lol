@@ -321,6 +321,50 @@ CREATE TABLE IF NOT EXISTS pr_claims (
     claimed_at TEXT NOT NULL,
     PRIMARY KEY (repository, number)
 );
+
+CREATE TABLE IF NOT EXISTS insights_daily (
+    guild_id TEXT NOT NULL,
+    day TEXT NOT NULL,
+    joins INTEGER NOT NULL DEFAULT 0,
+    leaves INTEGER NOT NULL DEFAULT 0,
+    member_count INTEGER,
+    messages INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (guild_id, day)
+);
+
+CREATE TABLE IF NOT EXISTS insights_channel_daily (
+    guild_id TEXT NOT NULL,
+    day TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    messages INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, day, channel_id)
+);
+CREATE INDEX IF NOT EXISTS insights_channel_daily_guild_day
+    ON insights_channel_daily (guild_id, day);
+
+CREATE TABLE IF NOT EXISTS insights_channels (
+    guild_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    channel_name TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (guild_id, channel_id)
+);
+
+CREATE TABLE IF NOT EXISTS insights_active_members (
+    guild_id TEXT NOT NULL,
+    day TEXT NOT NULL,
+    member_hash TEXT NOT NULL,
+    PRIMARY KEY (guild_id, day, member_hash)
+);
+CREATE INDEX IF NOT EXISTS insights_active_members_guild_day
+    ON insights_active_members (guild_id, day);
+
+CREATE TABLE IF NOT EXISTS insights_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -2818,6 +2862,304 @@ class Store:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def record_insights_message(
+        self,
+        guild_id: str,
+        day: str,
+        channel_id: str,
+        channel_name: str,
+        member_hash: str,
+        *,
+        updated_at: str,
+        member_count: int | None = None,
+    ) -> None:
+        """Increment daily message count, per-channel count, and daily hashed active member."""
+        gid = str(guild_id or "").strip()
+        cid = str(channel_id or "").strip()
+        mhash = str(member_hash or "").strip()
+        if not gid or not cid or not mhash or not _ISO_DAY.fullmatch(str(day or "")):
+            raise ValueError("Invalid insights message parameters")
+        count_val = _optional_non_negative_int(member_count)
+        clean_name = str(channel_name or "").strip()[:80]
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO insights_daily (guild_id, day, joins, leaves, member_count, messages, updated_at)
+                VALUES (?, ?, 0, 0, ?, 1, ?)
+                ON CONFLICT(guild_id, day) DO UPDATE SET
+                    messages = insights_daily.messages + 1,
+                    member_count = COALESCE(insights_daily.member_count, excluded.member_count),
+                    updated_at = excluded.updated_at
+                """,
+                (gid, day, count_val, str(updated_at)),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO insights_channel_daily (guild_id, day, channel_id, messages)
+                VALUES (?, ?, ?, 1)
+                ON CONFLICT(guild_id, day, channel_id) DO UPDATE SET
+                    messages = insights_channel_daily.messages + 1
+                """,
+                (gid, day, cid),
+            )
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO insights_active_members (guild_id, day, member_hash)
+                VALUES (?, ?, ?)
+                """,
+                (gid, day, mhash),
+            )
+            if clean_name:
+                self._conn.execute(
+                    """
+                    INSERT INTO insights_channels (guild_id, channel_id, channel_name, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(guild_id, channel_id) DO UPDATE SET
+                        channel_name = excluded.channel_name,
+                        updated_at = excluded.updated_at
+                    """,
+                    (gid, cid, clean_name, str(updated_at)),
+                )
+            self._conn.commit()
+
+    def record_insights_join(
+        self,
+        guild_id: str,
+        day: str,
+        *,
+        updated_at: str,
+        member_count: int | None = None,
+    ) -> None:
+        gid = str(guild_id or "").strip()
+        if not gid or not _ISO_DAY.fullmatch(str(day or "")):
+            raise ValueError("Invalid insights join parameters")
+        count_val = _optional_non_negative_int(member_count)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO insights_daily (guild_id, day, joins, leaves, member_count, messages, updated_at)
+                VALUES (?, ?, 1, 0, ?, 0, ?)
+                ON CONFLICT(guild_id, day) DO UPDATE SET
+                    joins = insights_daily.joins + 1,
+                    member_count = COALESCE(excluded.member_count, insights_daily.member_count),
+                    updated_at = excluded.updated_at
+                """,
+                (gid, day, count_val, str(updated_at)),
+            )
+            self._conn.commit()
+
+    def record_insights_leave(
+        self,
+        guild_id: str,
+        day: str,
+        *,
+        updated_at: str,
+        member_count: int | None = None,
+    ) -> None:
+        gid = str(guild_id or "").strip()
+        if not gid or not _ISO_DAY.fullmatch(str(day or "")):
+            raise ValueError("Invalid insights leave parameters")
+        count_val = _optional_non_negative_int(member_count)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO insights_daily (guild_id, day, joins, leaves, member_count, messages, updated_at)
+                VALUES (?, ?, 0, 1, ?, 0, ?)
+                ON CONFLICT(guild_id, day) DO UPDATE SET
+                    leaves = insights_daily.leaves + 1,
+                    member_count = COALESCE(excluded.member_count, insights_daily.member_count),
+                    updated_at = excluded.updated_at
+                """,
+                (gid, day, count_val, str(updated_at)),
+            )
+            self._conn.commit()
+
+    def record_insights_member_count(
+        self,
+        guild_id: str,
+        day: str,
+        member_count: int,
+        *,
+        updated_at: str,
+    ) -> None:
+        gid = str(guild_id or "").strip()
+        count_val = _optional_non_negative_int(member_count)
+        if not gid or count_val is None or not _ISO_DAY.fullmatch(str(day or "")):
+            raise ValueError("Invalid insights member count parameters")
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO insights_daily (guild_id, day, joins, leaves, member_count, messages, updated_at)
+                VALUES (?, ?, 0, 0, ?, 0, ?)
+                ON CONFLICT(guild_id, day) DO UPDATE SET
+                    member_count = excluded.member_count,
+                    updated_at = excluded.updated_at
+                """,
+                (gid, day, count_val, str(updated_at)),
+            )
+            self._conn.commit()
+
+    def upsert_insights_channels(
+        self,
+        guild_id: str,
+        channels: list[tuple[str, str]],
+        *,
+        updated_at: str,
+    ) -> None:
+        gid = str(guild_id or "").strip()
+        if not gid or not channels:
+            return
+        rows = [
+            (gid, str(cid).strip(), str(name).strip()[:80], str(updated_at))
+            for cid, name in channels
+            if str(cid or "").strip() and str(name or "").strip()
+        ]
+        if not rows:
+            return
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO insights_channels (guild_id, channel_id, channel_name, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(guild_id, channel_id) DO UPDATE SET
+                    channel_name = excluded.channel_name,
+                    updated_at = excluded.updated_at
+                """,
+                rows,
+            )
+            self._conn.commit()
+
+    def get_insights_meta(self, key: str) -> str | None:
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM insights_meta WHERE key = ?",
+                (clean_key,),
+            ).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_insights_meta(self, key: str, value: str, updated_at: str) -> None:
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            raise ValueError("insights_meta key must be non-empty")
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO insights_meta (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_key, str(value), str(updated_at)),
+            )
+            self._conn.commit()
+
+    def insights_daily_rows(self, guild_id: str, start_day: str, end_day: str) -> list[dict]:
+        gid = str(guild_id or "").strip()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT day, joins, leaves, member_count, messages, updated_at
+                FROM insights_daily
+                WHERE guild_id = ? AND day >= ? AND day <= ?
+                ORDER BY day ASC
+                """,
+                (gid, str(start_day), str(end_day)),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def insights_latest_member_count(self, guild_id: str, up_to_day: str) -> int | None:
+        gid = str(guild_id or "").strip()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT member_count
+                FROM insights_daily
+                WHERE guild_id = ? AND day <= ? AND member_count IS NOT NULL
+                ORDER BY day DESC
+                LIMIT 1
+                """,
+                (gid, str(up_to_day)),
+            ).fetchone()
+        return int(row["member_count"]) if row is not None and row["member_count"] is not None else None
+
+    def insights_active_member_counts_by_day(
+        self,
+        guild_id: str,
+        start_day: str,
+        end_day: str,
+    ) -> dict[str, int]:
+        gid = str(guild_id or "").strip()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT day, COUNT(*) AS active_members
+                FROM insights_active_members
+                WHERE guild_id = ? AND day >= ? AND day <= ?
+                GROUP BY day
+                """,
+                (gid, str(start_day), str(end_day)),
+            ).fetchall()
+        return {str(row["day"]): int(row["active_members"]) for row in rows}
+
+    def insights_unique_active_members(
+        self,
+        guild_id: str,
+        start_day: str,
+        end_day: str,
+    ) -> int:
+        gid = str(guild_id or "").strip()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(DISTINCT member_hash) AS total
+                FROM insights_active_members
+                WHERE guild_id = ? AND day >= ? AND day <= ?
+                """,
+                (gid, str(start_day), str(end_day)),
+            ).fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    def insights_top_channels(
+        self,
+        guild_id: str,
+        start_day: str,
+        end_day: str,
+        *,
+        limit: int = 10,
+    ) -> list[dict]:
+        gid = str(guild_id or "").strip()
+        cap = max(1, min(int(limit), 50))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    d.channel_id AS channel_id,
+                    COALESCE(c.channel_name, '') AS channel_name,
+                    SUM(d.messages) AS messages
+                FROM insights_channel_daily AS d
+                LEFT JOIN insights_channels AS c
+                    ON c.guild_id = d.guild_id AND c.channel_id = d.channel_id
+                WHERE d.guild_id = ? AND d.day >= ? AND d.day <= ?
+                GROUP BY d.channel_id, c.channel_name
+                HAVING SUM(d.messages) > 0
+                ORDER BY messages DESC, d.channel_id ASC
+                LIMIT ?
+                """,
+                (gid, str(start_day), str(end_day), cap),
+            ).fetchall()
+        return [
+            {
+                "channel_id": str(row["channel_id"]),
+                "channel_name": str(row["channel_name"] or ""),
+                "messages": int(row["messages"]),
+            }
+            for row in rows
+        ]
+
     @staticmethod
     def _review_key(repository: str, number: int) -> None:
         if not _REPO.fullmatch(repository) or not isinstance(number, int) or number <= 0:
@@ -2825,7 +3167,16 @@ class Store:
 
 
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_ISO_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _CLAIM_FORBIDDEN = ("@everyone", "@here", "<@")
+
+
+def _optional_non_negative_int(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    return None
 
 
 def normalize_claim_name(raw: object) -> str:

@@ -161,6 +161,7 @@ class DashboardServerApiTests(unittest.TestCase):
             "/api/dashboard",
             "/api/dataset",
             "/api/todo",
+            "/api/insights",
         ):
             resp = client.get(path)
             self.assertEqual(resp.status_code, 503, f"Expected 503 for {path}")
@@ -548,6 +549,134 @@ class DashboardServerApiTests(unittest.TestCase):
         self.assertEqual(train.status_code, 200)
         self.assertIn("image/gif", train.headers["content-type"])
         self.assertEqual(train.content, b"GIF89a-train")
+
+    def test_insights_requires_auth_validates_days_and_fetches_from_worker(self) -> None:
+        from types import SimpleNamespace
+        from aria.core.config import Config
+        from aria.core.insights import (
+            DEFAULT_INSIGHTS_GUILD_ID,
+            record_gateway_ready,
+            record_member_join_event,
+            record_message_event,
+        )
+        from aria.core.internal_api import start_internal_api_server, stop_internal_api_server
+
+        worker_token = "worker-insights-secret-77777"
+        worker_store = Store(":memory:")
+        self.addCleanup(worker_store.close)
+        now_utc = datetime.now(timezone.utc)
+        cfg = Config(
+            "discord-tok",
+            "111",
+            "222",
+            discord_guild_id=DEFAULT_INSIGHTS_GUILD_ID,
+            discord_members_intent=True,
+            internal_api_token=worker_token,
+            internal_api_port=0,
+        )
+        guild = SimpleNamespace(
+            id=int(DEFAULT_INSIGHTS_GUILD_ID),
+            name="LiteLLM",
+            member_count=4800,
+            channels=[SimpleNamespace(id=5001, name="general")],
+        )
+        record_gateway_ready(cfg, worker_store, guild=guild, members_intent=True, now=now_utc)
+        record_message_event(
+            cfg,
+            worker_store,
+            SimpleNamespace(
+                id=1,
+                guild=guild,
+                channel=SimpleNamespace(id=5001, name="general", type=0, parent=None, parent_id=None),
+                channel_id=5001,
+                author=SimpleNamespace(id=8001, bot=False),
+                webhook_id=None,
+                content="secret message",
+                created_at=now_utc,
+            ),
+            now=now_utc,
+        )
+        record_member_join_event(
+            cfg,
+            worker_store,
+            SimpleNamespace(id=8002, bot=False, guild=SimpleNamespace(id=int(DEFAULT_INSIGHTS_GUILD_ID), member_count=4801)),
+            now=now_utc,
+        )
+
+        worker_server = start_internal_api_server(
+            cfg,
+            store=worker_store,
+            host="127.0.0.1",
+            port=0,
+            prefer_aiohttp=False,
+        )
+        self.addCleanup(stop_internal_api_server, worker_server)
+
+        app = create_app(
+            env={
+                "DASHBOARD_PASSWORD": "test-pass",
+                "WORKER_API_URL": f"http://127.0.0.1:{worker_server.port}",
+                "INTERNAL_API_TOKEN": worker_token,
+            },
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+        )
+        client = TestClient(app)
+        basic = {"Authorization": "Basic " + base64.b64encode(b":test-pass").decode("ascii")}
+
+        unauth = client.get("/api/insights", headers={"X-Requested-With": "ElmDashboard"})
+        self.assertEqual(unauth.status_code, 401)
+
+        bad_days = client.get("/api/insights?days=999", headers=basic)
+        self.assertEqual(bad_days.status_code, 400)
+
+        resp = client.get("/api/insights?days=7", headers=basic)
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn(worker_token, resp.text)
+        body = resp.json()
+        self.assertTrue(body["available"])
+        self.assertEqual(body["days"], 7)
+        self.assertEqual(len(body["daily"]), 7)
+        self.assertEqual(body["totals"]["messages"], 1)
+        self.assertEqual(body["totals"]["joins"], 1)
+        self.assertEqual(body["totals"]["latest_member_count"], 4801)
+        self.assertEqual(body["top_channels"][0]["channel_name"], "general")
+
+    def test_insights_degrades_gracefully_when_worker_unreachable_or_unconfigured(self) -> None:
+        from urllib.error import URLError
+
+        worker_token = "worker-insights-secret-88888"
+        failing_worker = WorkerApiClient(
+            WorkerApiSettings("http://lol-lm61:10000", worker_token),
+            opener=lambda _req, timeout=8.0: (_ for _ in ()).throw(URLError(f"refused {worker_token}")),
+        )
+        app = create_app(
+            env={"DASHBOARD_PASSWORD": "test-pass"},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            worker_client_factory=lambda: failing_worker,
+        )
+        client = TestClient(app)
+        basic = {"Authorization": "Basic " + base64.b64encode(b":test-pass").decode("ascii")}
+
+        resp = client.get("/api/insights?days=30", headers=basic)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertFalse(body["available"])
+        self.assertIn("Worker API unavailable", body["detail"])
+        self.assertNotIn(worker_token, resp.text)
+        self.assertEqual(body["metrics"]["member_joins"], "unavailable")
+
+        no_db_app = create_app(
+            env={"DASHBOARD_PASSWORD": "test-pass"},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            store_factory=lambda: None,
+        )
+        no_db_resp = TestClient(no_db_app).get("/api/insights", headers=basic)
+        self.assertEqual(no_db_resp.status_code, 200)
+        self.assertFalse(no_db_resp.json()["available"])
+        self.assertIn("WORKER_API_URL", no_db_resp.json()["detail"])
 
 
 if __name__ == "__main__":

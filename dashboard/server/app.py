@@ -27,6 +27,14 @@ from dashboard.server.lens_client import (
     load_lens_settings,
     resolve_date_range,
 )
+from dashboard.server.insights import (
+    guild_id_from_env,
+    load_insights_from_store,
+    load_insights_from_worker,
+    members_intent_from_env,
+    parse_insights_days,
+    unavailable_insights,
+)
 from dashboard.server.todo import (
     caching_github_lookup,
     github_token_from_env,
@@ -162,6 +170,41 @@ def create_app(
             repo,
             now=_todo_now(),
             github_lookup=_github_lookup(),
+        )
+
+    def _load_insights(days: int) -> dict[str, Any]:
+        env_map = _current_env()
+        gid = guild_id_from_env(env_map)
+        worker, worker_config_error = _resolve_worker_client()
+        if worker_config_error is not None:
+            return unavailable_insights(worker_config_error, days=days, guild_id=gid)
+        if worker is not None:
+            try:
+                return load_insights_from_worker(
+                    worker,
+                    days=days,
+                    fallback_guild_id=gid,
+                )
+            except WorkerApiError as err:
+                log.warning("Dashboard Insights worker API request failed: %s", err)
+                return unavailable_insights(
+                    f"Worker API unavailable: {err}",
+                    days=days,
+                    guild_id=gid,
+                )
+        store = _open_store()
+        if store is None:
+            return unavailable_insights(
+                "No contributor database found. Set WORKER_API_URL + INTERNAL_API_TOKEN or DASHBOARD_DB_PATH.",
+                days=days,
+                guild_id=gid,
+            )
+        return load_insights_from_store(
+            store,
+            days=days,
+            guild_id=gid,
+            default_members_intent=members_intent_from_env(env_map),
+            now=_todo_now(),
         )
 
     def _require_password_configured(request: Request) -> JSONResponse | HTMLResponse | None:
@@ -350,6 +393,30 @@ def create_app(
             return unauthorized
         try:
             payload = await asyncio.to_thread(_load_todo)
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        return _add_security_headers(JSONResponse(payload), is_api=True)
+
+    @app.get("/api/insights")
+    async def get_insights(
+        request: Request,
+        days: str | None = Query(default=None),
+    ) -> Any:
+        unauthorized = _require_auth(request)
+        if unauthorized is not None:
+            return unauthorized
+        try:
+            parsed_days = parse_insights_days(days)
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        try:
+            payload = await asyncio.to_thread(_load_insights, parsed_days)
         except ValueError as err:
             return _add_security_headers(
                 JSONResponse({"detail": str(err)}, status_code=400),
