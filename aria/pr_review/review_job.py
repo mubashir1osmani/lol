@@ -612,7 +612,15 @@ def _perform_review(
     primary_msg_id = posted_ids[0] if posted_ids else ""
     findings = list(getattr(result, "findings", ()) or ())
     bullets = list(getattr(result, "bullets", ()) or ())
-    if post_to_discord:
+    # A model/provider failure with no verdict is not a finished review: don't start the
+    # cooldown (the note says "try /recheck in a bit") or mark the request done.
+    model_failed = bool(result.exhausted == "error" and not result.verdict_posted)
+    if post_to_discord and model_failed:
+        _record_request_outcome(
+            store, repository, number, request_message_id,
+            status="failed", error=str(result.text or "model call failed"), increment_attempts=True,
+        )
+    elif post_to_discord:
         verdict = str(getattr(result, "verdict", "") or "")
         raised_issues = (
             []
@@ -670,7 +678,10 @@ def _perform_review(
                 "review.exhausted": str(result.exhausted),
             },
         )
-    status_label = "posted" if post_to_discord else ("reviewed" if result.verdict_posted else "error")
+    if model_failed:
+        status_label = "error"
+    else:
+        status_label = "posted" if post_to_discord else ("reviewed" if result.verdict_posted else "error")
     current_span().set_attributes({
         "pr.number": int(number),
         "discord.thread_id": str(thread_id),
