@@ -1,0 +1,664 @@
+{
+  "source": "Recorded from public GitHub API (BerriAI/litellm) for offline deterministic replay.",
+  "repository": "BerriAI/litellm",
+  "cases": [
+    {
+      "pr_number": 54805,
+      "maintainer_outcome": "needs_work",
+      "outcome_note": "Open PR with non-standard provider layout (jobs.py instead of transformation.py), top-level litellm/__init__.py export, .md files, and missing batch unit tests.",
+      "expected_verdict_bucket": "reject",
+      "expected_path_substrings": [
+        "litellm/llms/gnani/batches/jobs.py",
+        "litellm/__init__.py"
+      ],
+      "expected_keywords_any": [
+        "transformation.py",
+        "sibling",
+        "__init__.py",
+        "test",
+        "layout"
+      ],
+      "expected_kg_checks": [
+        "provider_layout_missing_transformation",
+        "provider_top_level_init_export",
+        "missing_tests"
+      ],
+      "expect_md_flagged": true,
+      "repository": "BerriAI/litellm",
+      "title": "feat(gnani): add Prisma v2.5 and v3.0 batch transcription",
+      "body": "## Handwritten 1-3 sentence description\n\n[insert handwritten description here]\n\n## Caveats\n\n### Medium\n\n- Presigned creation returned 404 directly from Gnani. Public URLs worked.\n- The shared provider account requires a proxy admin key.\n- Gnani bills that account. Per-virtual-key spend attribution is unavailable.\n\n<details>\n<summary>Details</summary>\n\n## TLDR\n\n**Problem**\n\n- REST handled short recordings and WebSockets handled live speech.\n- Applications still needed separate code to manage long recordings.\n\n**Change**\n\n- Submit local recordings or cloud URLs through LiteLLM.\n- Start, list, inspect, paginate and cancel Gnani jobs.\n- Get timestamped speaker labels and receive terminal webhooks.\n\n## User Flow\n\n**Before**\n\n1. An admin uploads a recording to `POST /gnani/stt/v3/batch/jobs`.\n2.",
+      "state": "open",
+      "merged": false,
+      "head_sha": "5a5a4bb976d27ff4ff79914ffa5f58c80a588ea5",
+      "base_sha": "d7be244339175e9afcd93b2710b7a4f41e166ff3",
+      "author_login": "ANAMASGARD",
+      "files": [
+        {
+          "filename": "README.md",
+          "status": "modified",
+          "additions": 1,
+          "deletions": 1,
+          "patch": "@@ -410,7 +410,7 @@ Use `litellm.agent_eval(tasks, targets, trials=3)` to compare harness and model\n | [Galadriel (`galadriel`)](https://docs.litellm.ai/docs/providers/galadriel) | \u2705 | \u2705 | \u2705 |  |  |  |  |  |  |  |\n | [GitHub Copilot (`github_copilot`)](https://docs.litellm.ai/docs/providers/github_copilot) | \u2705 | \u2705 | \u2705 | \u2705 |  |  |  |  |  |  |\n | [GitHub Models (`github`)](https://docs.litellm.ai/docs/providers/github) | \u2705 | \u2705 | \u2705 |  |  |  |  |  |  |  |\n-| [Gnani (`gnani`)](https://docs.litellm.ai/docs/providers/gnani) |  |  |  |  |  | \u2705 |  |  |  |  |\n+| [Gnani (`gnani`)](https://docs.litellm.ai/docs/providers/gnani) \u00b7 [Batch transcription](litellm/llms/gnani/batches/README.md) |  |  |  |  |  | \u2705 |  |  |  |  |\n | [Google - PaLM](https://docs.litellm.ai/docs/providers/palm) | \u2705 | \u2705 | \u2705 |  |  |  |  |  |  |  |\n | [Google - Vertex AI (`vertex_ai`)](https://docs.litellm.ai/docs/providers/vertex) | \u2705 | \u2705 | \u2705 | \u2705 | \u2705 |  |  |  |  |  |\n | [Google AI Studio - Gemini (`gemini`)](https://docs.litellm.ai/docs/providers/gemini) | \u2705 | \u2705 | \u2705 |  |  |  |  |  |  |  |"
+        },
+        {
+          "filename": "litellm/__init__.py",
+          "status": "modified",
+          "additions": 1,
+          "deletions": 0,
+          "patch": "@@ -1691,6 +1691,7 @@ def _known_embedding_models() -> frozenset[str]:\n \n ### PASSTHROUGH ###\n from .passthrough import allm_passthrough_route, llm_passthrough_route\n+from .llms.gnani.batches.jobs import agnani_batch as agnani_batch, gnani_batch as gnani_batch\n from .google_genai import agenerate_content\n from .google_genai import generate_content as generate_content  # pyright: ignore[reportUnknownVariableType]  # native request types require the optional google-genai SDK\n "
+        },
+        {
+          "filename": "litellm/constants.py",
+          "status": "modified",
+          "additions": 2,
+          "deletions": 0,
+          "patch": "@@ -1844,6 +1844,8 @@ class ServerStreamingClassification(str, Enum):\n \n AZURE_SPEECH_CUSTOM_LLM_PROVIDER: Final = \"azure_speech\"\n AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX: Final = \"/azure_speech\"\n+GNANI_BATCH_API_PATH: Final = \"/stt/v3/batch\"\n+GNANI_BATCH_ROUTE_PREFIX: Final = f\"/gnani{GNANI_BATCH_API_PATH}\"\n AZURE_SPEECH_SHORT_AUDIO_PATH_PREFIX: Final = \"/speech/\"\n AZURE_SPEECH_BATCH_PATH_PREFIX: Final = \"/speechtotext/\"\n AZURE_SPEECH_FAST_TRANSCRIPTION_PATH: Final = \"/speechtotext/transcriptions:transcribe\""
+        },
+        {
+          "filename": "litellm/deploy/terraform/litellm/aws/locals.tf",
+          "status": "modified",
+          "additions": 1,
+          "deletions": 1,
+          "patch": "@@ -89,7 +89,7 @@ locals {\n     \"/v1beta/*\",\n     \"/interactions/*\",\n     \"/anthropic/*\", \"/azure/*\", \"/azure_ai/*\", \"/azure_speech/*\", \"/aws/*\", \"/bedrock/*\", \"/comprehendmedical*\", \"/transcribe*\",\n-    \"/cohere/*\", \"/gemini/*\", \"/google/*\",\n+    \"/cohere/*\", \"/gemini/*\", \"/gnani/stt/v3/batch/*\", \"/google/*\",\n     \"/vertex_ai/*\", \"/vertex-ai/*\",\n     \"/assemblyai/*\", \"/eu.assemblyai/*\",\n     \"/langfuse/*\", \"/vllm/*\","
+        },
+        {
+          "filename": "litellm/deploy/terraform/litellm/gcp/locals.tf",
+          "status": "modified",
+          "additions": 1,
+          "deletions": 1,
+          "patch": "@@ -56,7 +56,7 @@ locals {\n     \"/v1beta/*\",\n     \"/interactions/*\",\n     \"/anthropic/*\", \"/azure/*\", \"/azure_ai/*\", \"/azure_speech/*\", \"/aws/*\", \"/bedrock/*\", \"/comprehendmedical*\", \"/transcribe*\",\n-    \"/cohere/*\", \"/gemini/*\", \"/google/*\",\n+    \"/cohere/*\", \"/gemini/*\", \"/gnani/stt/v3/batch/*\", \"/google/*\",\n     \"/vertex_ai/*\", \"/vertex-ai/*\",\n     \"/assemblyai/*\", \"/eu.assemblyai/*\",\n     \"/langfuse/*\", \"/vllm/*\","
+        },
+        {
+          "filename": "litellm/llms/gnani/batches/README.md",
+          "status": "added",
+          "additions": 52,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,52 @@\n+# Gnani batch speech-to-text\n+\n+Prisma v2.5 and v3.0 can transcribe long recordings and multiple files in one job. Gnani accepts recordings up to four hours per file. Use a public HTTPS audio URL for large files, or upload local files as multipart data. Gnani documents a 10 MB limit per directly uploaded audio file. [Batch limits](https://docs.gnani.ai/api/STTBatch/Introduction#limits)\n+\n+## Gateway\n+\n+Set `GNANI_API_KEY` on the proxy. Alternatively, configure a proxy-wide Gnani deployment with `use_in_pass_through: true`. These routes use a proxy admin key because the provider credential can list, read and cancel jobs throughout its Gnani organization. Gnani bills that account for processing. LiteLLM's OpenAI-compatible JSONL batches use a separate API.\n+\n+```bash\n+jobs=\"http://localhost:4000/gnani/stt/v3/batch/jobs\"\n+auth=\"Authorization: Bearer $LITELLM_MASTER_KEY\"\n+job_id=$(curl --fail-with-body -sS \"$jobs\" -H \"$auth\" \\\n+  -F 'config={\"model\":\"prisma-v3.0\",\"language_code\":\"en-IN\",\"with_diarization\":true,\"num_speakers\":2};type=application/json' \\\n+  -F 'files=@meeting.wav' | jq -er .job_id)\n+curl --fail-with-body -sS -X POST \"$jobs/$job_id/start\" -H \"$auth\"\n+cur"
+        },
+        {
+          "filename": "litellm/llms/gnani/batches/__init__.py",
+          "status": "added",
+          "additions": 1,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1 @@\n+"
+        },
+        {
+          "filename": "litellm/llms/gnani/batches/jobs.py",
+          "status": "added",
+          "additions": 158,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,158 @@\n+from __future__ import annotations\n+\n+import json\n+from collections.abc import Awaitable, Callable, Mapping, Sequence\n+from dataclasses import dataclass, field\n+from pathlib import PureWindowsPath\n+from types import MappingProxyType\n+from typing import BinaryIO, Final, Generic, TypeVar\n+from uuid import UUID\n+\n+import httpx\n+from httpx._types import RequestFiles\n+from pydantic import JsonValue\n+\n+from litellm.constants import GNANI_BATCH_API_PATH\n+from litellm.exceptions import AuthenticationError\n+from litellm.litellm_core_utils.url_utils import join_api_base\n+from litellm.secret_managers.main import get_secret_str\n+\n+_Result = TypeVar(\"_Result\")\n+\n+\n+def batch_api_base(api_base: str | None) -> str:\n+    return join_api_base(api_base or get_secret_str(\"GNANI_API_BASE\") or \"https://api.vachana.ai\", GNANI_BATCH_API_PATH)\n+\n+\n+def _api_key(key: str | None) -> str:\n+    resolved: Final = key or get_secret_str(\"GNANI_API_KEY\")\n+    if not resolved:\n+        raise AuthenticationError(message=\"Set GNANI_API_KEY or pass api_key\", llm_provider=\"gnani\", model=\"\")\n+    return resolved\n+\n+\n+def _page(status: str | None, limit: int | None, cursor: str | None) -> Mapping[str,"
+        },
+        {
+          "filename": "litellm/model_prices_and_context_window_backup.json",
+          "status": "modified",
+          "additions": 4,
+          "deletions": 2,
+          "patch": "@@ -26518,7 +26518,8 @@\n         \"source\": \"https://docs.gnani.ai/api/STT/models/prisma-v2-5\",\n         \"supported_endpoints\": [\n             \"/v1/audio/transcriptions\",\n-            \"/v1/realtime\"\n+            \"/v1/realtime\",\n+            \"/gnani/stt/v3/batch/jobs\"\n         ]\n     },\n     \"gnani/prisma-v3.0\": {\n@@ -26527,7 +26528,8 @@\n         \"source\": \"https://docs.gnani.ai/api/STT/models/prisma-v3\",\n         \"supported_endpoints\": [\n             \"/v1/audio/transcriptions\",\n-            \"/v1/realtime\"\n+            \"/v1/realtime\",\n+            \"/gnani/stt/v3/batch/jobs\"\n         ]\n     },\n     \"elevenlabs/scribe_v1\": {"
+        },
+        {
+          "filename": "litellm/proxy/_lazy_features.py",
+          "status": "modified",
+          "additions": 5,
+          "deletions": 0,
+          "patch": "@@ -227,6 +227,11 @@ def matches(self, path: str) -> bool:\n         module_path=\"litellm.proxy.pass_through_endpoints.cursor_cli_passthrough_endpoints\",\n         path_prefixes=(\"/cursor-cli/\",),\n     ),\n+    LazyFeature(\n+        name=\"gnani_batch\",\n+        module_path=\"litellm.proxy.pass_through_endpoints.gnani_batch\",\n+        path_prefixes=(\"/gnani/stt/v3/batch/\",),\n+    ),\n     LazyFeature(\n         name=\"llm_passthrough\",\n         module_path=\"litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints\","
+        },
+        {
+          "filename": "litellm/proxy/_lazy_openapi_snapshot.json",
+          "status": "modified",
+          "additions": 219,
+          "deletions": 0,
+          "patch": "@@ -16688,6 +16688,225 @@\n       }\n     }\n   },\n+  \"gnani_batch\": {\n+    \"components\": {\n+      \"schemas\": {\n+        \"HTTPValidationError\": {\n+          \"properties\": {\n+            \"detail\": {\n+              \"items\": {\n+                \"$ref\": \"#/components/schemas/ValidationError\"\n+              },\n+              \"title\": \"Detail\",\n+              \"type\": \"array\"\n+            }\n+          },\n+          \"title\": \"HTTPValidationError\",\n+          \"type\": \"object\"\n+        },\n+        \"ValidationError\": {\n+          \"properties\": {\n+            \"ctx\": {\n+              \"title\": \"Context\",\n+              \"type\": \"object\"\n+            },\n+            \"input\": {\n+              \"title\": \"Input\"\n+            },\n+            \"loc\": {\n+              \"items\": {\n+                \"anyOf\": [\n+                  {\n+                    \"type\": \"string\"\n+                  },\n+                  {\n+                    \"type\": \"integer\"\n+                  }\n+                ]\n+              },\n+              \"title\": \"Location\",\n+              \"type\": \"array\"\n+            },\n+            \"msg\": {\n+              \"title\": \"Message\",\n+              \"type\": \"string\"\n+            },\n+            \"type\": {\n"
+        },
+        {
+          "filename": "litellm/proxy/_types.py",
+          "status": "modified",
+          "additions": 1,
+          "deletions": 0,
+          "patch": "@@ -420,6 +420,7 @@ class LiteLLMRoutes(enum.Enum):\n         \"/bedrock\",\n         \"/comprehendmedical\",\n         \"/azure_speech\",\n+        \"/gnani/stt/v3/batch\",\n         \"/transcribe\",\n         \"/vertex-ai\",\n         \"/vertex_ai\","
+        },
+        {
+          "filename": "litellm/proxy/common_utils/http_parsing_utils.py",
+          "status": "modified",
+          "additions": 3,
+          "deletions": 0,
+          "patch": "@@ -17,6 +17,7 @@\n     AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX,\n     CLIENT_REQUESTED_MODEL_SCOPE_KEY,\n     CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX,\n+    GNANI_BATCH_ROUTE_PREFIX,\n     LITELLM_CLIENT_DISCONNECT_DETAIL,\n     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,\n     MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB,\n@@ -455,6 +456,8 @@ def is_opaque_pass_through_request(route: str, content_type: str) -> bool:\n     if route.startswith((f\"{OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX}/\", f\"{CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX}/\")):\n         return True\n     media_type: Final = _normalize_media_type(content_type)\n+    if route.startswith(f\"{GNANI_BATCH_ROUTE_PREFIX}/\"):\n+        return media_type == \"multipart/form-data\"\n     return route.startswith(f\"{AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX}/\") and (\n         media_type.startswith(\"audio/\") or media_type == \"multipart/form-data\"\n     )"
+        },
+        {
+          "filename": "litellm/proxy/litellm_pre_call_utils.py",
+          "status": "modified",
+          "additions": 1,
+          "deletions": 1,
+          "patch": "@@ -187,7 +187,7 @@ def _response_cache_fields(request: object, auth: UserAPIKeyAuth) -> Mapping[str\n \n _OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])\n _CREDENTIAL_HEADER_NAMES: Final = SpecialHeaders.litellm_credential_header_names() | frozenset(\n-    {\"cookie\", \"proxy-authorization\", \"x-amz-security-token\"}\n+    {\"cookie\", \"proxy-authorization\", \"x-amz-security-token\", \"x-api-key-id\"}\n )\n _TRANSPORT_ONLY_CREDENTIAL_KEYS: Final = frozenset({\"provider_specific_header\", \"headers\", \"api_key\"})\n _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])"
+        },
+        {
+          "filename": "litellm/proxy/pass_through_endpoints/gnani_batch.py",
+          "status": "added",
+          "additions": 102,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,102 @@\n+import re\n+from typing import Annotated, Final\n+\n+from fastapi import APIRouter, Depends, HTTPException, Request, Response\n+from pydantic import ConfigDict, TypeAdapter\n+\n+from litellm.constants import GNANI_BATCH_ROUTE_PREFIX\n+from litellm.litellm_core_utils.resource_ownership import is_proxy_admin\n+from litellm.litellm_core_utils.url_utils import join_api_base\n+from litellm.llms.gnani.batches.jobs import batch_api_base\n+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth\n+from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (\n+    pass_through_request,  # pyright: ignore[reportUnknownVariableType]  # the shared relay has a legacy untyped response\n+)\n+from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter\n+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth\n+\n+router: Final = APIRouter(prefix=GNANI_BATCH_ROUTE_PREFIX, tags=[\"Gnani Batch Transcription\", \"pass-through\"])\n+_CREDENTIALS: Final = PassthroughEndpointRouter()\n+_RESPONSE: Final = TypeAdapter(Response, config=ConfigDict(arbitrary_types_allowed=True))\n+_JOB_PATH: Final = re.compile(r\"jobs/[0-9a-fA-F]{8}(?:-"
+        }
+      ]
+    },
+    {
+      "pr_number": 50744,
+      "maintainer_outcome": "needs_work",
+      "outcome_note": "Open PR touching high-fan-in litellm/litellm_core_utils/litellm_logging.py with nested secret masking round-trip risk into credential_endpoints/endpoints.py.",
+      "expected_verdict_bucket": "reject",
+      "expected_path_substrings": [
+        "litellm_logging.py",
+        "credential_endpoints/endpoints.py"
+      ],
+      "expected_keywords_any": [
+        "litellm_logging",
+        "fan-in",
+        "blast radius",
+        "credential",
+        "nested",
+        "mask"
+      ],
+      "expected_kg_checks": [
+        "high_blast_radius"
+      ],
+      "expect_md_flagged": false,
+      "repository": "BerriAI/litellm",
+      "title": "feat(guardrails): let the Reco guardrail authenticate with an api_key token",
+      "body": "## Handwritten 1-3 sentence description\n\n[insert handwritten description here]\n\n<details>\n<summary>Details</summary>\n\n## TLDR\n\nProblem this solves:\n\n- Reco's edge now authenticates a registration token from `x-api-key`\n- Tenant-ID-only requests are being turned off per tenant, returning 401\n- The native `reco` guardrail could only send `X-Reco-Tenant-Id`\n\nHow it solves it:\n\n- New optional `api_key`, sent as `x-api-key` by the parent Generic Guardrail API\n- `reco_tenant_id` becomes optional, and its header is sent only when set\n- Startup still fails when neither is set, or the tenant ID is not a UUID\n- An `os.environ/` reference that does not resolve now fails at startup\n- Guardrail listings now mask secrets nested under any key, so `optional_params.api_key` is no longer returned in full by",
+      "state": "open",
+      "merged": false,
+      "head_sha": "f20aaf06c6dd2168212440683f4f476fc3faff02",
+      "base_sha": "df4bea34ab489b174f10a378ba95226f7fdc6246",
+      "author_login": "RecoLabs-YaronBratspiess",
+      "files": [
+        {
+          "filename": "litellm/litellm_core_utils/litellm_logging.py",
+          "status": "modified",
+          "additions": 16,
+          "deletions": 1,
+          "patch": "@@ -6665,8 +6665,23 @@ def _mask_value(v: object) -> object:\n             return v[: unmasked_length // 2] + \"*\" * number_of_asterisks + v[-unmasked_length // 2 :]\n         return v[: unmasked_length // 2] + \"*\" * (len(v) - unmasked_length) + v[-unmasked_length // 2 :]\n \n+    def _mask_nested(v: object) -> object:\n+        if not isinstance(v, dict):\n+            return v\n+        typed_value: Final = cast(dict[object, object], v)  # cast-ok: nested config values are untyped mappings\n+        if _depth >= _max_depth or not all(isinstance(nested_key, str) for nested_key in typed_value):\n+            return typed_value\n+        return get_masked_values(\n+            cast(dict[str, object], typed_value),  # cast-ok: every key was checked to be a str above\n+            mask_all_values=mask_all_values,\n+            unmasked_length=unmasked_length,\n+            number_of_asterisks=number_of_asterisks,\n+            _depth=_depth + 1,\n+            _max_depth=_max_depth,\n+        )\n+\n     return {\n-        k: (v if ignore_sensitive_values or not has_sensitive_keyword(k) else _mask_value(v))\n+        k: (v if ignore_sensitive_values else _mask_value(v) if has_sensitive_keyword(k) else _mask_"
+        },
+        {
+          "filename": "litellm/proxy/guardrails/guardrail_hooks/reco/__init__.py",
+          "status": "modified",
+          "additions": 7,
+          "deletions": 3,
+          "patch": "@@ -28,9 +28,12 @@ def _optional_params_mapping(optional_params: object) -> Mapping[str, object]:\n \n def _first_configured(field_name: str, sources: tuple[Mapping[str, object], ...]) -> object:\n     value: Final = next((source[field_name] for source in sources if source.get(field_name) is not None), None)\n-    if isinstance(value, str) and value.startswith(\"os.environ/\"):\n-        return get_secret_str(value)\n-    return value\n+    if not (isinstance(value, str) and value.startswith(\"os.environ/\")):\n+        return value\n+    resolved: Final = get_secret_str(value)\n+    if resolved is None:\n+        raise ValueError(f\"{field_name} references {value}, which is not set\")\n+    return resolved\n \n \n def initialize_guardrail(litellm_params: \"LitellmParams\", guardrail: \"Guardrail\") -> RecoGuardrail:\n@@ -52,6 +55,7 @@ def initialize_guardrail(litellm_params: \"LitellmParams\", guardrail: \"Guardrail\"\n         guardrail_name=guardrail[\"guardrail_name\"],\n         reco_tenant_id=reco_params.reco_tenant_id,\n         api_base=reco_params.api_base,\n+        api_key=reco_params.api_key,\n         unreachable_fallback=reco_params.unreachable_fallback,\n         fail_on_error=reco_params.fail_on_error,\n"
+        },
+        {
+          "filename": "litellm/proxy/guardrails/guardrail_hooks/reco/reco.py",
+          "status": "modified",
+          "additions": 8,
+          "deletions": 6,
+          "patch": "@@ -23,25 +23,27 @@ class RecoGuardrail(GenericGuardrailAPI):\n \n     def __init__(\n         self,\n-        reco_tenant_id: str | None,\n-        api_base: str | None,\n+        reco_tenant_id: str | None = None,\n+        api_base: str | None = None,\n         headers: Mapping[str, str] | None = None,\n         unreachable_fallback: Literal[\"fail_closed\", \"fail_open\"] = \"fail_closed\",\n         fail_on_error: bool = True,\n         guardrail_name: str | None = None,\n         event_hook: str | Sequence[str] | Mode | None = None,\n         default_on: bool = False,\n+        api_key: str | None = None,\n     ) -> None:\n-        if not reco_tenant_id:\n-            raise ValueError(\"reco_tenant_id is required for the Reco guardrail\")\n+        if not reco_tenant_id and not api_key:\n+            raise ValueError(\"reco_tenant_id or api_key is required for the Reco guardrail\")\n         if not api_base:\n             raise ValueError(\"api_base is required for the Reco guardrail\")\n \n-        validated_tenant_id: Final = validate_reco_tenant_id(reco_tenant_id)\n+        tenant_header: Final = {\"X-Reco-Tenant-Id\": validate_reco_tenant_id(reco_tenant_id)} if reco_tenant_id else {}\n \n         super().__init"
+        },
+        {
+          "filename": "litellm/types/proxy/guardrails/guardrail_hooks/reco.py",
+          "status": "modified",
+          "additions": 9,
+          "deletions": 4,
+          "patch": "@@ -19,8 +19,13 @@ class RecoOptionalParams(BaseModel):\n \n     model_config = ConfigDict(frozen=True)\n \n-    reco_tenant_id: str = Field(\n-        description=\"Tenant identifier for the Reco account, as a UUID. Sent as the X-Reco-Tenant-Id header on every guardrail request.\",\n+    api_key: str | None = Field(\n+        default=None,\n+        description=\"Registration token generated in the Reco console. Sent as the x-api-key header; Reco derives the tenant from it. Either api_key or reco_tenant_id is required.\",\n+    )\n+    reco_tenant_id: str | None = Field(\n+        default=None,\n+        description=\"Legacy tenant identifier for the Reco account, as a UUID. Sent as the X-Reco-Tenant-Id header when set. Either api_key or reco_tenant_id is required.\",\n     )\n     api_base: str = Field(\n         description=\"Base URL for the Reco guardrail API. Reco's endpoint is per-region and per-silo, so this must be set explicitly rather than defaulted.\",\n@@ -36,8 +41,8 @@ class RecoOptionalParams(BaseModel):\n \n     @field_validator(\"reco_tenant_id\")\n     @classmethod\n-    def _check_reco_tenant_id(cls, v: str) -> str:\n-        return validate_reco_tenant_id(v)\n+    def _check_reco_tenant_id(cls"
+        },
+        {
+          "filename": "tests/unit/litellm_core_utils/test_litellm_logging.py",
+          "status": "modified",
+          "additions": 20,
+          "deletions": 0,
+          "patch": "@@ -5391,6 +5391,26 @@ def test_get_masked_values():\n     assert masked_values[\"vertex_credentials\"] == \"{s****y}\"\n \n \n+def test_get_masked_values_masks_secrets_nested_under_non_sensitive_keys():\n+    from litellm.litellm_core_utils.litellm_logging import get_masked_values\n+\n+    masked_values = get_masked_values(\n+        {\n+            \"guardrail\": \"reco\",\n+            \"optional_params\": {\"api_key\": \"reco-registration-token\", \"api_base\": \"https://reco.example/api\"},\n+            \"category_thresholds\": {1: \"kept-as-is\"},\n+        },\n+        unmasked_length=4,\n+        number_of_asterisks=4,\n+    )\n+\n+    assert masked_values == {\n+        \"guardrail\": \"reco\",\n+        \"optional_params\": {\"api_key\": \"re****en\", \"api_base\": \"https://reco.example/api\"},\n+        \"category_thresholds\": {1: \"kept-as-is\"},\n+    }\n+\n+\n def test_get_masked_values_keeps_original_non_string_key_behavior():\n     from typing import cast\n "
+        },
+        {
+          "filename": "tests/unit/proxy/guardrails/guardrail_hooks/test_reco.py",
+          "status": "modified",
+          "additions": 137,
+          "deletions": 0,
+          "patch": "@@ -283,3 +283,140 @@ async def test_action_none_allows_content(self, reco_guardrail: RecoGuardrail) -\n             )\n \n         assert result[\"texts\"] == [\"hello\"]\n+\n+\n+_TENANT_ID: Final = \"11111111-1111-1111-1111-111111111111\"\n+_TOKEN: Final = \"reco-registration-token\"\n+\n+\n+def _response(body: Mapping[str, object]) -> MagicMock:\n+    response: Final = MagicMock()\n+    response.json.return_value = body\n+    return response\n+\n+\n+async def _headers_sent_to_reco(guardrail: RecoGuardrail) -> Mapping[str, str]:\n+    with patch.object(guardrail.async_handler, \"post\", return_value=_response({\"action\": \"NONE\"})) as mock_post:\n+        await guardrail.apply_guardrail(\n+            inputs={\"texts\": [\"hello\"]}, request_data={\"metadata\": {}}, input_type=\"request\"\n+        )\n+    _, call_kwargs = mock_post.call_args\n+    return call_kwargs[\"headers\"]\n+\n+\n+class TestRecoGuardrailApiKey:\n+    @pytest.mark.asyncio\n+    @pytest.mark.parametrize(\n+        (\"credentials\", \"expected\", \"absent\"),\n+        [\n+            pytest.param({\"api_key\": _TOKEN}, {\"x-api-key\": _TOKEN}, (\"X-Reco-Tenant-Id\",), id=\"token-only\"),\n+            pytest.param(\n+                {\"reco_tenant_id\": _TENANT_ID}, {\"X-Reco-T"
+        }
+      ]
+    },
+    {
+      "pr_number": 35492,
+      "maintainer_outcome": "reverted",
+      "reverted_by": 35856,
+      "outcome_note": "Merged then reverted by #35856: closing evicted httpx clients in high-fan-in http_handler/caching broke long-lived guardrail clients.",
+      "expected_verdict_bucket": "reject",
+      "expected_path_substrings": [
+        "http_handler.py",
+        "llm_caching_handler.py",
+        "evicted_client_closer.py"
+      ],
+      "expected_keywords_any": [
+        "http_handler",
+        "evict",
+        "close",
+        "blast radius",
+        "dependents",
+        "guardrail"
+      ],
+      "expected_kg_checks": [
+        "high_blast_radius"
+      ],
+      "expect_md_flagged": false,
+      "repository": "BerriAI/litellm",
+      "title": "fix(caching): close evicted LLM clients so their connections are reclaimed",
+      "body": "## TLDR\n\nProblem this solves:\n\n- Evicted LLM HTTP clients kept their connection pools open\n- SDK clients are reference cycles, so nothing frees them promptly\n- Sockets and TLS buffers pile up until a generational GC sweep\n- Long-running proxies grow until the pod hits its memory limit\n\nHow it solves it:\n\n- Eviction now hands the client to a deferred closer\n- It closes the client once it is out of grace and idle\n- Only clients litellm created are closed, never a caller's\n- The queue holds clients weakly, so it retains nothing\n\n## Relevant issues\n\n## Linear ticket\n\nResolves LIT-4883\n\n## Pre-Submission checklist\n\n**Please complete all items before asking a LiteLLM maintainer to review your PR**\n\n- [x] I have added meaningful tests\n- [ ] My PR passes all CI/CD checks (e.g., lint, format, unit ",
+      "state": "closed",
+      "merged": true,
+      "head_sha": "a2c4d54b3c7d87013219aaef758d847fd90b8aae",
+      "base_sha": "b1fd20f4cdc8f7a9b4e0c886a277465aedb05ec8",
+      "author_login": "yassin-berriai",
+      "files": [
+        {
+          "filename": "litellm/caching/evicted_client_closer.py",
+          "status": "added",
+          "additions": 276,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,276 @@\n+\"\"\"\n+Deferred close of HTTP/SDK clients that the LLM client cache has evicted.\n+\n+Eviction only drops the cache's reference to a client. Every OpenAI/Azure SDK\n+client is a reference cycle (each resource namespace holds the client back), so\n+an evicted client and its pooled TCP connections survive until a generational\n+collection runs, which under load is thousands of requests later.\n+\n+Closing at eviction time is not an option: a request that was handed the client\n+just before it was evicted is still using it, and closing it underneath that\n+request raises ``RuntimeError: Cannot send a request, as the client has been\n+closed.``\n+\n+So an evicted client is closed once two conditions hold. A grace window must\n+have passed since its eviction, which covers a request that holds the client\n+but is momentarily not on the wire, and the client must report no connection in\n+flight. The second condition is what keeps the first honest: a request may run\n+for ``litellm.request_timeout`` seconds, 6000 by default, and a streaming\n+response is bounded only by how long the upstream keeps sending, so no deadline\n+on its own can promise that a request has finished.\n+\n+Only clients "
+        },
+        {
+          "filename": "litellm/caching/llm_caching_handler.py",
+          "status": "modified",
+          "additions": 37,
+          "deletions": 8,
+          "patch": "@@ -4,21 +4,44 @@\n \n import asyncio\n \n+from .evicted_client_closer import EvictedClientCloser, default_evicted_client_closer\n from .in_memory_cache import InMemoryCache\n \n \n class LLMClientCache(InMemoryCache):\n     \"\"\"Cache for LLM HTTP clients (OpenAI, Azure, httpx, etc.).\n \n-    IMPORTANT: This cache intentionally does NOT close clients on eviction.\n-    Evicted clients may still be in use by in-flight requests. Closing them\n-    eagerly causes ``RuntimeError: Cannot send a request, as the client has\n-    been closed.`` errors in production after the TTL (1 hour) expires.\n+    An evicted client is never closed on the spot: a request handed the client\n+    just before eviction is still using it, and closing it there raises\n+    ``RuntimeError: Cannot send a request, as the client has been closed.``\n \n-    Clients that are no longer referenced will be garbage-collected normally.\n-    For explicit shutdown cleanup, use ``close_litellm_async_clients()``.\n+    Nor can eviction be left to rely on garbage collection. The SDK clients are\n+    reference cycles, so an evicted client and its open TCP connections survive\n+    until a generational collection runs. Instead a client litellm cr"
+        },
+        {
+          "filename": "litellm/constants.py",
+          "status": "modified",
+          "additions": 10,
+          "deletions": 0,
+          "patch": "@@ -197,6 +197,16 @@\n ########## Networking constants ##############################################################\n _DEFAULT_TTL_FOR_HTTPX_CLIENTS = 3600  # 1 hour, re-use the same httpx client for 1 hour\n \n+# The earliest an evicted, litellm-created client may be closed. A request handed the\n+# client just before eviction is still using it, so nothing is closed inside this window;\n+# past it, the client is closed once it reports no connection in flight.\n+EVICTED_LLM_CLIENT_CLOSE_GRACE_SECONDS = 900\n+\n+# How many evicted clients may be queued for closing at once. Past this, an evicted client\n+# is left to the collector rather than letting a cache-churning workload grow the queue\n+# without bound. Each queued entry is ~100 bytes and comes due within one grace window.\n+EVICTED_LLM_CLIENT_CLOSE_MAX_PENDING = 10_000\n+\n # Aiohttp connection pooling - prevents memory leaks from unbounded connection growth\n # Set to 0 for unlimited (not recommended for production)\n AIOHTTP_CONNECTOR_LIMIT = int(os.getenv(\"AIOHTTP_CONNECTOR_LIMIT\", 1000))"
+        },
+        {
+          "filename": "litellm/llms/azure/common_utils.py",
+          "status": "modified",
+          "additions": 2,
+          "deletions": 0,
+          "patch": "@@ -507,6 +507,8 @@ async def _async_v1_api_key() -> str:\n             openai_client=openai_client,\n             client_initialization_params=client_initialization_params,\n             client_type=\"azure\",\n+            litellm_owned_client=client is None\n+            and self.owns_wrapped_http_client(azure_client_params.get(\"http_client\")),\n         )\n         return openai_client\n "
+        },
+        {
+          "filename": "litellm/llms/custom_httpx/http_handler.py",
+          "status": "modified",
+          "additions": 2,
+          "deletions": 0,
+          "patch": "@@ -1417,6 +1417,7 @@ def get_async_httpx_client(\n         key=_cache_key_name,\n         value=_new_client,\n         ttl=_DEFAULT_TTL_FOR_HTTPX_CLIENTS,\n+        litellm_owned_client=True,\n     )\n     return _new_client\n \n@@ -1462,5 +1463,6 @@ def _get_httpx_client(params: Optional[dict] = None) -> HTTPHandler:\n         key=_cache_key_name,\n         value=_new_client,\n         ttl=_DEFAULT_TTL_FOR_HTTPX_CLIENTS,\n+        litellm_owned_client=True,\n     )\n     return _new_client"
+        },
+        {
+          "filename": "litellm/llms/openai/common_utils.py",
+          "status": "modified",
+          "additions": 22,
+          "deletions": 1,
+          "patch": "@@ -138,13 +138,33 @@ def get_cached_openai_client(\n         _cached_client = litellm.in_memory_llm_clients_cache.get_cache(_cache_key)\n         return _cached_client\n \n+    @staticmethod\n+    def owns_wrapped_http_client(http_client: Optional[Union[httpx.Client, httpx.AsyncClient]]) -> bool:\n+        \"\"\"Whether litellm may close an SDK client built around ``http_client``.\n+\n+        ``_get_async_http_client`` / ``_get_sync_http_client`` hand back\n+        ``litellm.aclient_session`` / ``litellm.client_session`` when the caller\n+        configured one. The SDK's ``close()`` closes whatever http client it was\n+        given, so an SDK client wrapping one of those shared sessions must never be\n+        closed on eviction; the caller goes on using the session. ``None`` means the\n+        SDK built its own http client, which litellm does own.\n+        \"\"\"\n+        if http_client is None:\n+            return True\n+        return http_client is not litellm.aclient_session and http_client is not litellm.client_session\n+\n     @staticmethod\n     def set_cached_openai_client(\n         openai_client: Union[OpenAI, AsyncOpenAI, AzureOpenAI, AsyncAzureOpenAI],\n         client_type: Literal[\"ope"
+        },
+        {
+          "filename": "litellm/llms/openai/openai.py",
+          "status": "modified",
+          "additions": 8,
+          "deletions": 2,
+          "patch": "@@ -374,11 +374,16 @@ def _get_openai_client(\n             if cached_client:\n                 if isinstance(cached_client, OpenAI) or isinstance(cached_client, AsyncOpenAI):\n                     return cached_client\n+            http_client: Optional[Union[httpx.Client, httpx.AsyncClient]] = (\n+                OpenAIChatCompletion._get_async_http_client(shared_session=shared_session)\n+                if is_async\n+                else OpenAIChatCompletion._get_sync_http_client()\n+            )\n             if is_async:\n                 _new_client: Union[OpenAI, AsyncOpenAI] = AsyncOpenAI(\n                     api_key=api_key,\n                     base_url=api_base,\n-                    http_client=OpenAIChatCompletion._get_async_http_client(shared_session=shared_session),\n+                    http_client=http_client,\n                     timeout=timeout,\n                     max_retries=max_retries,\n                     organization=organization,\n@@ -387,7 +392,7 @@ def _get_openai_client(\n                 _new_client = OpenAI(\n                     api_key=api_key,\n                     base_url=api_base,\n-                    http_client=OpenAIChatCompletion._get_sync_http_client(),"
+        },
+        {
+          "filename": "tests/test_litellm/caching/test_evicted_client_closer.py",
+          "status": "added",
+          "additions": 409,
+          "deletions": 0,
+          "patch": "@@ -0,0 +1,409 @@\n+\"\"\"\n+Tests for EvictedClientCloser.\n+\n+An evicted client must stay open long enough for a request that already holds it\n+to finish, and must then actually be closed, otherwise its connection pool is\n+retained until a generational collection runs. A client the caller supplied is\n+never closed, because litellm does not own its lifecycle.\n+\"\"\"\n+\n+import asyncio\n+import gc\n+import weakref\n+\n+import httpx\n+import pytest\n+\n+from litellm.caching.evicted_client_closer import EvictedClientCloser\n+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler\n+\n+\n+class FakeClock:\n+    \"\"\"Hand-advanced monotonic clock, so grace windows need no real waiting.\"\"\"\n+\n+    def __init__(self) -> None:\n+        self.now = 1000.0\n+\n+    def __call__(self) -> float:\n+        return self.now\n+\n+    def advance(self, seconds: float) -> None:\n+        self.now += seconds\n+\n+\n+class AsyncClient:\n+    def __init__(self) -> None:\n+        self.closed = False\n+\n+    async def close(self) -> None:\n+        self.closed = True\n+\n+\n+class SyncClient:\n+    def __init__(self) -> None:\n+        self.closed = False\n+\n+    def close(self) -> None:\n+        self.closed = True\n+\n+\n+class Countin"
+        },
+        {
+          "filename": "tests/test_litellm/caching/test_llm_caching_handler.py",
+          "status": "modified",
+          "additions": 66,
+          "deletions": 0,
+          "patch": "@@ -19,6 +19,7 @@\n     0, os.path.abspath(\"../../..\")\n )  # Adds the parent directory to the system path\n \n+from litellm.caching.evicted_client_closer import EvictedClientCloser\n from litellm.caching.llm_caching_handler import LLMClientCache\n \n \n@@ -156,6 +157,71 @@ def test_remove_key_no_event_loop():\n     assert \"test-key\" not in cache.cache_dict\n \n \n+class _FakeClock:\n+    \"\"\"Hand-advanced monotonic clock, so grace windows need no real waiting.\"\"\"\n+\n+    def __init__(self) -> None:\n+        self.now = 1000.0\n+\n+    def __call__(self) -> float:\n+        return self.now\n+\n+    def advance(self, seconds: float) -> None:\n+        self.now += seconds\n+\n+\n+@pytest.mark.asyncio\n+async def test_evicted_litellm_owned_client_is_closed_once_the_grace_window_elapses():\n+    \"\"\"\n+    Eviction only drops the cache's reference. The SDK clients are reference\n+    cycles, so without an explicit close the client keeps its connection pool\n+    open until a generational collection runs.\n+    \"\"\"\n+    clock = _FakeClock()\n+    cache = LLMClientCache(\n+        max_size_in_memory=2,\n+        evicted_client_closer=EvictedClientCloser(grace_seconds=60.0, clock=clock),\n+    )\n+\n+    client = MockAsyncCli"
+        },
+        {
+          "filename": "tests/test_litellm/llms/azure/test_azure_common_utils.py",
+          "status": "modified",
+          "additions": 71,
+          "deletions": 0,
+          "patch": "@@ -2034,3 +2034,74 @@ def test_azure_traditional_api_uses_azure_openai_client():\n         assert isinstance(\n             async_client, AsyncAzureOpenAI\n         ), f\"Expected AsyncAzureOpenAI client for api_version={api_version}\"\n+\n+\n+def test_evicting_an_azure_client_built_on_the_callers_session_leaves_it_open(monkeypatch):\n+    \"\"\"`initialize_azure_sdk_client` puts `litellm.aclient_session` on the SDK client.\n+\n+    That session belongs to the caller. `AsyncAzureOpenAI.close()` closes whatever\n+    http client it was handed, so treating the wrapper as litellm's to close would\n+    close the caller's shared session out from under them.\n+    \"\"\"\n+    import httpx\n+\n+    from litellm.caching.evicted_client_closer import EvictedClientCloser\n+    from litellm.caching.llm_caching_handler import LLMClientCache\n+\n+    shared_session = httpx.AsyncClient()\n+    closer = EvictedClientCloser(grace_seconds=0.0)\n+    monkeypatch.setattr(litellm, \"aclient_session\", shared_session)\n+    monkeypatch.setattr(\n+        litellm,\n+        \"in_memory_llm_clients_cache\",\n+        LLMClientCache(evicted_client_closer=closer),\n+    )\n+\n+    wrapper = BaseAzureLLM().get_azure_openai_client(\n+        api"
+        },
+        {
+          "filename": "tests/test_litellm/llms/openai/test_openai_common_utils.py",
+          "status": "modified",
+          "additions": 72,
+          "deletions": 0,
+          "patch": "@@ -175,3 +175,75 @@ def test_get_openai_client_cache_key(client_type):\n     )\n     assert isinstance(key, str)\n     assert \"api_key=sk-test\" in key\n+\n+\n+def test_evicting_a_client_built_on_the_callers_session_leaves_that_session_open(monkeypatch):\n+    \"\"\"`litellm.aclient_session` belongs to the caller, who goes on using it.\n+\n+    `_get_async_http_client` hands that session straight back, so the SDK client\n+    litellm builds around it is only a wrapper. The SDK's `close()` closes\n+    whatever http client it was given, so treating the wrapper as litellm's to\n+    close would close the caller's shared session out from under them.\n+    \"\"\"\n+    import httpx\n+\n+    from litellm.caching.evicted_client_closer import EvictedClientCloser\n+    from litellm.caching.llm_caching_handler import LLMClientCache\n+    from litellm.llms.openai.openai import OpenAIChatCompletion\n+\n+    shared_session = httpx.AsyncClient()\n+    closer = EvictedClientCloser(grace_seconds=0.0)\n+    monkeypatch.setattr(litellm, \"aclient_session\", shared_session)\n+    monkeypatch.setattr(\n+        litellm,\n+        \"in_memory_llm_clients_cache\",\n+        LLMClientCache(evicted_client_closer=closer),\n+    )\n+\n+    wrap"
+        }
+      ]
+    },
+    {
+      "pr_number": 36837,
+      "maintainer_outcome": "reverted",
+      "reverted_by": 36982,
+      "outcome_note": "Merged then reverted by #36982: TeamNotFoundError broke sentinel litellm-dashboard (UI_TEAM_ID) in high-impact proxy/auth.",
+      "expected_verdict_bucket": "reject",
+      "expected_path_substrings": [
+        "auth_checks.py",
+        "user_api_key_auth.py"
+      ],
+      "expected_keywords_any": [
+        "litellm-dashboard",
+        "ui_team_id",
+        "teamnotfounderror",
+        "auth",
+        "blast radius"
+      ],
+      "expected_kg_checks": [
+        "high_blast_radius"
+      ],
+      "expect_md_flagged": false,
+      "repository": "BerriAI/litellm",
+      "title": "fix(auth): stop the team fallback from widening model access",
+      "body": "## TLDR\n\nProblem this solves:\n\n- A failed team lookup could grant models the team never allowed\n- The same fallback also read an unresolvable team as unblocked\n\nHow it solves it:\n\n- A team that is provably gone now refuses, with no override\n- An unreadable team keeps the fallback, so nobody is locked out\n\n## User Flow\n\nBefore: a developer's team key keeps working after its team can no longer be resolved, and it now reaches models the team never allowed\n\n1. Their proxy admin creates a team limited to `gpt-4o-mini` and issues them a key that inherits the team's models\n2. They send POST https://litellm-domain/v1/chat/completions with `\"model\": \"gpt-4o-mini\"` and get a 200 with a completion\n3. They send the same POST with `\"model\": \"gpt-4.1\"` and get a 403 reading `team not allowed to access m",
+      "state": "closed",
+      "merged": true,
+      "head_sha": "a45fbba01a42ffa77f628710e7cb6954964f560f",
+      "base_sha": "373a0fc5064878100ca06948434550107b75ecb6",
+      "author_login": "yassin-berriai",
+      "files": [
+        {
+          "filename": "litellm/proxy/auth/auth_checks.py",
+          "status": "modified",
+          "additions": 23,
+          "deletions": 0,
+          "patch": "@@ -2051,6 +2051,23 @@ async def _delete_cache_key_object(\n         await proxy_logging_obj.internal_usage_cache.dual_cache.async_delete_cache(key=key)\n \n \n+class TeamNotFoundError(HTTPException):\n+    \"\"\"The team row is provably absent, as opposed to merely unreadable.\n+\n+    ``get_team_object`` reports every failure as a 404, so a deleted team and a\n+    database that would not answer are indistinguishable to its callers. Callers\n+    that must not treat a degraded read as a definitive answer, such as the\n+    authorization fallback in ``user_api_key_auth``, key on this subclass. It\n+    stays a 404 carrying the same detail, so every other caller is unaffected.\n+    \"\"\"\n+\n+    def __init__(self, team_id: str) -> None:\n+        super().__init__(\n+            status_code=404,\n+            detail={\"error\": f\"Team doesn't exist in db. Team={team_id}. Create team via `/team/new` call.\"},\n+        )\n+\n+\n @log_db_metrics\n async def _get_team_db_check(\n     team_id: str, prisma_client: PrismaClient, team_id_upsert: bool | None = None\n@@ -2096,6 +2113,10 @@ async def _get_team_object_from_user_api_key_cache(\n     )\n     if should_check_db:\n         response = await _get_team_db_check(team"
+        },
+        {
+          "filename": "litellm/proxy/auth/user_api_key_auth.py",
+          "status": "modified",
+          "additions": 30,
+          "deletions": 1,
+          "patch": "@@ -34,6 +34,7 @@\n from litellm.proxy._types import *\n from litellm.proxy.auth.auth_checks import (\n     ExperimentalUIJWTToken,\n+    TeamNotFoundError,\n     _cache_key_object,\n     _can_object_call_model,\n     _check_end_user_budget,\n@@ -85,6 +86,7 @@\n )\n from litellm.proxy.common_utils.realtime_utils import _realtime_request_body\n from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache\n+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler\n from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup\n from litellm.proxy.utils import (\n     PrismaClient,\n@@ -2161,6 +2163,28 @@ def _team_obj_from_token(valid_token: UserAPIKeyAuth) -> LiteLLM_TeamTableCached\n     )\n \n \n+def _token_can_vouch_for_team(valid_token: UserAPIKeyAuth, lookup_error: BaseException) -> bool:\n+    \"\"\"Whether the token's own team fields may stand in for a team that failed to\n+    resolve, without widening access.\n+\n+    A team that is provably gone is a definitive answer, not a degraded read, so\n+    nothing may stand in for it and no setting may override that.\n+\n+    Otherwise the team's grant is merely unknown. A token carrying one may vouch,\n+    since replayi"
+        },
+        {
+          "filename": "tests/proxy_unit_tests/test_user_api_key_auth.py",
+          "status": "modified",
+          "additions": 2,
+          "deletions": 0,
+          "patch": "@@ -163,6 +163,7 @@ async def test_team_object_has_object_permission_id():\n         token=hashed_key,\n         last_refreshed_at=time.time(),\n         team_object_permission_id=permission_id,\n+        team_models=[\"gpt-4o\"],\n     )\n     user_api_key_cache.set_cache(key=hashed_key, value=valid_token)\n \n@@ -255,6 +256,7 @@ async def test_aaauser_personal_budgets(key_ownership):\n             user_id=_user_id,\n             team_id=\"my-special-team\",\n             team_max_budget=100,\n+            team_models=[\"gpt-4o\"],\n             spend=20,\n         )\n "
+        },
+        {
+          "filename": "tests/test_litellm/proxy/auth/test_auth_checks.py",
+          "status": "modified",
+          "additions": 47,
+          "deletions": 0,
+          "patch": "@@ -2073,6 +2073,53 @@ async def test_get_team_object_raises_404_when_not_found():\n     assert \"Team doesn't exist in db\" in str(exc_info.value.detail)\n \n \n+def _mock_prisma_for_team_lookup(find_unique):\n+    from unittest.mock import MagicMock\n+\n+    mock_prisma_client = MagicMock()\n+    mock_prisma_client.db.litellm_teamtable.find_unique = find_unique\n+    return mock_prisma_client\n+\n+\n+@pytest.mark.asyncio\n+async def test_get_team_object_distinguishes_absent_team_from_unreadable_row():\n+    \"\"\"A deleted team and a database that would not answer both surface as a 404,\n+    which leaves callers unable to tell a definitive answer from a degraded read.\n+    Only the row being positively absent raises the subclass; anything else keeps\n+    the plain 404 so every existing caller is unaffected.\"\"\"\n+    from unittest.mock import AsyncMock, MagicMock\n+\n+    from fastapi import HTTPException\n+\n+    from litellm.proxy.auth.auth_checks import TeamNotFoundError, get_team_object\n+\n+    mock_cache = MagicMock()\n+    mock_cache.async_get_cache = AsyncMock(return_value=None)\n+\n+    # The database answered, and the row is not there.\n+    with pytest.raises(TeamNotFoundError) as absent_info:\n+    "
+        },
+        {
+          "filename": "tests/test_litellm/proxy/auth/test_user_api_key_auth.py",
+          "status": "modified",
+          "additions": 206,
+          "deletions": 0,
+          "patch": "@@ -4368,6 +4368,212 @@ async def test_centralized_common_checks_team_404_does_not_zero_other_contexts()\n             setattr(_proxy_server_mod, k, v)\n \n \n+@pytest.mark.asyncio\n+async def test_centralized_common_checks_unresolvable_team_without_grant_is_refused():\n+    \"\"\"The store restricts the team to gpt-4o-mini and the read of it fails, so the\n+    only surviving team record is the token's own, which carries ``team_models=[]``\n+    and reads as every model. The request must be refused with the original lookup\n+    error. Pre-fix it was served.\"\"\"\n+    import litellm.proxy.proxy_server as _proxy_server_mod\n+    from fastapi import HTTPException, Request\n+    from starlette.datastructures import URL\n+\n+    # The key inherits its models from the team (models=[]), so the team object\n+    # is the only gate on model access.\n+    token = UserAPIKeyAuth(\n+        api_key=\"sk-test\",\n+        team_id=\"restricted-team\",\n+        models=[],\n+        team_models=[],\n+    )\n+    request = Request(scope={\"type\": \"http\"})\n+    request._url = URL(url=\"/chat/completions\")\n+    request._body = json.dumps({\"model\": \"gpt-4.1\"}).encode()\n+\n+    team_read_failure = HTTPException(\n+        status_cod"
+        }
+      ]
+    },
+    {
+      "pr_number": 38113,
+      "maintainer_outcome": "reverted",
+      "reverted_by": 39146,
+      "outcome_note": "Merged then reverted by #39146: non-proxy integration handler.py imported proxy llm_router and failed standalone SDK callers when llm_router is None.",
+      "expected_verdict_bucket": "reject",
+      "expected_path_substrings": [
+        "websearch_interception/handler.py"
+      ],
+      "expected_keywords_any": [
+        "llm_router",
+        "sdk",
+        "none",
+        "non-proxy",
+        "without proxy"
+      ],
+      "expected_kg_checks": [
+        "sdk_without_proxy"
+      ],
+      "expect_md_flagged": false,
+      "repository": "BerriAI/litellm",
+      "title": "fix(websearch): reject invalid explicit search tool selections",
+      "body": "## TLDR\n\nProblem this solves:\n\n- An explicitly selected search tool can silently switch providers\n- Malformed explicit search tools can silently use the default provider\n\nHow it solves it:\n\n- Reject missing or malformed explicitly selected search tools\n- Validate the selection before model or search requests start\n- Preserve unnamed selection and existing ordinary search failure behavior\n\n## User Flow\n\nBefore: an explicitly selected search tool can send a request to another provider\n\n1. The admin sets `search_tool_name: parallel-search` and configures only `other-search`\n2. A developer sends `POST https://litellm-domain/v1/chat/completions` with a web-search tool\n3. The request proceeds using `other-search` and that provider's credentials\n\nAfter: the same invalid configuration fails before",
+      "state": "closed",
+      "merged": true,
+      "head_sha": "daef8a6a2bc8fcf686cd344afaf21332737bff2e",
+      "base_sha": "5bcd494e888f3ce25ce24e618c91d0e04189e93d",
+      "author_login": "georgeatparallel",
+      "files": [
+        {
+          "filename": "litellm/integrations/websearch_interception/handler.py",
+          "status": "modified",
+          "additions": 32,
+          "deletions": 18,
+          "patch": "@@ -329,15 +329,25 @@ async def async_pre_call_deployment_hook(\n         if not tools:\n             return None\n \n-        if call_type in (CallTypes.responses, CallTypes.aresponses):\n-            return self._convert_responses_tools(kwargs=kwargs, tools=tools)\n-\n-        # Check if any tool is a web search tool (native or already LiteLLM standard)\n-        has_websearch: Final = any(is_web_search_tool(t) for t in tools)\n-\n+        is_responses_call: Final = call_type in (CallTypes.responses, CallTypes.aresponses)\n+        has_websearch: Final = (\n+            any(is_web_search_tool_responses(tool) for tool in tools)\n+            if is_responses_call\n+            else any(is_web_search_tool(tool) for tool in tools)\n+        )\n         if not has_websearch:\n             return None\n \n+        if self.search_tool_name:\n+            try:\n+                from litellm.proxy.proxy_server import llm_router\n+            except ImportError:\n+                llm_router = None\n+            self._select_search_tool_from_router(llm_router=llm_router)\n+\n+        if is_responses_call:\n+            return self._convert_responses_tools(kwargs=kwargs, tools=tools)\n+\n         verbose_logger.debug(\"W"
+        },
+        {
+          "filename": "tests/test_litellm/integrations/websearch_interception/test_websearch_interception_handler.py",
+          "status": "modified",
+          "additions": 185,
+          "deletions": 1,
+          "patch": "@@ -14,7 +14,7 @@\n )\n from litellm.llms.base_llm.search.transformation import SearchResponse\n from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LiteLLM_TeamTable, ProxyException, UserAPIKeyAuth\n-from litellm.types.utils import LlmProviders\n+from litellm.types.utils import CallTypes, LlmProviders\n \n \n def test_initialize_from_proxy_config():\n@@ -230,6 +230,124 @@ async def test_execute_search_passes_selected_search_tool_litellm_params(monkeyp\n     assert forwarded_kwargs[\"max_retries\"] == 2\n \n \n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\n+    (\"search_tools\", \"error\"),\n+    [\n+        pytest.param(None, \"was not found\", id=\"router-not-configured\"),\n+        pytest.param(\n+            [{\"search_tool_name\": \"other-search\", \"litellm_params\": {\"search_provider\": \"tavily\"}}],\n+            \"was not found\",\n+            id=\"requested-tool-not-configured\",\n+        ),\n+        pytest.param(\n+            [{\"search_tool_name\": \"parallel-search\", \"litellm_params\": \"not-a-mapping\"}],\n+            \"does not define a valid search provider\",\n+            id=\"invalid-parameters\",\n+        ),\n+        pytest.param(\n+            [{\"search_tool_name\": \"parallel-search\", \"litellm_par"
+        }
+      ]
+    },
+    {
+      "pr_number": 48213,
+      "maintainer_outcome": "reverted",
+      "reverted_by": 48289,
+      "outcome_note": "Merged then reverted by #48289: per-request regex scan in high-fan-in proxy hot path http_parsing_utils.py caused CPU/memory regression.",
+      "expected_verdict_bucket": "reject",
+      "expected_path_substrings": [
+        "http_parsing_utils.py"
+      ],
+      "expected_keywords_any": [
+        "hot path",
+        "regex",
+        "http_parsing_utils",
+        "blast radius",
+        "scan"
+      ],
+      "expected_kg_checks": [
+        "high_blast_radius"
+      ],
+      "expect_md_flagged": false,
+      "repository": "BerriAI/litellm",
+      "title": "fix(proxy): keep JSON integers outside the 64-bit range exact when parsing request bodies",
+      "body": "JSON integers larger than 64 bits now reach providers without rounding, including requests using key or team model aliases. Large request bodies are parsed in a worker thread so scanning their numbers does not occupy the request event loop\n\n<details>\n<summary>Details</summary>\n\n## TLDR\n\nProblem this solves:\n\n- Large JSON integers silently reached providers as rounded floats\n\nHow it solves it:\n\n- Parse out-of-range integer bodies with Python's JSON parser\n- Keep ordinary numbers, floats, and digit strings unchanged\n- Skip token scanning when no long digit sequences exist\n- Parse bodies above 64 KiB in a worker thread\n- Preserve large integers when model aliases rewrite request bodies\n\n## User Flow\n\nBefore, a tool schema reaches the upstream with a different bound\n\n1. Send POST http://localh",
+      "state": "closed",
+      "merged": true,
+      "head_sha": "50b305991ab8009d078031238b01c496477cc15a",
+      "base_sha": "4710c3b30e5c1459dbb11a060ad733ee06f06c18",
+      "author_login": "jeevan1098",
+      "files": [
+        {
+          "filename": "litellm/proxy/common_utils/http_parsing_utils.py",
+          "status": "modified",
+          "additions": 61,
+          "deletions": 6,
+          "patch": "@@ -1,3 +1,4 @@\n+import asyncio\n import json\n import re\n from collections.abc import Collection, Mapping\n@@ -161,10 +162,54 @@ def coerce_numeric_form_fields(\n     }\n \n \n-def _parse_binary_body(body: bytes) -> dict:\n+_ORJSON_INT_MIN: Final = -(2**63)\n+_ORJSON_INT_MAX: Final = 2**64 - 1\n+_JSON_PARSE_THREAD_THRESHOLD: Final = 64 * 1024\n+_JSON_LONG_DIGITS: Final = re.compile(rb\"[0-9]{19}\")\n+_JSON_REQUEST_BODY: Final = TypeAdapter(Mapping[str, object])\n+_JSON_BODY_BYTES: Final = TypeAdapter(bytes)\n+# Consume unterminated strings through EOF to avoid rescanning every escaped quote in malformed bodies.\n+_JSON_STRING_OR_NUMBER: Final = re.compile(\n+    rb'\"[^\"\\\\]*(?:\\\\.[^\"\\\\]*)*(?:\"|\\\\?$)|(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)', re.DOTALL\n+)\n+\n+\n+def _has_int_outside_orjson_range(body: bytes) -> bool:\n+    if _JSON_LONG_DIGITS.search(body) is None:\n+        return False\n+    for token in _JSON_STRING_OR_NUMBER.finditer(body):\n+        if (\n+            (number := token.group(1)) is None\n+            or len(number) < 19\n+            or any(marker in number for marker in (b\".\", b\"e\", b\"E\"))\n+        ):\n+            continue\n+        if len(number) > 20 or not _ORJSON_INT_MIN <= int(num"
+        },
+        {
+          "filename": "tests/unit/proxy/common_utils/test_http_parsing_utils.py",
+          "status": "modified",
+          "additions": 92,
+          "deletions": 0,
+          "patch": "@@ -7,6 +7,7 @@\n \n import orjson\n import pytest\n+from pydantic import TypeAdapter\n from fastapi.testclient import TestClient\n from starlette.datastructures import FormData\n from starlette.requests import Request\n@@ -104,6 +105,97 @@ def record(name: str, attributes: dict[str, str | int] | None) -> None:\n     ]\n \n \n+@pytest.mark.asyncio\n+@pytest.mark.parametrize(\n+    \"body\",\n+    [\n+        b'{\"maximum\": 12345678901234567890123}',\n+        b'{\"minimum\": -9223372036854775809}',\n+        b'{\"maximum\": 18446744073709551616}',\n+        b'{\"maximum\": 18446744073709551615}',\n+        b'{\"minimum\": -9223372036854775808}',\n+        b'{\"const\": 9007199254740993}',\n+        b'{\"nested\": {\"list\": [12345678901234567890123, {\"deep\": -9223372036854775809}]}}',\n+        b'{\"maximum\": ' + b\"9\" * 300 + b\"}\",\n+        b'{\"maximum\": ' + b\"9\" * 400 + b\"}\",\n+        rb'{\"text\": \"escaped \\\"quote\\\" and backslash \\\\\", \"maximum\": 18446744073709551616}',\n+    ],\n+)\n+@pytest.mark.parametrize(\"content_type\", [\"application/json\", \"application/x-protobuf\"])\n+async def test_read_request_body_keeps_large_integers_exact(body: bytes, content_type: str) -> None:\n+    request: Final = _starlette_request(body, content"
+        }
+      ]
+    },
+    {
+      "pr_number": 55070,
+      "maintainer_outcome": "merged_clean",
+      "outcome_note": "Cleanly merged fix in prometheus.py and auth_exception_handler.py with matching unit tests in both areas.",
+      "expected_verdict_bucket": "accept",
+      "expected_path_substrings": [],
+      "expected_keywords_any": [],
+      "expected_kg_checks": [],
+      "expect_md_flagged": false,
+      "repository": "BerriAI/litellm",
+      "title": "fix(prometheus): read the proxy failure hook's client ip and user agent from litellm_metadata",
+      "body": "<!-- claude-projects-attribution: {\"github_login\":\"nate-berri\"} -->\n_Requested by **Nate** \u00b7 [project thread](https://claude.ai/code/project/chan_012GpiSrjzBrfDdFUq1gGbWK?thread=cmsg_012GpiSrjzBrfDdFUq1gGbWKAKsqsR9Z3hmFBkGhujZgJU)_\n\n- `async_post_call_failure_hook` read `requester_ip_address` and `user_agent` from `request_data[\"metadata\"]`. On routes that keep the proxy's metadata under `litellm_metadata` (`/v1/messages`), that is the client's own metadata, so `litellm_proxy_failed_requests_metric` and `litellm_proxy_total_requests_metric` were labelled `client_ip=\"None\"`, `user_agent=\"None\"`\n- They are now read from the metadata key `get_metadata_variable_name_from_kwargs` names, as the deployment failure metrics already get them. `model_info` lookup is unchanged\n- Test: the client ip / ",
+      "state": "closed",
+      "merged": true,
+      "head_sha": "0eb69b4294f8c96725e7816ba2ce0d61dfb9432a",
+      "base_sha": "505f16fe8c6c6bb01ac64bd330b7c816ddcb7aab",
+      "author_login": "narmstrong-berri",
+      "files": [
+        {
+          "filename": "litellm/integrations/prometheus.py",
+          "status": "modified",
+          "additions": 5,
+          "deletions": 2,
+          "patch": "@@ -3313,6 +3313,9 @@ async def async_post_call_failure_hook(\n                 proxy_server_request=_logged_fields(request_data.get(\"proxy_server_request\")),\n             )\n             _metadata: Final = _logged_fields(request_data.get(\"metadata\"))\n+            _request_metadata: Final = _logged_fields(\n+                request_data.get(get_metadata_variable_name_from_kwargs(request_data))\n+            )\n             model_id: Final = (\n                 _logged_fields(_metadata.get(\"model_info\")).get(\"id\")\n                 or _logged_fields(request_data.get(\"model_info\")).get(\"id\")\n@@ -3342,8 +3345,8 @@ async def async_post_call_failure_hook(\n                 rate_limit_type=rate_limit_type,\n                 tags=_tags,\n                 route=user_api_key_dict.request_route,\n-                client_ip=_metadata.get(\"requester_ip_address\"),\n-                user_agent=_metadata.get(\"user_agent\"),\n+                client_ip=_request_metadata.get(\"requester_ip_address\"),\n+                user_agent=_request_metadata.get(\"user_agent\"),\n                 model_id=model_id,\n                 api_provider=api_provider,\n                 stream=(str(request_data.get(\"stream\")) if litellm.pro"
+        },
+        {
+          "filename": "litellm/proxy/auth/auth_exception_handler.py",
+          "status": "modified",
+          "additions": 19,
+          "deletions": 14,
+          "patch": "@@ -105,21 +105,23 @@ def _get_spend_logs_metadata(request: Request) -> Mapping[str, object] | None:\n \n \n def _with_client_context(\n-    request_data: dict[str, object], requester_ip: str | None, user_agent: str | None\n+    request_data: dict[str, object], route: str, requester_ip: str | None, user_agent: str | None\n ) -> dict[str, object]:\n     \"\"\"Auth gate rejections are raised before `add_litellm_data_to_request` records the\n-    caller IP and User-Agent, so their failure logs would otherwise carry neither.\"\"\"\n-    key: Final = \"litellm_metadata\" if \"litellm_metadata\" in request_data else \"metadata\"\n-    metadata: Final = request_data.get(key)\n-    base: Final[Mapping[str, object]] = metadata if isinstance(metadata, Mapping) else EMPTY_MAPPING\n-    stamped: Final = {\n-        name: value\n-        for name, value in ((\"requester_ip_address\", requester_ip), (\"user_agent\", user_agent))\n-        if value and not base.get(name)\n-    }\n-    if not stamped:\n-        return request_data\n-    return {**request_data, key: {**base, **stamped}}\n+    caller IP and User-Agent, so their failure logs would otherwise carry neither. Any value\n+    already there came from the client's body, so the"
+        },
+        {
+          "filename": "tests/unit/integrations/test_prometheus_client_ip_user_agent.py",
+          "status": "modified",
+          "additions": 8,
+          "deletions": 4,
+          "patch": "@@ -10,9 +10,11 @@\n \n \n @pytest.mark.asyncio\n-async def test_async_post_call_failure_hook_includes_client_ip_user_agent():\n+@pytest.mark.parametrize(\"metadata_key\", [\"metadata\", \"litellm_metadata\"])\n+async def test_async_post_call_failure_hook_includes_client_ip_user_agent(metadata_key):\n     \"\"\"\n-    Test that async_post_call_failure_hook includes client_ip and user_agent in UserAPIKeyLabelValues\n+    Test that async_post_call_failure_hook includes client_ip and user_agent in UserAPIKeyLabelValues,\n+    read from `litellm_metadata` on the routes that keep the proxy's metadata there (/v1/messages)\n     \"\"\"\n     # Mocking\n     # Mocking\n@@ -29,11 +31,13 @@ async def test_async_post_call_failure_hook_includes_client_ip_user_agent():\n \n     request_data = {\n         \"model\": \"gpt-4\",\n-        \"metadata\": {\n+        metadata_key: {\n             \"requester_ip_address\": \"127.0.0.1\",\n             \"user_agent\": \"test-agent\",\n         },\n     }\n+    if metadata_key == \"litellm_metadata\":\n+        request_data[\"metadata\"] = {\"user_id\": \"client-supplied\"}\n     user_api_key_dict = UserAPIKeyAuth(token=\"test_token\")\n     original_exception = Exception(\"Test exception\")\n \n@@ -231,7 +235,7 @@ def"
+        },
+        {
+          "filename": "tests/unit/proxy/auth/test_auth_exception_handler.py",
+          "status": "modified",
+          "additions": 78,
+          "deletions": 29,
+          "patch": "@@ -226,22 +226,12 @@ async def test_handle_authentication_error_transient_outage_503_keeps_retry_word\n     \"prisma_error\",\n     [\n         DataError(data={\"user_facing_error\": {\"meta\": {\"table\": \"test_table\"}}}),\n-        UniqueViolationError(\n-            data={\"user_facing_error\": {\"meta\": {\"table\": \"test_table\"}}}\n-        ),\n-        ForeignKeyViolationError(\n-            data={\"user_facing_error\": {\"meta\": {\"table\": \"test_table\"}}}\n-        ),\n-        MissingRequiredValueError(\n-            data={\"user_facing_error\": {\"meta\": {\"table\": \"test_table\"}}}\n-        ),\n+        UniqueViolationError(data={\"user_facing_error\": {\"meta\": {\"table\": \"test_table\"}}}),\n+        ForeignKeyViolationError(data={\"user_facing_error\": {\"meta\": {\"table\": \"test_table\"}}}),\n+        MissingRequiredValueError(data={\"user_facing_error\": {\"meta\": {\"table\": \"test_table\"}}}),\n         RawQueryError(data={\"user_facing_error\": {\"meta\": {\"table\": \"test_table\"}}}),\n-        TableNotFoundError(\n-            data={\"user_facing_error\": {\"meta\": {\"table\": \"test_table\"}}}\n-        ),\n-        RecordNotFoundError(\n-            data={\"user_facing_error\": {\"meta\": {\"table\": \"test_table\"}}}\n-        ),\n+        Tab"
+        }
+      ]
+    },
+    {
+      "pr_number": 55080,
+      "maintainer_outcome": "merged_clean",
+      "outcome_note": "Cleanly merged guardrail header fix in generic_guardrail_api.py with matching unit and integration tests.",
+      "expected_verdict_bucket": "accept",
+      "expected_path_substrings": [],
+      "expected_keywords_any": [],
+      "expected_kg_checks": [],
+      "expect_md_flagged": false,
+      "repository": "BerriAI/litellm",
+      "title": "fix(guardrails): drop hop-by-hop headers from generic guardrail request_headers",
+      "body": "<!-- claude-projects-attribution: {\"github_login\":\"nate-berri\"} -->\n_Requested by **Nate** \u00b7 [project thread](https://claude.ai/code/project/chan_012GpiSrjzBrfDdFUq1gGbWK?thread=cmsg_012GpiSrjzBrfDdFUq1gGbWK8617MNDefjYzuZRrEFxes3)_\n\n## Handwritten 1-3 sentence description\n\nGeneric guardrail requests should not send hop-by-hop headers, but the python implementation did so. This removes that, restoring parity with the Rust gateway.\n\n## Caveats (if any)\n\n### Low\n\n- Python-only deployments stop sending `connection: keep-alive` to generic guardrail APIs\n- Wingback docs list `connection` among forwarded values; litellm-docs needs a one-line follow-up\n\n<details>\n<summary>Details</summary>\n\n## TLDR\n\nProblem this solves:\n\n- Guardrail `request_headers` differ with and without the Rust gateway\n- Gate",
+      "state": "closed",
+      "merged": true,
+      "head_sha": "d0dad4ecf8b7636e57e876ddc59c1492a4497ece",
+      "base_sha": "6d8c2e009e512c0932b6577f0fa4dcbaff4528be",
+      "author_login": "narmstrong-berri",
+      "files": [
+        {
+          "filename": "litellm/proxy/guardrails/guardrail_hooks/generic_guardrail_api/generic_guardrail_api.py",
+          "status": "modified",
+          "additions": 49,
+          "deletions": 1,
+          "patch": "@@ -57,7 +57,6 @@\n     {\n         \"host\",\n         \"accept-encoding\",\n-        \"connection\",\n         \"accept\",\n         \"content-type\",\n         \"user-agent\",\n@@ -67,6 +66,20 @@\n     }\n )\n \n+_HOP_BY_HOP_HEADERS: Final = frozenset(\n+    {\n+        \"connection\",\n+        \"keep-alive\",\n+        \"proxy-authenticate\",\n+        \"proxy-authorization\",\n+        \"proxy-connection\",\n+        \"te\",\n+        \"trailer\",\n+        \"transfer-encoding\",\n+        \"upgrade\",\n+    }\n+)\n+\n # Placeholder for headers that exist but are not on the allowlist (we don't expose their value).\n _HEADER_PRESENT_PLACEHOLDER: Final = \"[present]\"\n \n@@ -102,6 +115,36 @@ def _header_value_allowed(\n     return False\n \n \n+_CONNECTION_CANNOT_NAME: Final = frozenset(\n+    {\n+        \"host\",\n+        \"authorization\",\n+        \"cookie\",\n+        \"set-cookie\",\n+        \"www-authenticate\",\n+        \"authentication-info\",\n+        \"api-key\",\n+        \"x-api-key\",\n+        \"litellm-api-key\",\n+        \"x-litellm-api-key\",\n+        \"forwarded\",\n+        \"x-litellm-rust-peer\",\n+    }\n+)\n+_CONNECTION_CANNOT_NAME_PREFIXES: Final = (\"content-\", \"x-forwarded-\", \"sec-websocket-\")\n+\n+\n+def _connection_may_name(header_name: str) -> boo"
+        },
+        {
+          "filename": "tests/integration/observability/test_grayswan_wire.py",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 1,
+          "patch": "@@ -1176,7 +1176,6 @@ def generic_policy(request: Request) -> Reply:\n                 \"request_headers\": {\n                     \"accept\": \"*/*\",\n                     \"accept-encoding\": \"<accept-encoding>\",\n-                    \"connection\": \"keep-alive\",\n                     \"content-length\": \"<length>\",\n                     \"content-type\": \"application/json\",\n                     \"host\": \"<host>\","
+        },
+        {
+          "filename": "tests/unit/proxy/guardrails/guardrail_hooks/test_generic_guardrail_api.py",
+          "status": "modified",
+          "additions": 37,
+          "deletions": 0,
+          "patch": "@@ -32,6 +32,7 @@\n )\n from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.generic_guardrail_api import (\n     _HEADER_PRESENT_PLACEHOLDER,\n+    _sanitize_inbound_headers,  # pyright: ignore[reportPrivateUsage]  # the sanitizer is the unit under test\n )\n from litellm.litellm_core_utils.prompt_templates.factory import _bedrock_converse_messages_pt\n from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails\n@@ -512,6 +513,42 @@ async def test_inbound_headers_and_litellm_version_forwarded_and_sanitized(\n             assert req_headers.get(\"Cookie\") == _HEADER_PRESENT_PLACEHOLDER\n             assert req_headers.get(\"X-Request-Id\") == _HEADER_PRESENT_PLACEHOLDER\n \n+    def test_inbound_hop_by_hop_headers_are_not_forwarded(self):\n+        sanitized: Final = _sanitize_inbound_headers(\n+            {\n+                \"Connection\": \"keep-alive, X-Hop\",\n+                \"Keep-Alive\": \"timeout=5\",\n+                \"X-Hop\": \"per-connection\",\n+                \"Transfer-Encoding\": \"chunked\",\n+                \"Upgrade\": \"h2c\",\n+                \"TE\": \"trailers\",\n+                \"Proxy-Authorization\": \"Basic should-not-forward\",\n+  "
+        }
+      ]
+    },
+    {
+      "pr_number": 55138,
+      "maintainer_outcome": "merged_clean",
+      "outcome_note": "Cleanly merged Redis cache namespace fix with matching SDK and proxy tests.",
+      "expected_verdict_bucket": "accept",
+      "expected_path_substrings": [],
+      "expected_keywords_any": [],
+      "expected_kg_checks": [],
+      "expect_md_flagged": false,
+      "repository": "BerriAI/litellm",
+      "title": "fix(caching): pass cache_params.namespace to the RedisCache the native stores connect from",
+      "body": "## Handwritten 1-3 sentence description\r\n\r\n- rust host is ok. this is python host only bug \r\n\r\n## Caveats (if any)\r\n\r\n### Medium\r\n\r\n- Configs setting `cache_params.namespace` move native keys back under `<namespace>:`\r\n  - Upgrading from v1.110.0 or later splits these counters once\r\n  - Rate limits, cooldowns, router usage, pins, deployment health, auth cache\r\n  - Spend counters reseed from the DB, auth cache refills on miss\r\n  - Mixed pods during the rollout read different auth cache keys\r\n    - A key revoked on a new pod can still serve on an old pod\r\n    - Bounded by the Redis entry TTL, 60s by default (`EX 60` in MONITOR)\r\n    - The same window existed in reverse on the v1.110.0 upgrade\r\n- New regression test lives in `tests/integration`, so it first runs on main after merge\r\n\r\n### Low",
+      "state": "closed",
+      "merged": true,
+      "head_sha": "01f45d9eeb04f128aeddab3274e438a2a245da9f",
+      "base_sha": "d701b3f39bedaedde36a217d5eebd27d7f06d9f6",
+      "author_login": "yujonglee-berri",
+      "files": [
+        {
+          "filename": "litellm/caching/caching.py",
+          "status": "modified",
+          "additions": 2,
+          "deletions": 3,
+          "patch": "@@ -543,6 +543,7 @@ def __init__(\n                     \"port\": port,\n                     \"password\": password,\n                     \"redis_flush_size\": redis_flush_size,\n+                    \"namespace\": namespace,\n                     \"startup_nodes\": redis_startup_nodes,\n                     **kwargs,\n                 }\n@@ -558,6 +559,7 @@ def __init__(\n                     port=port,\n                     password=password,\n                     redis_flush_size=redis_flush_size,\n+                    namespace=namespace,\n                     **kwargs,\n                 )\n         elif type == LiteLLMCacheType.REDIS_SEMANTIC:\n@@ -663,9 +665,6 @@ def __init__(\n         ) and default_in_redis_ttl is not None:\n             self.ttl = default_in_redis_ttl\n \n-        if self.namespace is not None and isinstance(self.cache, RedisCache):\n-            self.cache.namespace = self.namespace\n-\n     # Params whose values carry prompt content. Excluded from semantic-cache\n     # scope keys so differently worded prompts share a bucket and match via\n     # vector similarity rather than being split into per-wording buckets."
+        },
+        {
+          "filename": "litellm/redis/stores/cache_invalidation/__init__.py",
+          "status": "modified",
+          "additions": 2,
+          "deletions": 2,
+          "patch": "@@ -87,8 +87,8 @@ def connect_invalidation(\n     spend_counters: SpendCounterStore,\n     python_caches: PythonCaches,\n ) -> CacheInvalidation | None:\n-    \"\"\"None without a Redis client. ``namespace`` is ``RedisCache.namespace``, which prefixes the channel; the native\n-    client's own namespace misses one assigned to the ``RedisCache`` after it was built. Both stores must be native,\n+    \"\"\"None without a Redis client. ``namespace`` is ``RedisCache.namespace``, which prefixes the channel even when\n+    empty, as main spelled it, while the native client drops an empty namespace from keys. Both stores must be native,\n     since Rust applies each message to them: one that is not raises, so a worker can never run with invalidation\n     silently off.\"\"\"\n     if redis.client is None:"
+        },
+        {
+          "filename": "litellm/rust/crates/redis-store/src/cache_invalidation/mod.rs",
+          "status": "modified",
+          "additions": 2,
+          "deletions": 2,
+          "patch": "@@ -38,8 +38,8 @@ pub struct CacheInvalidation {\n }\n \n impl CacheInvalidation {\n-    /// `namespace` is `RedisCache.namespace`, which main prefixed the channel with. The client's\n-    /// own namespace misses one assigned to the `RedisCache` after it was built.\n+    /// `namespace` is `RedisCache.namespace`, which main prefixed the channel with even when empty.\n+    /// The client's own namespace drops an empty one, as it does for keys.\n     pub fn new(client: RedisClient, namespace: Option<&str>, runtime: Handle) -> Self {\n         Self {\n             channel: channel(namespace).into(),"
+        },
+        {
+          "filename": "litellm/rust/crates/redis-store/tests/cache_invalidation.rs",
+          "status": "modified",
+          "additions": 1,
+          "deletions": 3,
+          "patch": "@@ -134,10 +134,8 @@ async fn arrived<T>(received: &mut BoxStream<'static, T>) -> Option<T> {\n         .flatten()\n }\n \n-// `Cache` assigns `cache_params.namespace` to the `RedisCache` after building it, so the native\n-// client carries none, while main read the channel's prefix off the `RedisCache`\n #[tokio::test]\n-async fn a_namespace_the_client_does_not_carry_prefixes_the_channel_on_the_wire() {\n+async fn the_namespace_it_is_given_prefixes_the_channel_on_the_wire() {\n     const PREFIXED: &str = \"prod:litellm_proxy.auth_cache_invalidation\";\n     let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();\n     let client = connect(&deployment);"
+        },
+        {
+          "filename": "tests/integration/sdk/test_caching_redis_sdk.py",
+          "status": "modified",
+          "additions": 81,
+          "deletions": 0,
+          "patch": "@@ -1,14 +1,21 @@\n import asyncio\n import json\n import os\n+import shutil\n+import subprocess\n import uuid\n+from collections.abc import Iterator\n+from pathlib import Path\n from typing import Final\n from urllib.parse import unquote\n \n import httpx\n import pytest\n import redis\n import respx\n+from integration._support.client import eventually\n+from integration._support.ports import allocate_port\n+from integration._support.process import stop_child\n from integration._support.upstream import _aws_event_frame\n from integration._support.wire import Reply, Request, wire_server\n \n@@ -18,8 +25,11 @@\n from litellm.caching.caching_handler import _PENDING_CACHE_WRITES\n from litellm.caching.dual_cache import DualCache\n from litellm.caching.in_memory_cache import InMemoryCache\n+from litellm.caching.redis_cache import RedisCache\n from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER\n from litellm.proxy.hooks.batch_redis_get import PROXY_BatchRedisRequests\n+from litellm.redis.stores.connection import connect\n+from litellm.redis.stores.sensitive_route_pins import SensitiveRoutePinStore\n \n \n async def _drain_cache_writes() -> None:\n@@ -413,6 +423,77 @@ def test_redis_increment_pip"
+        },
+        {
+          "filename": "tests/unit/proxy/test_proxy_server_endpoints_and_startup.py",
+          "status": "modified",
+          "additions": 1,
+          "deletions": 1,
+          "patch": "@@ -16248,7 +16248,7 @@ def _redis_cache_from_cache_params(namespace: str | None) -> RedisCache:\n         pytest.param(\n             lambda: _redis_cache_from_cache_params(\"rslcns\"),\n             \"rslcns:litellm_proxy.auth_cache_invalidation\",\n-            id=\"cache_params-namespace-assigned-after-the-redis-cache-is-built\",\n+            id=\"cache_params-namespace\",\n         ),\n         pytest.param(\n             lambda: RedisCache(host=\"127.0.0.1\", port=1, namespace=\"rslcns\"),"
+        }
+      ]
+    },
+    {
+      "pr_number": 55127,
+      "maintainer_outcome": "merged_clean",
+      "outcome_note": "Cleanly merged test-only PR in tests/unit/proxy/management_endpoints/management_v1/test_customers.py.",
+      "expected_verdict_bucket": "accept",
+      "expected_path_substrings": [],
+      "expected_keywords_any": [],
+      "expected_kg_checks": [],
+      "expect_md_flagged": false,
+      "repository": "BerriAI/litellm",
+      "title": "test(customers): pin the clock in the two budget reset window tests",
+      "body": "## Handwritten 1-3 sentence description\n\n[insert handwritten description here]\n\n<details>\n<summary>Details</summary>\n\n## TLDR\n\nProblem this solves:\n\n- Two customer budget tests fail on main near a month's end\n- They block the required `unit passed` check on every PR today\n\nHow it solves it:\n\n- Both tests run at a fixed mid-month instant with `time_machine`\n\n## Pre-Submission checklist\n\n**Please complete all items before asking a LiteLLM maintainer to review your PR**\n\n- [x] I have added meaningful tests\n- [x] The handful of test files covering my change pass locally, e.g. `uv run pytest tests/unit/<your_test_file>.py -v`. Leave the suites (`make test-unit-*`, `make test-unit`) to CI: it finishes in ~15 minutes where a laptop takes an hour or more\n- [ ] My PR passes all required CI/CD check",
+      "state": "closed",
+      "merged": true,
+      "head_sha": "f3f198e18065f04a76b0fca6d2fdde4f904dd4d4",
+      "base_sha": "505f16fe8c6c6bb01ac64bd330b7c816ddcb7aab",
+      "author_login": "yujonglee-berri",
+      "files": [
+        {
+          "filename": "tests/unit/proxy/management_endpoints/management_v1/test_customers.py",
+          "status": "modified",
+          "additions": 6,
+          "deletions": 1,
+          "patch": "@@ -1,9 +1,10 @@\n import asyncio\n from collections.abc import Mapping\n-from datetime import datetime, timedelta\n+from datetime import datetime, timedelta, timezone\n from typing import TYPE_CHECKING, Final, cast\n \n import pytest\n+import time_machine\n from fastapi import FastAPI, Request\n from fastapi.testclient import TestClient\n from prisma.errors import DataError, RawQueryError, TransactionExpiredError\n@@ -27,6 +28,8 @@\n     Table,\n )\n \n+MID_MONTH: Final = datetime(2026, 6, 10, 12, tzinfo=timezone.utc)\n+\n if TYPE_CHECKING:\n     from prisma import Prisma\n \n@@ -1752,6 +1755,7 @@ def test_customer_org_upsert_merges_templates_without_replacing_customer_member_\n     assert inherited.json()[\"effective_budget\"][\"max_budget\"] == 200\n \n \n+@time_machine.travel(MID_MONTH)\n def test_resubmitting_a_templates_duration_keeps_its_reset_clock() -> None:\n     \"\"\"An edit that repeats the duration a template already runs must not push its window out: the reset job\n     owes that window a clearing, and a re-stamped clock would skip it. A changed duration starts a new window.\"\"\"\n@@ -1796,6 +1800,7 @@ def test_resubmitting_a_templates_duration_keeps_its_reset_clock() -> None:\n     assert rewound.json()["
+        }
+      ]
+    }
+  ]
+}
