@@ -805,5 +805,73 @@ class RealSDKAndOtelEndToEndSmokeTests(unittest.TestCase):
         self.assertEqual(dict(llm.attributes or {}).get(tracing.OPENINFERENCE_SESSION_ID_ATTR), sid)
 
 
+@unittest.skipUnless(HAS_AGENTS_AND_LITELLM, "openai-agents/litellm not installed")
+class ModelFailureDoesNotCountAsPostedReviewTests(unittest.TestCase):
+    """2026-11-30 2:08 PM ET (#50839, thread 1576940798963089419): every model call failed, Aria posted
+    only "the model call failed. try /recheck in a bit.", yet the run was recorded as a posted review
+    (status=posted, last_reviewed_at set), so /recheck was cooldown-blocked and recovery treated it as done."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.config = _make_config(self._tmp.name)
+        self.store = Store(self.config.roles_db_path)
+        tracing._reset_tracing_state()
+        review_job.reset_plan_dedupe_for_tests()
+        self.thread_id = "1576940798963089419"
+        self.store.save_review_thread(
+            repository="BerriAI/litellm",
+            number=55104,
+            channel_id="333333333333333333",
+            message_id=self.thread_id,
+            thread_id=self.thread_id,
+            created_at="2026-11-30T12:39:44Z",
+        )
+
+    def tearDown(self) -> None:
+        tracing._reset_tracing_state()
+        self.store.close()
+        self._tmp.cleanup()
+
+    def test_model_error_posts_note_in_thread_but_is_not_recorded_as_a_finished_review(self) -> None:
+        import litellm
+
+        posts: list[tuple[str, str]] = []
+
+        async def failing_acompletion(*args, **kwargs):
+            model = str(kwargs.get("model") or "")
+            raise litellm.NotFoundError(
+                message=f"AnthropicException - not_found_error: model: {model} was not found",
+                model=model,
+                llm_provider="anthropic",
+            )
+
+        def fake_post(channel_id, _token, payload, **_kw):
+            posts.append((str(channel_id), str((payload or {}).get("content") or "")))
+            return {"id": f"15770389380303504{len(posts):02d}"}
+
+        with (
+            mock.patch.object(litellm, "acompletion", side_effect=failing_acompletion),
+            mock.patch.object(review_agent, "_snapshot", return_value=_make_snapshot(55104)),
+            mock.patch.object(review_agent, "_files", return_value=[]),
+            mock.patch.object(review_agent, "post_message", side_effect=fake_post),
+            mock.patch.object(review_job, "post_message", side_effect=fake_post),
+            mock.patch.object(review_job, "fetch_recent_messages", return_value=[]),
+            mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}),
+        ):
+            first = review_job.perform_review(self.config, self.store, 55104, source="recheck")
+            second = review_job.perform_review(self.config, self.store, 55104, source="recheck")
+
+        self.assertEqual(first["status"], "error")
+        self.assertFalse(first["verdict_posted"])
+        self.assertEqual(first["thread_id"], self.thread_id)
+        self.assertIn("model call failed", first["detail"])
+        notes = [text for channel, text in posts if channel == self.thread_id]
+        self.assertTrue(any("model call failed" in text for text in notes), posts)
+        record = self.store.review_thread("BerriAI/litellm", 55104)
+        self.assertFalse(record.get("last_reviewed_at"))
+        # "try /recheck in a bit" must actually work: no cooldown after a failed run.
+        self.assertNotEqual(second["status"], "cooldown", second)
+
+
 if __name__ == "__main__":
     unittest.main()
