@@ -1,0 +1,152 @@
+name: Build LiteLLM Knowledge Graph
+
+on:
+  schedule:
+    - cron: '30 4 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild and republish even if BerriAI/litellm commit_sha is unchanged'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: litellm-kg-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    name: Build and publish LiteLLM KG
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out code without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Check upstream BerriAI/litellm commit SHA
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: litellm-kg-latest
+          FORCE_BUILD: ${{ inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_SHA=$(python3 - <<'PY'
+          import os
+          from aria.pr_review.kg_builder import resolve_remote_head_sha
+          print(resolve_remote_head_sha("BerriAI/litellm", "main", github_token=os.environ.get("GH_TOKEN") or None))
+          PY
+          )
+          CURRENT_SCHEMA=$(python3 -c 'from aria.pr_review.kg_builder import KG_SCHEMA_VERSION; print(KG_SCHEMA_VERSION)')
+
+          EXISTING_SHA=""
+          EXISTING_SCHEMA=""
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if gh release download "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --pattern "litellm_kg_manifest.json" \
+              --output /tmp/existing_manifest.json \
+              --clobber >/dev/null 2>&1; then
+              EXISTING_SHA=$(python3 - <<'PY' 2>/dev/null || true
+          import json
+          with open("/tmp/existing_manifest.json", encoding="utf-8") as fh:
+              data = json.load(fh)
+          print(str(data.get("commit_sha", "")).strip().lower())
+          PY
+          )
+              EXISTING_SCHEMA=$(python3 - <<'PY' 2>/dev/null || true
+          import json
+          with open("/tmp/existing_manifest.json", encoding="utf-8") as fh:
+              data = json.load(fh)
+          print(str(data.get("schema_version", "")).strip())
+          PY
+          )
+            fi
+          fi
+
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE_BUILD" != "true" ] && [ "$EXISTING_SHA" = "$UPSTREAM_SHA" ] && [ "$EXISTING_SCHEMA" = "$CURRENT_SCHEMA" ]; then
+            echo "BerriAI/litellm main commit_sha ($UPSTREAM_SHA) and schema_version ($CURRENT_SCHEMA) unchanged; skipping build and publish."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Will build and publish LiteLLM KG for $UPSTREAM_SHA (previous: ${EXISTING_SHA:-none})."
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build, gzip, and write manifest
+        if: steps.check.outputs.should_publish == 'true'
+        env:
+          UPSTREAM_SHA: ${{ steps.check.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 scripts/build_litellm_kg.py \
+            --output dist/litellm_kg.db \
+            --repository BerriAI/litellm \
+            --branch main \
+            --commit-sha "$UPSTREAM_SHA" \
+            --gzip-output dist/litellm_kg.db.gz \
+            --manifest-output dist/litellm_kg_manifest.json
+          cat dist/litellm_kg_manifest.json
+
+      - name: Publish rolling release assets
+        if: steps.check.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: litellm-kg-latest
+          TARGET_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          set -euo pipefail
+          NOTES=$(python3 - <<'PY'
+          import json
+          with open("dist/litellm_kg_manifest.json", encoding="utf-8") as fh:
+              m = json.load(fh)
+          repo = m.get("repository", "BerriAI/litellm")
+          branch = m.get("branch", "main")
+          sha = m["commit_sha"]
+          built_at = m["built_at"]
+          size = m["size"]
+          gzip_size = m.get("gzip_size", 0)
+          digest = m["sha256"]
+          print(
+              "Automated LiteLLM codebase knowledge graph snapshot.\n\n"
+              f"- Repository: `{repo}` (`{branch}`)\n"
+              f"- Commit SHA: `{sha}`\n"
+              f"- Built at: `{built_at}`\n"
+              f"- SQLite size: `{size}` bytes\n"
+              f"- Gzip size: `{gzip_size}` bytes\n"
+              f"- SQLite SHA-256: `{digest}`"
+          )
+          PY
+          )
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Upload the archive before the manifest so readers never observe a manifest pointing to stale bytes.
+            gh release upload "$RELEASE_TAG" dist/litellm_kg.db.gz --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$RELEASE_TAG" dist/litellm_kg_manifest.json --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "LiteLLM Knowledge Graph (latest)" \
+              --notes "$NOTES" \
+              --latest=false
+          else
+            gh release create "$RELEASE_TAG" \
+              dist/litellm_kg.db.gz \
+              dist/litellm_kg_manifest.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$TARGET_BRANCH" \
+              --title "LiteLLM Knowledge Graph (latest)" \
+              --notes "$NOTES" \
+              --latest=false
+          fi

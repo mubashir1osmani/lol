@@ -1721,11 +1721,17 @@ def refresh_knowledge_graph(
     force: bool = False,
     now: datetime | None = None,
     builder_fn=None,
+    opener=None,
 ) -> bool:
-    """Ensure the LiteLLM knowledge graph is built on boot and refreshed on schedule.
+    """Refresh the LiteLLM knowledge graph on boot and on schedule.
 
-    Returns True if a refresh was started (or completed synchronously when ``background=False``),
-    False if disabled, fresh, or already in progress.
+    Defaults to ``KG_BUILD_MODE=download`` (fetches the public manifest and
+    stream-downloads the prebuilt gzipped SQLite artifact). In-process building
+    is only used when ``KG_BUILD_MODE=local`` (or ``builder_fn`` is provided).
+
+    Returns True if a refresh was started (or completed synchronously when
+    ``background=False``), False if disabled, fresh (in local mode), or already
+    in progress.
     """
     global _kg_refresh_inflight
 
@@ -1734,9 +1740,13 @@ def refresh_knowledge_graph(
         return False
 
     db_path = Path(getattr(config, "kg_db_path", DEFAULT_KG_DB_PATH) or DEFAULT_KG_DB_PATH)
-    refresh_hours = int(getattr(config, "kg_refresh_hours", DEFAULT_KG_REFRESH_HOURS) or DEFAULT_KG_REFRESH_HOURS)
-    if not force and not is_kg_stale(db_path, refresh_hours=refresh_hours, now=now):
-        return False
+    build_mode = str(getattr(config, "kg_build_mode", "download") or "download").strip().lower()
+    use_local_builder = builder_fn is not None or build_mode == "local"
+
+    if use_local_builder:
+        refresh_hours = int(getattr(config, "kg_refresh_hours", DEFAULT_KG_REFRESH_HOURS) or DEFAULT_KG_REFRESH_HOURS)
+        if not force and not is_kg_stale(db_path, refresh_hours=refresh_hours, now=now):
+            return False
 
     with _kg_refresh_lock:
         if _kg_refresh_inflight:
@@ -1746,6 +1756,29 @@ def refresh_knowledge_graph(
     def _run() -> None:
         global _kg_refresh_inflight
         try:
+            if not use_local_builder:
+                from aria.pr_review.kg_downloader import (
+                    DEFAULT_KG_ARTIFACT_URL,
+                    DEFAULT_KG_MANIFEST_URL,
+                    download_knowledge_graph,
+                )
+
+                manifest_url = str(
+                    getattr(config, "kg_manifest_url", DEFAULT_KG_MANIFEST_URL) or DEFAULT_KG_MANIFEST_URL
+                )
+                artifact_url = str(
+                    getattr(config, "kg_artifact_url", DEFAULT_KG_ARTIFACT_URL) or DEFAULT_KG_ARTIFACT_URL
+                )
+                dl_kwargs: dict = {
+                    "manifest_url": manifest_url,
+                    "artifact_url": artifact_url,
+                    "force": force,
+                }
+                if opener is not None:
+                    dl_kwargs["opener"] = opener
+                download_knowledge_graph(db_path, **dl_kwargs)
+                return
+
             repo = str(getattr(config, "github_repository", "BerriAI/litellm") or "BerriAI/litellm")
             branch = str(getattr(config, "kg_branch", DEFAULT_KG_BRANCH) or DEFAULT_KG_BRANCH)
             mirror_path = str(getattr(config, "litellm_mirror_path", "") or "").strip()
