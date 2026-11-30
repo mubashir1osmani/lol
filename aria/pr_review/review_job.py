@@ -865,10 +865,39 @@ def _source_message_id(payload: dict) -> str | None:
     return None
 
 
+def _recheck_record_from_conversation(config: Config, store: Store, payload: dict) -> tuple[dict | None, str]:
+    """/recheck in a thread Aria doesn't track yet: find the PR in the conversation and adopt the thread."""
+    channel = payload.get("channel") if isinstance(payload.get("channel"), dict) else {}
+    thread_id = str(channel.get("id") or payload.get("channel_id") or "")
+    if channel.get("type") not in {10, 11, 12} or not is_discord_id(thread_id):
+        return None, "run /recheck inside a pr review thread, or drop the berriai/litellm pull url."
+    user = (payload.get("member") or {}).get("user") or payload.get("user") or {}
+    pseudo = {
+        "id": "",
+        "channel_id": thread_id,
+        "parent_id": str(channel.get("parent_id") or ""),
+        "is_thread": True,
+        "author": {"id": str(user.get("id") or ""), "bot": False},
+        "content": "recheck",
+    }
+    records = resolve_thread_review_records(config, store, pseudo)
+    if records:
+        return records[0], ""
+    lookup = pseudo.get("_pr_lookup")
+    if getattr(lookup, "ambiguous", False):
+        from aria.pr_review.pr_lookup import ambiguous_reply
+
+        return None, ambiguous_reply(lookup.candidate_numbers)
+    return None, _ASK_FOR_PR_LINK_TEXT
+
+
 def _recheck_command(config: Config, store: Store, payload: dict) -> dict:
     record = review_record_for_command(config, store, payload)
     if not record:
-        return _ephemeral("run /recheck inside a pr review thread.")
+        record, detail = _recheck_record_from_conversation(config, store, payload)
+        if not record:
+            logging.info("/recheck in %s: %s", payload.get("channel_id"), detail)
+            return _ephemeral(detail)
     _ack(config, payload.get("channel_id"), _source_message_id(payload), payload)
     remaining = cooldown_remaining(record, config.review_cooldown_seconds, datetime.now(UTC))
     if remaining:
@@ -1296,48 +1325,27 @@ def adopt_thread_for_review(
     A PR that already has a review thread elsewhere is only moved here on an explicit review ask.
     """
     from aria.core.tracing import log_decision
+    from aria.pr_review.pr_lookup import PRLookup, find_pr_references, lookup_conversation_prs, message_text
 
     if not is_discord_id(thread_id):
         return []
     repo = config.github_repository
-    text = str(message.get("content") or "")
     review_ask = _is_thread_review_ask(config, message)
-    numbers = _extract_pr_numbers_from_text(text, repo, allow_hash=review_ask)
-    found_in = "message"
-    token = config.discord_token
-    if not numbers and review_ask and token:
-        candidates: list[dict] = []
-        starter_ids = [pid for pid in (parent_id, thread_id) if is_discord_id(pid)]
-        for channel in starter_ids:
-            try:
-                fetched = fetch_message(str(channel), thread_id, token)
-            except Exception as error:
-                logging.debug("No starter message %s in %s while adopting thread: %s", thread_id, channel, error)
-                continue
-            if isinstance(fetched, dict) and fetched.get("id"):
-                candidates.append(fetched)
-                break
-        try:
-            history = fetch_recent_messages(thread_id, token, limit=50)
-        except Exception as error:
-            logging.warning("Could not read thread %s history while adopting it for review: %s", thread_id, error)
-            history = []
-        candidates.extend(reversed(history))  # oldest first, so the thread's original PR wins
-        for msg in candidates:
-            if not isinstance(msg, dict) or (msg.get("author") or {}).get("bot"):
-                continue
-            for num in _extract_pr_numbers_from_text(str(msg.get("content") or ""), repo, allow_hash=False):
-                if num not in numbers:
-                    numbers.append(num)
-        found_in = "thread_history"
-        if not numbers:
-            try:
-                info = fetch_channel(thread_id, token)
-                name = str(info.get("name") or "") if isinstance(info, dict) else ""
-            except Exception:
-                name = ""
-            numbers = _extract_pr_numbers_from_text(name, repo, allow_hash=True)
-            found_in = "thread_name"
+    if review_ask:
+        lookup = lookup_conversation_prs(
+            config,
+            {**message, "channel_id": thread_id, "parent_id": parent_id or message.get("parent_id") or ""},
+            store=None,
+            fetch_recent=fetch_recent_messages,
+            fetch_one=fetch_message,
+            fetch_chan=fetch_channel,
+        )
+    else:
+        strong = [n for n, is_strong in find_pr_references(message_text(message), repo, allow_bare=False) if is_strong]
+        lookup = PRLookup(strong[:3], "message") if strong else PRLookup()
+    message["_pr_lookup"] = lookup
+    numbers = list(lookup.numbers)
+    found_in = lookup.source or "none"
     numbers = numbers[:3]
     if not numbers:
         return []
@@ -1396,25 +1404,42 @@ def resolve_thread_review_records(config: Config, store: Store, message: dict) -
 
 def _ask_for_pr_link(config: Config, message: dict) -> None:
     from aria.core.tracing import log_decision
+    from aria.pr_review.pr_lookup import ambiguous_reply
 
     channel_id = str(message.get("channel_id") or "")
     message_id = str(message.get("id") or "")
-    log_decision(
-        "review_thread_needs_pr",
-        "Skipping review in thread %s: no PR on record or in thread history; asking for the PR link (message %s)",
-        channel_id or "unknown",
-        message_id or "unknown",
-        attributes={"discord.thread_id": channel_id, "review.skip_reason": "missing_pr_url"},
-    )
+    lookup = message.get("_pr_lookup")
+    candidates = list(getattr(lookup, "candidate_numbers", []) or []) if getattr(lookup, "ambiguous", False) else []
+    if candidates:
+        log_decision(
+            "review_thread_ambiguous_pr",
+            "Not reviewing in %s yet: several PRs in the conversation (%s); asking which one (message %s)",
+            channel_id or "unknown",
+            ", ".join(f"#{n}" for n in candidates[:5]),
+            message_id or "unknown",
+            attributes={"discord.thread_id": channel_id, "review.skip_reason": "ambiguous_pr", "review.pr_candidates": candidates[:5]},
+        )
+        text = ambiguous_reply(candidates)
+    else:
+        log_decision(
+            "review_thread_needs_pr",
+            "Skipping review in thread %s: no PR on record or anywhere in the conversation; asking for the PR link (message %s)",
+            channel_id or "unknown",
+            message_id or "unknown",
+            attributes={"discord.thread_id": channel_id, "review.skip_reason": "missing_pr_url"},
+        )
+        text = _ASK_FOR_PR_LINK_TEXT
     if is_discord_id(channel_id) and config.discord_token:
         _ack(config, channel_id, message_id or None, message)
-        _post(channel_id, config.discord_token, _ASK_FOR_PR_LINK_TEXT)
+        _post(channel_id, config.discord_token, text)
 
 
 def is_thread_review_request(config: Config, message: dict) -> bool:
     """Deterministic: a thread message that names a BerriAI/litellm PR or explicitly asks Aria to (re)review."""
+    from aria.pr_review.pr_lookup import find_pr_references, message_text
+
     text = str(message.get("content") or "")
-    if _extract_pr_numbers_from_text(text, config.github_repository, allow_hash=False):
+    if any(strong for _n, strong in find_pr_references(message_text(message), config.github_repository, allow_bare=False)):
         return True
     if wants_recheck(text):
         return True
@@ -2150,7 +2175,11 @@ def _handle_thread_message_body(
             "phrase" if recheck_by_phrase
             else ("bot_mention" if recheck_by_mention else f"plan:{plan.intent}")
         )
-        if plan.pr_numbers:
+        lookup = message.get("_pr_lookup")
+        lookup_nums = list(getattr(lookup, "numbers", []) or [])
+        if lookup_nums:
+            target_nums = [n for n in lookup_nums if n in known_nums] or list(known_nums)
+        elif plan.pr_numbers:
             target_nums = list(plan.pr_numbers)
         elif matched:
             target_nums = [int(rec["number"]) for rec in matched]
@@ -2363,9 +2392,38 @@ def _handle_review_channel_message_body(
     )
     asked = bool(plan.should_act)
     numbers = list(plan.pr_numbers)
+    lookup = None
+    if asked and not numbers:
+        from dataclasses import replace as _replace
+
+        from aria.pr_review.pr_lookup import ambiguous_reply, lookup_conversation_prs
+
+        lookup = lookup_conversation_prs(
+            config,
+            {**message, "channel_id": channel_id},
+            store=store,
+            fetch_recent=fetch_recent_messages,
+            fetch_one=fetch_message,
+            fetch_chan=fetch_channel,
+            history_limit=25,
+        )
+        if lookup.numbers:
+            numbers = list(lookup.numbers)
+            plan = _replace(plan, pr_numbers=tuple(numbers))
+            logging.info(
+                "Review ask %s in channel %s had no PR link; using %s from %s",
+                message_id, channel_id, ", ".join(f"#{n}" for n in numbers), lookup.source,
+            )
     if asked and not numbers:
         _ack(config, channel_id, message_id, message)
-        _post(channel_id, config.discord_token, "drop the berriai/litellm pull url and i'll open a review thread.")
+        if lookup is not None and lookup.ambiguous:
+            reply = ambiguous_reply(lookup.candidate_numbers)
+            skip_reason = "ambiguous_pr"
+        else:
+            reply = "drop the berriai/litellm pull url and i'll open a review thread."
+            skip_reason = "missing_pr_url"
+        logging.info("Review ask %s in channel %s: no single PR found (%s); asking", message_id, channel_id, skip_reason)
+        _post(channel_id, config.discord_token, reply)
         outcome = {
             "asked": True,
             "numbers": [],
@@ -2377,7 +2435,7 @@ def _handle_review_channel_message_body(
         current_span().set_attributes({
             "review.request_detected": True,
             "review.pr_numbers": [],
-            "review.skip_reason": "missing_pr_url",
+            "review.skip_reason": skip_reason,
         })
         return outcome
 
