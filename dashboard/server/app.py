@@ -48,6 +48,7 @@ from dashboard.server.worker_client import (
     WorkerApiClient,
     WorkerApiConfigError,
     WorkerApiError,
+    WorkerRestartingError,
     load_worker_api_settings,
 )
 
@@ -143,6 +144,17 @@ def create_app(
             return None, None
         return WorkerApiClient(settings), None
 
+    def _worker_restarting_response(err: WorkerRestartingError) -> JSONResponse:
+        payload = err.to_payload()
+        return _add_security_headers(
+            JSONResponse(
+                payload,
+                status_code=503,
+                headers={"Retry-After": str(payload["retry_after"])},
+            ),
+            is_api=True,
+        )
+
     def _load_todo() -> dict[str, Any]:
         repo = repository_from_env(_current_env())
         worker, worker_config_error = _resolve_worker_client()
@@ -156,6 +168,8 @@ def create_app(
                     now=_todo_now(),
                     github_lookup=_github_lookup(),
                 )
+            except WorkerRestartingError:
+                raise
             except WorkerApiError as err:
                 log.warning("Dashboard Todo worker API request failed: %s", err)
                 return unavailable_todo(repo, f"Worker API unavailable: {err}")
@@ -185,6 +199,8 @@ def create_app(
                     days=days,
                     fallback_guild_id=gid,
                 )
+            except WorkerRestartingError:
+                raise
             except WorkerApiError as err:
                 log.warning("Dashboard Insights worker API request failed: %s", err)
                 return unavailable_insights(
@@ -393,6 +409,9 @@ def create_app(
             return unauthorized
         try:
             payload = await asyncio.to_thread(_load_todo)
+        except WorkerRestartingError as err:
+            log.info("Dashboard Todo worker API restarting (%s)", err.reason_code)
+            return _worker_restarting_response(err)
         except ValueError as err:
             return _add_security_headers(
                 JSONResponse({"detail": str(err)}, status_code=400),
@@ -417,6 +436,9 @@ def create_app(
             )
         try:
             payload = await asyncio.to_thread(_load_insights, parsed_days)
+        except WorkerRestartingError as err:
+            log.info("Dashboard Insights worker API restarting (%s)", err.reason_code)
+            return _worker_restarting_response(err)
         except ValueError as err:
             return _add_security_headers(
                 JSONResponse({"detail": str(err)}, status_code=400),
@@ -486,6 +508,9 @@ def create_app(
                     JSONResponse({"detail": str(err)}, status_code=400),
                     is_api=True,
                 )
+            except WorkerRestartingError as err:
+                log.info("Dashboard Todo claim worker API restarting (%s)", err.reason_code)
+                return _worker_restarting_response(err)
             except WorkerApiError as err:
                 log.warning("Dashboard Todo claim worker API request failed: %s", err)
                 return _add_security_headers(
@@ -543,6 +568,9 @@ def create_app(
                     JSONResponse({"detail": str(err)}, status_code=400),
                     is_api=True,
                 )
+            except WorkerRestartingError as err:
+                log.info("Dashboard Todo release worker API restarting (%s)", err.reason_code)
+                return _worker_restarting_response(err)
             except WorkerApiError as err:
                 log.warning("Dashboard Todo release worker API request failed: %s", err)
                 return _add_security_headers(

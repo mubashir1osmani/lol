@@ -9,6 +9,7 @@ import Json.Decode as Decode exposing (Decoder)
 import Json.Encode as Encode
 import Svg exposing (Svg)
 import Svg.Attributes as SvgAttr
+import Time
 
 
 -- MAIN
@@ -19,7 +20,7 @@ main =
     Browser.element
         { init = init
         , update = update
-        , subscriptions = \_ -> Sub.none
+        , subscriptions = subscriptions
         , view = view
         }
 
@@ -182,9 +183,19 @@ type alias TodoPayload =
     }
 
 
+type alias RestartingState =
+    { retryAfterSeconds : Int
+    , countdownSeconds : Int
+    , elapsedSeconds : Int
+    , attempts : Int
+    , requestInFlight : Bool
+    }
+
+
 type TodoRemote
     = TodoIdle
     | TodoLoading
+    | TodoRestarting RestartingState
     | TodoLoaded TodoPayload
     | TodoFailed String
 
@@ -250,6 +261,7 @@ type alias InsightsPayload =
 type InsightsRemote
     = InsightsIdle
     | InsightsLoading
+    | InsightsRestarting RestartingState
     | InsightsLoaded InsightsPayload
     | InsightsFailed String
 
@@ -317,12 +329,134 @@ type Msg
     | SelectInsightsDays Int
     | HoverInsights InsightsChart Int
     | ClearHoverInsights
+    | RestartingTick
 
 
 type ApiError
     = Unauthorized
+    | WorkerRestarting Int
     | ServerMessage Int String
     | NetworkProblem String
+
+
+defaultRestartRetrySeconds : Int
+defaultRestartRetrySeconds =
+    10
+
+
+maxRestartingSeconds : Int
+maxRestartingSeconds =
+    180
+
+
+restartingTimeoutMessage : String
+restartingTimeoutMessage =
+    "Aria is still redeploying or unreachable after 3 minutes. Please try again."
+
+
+initRestartingState : Int -> RestartingState
+initRestartingState retryAfter =
+    let
+        clamped =
+            clamp 1 60 retryAfter
+    in
+    { retryAfterSeconds = clamped
+    , countdownSeconds = clamped
+    , elapsedSeconds = 0
+    , attempts = 1
+    , requestInFlight = False
+    }
+
+
+nextRestartingAfterResponse :
+    Maybe RestartingState
+    -> Int
+    -> (RestartingState -> remote)
+    -> (String -> remote)
+    -> remote
+nextRestartingAfterResponse existing retryAfter toRestarting toFailed =
+    let
+        clamped =
+            clamp 1 60 retryAfter
+    in
+    case existing of
+        Just state ->
+            if state.elapsedSeconds >= maxRestartingSeconds then
+                toFailed restartingTimeoutMessage
+
+            else
+                toRestarting
+                    { state
+                        | retryAfterSeconds = clamped
+                        , countdownSeconds = clamped
+                        , attempts = state.attempts + 1
+                        , requestInFlight = False
+                    }
+
+        Nothing ->
+            toRestarting (initRestartingState clamped)
+
+
+stepRestarting :
+    RestartingState
+    -> Cmd Msg
+    -> (RestartingState -> remote)
+    -> (String -> remote)
+    -> ( remote, Cmd Msg )
+stepRestarting state retryCmd toRestarting toFailed =
+    let
+        nextElapsed =
+            state.elapsedSeconds + 1
+    in
+    if state.requestInFlight then
+        ( toRestarting { state | elapsedSeconds = nextElapsed }, Cmd.none )
+
+    else if nextElapsed >= maxRestartingSeconds then
+        ( toFailed restartingTimeoutMessage, Cmd.none )
+
+    else if state.countdownSeconds <= 1 then
+        ( toRestarting
+            { state
+                | elapsedSeconds = nextElapsed
+                , countdownSeconds = 0
+                , requestInFlight = True
+            }
+        , retryCmd
+        )
+
+    else
+        ( toRestarting
+            { state
+                | elapsedSeconds = nextElapsed
+                , countdownSeconds = state.countdownSeconds - 1
+            }
+        , Cmd.none
+        )
+
+
+subscriptions : Model -> Sub Msg
+subscriptions model =
+    if model.authState /= Authenticated then
+        Sub.none
+
+    else
+        let
+            needsTick =
+                case ( model.tab, model.todo, model.insights ) of
+                    ( Todo, TodoRestarting _, _ ) ->
+                        True
+
+                    ( Insights, _, InsightsRestarting _ ) ->
+                        True
+
+                    _ ->
+                        False
+        in
+        if needsTick then
+            Time.every 1000 (\_ -> RestartingTick)
+
+        else
+            Sub.none
 
 
 
@@ -404,6 +538,14 @@ update msg model =
             , Cmd.none
             )
 
+        GotDashboard (Err (WorkerRestarting _)) ->
+            ( { model
+                | authState = Authenticated
+                , dashboard = Failed "Aria is redeploying, this usually takes about a minute."
+              }
+            , Cmd.none
+            )
+
         GotDashboard (Err (NetworkProblem detail)) ->
             ( { model
                 | authState = Authenticated
@@ -447,6 +589,14 @@ update msg model =
             ( { model
                 | loginSubmitting = False
                 , loginError = Just detail
+              }
+            , Cmd.none
+            )
+
+        GotLogin (Err (WorkerRestarting _)) ->
+            ( { model
+                | loginSubmitting = False
+                , loginError = Just "Aria is redeploying, please try again in a minute."
               }
             , Cmd.none
             )
@@ -515,12 +665,40 @@ update msg model =
         RefreshNow ->
             case model.tab of
                 Todo ->
-                    ( { model | todo = TodoLoading, todoError = Nothing }, fetchTodo )
+                    case model.todo of
+                        TodoRestarting state ->
+                            if state.requestInFlight then
+                                ( model, Cmd.none )
+
+                            else
+                                ( { model
+                                    | todo = TodoRestarting { state | requestInFlight = True, countdownSeconds = 0 }
+                                    , todoError = Nothing
+                                  }
+                                , fetchTodo
+                                )
+
+                        _ ->
+                            ( { model | todo = TodoLoading, todoError = Nothing }, fetchTodo )
 
                 Insights ->
-                    ( { model | insights = InsightsLoading, insightsHover = Nothing }
-                    , fetchInsights model.insightsDays
-                    )
+                    case model.insights of
+                        InsightsRestarting state ->
+                            if state.requestInFlight then
+                                ( model, Cmd.none )
+
+                            else
+                                ( { model
+                                    | insights = InsightsRestarting { state | requestInFlight = True, countdownSeconds = 0 }
+                                    , insightsHover = Nothing
+                                  }
+                                , fetchInsights model.insightsDays
+                                )
+
+                        _ ->
+                            ( { model | insights = InsightsLoading, insightsHover = Nothing }
+                            , fetchInsights model.insightsDays
+                            )
 
                 Reviews ->
                     ( { model | dashboard = Loading, hoveredDayIndex = Nothing }
@@ -549,6 +727,18 @@ update msg model =
                         TodoFailed _ ->
                             ( { model | tab = Todo, todo = TodoLoading, todoError = Nothing }, fetchTodo )
 
+                        TodoRestarting state ->
+                            if state.requestInFlight then
+                                ( { model | tab = Todo }, Cmd.none )
+
+                            else
+                                ( { model
+                                    | tab = Todo
+                                    , todo = TodoRestarting { state | requestInFlight = True, countdownSeconds = 0 }
+                                  }
+                                , fetchTodo
+                                )
+
                         _ ->
                             ( { model | tab = Todo }, Cmd.none )
 
@@ -564,6 +754,18 @@ update msg model =
                             , fetchInsights model.insightsDays
                             )
 
+                        InsightsRestarting state ->
+                            if state.requestInFlight then
+                                ( { model | tab = Insights }, Cmd.none )
+
+                            else
+                                ( { model
+                                    | tab = Insights
+                                    , insights = InsightsRestarting { state | requestInFlight = True, countdownSeconds = 0 }
+                                  }
+                                , fetchInsights model.insightsDays
+                                )
+
                         _ ->
                             ( { model | tab = Insights }, Cmd.none )
 
@@ -572,6 +774,24 @@ update msg model =
 
         GotTodo (Err Unauthorized) ->
             ( { model | authState = Unauthenticated, todo = TodoIdle, claimBusy = Nothing, loginSubmitting = False }, Cmd.none )
+
+        GotTodo (Err (WorkerRestarting retryAfter)) ->
+            let
+                existing =
+                    case model.todo of
+                        TodoRestarting state ->
+                            Just state
+
+                        _ ->
+                            Nothing
+            in
+            ( { model
+                | authState = Authenticated
+                , todo = nextRestartingAfterResponse existing retryAfter TodoRestarting TodoFailed
+                , claimBusy = Nothing
+              }
+            , Cmd.none
+            )
 
         GotTodo (Err (ServerMessage _ detail)) ->
             ( { model | authState = Authenticated, todo = TodoFailed detail, claimBusy = Nothing }, Cmd.none )
@@ -605,6 +825,9 @@ update msg model =
         GotClaim (Err Unauthorized) ->
             ( { model | authState = Unauthenticated, todo = TodoIdle, claimBusy = Nothing }, Cmd.none )
 
+        GotClaim (Err (WorkerRestarting _)) ->
+            ( { model | claimBusy = Nothing, todoError = Just "Aria is redeploying, this usually takes about a minute. Please retry shortly." }, Cmd.none )
+
         GotClaim (Err (ServerMessage _ detail)) ->
             ( { model | claimBusy = Nothing, todoError = Just detail }, Cmd.none )
 
@@ -627,6 +850,24 @@ update msg model =
                 , insights = InsightsIdle
                 , insightsHover = Nothing
                 , loginSubmitting = False
+              }
+            , Cmd.none
+            )
+
+        GotInsights (Err (WorkerRestarting retryAfter)) ->
+            let
+                existing =
+                    case model.insights of
+                        InsightsRestarting state ->
+                            Just state
+
+                        _ ->
+                            Nothing
+            in
+            ( { model
+                | authState = Authenticated
+                , insights = nextRestartingAfterResponse existing retryAfter InsightsRestarting InsightsFailed
+                , insightsHover = Nothing
               }
             , Cmd.none
             )
@@ -663,6 +904,28 @@ update msg model =
 
         ClearHoverInsights ->
             ( { model | insightsHover = Nothing }, Cmd.none )
+
+        RestartingTick ->
+            let
+                ( nextTodo, todoCmd ) =
+                    case ( model.tab, model.todo ) of
+                        ( Todo, TodoRestarting state ) ->
+                            stepRestarting state fetchTodo TodoRestarting TodoFailed
+
+                        _ ->
+                            ( model.todo, Cmd.none )
+
+                ( nextInsights, insightsCmd ) =
+                    case ( model.tab, model.insights ) of
+                        ( Insights, InsightsRestarting state ) ->
+                            stepRestarting state (fetchInsights model.insightsDays) InsightsRestarting InsightsFailed
+
+                        _ ->
+                            ( model.insights, Cmd.none )
+            in
+            ( { model | todo = nextTodo, insights = nextInsights }
+            , Cmd.batch [ todoCmd, insightsCmd ]
+            )
 
 
 
@@ -774,6 +1037,22 @@ postLogout =
         }
 
 
+workerRestartingDecoder : Decoder Int
+workerRestartingDecoder =
+    Decode.field "status" Decode.string
+        |> Decode.andThen
+            (\status ->
+                if status == "worker_restarting" then
+                    Decode.oneOf
+                        [ Decode.field "retry_after" Decode.int
+                        , Decode.succeed defaultRestartRetrySeconds
+                        ]
+
+                else
+                    Decode.fail "not worker_restarting"
+            )
+
+
 expectApiJson : (Result ApiError a -> msg) -> Decoder a -> Http.Expect msg
 expectApiJson toMsg decoder =
     Http.expectStringResponse toMsg <|
@@ -793,24 +1072,34 @@ expectApiJson toMsg decoder =
                         Err Unauthorized
 
                     else
-                        let
-                            detail =
-                                case Decode.decodeString (Decode.field "detail" Decode.string) body of
-                                    Ok msg ->
-                                        msg
+                        case Decode.decodeString workerRestartingDecoder body of
+                            Ok retryAfter ->
+                                Err (WorkerRestarting (clamp 1 60 retryAfter))
 
-                                    Err _ ->
-                                        "Server returned HTTP " ++ String.fromInt metadata.statusCode
-                        in
-                        Err (ServerMessage metadata.statusCode detail)
+                            Err _ ->
+                                let
+                                    detail =
+                                        case Decode.decodeString (Decode.field "detail" Decode.string) body of
+                                            Ok msg ->
+                                                msg
+
+                                            Err _ ->
+                                                "Server returned HTTP " ++ String.fromInt metadata.statusCode
+                                in
+                                Err (ServerMessage metadata.statusCode detail)
 
                 Http.GoodStatus_ _ body ->
-                    case Decode.decodeString decoder body of
-                        Ok decoded ->
-                            Ok decoded
+                    case Decode.decodeString workerRestartingDecoder body of
+                        Ok retryAfter ->
+                            Err (WorkerRestarting (clamp 1 60 retryAfter))
 
-                        Err err ->
-                            Err (NetworkProblem ("Failed to decode response: " ++ Decode.errorToString err))
+                        Err _ ->
+                            case Decode.decodeString decoder body of
+                                Ok decoded ->
+                                    Ok decoded
+
+                                Err err ->
+                                    Err (NetworkProblem ("Failed to decode response: " ++ Decode.errorToString err))
 
 
 
@@ -1273,6 +1562,38 @@ tabButton active tab labelText =
         [ text labelText ]
 
 
+viewWorkerRestarting : String -> String -> RestartingState -> Html Msg
+viewWorkerRestarting title metaText state =
+    let
+        statusDetail =
+            if state.requestInFlight then
+                "Checking if Aria is back online..."
+
+            else
+                "Retrying automatically in " ++ String.fromInt (max 1 state.countdownSeconds) ++ "s..."
+    in
+    div []
+        [ section [ class "hero-panel hero-panel-compact" ]
+            [ div [ class "hero-header" ]
+                [ h2 [ class "hero-title" ] [ text title ]
+                , div [ class "hero-meta" ] [ span [] [ text metaText ] ]
+                ]
+            ]
+        , section [ class "card restarting-card", attribute "role" "status", attribute "aria-live" "polite" ]
+            [ div [ class "restarting-spinner", attribute "aria-hidden" "true" ] []
+            , p [ class "restarting-title" ] [ text "Aria is redeploying, this usually takes about a minute" ]
+            , p [ class "restarting-meta" ] [ text statusDetail ]
+            , button
+                [ class "btn btn-ghost"
+                , type_ "button"
+                , disabled state.requestInFlight
+                , onClick RefreshNow
+                ]
+                [ text "Retry now" ]
+            ]
+        ]
+
+
 viewTodo : Model -> Html Msg
 viewTodo model =
     case model.todo of
@@ -1281,6 +1602,9 @@ viewTodo model =
 
         TodoLoading ->
             div [ class "loading-state" ] [ text "Loading Discord PRs..." ]
+
+        TodoRestarting state ->
+            viewWorkerRestarting "Todo" "Shared in Discord" state
 
         TodoFailed errMsg ->
             div [ class "banner banner-error" ]
@@ -1441,6 +1765,9 @@ viewInsights model =
                     ]
                 , div [ class "loading-state" ] [ text "Loading Discord server insights..." ]
                 ]
+
+        InsightsRestarting state ->
+            viewWorkerRestarting "Insights" ("Last " ++ String.fromInt model.insightsDays ++ " days UTC") state
 
         InsightsFailed errMsg ->
             div [ class "banner banner-error" ]

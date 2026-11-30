@@ -473,12 +473,19 @@ class DashboardServerApiTests(unittest.TestCase):
         self.assertEqual(worker_store.pr_claims(repo), [])
 
     def test_todo_shows_clear_error_state_when_worker_is_unreachable_or_misconfigured(self) -> None:
-        from urllib.error import URLError
+        import io
+        from urllib.error import HTTPError
 
         worker_token = "worker-secret-token-77777"
 
-        def failing_opener(_req, timeout=8.0):
-            raise URLError(f"connection refused with {worker_token}")
+        def failing_opener(req, timeout=8.0):
+            raise HTTPError(
+                req.full_url,
+                502,
+                "Bad Gateway",
+                {},
+                io.BytesIO(f'{{"error":"upstream failed with {worker_token}"}}'.encode()),
+            )
 
         failing_worker = WorkerApiClient(
             WorkerApiSettings("http://lol-lm61:10000", worker_token),
@@ -500,6 +507,7 @@ class DashboardServerApiTests(unittest.TestCase):
         self.assertFalse(body["available"])
         self.assertEqual(body["items"], [])
         self.assertIn("Worker API unavailable", body["detail"])
+        self.assertNotIn("status", body)
         self.assertNotIn(worker_token, listed.text)
 
         claim = client.post(
@@ -527,6 +535,192 @@ class DashboardServerApiTests(unittest.TestCase):
         self.assertEqual(partial_resp.status_code, 200)
         self.assertFalse(partial_resp.json()["available"])
         self.assertIn("INTERNAL_API_TOKEN", partial_resp.json()["detail"])
+
+    def test_todo_and_insights_return_structured_worker_restarting_response(self) -> None:
+        import socket
+        from urllib.error import URLError
+
+        worker_token = "worker-secret-restart-token-12345"
+        basic = {"Authorization": "Basic " + base64.b64encode(b":test-pass").decode("ascii")}
+
+        restarting_errors = [
+            URLError(socket.gaierror(-2, f"Name or service not known {worker_token}")),
+            URLError(ConnectionRefusedError(111, f"Connection refused {worker_token}")),
+            URLError(TimeoutError(f"timed out {worker_token}")),
+        ]
+
+        for err in restarting_errors:
+            with self.subTest(err=repr(err)):
+                def failing_opener(_req, timeout=8.0, exc=err):
+                    raise exc
+
+                restarting_worker = WorkerApiClient(
+                    WorkerApiSettings("http://lol-lm61:10000", worker_token),
+                    opener=failing_opener,
+                )
+                app = create_app(
+                    env={"DASHBOARD_PASSWORD": "test-pass"},
+                    lens_client_factory=_make_mock_lens_client,
+                    frontend_dir=self.frontend_dir,
+                    worker_client_factory=lambda w=restarting_worker: w,
+                    github_pr_lookup=lambda *_args: None,
+                )
+                client = TestClient(app)
+
+                for method, path, payload in (
+                    ("GET", "/api/todo", None),
+                    ("GET", "/api/insights?days=30", None),
+                    ("POST", "/api/todo/claim", {"number": 55001, "claimed_by": "Ishaan"}),
+                    ("POST", "/api/todo/release", {"number": 55001}),
+                ):
+                    if method == "GET":
+                        resp = client.get(path, headers=basic)
+                    else:
+                        resp = client.post(path, json=payload, headers=basic)
+                    self.assertEqual(resp.status_code, 503, f"Expected 503 for {method} {path}")
+                    self.assertEqual(resp.headers.get("retry-after"), "10")
+                    self.assertEqual(resp.headers.get("cache-control"), "no-store")
+                    self.assertEqual(resp.json(), {"status": "worker_restarting", "retry_after": 10})
+                    self.assertNotIn(worker_token, resp.text)
+                    self.assertNotIn("Name or service not known", resp.text)
+                    self.assertNotIn("Errno", resp.text)
+
+    def test_todo_and_insights_keep_auth_and_5xx_distinct_from_worker_restarting(self) -> None:
+        import io
+        from urllib.error import HTTPError
+
+        worker_token = "worker-secret-http-token-67890"
+        basic = {"Authorization": "Basic " + base64.b64encode(b":test-pass").decode("ascii")}
+
+        for status_code in (401, 500, 502, 503):
+            with self.subTest(status_code=status_code):
+                def http_fail_opener(req, timeout=8.0, code=status_code):
+                    raise HTTPError(
+                        req.full_url,
+                        code,
+                        "Error",
+                        {},
+                        io.BytesIO(f'{{"error":"failed {worker_token}"}}'.encode()),
+                    )
+
+                failing_worker = WorkerApiClient(
+                    WorkerApiSettings("http://lol-lm61:10000", worker_token),
+                    opener=http_fail_opener,
+                )
+                app = create_app(
+                    env={"DASHBOARD_PASSWORD": "test-pass"},
+                    lens_client_factory=_make_mock_lens_client,
+                    frontend_dir=self.frontend_dir,
+                    worker_client_factory=lambda w=failing_worker: w,
+                    github_pr_lookup=lambda *_args: None,
+                )
+                client = TestClient(app)
+
+                todo_resp = client.get("/api/todo", headers=basic)
+                self.assertEqual(todo_resp.status_code, 200)
+                todo_body = todo_resp.json()
+                self.assertFalse(todo_body["available"])
+                self.assertNotEqual(todo_body.get("status"), "worker_restarting")
+                self.assertIn("Worker API unavailable", todo_body["detail"])
+                self.assertNotIn(worker_token, todo_resp.text)
+
+                insights_resp = client.get("/api/insights?days=30", headers=basic)
+                self.assertEqual(insights_resp.status_code, 200)
+                insights_body = insights_resp.json()
+                self.assertFalse(insights_body["available"])
+                self.assertNotEqual(insights_body.get("status"), "worker_restarting")
+                self.assertIn("Worker API unavailable", insights_body["detail"])
+                self.assertNotIn(worker_token, insights_resp.text)
+
+    def test_todo_and_insights_recover_after_worker_restart(self) -> None:
+        import socket
+        from urllib.error import URLError
+
+        worker_token = "worker-secret-recover-token"
+        basic = {"Authorization": "Basic " + base64.b64encode(b":test-pass").decode("ascii")}
+        calls = {"todo": 0, "insights": 0}
+
+        class _WorkerJSONResponse:
+            status = 200
+
+            def __init__(self, payload: object) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self, _limit: int = -1) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> _WorkerJSONResponse:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        def flaky_opener(req, timeout=8.0):
+            if "/internal/pr-queue" in req.full_url:
+                calls["todo"] += 1
+                if calls["todo"] == 1:
+                    raise URLError(socket.gaierror(-2, "Name or service not known"))
+                return _WorkerJSONResponse({
+                    "repository": "BerriAI/litellm",
+                    "items": [],
+                    "login_discord_map": {},
+                })
+            if "/internal/insights" in req.full_url:
+                calls["insights"] += 1
+                if calls["insights"] == 1:
+                    raise URLError(socket.gaierror(-2, "Name or service not known"))
+                return _WorkerJSONResponse({
+                    "available": True,
+                    "guild_id": "1123360753068540065",
+                    "guild_name": "LiteLLM",
+                    "days": 7,
+                    "start_date": "2026-11-24",
+                    "end_date": "2026-11-30",
+                    "detail": "",
+                    "intents": {"guilds": True, "guild_messages": True, "members": False},
+                    "metrics": {
+                        "member_count": "available",
+                        "member_joins": "unavailable",
+                        "member_leaves": "unavailable",
+                        "messages": "available",
+                        "active_members": "available",
+                        "top_channels": "available",
+                    },
+                    "warnings": [],
+                    "totals": {"messages": 0},
+                    "daily": [],
+                    "top_channels": [],
+                })
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        worker = WorkerApiClient(
+            WorkerApiSettings("http://lol-lm61:10000", worker_token),
+            opener=flaky_opener,
+        )
+        app = create_app(
+            env={"DASHBOARD_PASSWORD": "test-pass"},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            worker_client_factory=lambda: worker,
+            github_pr_lookup=lambda *_args: None,
+        )
+        client = TestClient(app)
+
+        first_todo = client.get("/api/todo", headers=basic)
+        self.assertEqual(first_todo.status_code, 503)
+        self.assertEqual(first_todo.json(), {"status": "worker_restarting", "retry_after": 10})
+
+        second_todo = client.get("/api/todo", headers=basic)
+        self.assertEqual(second_todo.status_code, 200)
+        self.assertTrue(second_todo.json()["available"])
+
+        first_insights = client.get("/api/insights?days=7", headers=basic)
+        self.assertEqual(first_insights.status_code, 503)
+        self.assertEqual(first_insights.json(), {"status": "worker_restarting", "retry_after": 10})
+
+        second_insights = client.get("/api/insights?days=7", headers=basic)
+        self.assertEqual(second_insights.status_code, 200)
+        self.assertTrue(second_insights.json()["available"])
 
     def test_logo_assets_are_served_when_present(self) -> None:
         (self.frontend_dir / "logo.png").write_bytes(b"\x89PNG\r\nlogo")
