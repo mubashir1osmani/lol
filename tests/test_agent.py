@@ -403,7 +403,8 @@ class GatewayTests(unittest.TestCase):
         }
         config = get_config(env)
         self.assertTrue(config.review_classify)
-        self.assertFalse(config.review_watch_all_channels)
+        self.assertTrue(config.review_watch_all_channels)
+        self.assertFalse(get_config(env | {"REVIEW_WATCH_ALL_CHANNELS": "false"}).review_watch_all_channels)
         self.assertEqual(config.review_max_steps, 0)
         self.assertEqual(config.review_usage_cap, 0)
         self.assertEqual(config.review_timeout_seconds, 600)

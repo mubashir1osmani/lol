@@ -352,6 +352,34 @@ class KnowledgeGraphDownloaderTests(unittest.TestCase):
         self.assertEqual(local_db.read_bytes(), original_bytes)
         self.assertEqual([p.name for p in local_db.parent.iterdir() if p.name.endswith(".tmp")], [])
 
+    def test_refresh_disabled_by_default_never_downloads_or_builds(self) -> None:
+        local_db = self.tmp_dir / ".data" / "should_not_exist.db"
+        cfg = replace(
+            Config("tok", "111", "222"),
+            kg_db_path=str(local_db),
+            kg_manifest_url=self.manifest_url,
+            kg_artifact_url=self.artifact_url,
+            litellm_mirror_path=str(self.repo_v2),
+        )
+        self.assertFalse(cfg.kg_enabled)
+        with (
+            mock.patch(
+                "aria.pr_review.kg_downloader.download_knowledge_graph",
+                side_effect=AssertionError("must not download when KG_ENABLED is false"),
+            ),
+            mock.patch(
+                "aria.pr_review.kg_builder.build_graph_from_dir",
+                side_effect=AssertionError("must not build locally when KG_ENABLED is false"),
+            ),
+            mock.patch(
+                "aria.pr_review.kg_builder.build_graph_from_github",
+                side_effect=AssertionError("must not build from GitHub when KG_ENABLED is false"),
+            ),
+        ):
+            started = refresh_knowledge_graph(cfg, background=False)
+        self.assertFalse(started)
+        self.assertFalse(local_db.exists())
+
     def test_refresh_defaults_to_download_mode_and_never_builds_in_process(self) -> None:
         local_db = self._seed_local_v1()
         cfg = replace(

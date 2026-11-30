@@ -852,7 +852,7 @@ def _is_review_thread(
         return False
     if store is not None and is_discord_id(channel_id) and store.review_thread_by_discord(channel_id) is not None:
         return True
-    if parent_id and is_review_channel_allowed(config, parent_id):
+    if parent_id and str(parent_id) in config.review_channel_ids:
         return True
     if channel_type is not None and channel_type not in THREAD_CHANNEL_TYPES:
         return True

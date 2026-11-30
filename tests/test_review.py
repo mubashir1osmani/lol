@@ -581,6 +581,8 @@ class ReviewConfigTests(unittest.TestCase):
         enabled = get_config(_review_env())
         self.assertEqual(enabled.review_bot_logins, DEFAULT_REVIEW_BOTS)
         self.assertEqual(enabled.review_channel_ids, ("789",))
+        self.assertTrue(enabled.review_watch_all_channels)
+        self.assertFalse(get_config(_review_env(REVIEW_WATCH_ALL_CHANNELS="false")).review_watch_all_channels)
         self.assertEqual(enabled.review_model, "openai/gpt-4o-mini")
         self.assertEqual(enabled.review_cooldown_seconds, 600)
         self.assertFalse(enabled.review_webhook_recheck)
@@ -620,6 +622,35 @@ class ReviewConfigTests(unittest.TestCase):
         })
         self.assertIn("off", response["data"]["content"])
         self.assertEqual(config.pr_review_enabled, False)
+
+    def test_review_pr_command_honors_watch_all_channels_default_and_override(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = Store(str(Path(directory.name) / "roles.db"))
+        self.addCleanup(store.close)
+        payload = {
+            "type": 2,
+            "guild_id": "333",
+            "application_id": "444",
+            "channel_id": "999",
+            "token": "interaction-token",
+            "member": {"user": {"id": "111"}},
+            "data": {"name": "review-pr", "options": [{"name": "url", "value": "https://github.com/BerriAI/litellm/pull/12"}]},
+        }
+        all_channels_cfg = get_config(_review_env())
+        self.assertTrue(all_channels_cfg.review_watch_all_channels)
+        with mock.patch("aria.pr_review.review_job._spawn_review") as spawn:
+            resp_all = handle_interaction(all_channels_cfg, store, payload)
+        self.assertEqual(resp_all["type"], 5)
+        spawn.assert_called_once()
+
+        narrow_cfg = get_config(_review_env(REVIEW_WATCH_ALL_CHANNELS="false"))
+        self.assertFalse(narrow_cfg.review_watch_all_channels)
+        with mock.patch("aria.pr_review.review_job._spawn_review") as spawn:
+            resp_narrow = handle_interaction(narrow_cfg, store, payload)
+        self.assertEqual(resp_narrow["type"], 4)
+        self.assertIn("watches for reviews", resp_narrow["data"]["content"])
+        spawn.assert_not_called()
 
 
 if __name__ == "__main__":

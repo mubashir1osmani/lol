@@ -41,7 +41,9 @@ from aria.pr_review.review_agent import (
     ReviewContext,
     _READ_ONLY_DEDUPE_TOOLS,
     _sdk_tools,
+    build_system_prompt,
     execute_tool,
+    tool_definitions,
     tool_review_bundle,
 )
 from aria.pr_review.review_github import Snapshot
@@ -254,6 +256,14 @@ class KnowledgeGraphBuilderTests(unittest.TestCase):
             _write_mini_repo(repo_dir)
             db_path = Path(tmp) / "kg.db"
 
+            default_cfg = replace(
+                Config("tok", "111", "222"),
+                kg_db_path=str(db_path),
+            )
+            self.assertFalse(default_cfg.kg_enabled)
+            self.assertFalse(refresh_knowledge_graph(default_cfg, background=False))
+            self.assertFalse(db_path.exists())
+
             disabled_cfg = replace(
                 Config("tok", "111", "222"),
                 kg_enabled=False,
@@ -393,11 +403,15 @@ class KnowledgeGraphQueryAndAgentTests(unittest.TestCase):
         self.assertFalse(kg_lookup_path(corrupt_db, "litellm/main.py")["available"])
 
     def test_review_agent_wiring_tools_sdk_prompt_and_bundle(self) -> None:
-        tool_names = {t["function"]["name"] for t in TOOLS}
+        default_tool_names = {t["function"]["name"] for t in TOOLS}
+        enabled_tool_names = {t["function"]["name"] for t in tool_definitions(kg_enabled=True)}
+        enabled_prompt = build_system_prompt(kg_enabled=True)
         for name in ("kg_lookup_path", "kg_where_should", "kg_impact"):
-            self.assertIn(name, tool_names)
+            self.assertNotIn(name, default_tool_names)
+            self.assertNotIn(name, SYSTEM_PROMPT)
+            self.assertIn(name, enabled_tool_names)
             self.assertIn(name, _READ_ONLY_DEDUPE_TOOLS)
-            self.assertIn(name, SYSTEM_PROMPT)
+            self.assertIn(name, enabled_prompt)
 
         class _FakeSDK:
             RunContextWrapper = object
@@ -409,8 +423,10 @@ class KnowledgeGraphQueryAndAgentTests(unittest.TestCase):
                     return fn
                 return deco
 
-        sdk_names = {t.name for t in _sdk_tools(_FakeSDK())}
-        self.assertTrue({"kg_lookup_path", "kg_where_should", "kg_impact"}.issubset(sdk_names))
+        sdk_names_off = {t.name for t in _sdk_tools(_FakeSDK())}
+        self.assertTrue({"kg_lookup_path", "kg_where_should", "kg_impact"}.isdisjoint(sdk_names_off))
+        sdk_names_on = {t.name for t in _sdk_tools(_FakeSDK(), kg_enabled=True)}
+        self.assertTrue({"kg_lookup_path", "kg_where_should", "kg_impact"}.issubset(sdk_names_on))
 
         store = Store(Path(self._tmp.name) / "store.db")
         try:
@@ -471,10 +487,15 @@ class KnowledgeGraphQueryAndAgentTests(unittest.TestCase):
             "ANNOUNCEMENTS_CHANNEL_ID": "222",
         }
         default_cfg = get_config(base_env)
-        self.assertIsNone(default_cfg.kg_enabled)
+        self.assertFalse(default_cfg.kg_enabled)
+        self.assertFalse(replace(default_cfg, kg_db_path=str(self.db_path)).kg_active)
         self.assertEqual(default_cfg.kg_db_path, ".data/litellm_kg.db")
         self.assertEqual(default_cfg.kg_refresh_hours, 24)
         self.assertEqual(default_cfg.kg_branch, "main")
+
+        enabled_cfg = get_config(base_env | {"KG_ENABLED": "true", "KG_DB_PATH": str(self.db_path)})
+        self.assertTrue(enabled_cfg.kg_enabled)
+        self.assertTrue(enabled_cfg.kg_active)
 
         custom_cfg = get_config(
             base_env
@@ -491,9 +512,75 @@ class KnowledgeGraphQueryAndAgentTests(unittest.TestCase):
         self.assertEqual(custom_cfg.kg_branch, "release/v1")
 
         with self.assertRaises(ValueError):
+            get_config(base_env | {"KG_ENABLED": "maybe"})
+        with self.assertRaises(ValueError):
             get_config(base_env | {"KG_REFRESH_HOURS": "0"})
         with self.assertRaises(ValueError):
             get_config(base_env | {"KG_DB_PATH": ":memory:"})
+
+    def test_main_loop_and_agent_loop_skip_kg_when_disabled_by_default(self) -> None:
+        from aria.main import _run_loop
+        from aria.pr_review.review_agent import Completion, run_agent_loop
+
+        seen_tool_names: list[set[str]] = []
+
+        def fake_complete(_model, _messages, tools, timeout=30):
+            seen_tool_names.append({t["function"]["name"] for t in tools})
+            return Completion("done", [], 10)
+
+        run_agent_loop(
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+            model="mock/m",
+            complete=fake_complete,
+            execute=lambda _n, _a: "{}",
+            max_steps=2,
+            max_tokens=0,
+            timeout_seconds=30,
+        )
+        run_agent_loop(
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+            model="mock/m",
+            complete=fake_complete,
+            execute=lambda _n, _a: "{}",
+            max_steps=2,
+            max_tokens=0,
+            timeout_seconds=30,
+            kg_enabled=True,
+        )
+        self.assertTrue({"kg_lookup_path", "kg_where_should", "kg_impact"}.isdisjoint(seen_tool_names[0]))
+        self.assertTrue({"kg_lookup_path", "kg_where_should", "kg_impact"}.issubset(seen_tool_names[1]))
+
+        store = Store(Path(self._tmp.name) / "loop_store.db")
+        try:
+            cfg = replace(
+                Config("tok", "111", "222"),
+                pr_review_enabled=True,
+                review_channel_ids=("333",),
+                review_model="openai/gpt-4o-mini",
+                merged_weekly_enabled=False,
+                announcements_enabled=False,
+            )
+            self.assertFalse(cfg.kg_enabled)
+            stop_event = threading.Event()
+
+            def _stop_after_first_tick(_delay=None):
+                stop_event.set()
+                return True
+
+            with (
+                mock.patch.object(stop_event, "wait", side_effect=_stop_after_first_tick),
+                mock.patch("aria.main.poll_review_channels"),
+                mock.patch("aria.pr_review.pr_review_agent.poll_review_thread_lifecycle"),
+                mock.patch("aria.pr_review.pr_review_agent.poll_review_thread_commits"),
+                mock.patch("aria.support.support_agent.refresh_knowledge_base"),
+                mock.patch(
+                    "aria.pr_review.kg_builder.refresh_knowledge_graph",
+                    side_effect=AssertionError("must not schedule KG refresh when KG_ENABLED is false"),
+                ),
+            ):
+                _run_loop(cfg, stop_event, store=store, gateway=None)
+        finally:
+            store.close()
 
 
 if __name__ == "__main__":

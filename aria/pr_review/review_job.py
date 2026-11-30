@@ -740,7 +740,7 @@ def _review_command(config: Config, store: Store, payload: dict) -> dict:
     if isinstance(channel, dict) and channel.get("type") in {10, 11, 12}:
         return _ephemeral("run /review-pr in the channel. inside a review thread, use /recheck.")
     channel_id = payload.get("channel_id")
-    if channel_id not in config.review_channel_ids:
+    if not channel_id or (not config.review_watch_all_channels and channel_id not in config.review_channel_ids):
         return _ephemeral("run /review-pr in a channel this bot watches for reviews.")
     numbers = should_review_message(
         {"content": _option(payload, "url"), "author": {"bot": False}},
