@@ -759,9 +759,9 @@ class TestListWiseLLMSelection(unittest.TestCase):
             "DISCORD_BOT_TOKEN": "tok",
             "OSS_CONTRIBUTIONS_CHANNEL_ID": "123",
             "ANNOUNCEMENTS_CHANNEL_ID": "456",
-            "MATCH_MODEL": "anthropic/claude-sonnet-4-5",
+            "MATCH_MODEL": "anthropic/claude-sonnet-5",
         })
-        self.assertEqual(parsed_cfg.match_model, "anthropic/claude-sonnet-4-5")
+        self.assertEqual(parsed_cfg.match_model, "anthropic/claude-sonnet-5")
 
         # 8 fuzzy members -> capped at MAX_CANDIDATES_PER_AUTHOR = 5 in LLM prompt!
         members = [

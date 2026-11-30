@@ -68,7 +68,7 @@ from aria.core.tracing import (
     submit_with_context,
 )
 
-DEFAULT_MATCH_MODEL = "anthropic/claude-sonnet-4-5"
+DEFAULT_MATCH_MODEL = "anthropic/claude-sonnet-5-5"
 LLM_CONFIDENCE_THRESHOLD = 0.85
 LLM_MIN_SIGNALS = 2
 LLM_MULTI_SIGNAL_THRESHOLD = LLM_CONFIDENCE_THRESHOLD

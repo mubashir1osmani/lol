@@ -415,7 +415,7 @@ def build_router(config):
     import litellm
     from aria.core.tracing import configure_litellm_tracing
     configure_litellm_tracing()
-    capable = config.review_model or "anthropic/claude-sonnet-4-5"
+    capable = config.review_model or FALLBACK_REVIEW_MODEL
     fast = getattr(config, "fast_model", None) or FAST_MODEL
     return litellm.Router(
         model_list=[

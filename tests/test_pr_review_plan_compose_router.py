@@ -178,10 +178,10 @@ class AutorouterModelSelectionTests(unittest.TestCase):
         custom = get_config(base_env | {
             "REVIEW_STRONG_MODEL": "anthropic/claude-opus-4-6",
             "REVIEW_STANDARD_MODEL": "anthropic/claude-sonnet-4-6",
-            "REVIEW_FALLBACK_MODEL": "anthropic/claude-sonnet-4-5",
+            "REVIEW_FALLBACK_MODEL": "anthropic/claude-sonnet-5",
         })
         self.assertEqual(select_review_model(custom, "review", diff_lines=300).primary, "anthropic/claude-opus-4-6")
-        self.assertEqual(select_review_model(custom, "review", diff_lines=300).fallback, "anthropic/claude-sonnet-4-5")
+        self.assertEqual(select_review_model(custom, "review", diff_lines=300).fallback, "anthropic/claude-sonnet-5")
         self.assertEqual(select_review_model(custom, "review", diff_lines=10).primary, "anthropic/claude-sonnet-4-6")
 
     def test_complete_with_fallback_falls_back_from_opus_to_sonnet_on_error(self) -> None:
