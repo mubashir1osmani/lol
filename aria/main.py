@@ -301,7 +301,8 @@ def start_contributor_roles(config):
             logging.info("LiteLLM codebase knowledge graph is disabled (KG_ENABLED=false).")
         else:
             logging.info(
-                "LiteLLM codebase knowledge graph enabled (path=%s, refresh every %dh).",
+                "LiteLLM codebase knowledge graph enabled (mode=%s, path=%s, refresh every %dh).",
+                config.kg_build_mode,
                 config.kg_db_path,
                 config.kg_refresh_hours,
             )
@@ -459,7 +460,12 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
             except Exception:
                 logging.exception("Support KB refresh failed")
         if kg_refresh_active and time.monotonic() >= next_kg_refresh:
-            next_kg_refresh = time.monotonic() + 3600.0
+            kg_interval = (
+                3600.0
+                if config.kg_build_mode == "local"
+                else float(config.kg_refresh_hours) * 3600.0
+            )
+            next_kg_refresh = time.monotonic() + kg_interval
             try:
                 refresh_knowledge_graph(config, background=True)
             except Exception:

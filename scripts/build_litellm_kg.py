@@ -23,6 +23,7 @@ from aria.pr_review.kg_builder import (  # noqa: E402
     build_graph_from_dir,
     build_graph_from_github,
 )
+from aria.pr_review.kg_downloader import package_kg_artifact  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -32,6 +33,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--branch", default=DEFAULT_KG_BRANCH, help="Git branch to index.")
     parser.add_argument("--from-dir", default=None, help="Build from a local checkout instead of GitHub tarball.")
     parser.add_argument("--commit-sha", default=None, help="Optional commit SHA override.")
+    parser.add_argument("--gzip-output", default=None, help="Optional destination path for gzipped SQLite artifact.")
+    parser.add_argument("--manifest-output", default=None, help="Optional destination path for JSON manifest.")
     args = parser.parse_args(argv)
 
     if args.from_dir:
@@ -49,7 +52,12 @@ def main(argv: list[str] | None = None) -> int:
             branch=args.branch,
             commit_sha=args.commit_sha,
         )
-    print(json.dumps(stats.to_dict(), indent=2))
+    payload = stats.to_dict()
+    if args.gzip_output or args.manifest_output:
+        gzip_path = args.gzip_output or f"{args.output}.gz"
+        manifest_path = args.manifest_output or f"{args.output}.manifest.json"
+        payload["manifest"] = package_kg_artifact(args.output, gzip_path, manifest_path)
+    print(json.dumps(payload, indent=2))
     return 0
 
 

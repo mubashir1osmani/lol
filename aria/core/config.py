@@ -14,6 +14,15 @@ from aria.engagement.roles import DEFAULT_ROLE_NAMES, ROLE_ID_ENV, ROLE_KEYS, RO
 # Same accounts as reviews.DEFAULT_REVIEW_BOTS. Kept here so config does not
 # import the review modules (those import the poller, which imports config).
 _DEFAULT_REVIEW_BOTS = ("cursor[bot]", "greptile-apps[bot]", "veria-ai[bot]")
+_DEFAULT_KG_BUILD_MODE = "download"
+_DEFAULT_KG_MANIFEST_URL = (
+    "https://github.com/mubashir1osmani/lol/releases/download/"
+    "litellm-kg-latest/litellm_kg_manifest.json"
+)
+_DEFAULT_KG_ARTIFACT_URL = (
+    "https://github.com/mubashir1osmani/lol/releases/download/"
+    "litellm-kg-latest/litellm_kg.db.gz"
+)
 
 
 def load_dotenv(path: str = ".env") -> None:
@@ -165,6 +174,9 @@ class Config:
     kg_db_path: str = ".data/litellm_kg.db"
     kg_refresh_hours: int = 24
     kg_branch: str = "main"
+    kg_build_mode: str = _DEFAULT_KG_BUILD_MODE
+    kg_manifest_url: str = _DEFAULT_KG_MANIFEST_URL
+    kg_artifact_url: str = _DEFAULT_KG_ARTIFACT_URL
 
     @property
     def kg_active(self) -> bool:
@@ -319,6 +331,17 @@ def get_config(env: dict[str, str] | None = None) -> Config:
     kg_branch = values.get("KG_BRANCH", "").strip() or "main"
     if not re.fullmatch(r"[A-Za-z0-9_./-]{1,120}", kg_branch):
         raise ValueError("KG_BRANCH must be a valid git branch name")
+    kg_build_mode = (values.get("KG_BUILD_MODE", "").strip() or _DEFAULT_KG_BUILD_MODE).lower()
+    if kg_build_mode not in {"download", "local"}:
+        raise ValueError("KG_BUILD_MODE must be 'download' or 'local'")
+    kg_manifest_url = _https_url(
+        "KG_MANIFEST_URL",
+        values.get("KG_MANIFEST_URL", "").strip() or _DEFAULT_KG_MANIFEST_URL,
+    )
+    kg_artifact_url = _https_url(
+        "KG_ARTIFACT_URL",
+        values.get("KG_ARTIFACT_URL", "").strip() or _DEFAULT_KG_ARTIFACT_URL,
+    )
 
     return Config(
         discord_token=token,
@@ -430,6 +453,9 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         kg_db_path=kg_db_path,
         kg_refresh_hours=kg_refresh_hours,
         kg_branch=kg_branch,
+        kg_build_mode=kg_build_mode,
+        kg_manifest_url=kg_manifest_url,
+        kg_artifact_url=kg_artifact_url,
     )
 
 
