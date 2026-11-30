@@ -498,6 +498,12 @@ a:focus-visible {
   color: var(--status-err-text);
 }
 
+.banner-warn {
+  background: var(--status-warn-bg);
+  border: 1px solid #ecc984;
+  color: var(--status-warn-text);
+}
+
 /* Chart */
 
 .chart-wrap {
@@ -1113,10 +1119,135 @@ a:focus-visible {
   font-size: 12px;
 }
 
+/* Insights Tab */
+
+.hero-cards-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.kpi-value-insights {
+  font-size: clamp(38px, 4.2vw, 56px);
+}
+
+.kpi-value-unavailable {
+  font-size: clamp(24px, 2.4vw, 32px);
+  color: var(--text-muted);
+  letter-spacing: -0.01em;
+}
+
+.chart-line-teal {
+  stroke: #158063;
+}
+
+.chart-bar-join {
+  fill: #1f8a52;
+}
+
+.chart-bar-leave {
+  fill: #c93b3b;
+}
+
+.chart-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-secondary);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.legend-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.legend-join {
+  background: #1f8a52;
+}
+
+.legend-leave {
+  background: #c93b3b;
+}
+
+.insights-join-text {
+  color: #11552e;
+  font-weight: 700;
+}
+
+.insights-leave-text {
+  color: #961a1a;
+  font-weight: 700;
+}
+
+.channel-cell {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.channel-name {
+  font-weight: 700;
+  color: var(--text-headline);
+}
+
+.channel-id {
+  font-size: 11px;
+}
+
+.channel-share-col {
+  width: 36%;
+  min-width: 170px;
+}
+
+.share-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.share-track {
+  flex: 1 1 auto;
+  height: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--hairline-row);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.share-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent-sky), var(--accent-primary));
+}
+
+.share-pct {
+  width: 44px;
+  text-align: right;
+  font-size: 11.5px;
+}
+
 /* Responsive */
 
+@media (max-width: 1080px) {
+  .hero-cards-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 960px) {
-  .hero-cards {
+  .hero-cards,
+  .hero-cards-4 {
     grid-template-columns: 1fr;
   }
 

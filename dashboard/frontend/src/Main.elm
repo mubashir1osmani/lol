@@ -189,9 +189,82 @@ type TodoRemote
     | TodoFailed String
 
 
+type alias InsightsMetrics =
+    { memberCount : String
+    , memberJoins : String
+    , memberLeaves : String
+    , messages : String
+    , activeMembers : String
+    , topChannels : String
+    }
+
+
+type alias InsightsTotals =
+    { latestMemberCount : Maybe Int
+    , memberCountChange : Maybe Int
+    , joins : Maybe Int
+    , leaves : Maybe Int
+    , netMembers : Maybe Int
+    , messages : Maybe Int
+    , uniqueActiveMembers : Maybe Int
+    , avgDailyActiveMembers : Maybe Float
+    , peakDailyActiveMembers : Maybe Int
+    , avgDailyMessages : Maybe Float
+    }
+
+
+type alias InsightsDailyPoint =
+    { date : String
+    , memberCount : Maybe Int
+    , joins : Maybe Int
+    , leaves : Maybe Int
+    , messages : Maybe Int
+    , activeMembers : Maybe Int
+    }
+
+
+type alias InsightsChannelRow =
+    { channelId : String
+    , channelName : String
+    , messages : Int
+    , sharePct : Float
+    }
+
+
+type alias InsightsPayload =
+    { available : Bool
+    , guildId : String
+    , guildName : String
+    , days : Int
+    , startDate : String
+    , endDate : String
+    , detail : String
+    , metrics : InsightsMetrics
+    , warnings : List String
+    , totals : InsightsTotals
+    , daily : List InsightsDailyPoint
+    , topChannels : List InsightsChannelRow
+    }
+
+
+type InsightsRemote
+    = InsightsIdle
+    | InsightsLoading
+    | InsightsLoaded InsightsPayload
+    | InsightsFailed String
+
+
+type InsightsChart
+    = ChartMembers
+    | ChartJoinsLeaves
+    | ChartMessages
+    | ChartActive
+
+
 type DashboardTab
     = Reviews
     | Todo
+    | Insights
 
 
 type alias Model =
@@ -212,6 +285,9 @@ type alias Model =
     , claimName : String
     , claimBusy : Maybe Int
     , todoError : Maybe String
+    , insights : InsightsRemote
+    , insightsDays : Int
+    , insightsHover : Maybe ( InsightsChart, Int )
     }
 
 
@@ -237,6 +313,10 @@ type Msg
     | ClaimPr Int
     | ReleasePr Int
     | GotClaim (Result ApiError TodoPayload)
+    | GotInsights (Result ApiError InsightsPayload)
+    | SelectInsightsDays Int
+    | HoverInsights InsightsChart Int
+    | ClearHoverInsights
 
 
 type ApiError
@@ -280,6 +360,9 @@ init flags =
             , claimName = ""
             , claimBusy = Nothing
             , todoError = Nothing
+            , insights = InsightsIdle
+            , insightsDays = 30
+            , insightsHover = Nothing
             }
     in
     ( initialModel, fetchDashboard mtdStart today )
@@ -380,6 +463,9 @@ update msg model =
             ( { model
                 | authState = Unauthenticated
                 , dashboard = Loading
+                , todo = TodoIdle
+                , insights = InsightsIdle
+                , insightsHover = Nothing
                 , passwordInput = ""
                 , loginError = Nothing
               }
@@ -431,6 +517,11 @@ update msg model =
                 Todo ->
                     ( { model | todo = TodoLoading, todoError = Nothing }, fetchTodo )
 
+                Insights ->
+                    ( { model | insights = InsightsLoading, insightsHover = Nothing }
+                    , fetchInsights model.insightsDays
+                    )
+
                 Reviews ->
                     ( { model | dashboard = Loading, hoveredDayIndex = Nothing }
                     , fetchDashboard model.startInput model.endInput
@@ -460,6 +551,21 @@ update msg model =
 
                         _ ->
                             ( { model | tab = Todo }, Cmd.none )
+
+                Insights ->
+                    case model.insights of
+                        InsightsIdle ->
+                            ( { model | tab = Insights, insights = InsightsLoading, insightsHover = Nothing }
+                            , fetchInsights model.insightsDays
+                            )
+
+                        InsightsFailed _ ->
+                            ( { model | tab = Insights, insights = InsightsLoading, insightsHover = Nothing }
+                            , fetchInsights model.insightsDays
+                            )
+
+                        _ ->
+                            ( { model | tab = Insights }, Cmd.none )
 
         GotTodo (Ok payload) ->
             ( { model | authState = Authenticated, todo = TodoLoaded payload, claimBusy = Nothing }, Cmd.none )
@@ -504,6 +610,59 @@ update msg model =
 
         GotClaim (Err (NetworkProblem detail)) ->
             ( { model | claimBusy = Nothing, todoError = Just detail }, Cmd.none )
+
+        GotInsights (Ok payload) ->
+            ( { model
+                | authState = Authenticated
+                , insights = InsightsLoaded payload
+                , insightsDays = payload.days
+                , insightsHover = Nothing
+              }
+            , Cmd.none
+            )
+
+        GotInsights (Err Unauthorized) ->
+            ( { model
+                | authState = Unauthenticated
+                , insights = InsightsIdle
+                , insightsHover = Nothing
+                , loginSubmitting = False
+              }
+            , Cmd.none
+            )
+
+        GotInsights (Err (ServerMessage _ detail)) ->
+            ( { model
+                | authState = Authenticated
+                , insights = InsightsFailed detail
+                , insightsHover = Nothing
+              }
+            , Cmd.none
+            )
+
+        GotInsights (Err (NetworkProblem detail)) ->
+            ( { model
+                | authState = Authenticated
+                , insights = InsightsFailed detail
+                , insightsHover = Nothing
+              }
+            , Cmd.none
+            )
+
+        SelectInsightsDays days ->
+            ( { model
+                | insightsDays = days
+                , insights = InsightsLoading
+                , insightsHover = Nothing
+              }
+            , fetchInsights days
+            )
+
+        HoverInsights chart idx ->
+            ( { model | insightsHover = Just ( chart, idx ) }, Cmd.none )
+
+        ClearHoverInsights ->
+            ( { model | insightsHover = Nothing }, Cmd.none )
 
 
 
@@ -552,6 +711,19 @@ fetchTodo =
         , url = "/api/todo"
         , body = Http.emptyBody
         , expect = expectApiJson GotTodo todoDecoder
+        , timeout = Just 25000
+        , tracker = Nothing
+        }
+
+
+fetchInsights : Int -> Cmd Msg
+fetchInsights days =
+    Http.request
+        { method = "GET"
+        , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
+        , url = "/api/insights?days=" ++ String.fromInt days
+        , body = Http.emptyBody
+        , expect = expectApiJson GotInsights insightsDecoder
         , timeout = Just 25000
         , tracker = Nothing
         }
@@ -798,6 +970,69 @@ todoItemDecoder =
         |> andMap (Decode.field "claimed_at" Decode.string)
 
 
+insightsDecoder : Decoder InsightsPayload
+insightsDecoder =
+    Decode.succeed InsightsPayload
+        |> andMap (Decode.field "available" Decode.bool)
+        |> andMap (Decode.field "guild_id" Decode.string)
+        |> andMap (Decode.field "guild_name" Decode.string)
+        |> andMap (Decode.field "days" Decode.int)
+        |> andMap (Decode.field "start_date" Decode.string)
+        |> andMap (Decode.field "end_date" Decode.string)
+        |> andMap (Decode.field "detail" Decode.string)
+        |> andMap (Decode.field "metrics" insightsMetricsDecoder)
+        |> andMap (Decode.field "warnings" (Decode.list Decode.string))
+        |> andMap (Decode.field "totals" insightsTotalsDecoder)
+        |> andMap (Decode.field "daily" (Decode.list insightsDailyDecoder))
+        |> andMap (Decode.field "top_channels" (Decode.list insightsChannelDecoder))
+
+
+insightsMetricsDecoder : Decoder InsightsMetrics
+insightsMetricsDecoder =
+    Decode.map6 InsightsMetrics
+        (Decode.field "member_count" Decode.string)
+        (Decode.field "member_joins" Decode.string)
+        (Decode.field "member_leaves" Decode.string)
+        (Decode.field "messages" Decode.string)
+        (Decode.field "active_members" Decode.string)
+        (Decode.field "top_channels" Decode.string)
+
+
+insightsTotalsDecoder : Decoder InsightsTotals
+insightsTotalsDecoder =
+    Decode.succeed InsightsTotals
+        |> andMap (Decode.field "latest_member_count" (Decode.nullable Decode.int))
+        |> andMap (Decode.field "member_count_change" (Decode.nullable Decode.int))
+        |> andMap (Decode.field "joins" (Decode.nullable Decode.int))
+        |> andMap (Decode.field "leaves" (Decode.nullable Decode.int))
+        |> andMap (Decode.field "net_members" (Decode.nullable Decode.int))
+        |> andMap (Decode.field "messages" (Decode.nullable Decode.int))
+        |> andMap (Decode.field "unique_active_members" (Decode.nullable Decode.int))
+        |> andMap (Decode.field "avg_daily_active_members" (Decode.nullable Decode.float))
+        |> andMap (Decode.field "peak_daily_active_members" (Decode.nullable Decode.int))
+        |> andMap (Decode.field "avg_daily_messages" (Decode.nullable Decode.float))
+
+
+insightsDailyDecoder : Decoder InsightsDailyPoint
+insightsDailyDecoder =
+    Decode.map6 InsightsDailyPoint
+        (Decode.field "date" Decode.string)
+        (Decode.field "member_count" (Decode.nullable Decode.int))
+        (Decode.field "joins" (Decode.nullable Decode.int))
+        (Decode.field "leaves" (Decode.nullable Decode.int))
+        (Decode.field "messages" (Decode.nullable Decode.int))
+        (Decode.field "active_members" (Decode.nullable Decode.int))
+
+
+insightsChannelDecoder : Decoder InsightsChannelRow
+insightsChannelDecoder =
+    Decode.map4 InsightsChannelRow
+        (Decode.field "channel_id" Decode.string)
+        (Decode.field "channel_name" Decode.string)
+        (Decode.field "messages" Decode.int)
+        (Decode.field "share_pct" Decode.float)
+
+
 andMap : Decoder a -> Decoder (a -> b) -> Decoder b
 andMap =
     Decode.map2 (|>)
@@ -923,6 +1158,9 @@ viewDashboardShell model =
 
                 Todo ->
                     viewTodo model
+
+                Insights ->
+                    viewInsights model
             ]
         ]
 
@@ -950,16 +1188,42 @@ viewTopbar model =
 
                 Todo ->
                     text ""
+
+                Insights ->
+                    div [ class "preset-group" ]
+                        [ insightsRangeButton model.insightsDays 7 "7d"
+                        , insightsRangeButton model.insightsDays 30 "30d"
+                        , insightsRangeButton model.insightsDays 90 "90d"
+                        ]
             , case model.tab of
                 Reviews ->
                     dateRangeForm model
 
                 Todo ->
                     text ""
+
+                Insights ->
+                    text ""
             , button [ class "btn btn-ghost", type_ "button", onClick RefreshNow ] [ text "Refresh" ]
             , button [ class "btn btn-ghost", type_ "button", onClick ClickLogout ] [ text "Sign out" ]
             ]
         ]
+
+
+insightsRangeButton : Int -> Int -> String -> Html Msg
+insightsRangeButton activeDays days labelText =
+    button
+        [ type_ "button"
+        , class
+            (if activeDays == days then
+                "preset-btn active"
+
+             else
+                "preset-btn"
+            )
+        , onClick (SelectInsightsDays days)
+        ]
+        [ text labelText ]
 
 
 dateRangeForm : Model -> Html Msg
@@ -989,6 +1253,7 @@ viewTabs active =
     div [ class "tab-row" ]
         [ tabButton active Reviews "Reviews"
         , tabButton active Todo "Todo"
+        , tabButton active Insights "Insights"
         ]
 
 
@@ -1155,6 +1420,1143 @@ viewTodoEmpty message =
             ]
             []
         , p [ class "empty-state" ] [ text message ]
+        ]
+
+
+
+-- INSIGHTS TAB
+
+
+viewInsights : Model -> Html Msg
+viewInsights model =
+    case model.insights of
+        InsightsIdle ->
+            div [ class "loading-state" ] [ text "Loading Discord server insights..." ]
+
+        InsightsLoading ->
+            div [ class "hero-panel hero-panel-compact" ]
+                [ div [ class "hero-header" ]
+                    [ h2 [ class "hero-title" ] [ text "Insights" ]
+                    , span [ class "hero-meta" ] [ text ("Last " ++ String.fromInt model.insightsDays ++ " days UTC") ]
+                    ]
+                , div [ class "loading-state" ] [ text "Loading Discord server insights..." ]
+                ]
+
+        InsightsFailed errMsg ->
+            div [ class "banner banner-error" ]
+                [ span [] [ text errMsg ]
+                , button [ class "btn btn-ghost", type_ "button", onClick RefreshNow ] [ text "Retry" ]
+                ]
+
+        InsightsLoaded payload ->
+            viewInsightsLoaded model payload
+
+
+viewInsightsLoaded : Model -> InsightsPayload -> Html Msg
+viewInsightsLoaded model payload =
+    let
+        metaRange =
+            if String.isEmpty payload.startDate || String.isEmpty payload.endDate then
+                "Last " ++ String.fromInt payload.days ++ "d UTC"
+
+            else
+                payload.startDate ++ " to " ++ payload.endDate ++ " (" ++ String.fromInt payload.days ++ "d UTC)"
+
+        hasAnyData =
+            insightsHasData payload
+    in
+    div []
+        [ section [ class "hero-panel hero-panel-compact" ]
+            [ div [ class "hero-header" ]
+                [ h2 [ class "hero-title" ] [ text "Insights" ]
+                , div [ class "hero-meta" ]
+                    [ span [] [ text payload.guildName ]
+                    , span [] [ text "·" ]
+                    , span [] [ text metaRange ]
+                    ]
+                ]
+            , div [ class "hero-cards hero-cards-4" ]
+                [ viewMembersKpi payload
+                , viewJoinsLeavesKpi payload
+                , viewMessagesKpi payload
+                , viewActiveMembersKpi payload
+                ]
+            ]
+        , if not payload.available then
+            div [ class "banner banner-error" ]
+                [ span []
+                    [ text
+                        (if String.isEmpty payload.detail then
+                            "Worker insights API is not configured."
+
+                         else
+                            payload.detail
+                        )
+                    ]
+                , button [ class "btn btn-ghost", type_ "button", onClick RefreshNow ] [ text "Retry" ]
+                ]
+
+          else
+            text ""
+        , if payload.available && not (List.isEmpty payload.warnings) then
+            div [ class "banner banner-warn" ]
+                [ span [] [ text (String.join " " payload.warnings) ] ]
+
+          else
+            text ""
+        , if not payload.available then
+            section [ class "card" ]
+                [ viewTodoEmpty "Discord server insights appear once the dashboard can reach the worker internal API." ]
+
+          else if not hasAnyData then
+            section [ class "card" ]
+                [ viewTodoEmpty "No Discord server activity has been recorded for this window yet." ]
+
+          else
+            div []
+                [ div [ class "two-col" ]
+                    [ viewMemberCountCard model.insightsHover payload
+                    , viewJoinsLeavesCard model.insightsHover payload
+                    ]
+                , div [ class "two-col" ]
+                    [ viewMessagesPerDayCard model.insightsHover payload
+                    , viewActiveMembersCard model.insightsHover payload
+                    ]
+                , viewTopChannelsCard payload
+                ]
+        ]
+
+
+insightsHasData : InsightsPayload -> Bool
+insightsHasData payload =
+    let
+        hasDailyPoint pt =
+            pt.memberCount
+                /= Nothing
+                || Maybe.withDefault 0 pt.joins
+                > 0
+                || Maybe.withDefault 0 pt.leaves
+                > 0
+                || Maybe.withDefault 0 pt.messages
+                > 0
+                || Maybe.withDefault 0 pt.activeMembers
+                > 0
+    in
+    payload.totals.latestMemberCount
+        /= Nothing
+        || not (List.isEmpty payload.topChannels)
+        || List.any hasDailyPoint payload.daily
+
+
+viewMembersKpi : InsightsPayload -> Html Msg
+viewMembersKpi payload =
+    let
+        unavail =
+            payload.metrics.memberCount /= "available"
+
+        badge =
+            if unavail then
+                span [ class "pill pill-warn" ] [ text "Unavailable" ]
+
+            else
+                case payload.totals.memberCountChange of
+                    Just delta ->
+                        if delta > 0 then
+                            span [ class "pill pill-ok" ] [ text (formatSignedInt delta) ]
+
+                        else if delta < 0 then
+                            span [ class "pill pill-err" ] [ text (formatSignedInt delta) ]
+
+                        else
+                            span [ class "pill pill-neutral" ] [ text "0" ]
+
+                    Nothing ->
+                        text ""
+
+        valueText =
+            if unavail then
+                "Unavailable"
+
+            else
+                case payload.totals.latestMemberCount of
+                    Just count ->
+                        formatInt count
+
+                    Nothing ->
+                        "—"
+
+        subText =
+            if unavail then
+                "Guilds intent disabled"
+
+            else
+                "Latest daily guild snapshot"
+    in
+    insightsKpiCard "Members" badge valueText subText unavail
+
+
+viewJoinsLeavesKpi : InsightsPayload -> Html Msg
+viewJoinsLeavesKpi payload =
+    let
+        unavail =
+            payload.metrics.memberJoins /= "available" || payload.metrics.memberLeaves /= "available"
+
+        joinsVal =
+            Maybe.withDefault 0 payload.totals.joins
+
+        leavesVal =
+            Maybe.withDefault 0 payload.totals.leaves
+
+        netVal =
+            Maybe.withDefault (joinsVal - leavesVal) payload.totals.netMembers
+
+        badge =
+            if unavail then
+                span [ class "pill pill-warn" ] [ text "Unavailable" ]
+
+            else if netVal > 0 then
+                span [ class "pill pill-ok" ] [ text (formatSignedInt netVal ++ " net") ]
+
+            else if netVal < 0 then
+                span [ class "pill pill-err" ] [ text (formatSignedInt netVal ++ " net") ]
+
+            else
+                span [ class "pill pill-neutral" ] [ text "0 net" ]
+
+        valueText =
+            if unavail then
+                "Unavailable"
+
+            else
+                formatSignedInt netVal
+
+        subText =
+            if unavail then
+                "Needs DISCORD_MEMBERS_INTENT=true"
+
+            else
+                formatInt joinsVal ++ " joined · " ++ formatInt leavesVal ++ " left"
+    in
+    insightsKpiCard "Joins vs leaves" badge valueText subText unavail
+
+
+viewMessagesKpi : InsightsPayload -> Html Msg
+viewMessagesKpi payload =
+    let
+        unavail =
+            payload.metrics.messages /= "available"
+
+        badge =
+            if unavail then
+                span [ class "pill pill-warn" ] [ text "Unavailable" ]
+
+            else
+                text ""
+
+        valueText =
+            if unavail then
+                "Unavailable"
+
+            else
+                case payload.totals.messages of
+                    Just total ->
+                        formatInt total
+
+                    Nothing ->
+                        "—"
+
+        subText =
+            if unavail then
+                "Guild messages intent disabled"
+
+            else
+                case payload.totals.avgDailyMessages of
+                    Just avgVal ->
+                        formatFixed 1 avgVal ++ " avg / day · humans only"
+
+                    Nothing ->
+                        "Human messages only"
+    in
+    insightsKpiCard "Messages" badge valueText subText unavail
+
+
+viewActiveMembersKpi : InsightsPayload -> Html Msg
+viewActiveMembersKpi payload =
+    let
+        unavail =
+            payload.metrics.activeMembers /= "available"
+
+        badge =
+            if unavail then
+                span [ class "pill pill-warn" ] [ text "Unavailable" ]
+
+            else
+                text ""
+
+        valueText =
+            if unavail then
+                "Unavailable"
+
+            else
+                case payload.totals.uniqueActiveMembers of
+                    Just total ->
+                        formatInt total
+
+                    Nothing ->
+                        "—"
+
+        subText =
+            if unavail then
+                "Guild messages intent disabled"
+
+            else
+                let
+                    avgStr =
+                        payload.totals.avgDailyActiveMembers
+                            |> Maybe.map (formatFixed 1)
+                            |> Maybe.withDefault "0.0"
+
+                    peakStr =
+                        payload.totals.peakDailyActiveMembers
+                            |> Maybe.map formatInt
+                            |> Maybe.withDefault "0"
+                in
+                avgStr ++ " avg / day · " ++ peakStr ++ " peak"
+    in
+    insightsKpiCard "Active members" badge valueText subText unavail
+
+
+insightsKpiCard : String -> Html Msg -> String -> String -> Bool -> Html Msg
+insightsKpiCard labelText badge valueText subText isUnavailable =
+    div [ class "kpi-card kpi-card-compact" ]
+        [ div []
+            [ p [ class "kpi-label" ]
+                [ span [] [ text labelText ]
+                , badge
+                ]
+            , p
+                [ class
+                    (if isUnavailable then
+                        "kpi-value kpi-value-unavailable"
+
+                     else
+                        "kpi-value kpi-value-insights"
+                    )
+                ]
+                [ text valueText ]
+            ]
+        , p [ class "kpi-sub" ] [ text subText ]
+        ]
+
+
+hoveredIndexFor : InsightsChart -> Maybe ( InsightsChart, Int ) -> Maybe Int
+hoveredIndexFor target hoverState =
+    case hoverState of
+        Just ( chart, idx ) ->
+            if chart == target then
+                Just idx
+
+            else
+                Nothing
+
+        Nothing ->
+            Nothing
+
+
+viewMemberCountCard : Maybe ( InsightsChart, Int ) -> InsightsPayload -> Html Msg
+viewMemberCountCard hoverState payload =
+    let
+        unavail =
+            payload.metrics.memberCount /= "available"
+
+        points =
+            List.filterMap
+                (\pt ->
+                    pt.memberCount
+                        |> Maybe.map (\c -> { date = pt.date, value = toFloat c, intVal = c })
+                )
+                payload.daily
+
+        hoveredIdx =
+            hoveredIndexFor ChartMembers hoverState
+
+        hoveredPoint =
+            hoveredIdx |> Maybe.andThen (\i -> getAt i points)
+
+        tooltip =
+            if unavail then
+                span [ class "pill pill-warn" ] [ text "Unavailable" ]
+
+            else
+                case hoveredPoint of
+                    Just pt ->
+                        div [ class "chart-tooltip" ]
+                            [ span [ class "kpi-strong" ] [ text pt.date ]
+                            , span [] [ text (formatInt pt.intVal ++ " members") ]
+                            ]
+
+                    Nothing ->
+                        case payload.totals.latestMemberCount of
+                            Just count ->
+                                div [ class "chart-tooltip" ]
+                                    [ span [ class "muted" ] [ text "Latest:" ]
+                                    , span [ class "kpi-strong" ] [ text (formatInt count) ]
+                                    ]
+
+                            Nothing ->
+                                text ""
+    in
+    section [ class "card" ]
+        [ div [ class "card-header" ]
+            [ div []
+                [ h3 [ class "card-title" ] [ text "Member count trend" ]
+                , p [ class "card-subtitle" ] [ text "Daily UTC total guild member snapshots" ]
+                ]
+            , tooltip
+            ]
+        , if unavail then
+            div [ class "empty-state" ] [ text "Unavailable — guilds intent is disabled." ]
+
+          else if List.isEmpty points then
+            div [ class "empty-state" ] [ text "No member count snapshots recorded in this window." ]
+
+          else
+            div [ class "chart-wrap" ]
+                [ viewInsightsAreaSvg
+                    { chart = ChartMembers
+                    , gradientId = "ariaMembersFill"
+                    , strokeClass = "chart-line"
+                    , topColor = "#5aa9e6"
+                    , bottomColor = "#a3d3ff"
+                    , zoomMin = True
+                    , hoveredIdx = hoveredIdx
+                    , points = points
+                    }
+                ]
+        ]
+
+
+viewJoinsLeavesCard : Maybe ( InsightsChart, Int ) -> InsightsPayload -> Html Msg
+viewJoinsLeavesCard hoverState payload =
+    let
+        unavail =
+            payload.metrics.memberJoins /= "available" || payload.metrics.memberLeaves /= "available"
+
+        hoveredIdx =
+            hoveredIndexFor ChartJoinsLeaves hoverState
+
+        hoveredDay =
+            hoveredIdx |> Maybe.andThen (\i -> getAt i payload.daily)
+
+        tooltip =
+            if unavail then
+                span [ class "pill pill-warn" ] [ text "Unavailable" ]
+
+            else
+                case hoveredDay of
+                    Just day ->
+                        let
+                            j =
+                                Maybe.withDefault 0 day.joins
+
+                            l =
+                                Maybe.withDefault 0 day.leaves
+                        in
+                        div [ class "chart-tooltip" ]
+                            [ span [ class "kpi-strong" ] [ text day.date ]
+                            , span [ class "insights-join-text" ] [ text ("+" ++ formatInt j) ]
+                            , span [ class "insights-leave-text" ] [ text ("-" ++ formatInt l) ]
+                            ]
+
+                    Nothing ->
+                        div [ class "chart-legend" ]
+                            [ span [ class "legend-item" ]
+                                [ span [ class "legend-swatch legend-join" ] []
+                                , text "Joins"
+                                ]
+                            , span [ class "legend-item" ]
+                                [ span [ class "legend-swatch legend-leave" ] []
+                                , text "Leaves"
+                                ]
+                            ]
+    in
+    section [ class "card" ]
+        [ div [ class "card-header" ]
+            [ div []
+                [ h3 [ class "card-title" ] [ text "Joins vs leaves" ]
+                , p [ class "card-subtitle" ] [ text "Daily human member joins and departures (UTC)" ]
+                ]
+            , tooltip
+            ]
+        , if unavail then
+            div [ class "empty-state" ]
+                [ text "Unavailable — enable Server Members Intent and set DISCORD_MEMBERS_INTENT=true." ]
+
+          else if List.isEmpty payload.daily then
+            div [ class "empty-state" ] [ text "No join or leave events recorded in this window." ]
+
+          else
+            div [ class "chart-wrap" ] [ viewJoinsLeavesSvg hoveredIdx payload.daily ]
+        ]
+
+
+viewMessagesPerDayCard : Maybe ( InsightsChart, Int ) -> InsightsPayload -> Html Msg
+viewMessagesPerDayCard hoverState payload =
+    let
+        unavail =
+            payload.metrics.messages /= "available"
+
+        points =
+            List.map
+                (\pt ->
+                    let
+                        v =
+                            Maybe.withDefault 0 pt.messages
+                    in
+                    { date = pt.date, value = toFloat v, intVal = v }
+                )
+                payload.daily
+
+        hoveredIdx =
+            hoveredIndexFor ChartMessages hoverState
+
+        hoveredPoint =
+            hoveredIdx |> Maybe.andThen (\i -> getAt i points)
+
+        tooltip =
+            if unavail then
+                span [ class "pill pill-warn" ] [ text "Unavailable" ]
+
+            else
+                case hoveredPoint of
+                    Just pt ->
+                        div [ class "chart-tooltip" ]
+                            [ span [ class "kpi-strong" ] [ text pt.date ]
+                            , span [] [ text (formatInt pt.intVal ++ " msgs") ]
+                            ]
+
+                    Nothing ->
+                        div [ class "chart-tooltip" ]
+                            [ span [ class "muted" ] [ text "Total:" ]
+                            , span [ class "kpi-strong" ] [ text (formatInt (Maybe.withDefault 0 payload.totals.messages)) ]
+                            ]
+    in
+    section [ class "card" ]
+        [ div [ class "card-header" ]
+            [ div []
+                [ h3 [ class "card-title" ] [ text "Messages per day" ]
+                , p [ class "card-subtitle" ] [ text "Human guild messages counted per UTC day (no content stored)" ]
+                ]
+            , tooltip
+            ]
+        , if unavail then
+            div [ class "empty-state" ] [ text "Unavailable — guild_messages intent is disabled." ]
+
+          else if List.isEmpty points then
+            div [ class "empty-state" ] [ text "No messages recorded in this window." ]
+
+          else
+            div [ class "chart-wrap" ]
+                [ viewInsightsAreaSvg
+                    { chart = ChartMessages
+                    , gradientId = "ariaMessagesFill"
+                    , strokeClass = "chart-line"
+                    , topColor = "#1f6fb2"
+                    , bottomColor = "#a3d3ff"
+                    , zoomMin = False
+                    , hoveredIdx = hoveredIdx
+                    , points = points
+                    }
+                ]
+        ]
+
+
+viewActiveMembersCard : Maybe ( InsightsChart, Int ) -> InsightsPayload -> Html Msg
+viewActiveMembersCard hoverState payload =
+    let
+        unavail =
+            payload.metrics.activeMembers /= "available"
+
+        points =
+            List.map
+                (\pt ->
+                    let
+                        v =
+                            Maybe.withDefault 0 pt.activeMembers
+                    in
+                    { date = pt.date, value = toFloat v, intVal = v }
+                )
+                payload.daily
+
+        hoveredIdx =
+            hoveredIndexFor ChartActive hoverState
+
+        hoveredPoint =
+            hoveredIdx |> Maybe.andThen (\i -> getAt i points)
+
+        tooltip =
+            if unavail then
+                span [ class "pill pill-warn" ] [ text "Unavailable" ]
+
+            else
+                case hoveredPoint of
+                    Just pt ->
+                        div [ class "chart-tooltip" ]
+                            [ span [ class "kpi-strong" ] [ text pt.date ]
+                            , span [] [ text (formatInt pt.intVal ++ " active") ]
+                            ]
+
+                    Nothing ->
+                        div [ class "chart-tooltip" ]
+                            [ span [ class "muted" ] [ text "Unique:" ]
+                            , span [ class "kpi-strong" ] [ text (formatInt (Maybe.withDefault 0 payload.totals.uniqueActiveMembers)) ]
+                            ]
+    in
+    section [ class "card" ]
+        [ div [ class "card-header" ]
+            [ div []
+                [ h3 [ class "card-title" ] [ text "Active members per day" ]
+                , p [ class "card-subtitle" ] [ text "Unique human posters per UTC day (SHA-256 hashed IDs)" ]
+                ]
+            , tooltip
+            ]
+        , if unavail then
+            div [ class "empty-state" ] [ text "Unavailable — guild_messages intent is disabled." ]
+
+          else if List.isEmpty points then
+            div [ class "empty-state" ] [ text "No active member activity recorded in this window." ]
+
+          else
+            div [ class "chart-wrap" ]
+                [ viewInsightsAreaSvg
+                    { chart = ChartActive
+                    , gradientId = "ariaActiveFill"
+                    , strokeClass = "chart-line chart-line-teal"
+                    , topColor = "#158063"
+                    , bottomColor = "#a7ebd5"
+                    , zoomMin = False
+                    , hoveredIdx = hoveredIdx
+                    , points = points
+                    }
+                ]
+        ]
+
+
+viewInsightsAreaSvg :
+    { chart : InsightsChart
+    , gradientId : String
+    , strokeClass : String
+    , topColor : String
+    , bottomColor : String
+    , zoomMin : Bool
+    , hoveredIdx : Maybe Int
+    , points : List { date : String, value : Float, intVal : Int }
+    }
+    -> Svg Msg
+viewInsightsAreaSvg cfg =
+    let
+        width =
+            540.0
+
+        height =
+            215.0
+
+        padLeft =
+            54.0
+
+        padRight =
+            18.0
+
+        padTop =
+            16.0
+
+        padBottom =
+            34.0
+
+        plotW =
+            width - padLeft - padRight
+
+        plotH =
+            height - padTop - padBottom
+
+        rawMax =
+            List.foldl (\p m -> max m p.value) 0.0 cfg.points
+
+        rawMin =
+            case cfg.points of
+                [] ->
+                    0.0
+
+                first :: rest ->
+                    List.foldl (\p m -> min m p.value) first.value rest
+
+        ( minY, maxY ) =
+            if cfg.zoomMin && rawMax > 0.0 then
+                let
+                    spanVal =
+                        max 4.0 (rawMax - rawMin)
+
+                    padVal =
+                        toFloat (max 2 (ceiling (spanVal * 0.25)))
+
+                    lo =
+                        max 0.0 (toFloat (floor (rawMin - padVal)))
+
+                    hi =
+                        toFloat (ceiling (rawMax + padVal))
+                in
+                ( lo, max (lo + 4.0) hi )
+
+            else
+                ( 0.0, niceIntUpperBound rawMax )
+
+        rangeY =
+            max 1.0 (maxY - minY)
+
+        count =
+            List.length cfg.points
+
+        xFor idx =
+            if count <= 1 then
+                padLeft + plotW / 2.0
+
+            else
+                padLeft + (toFloat idx / toFloat (count - 1)) * plotW
+
+        yFor val =
+            padTop + plotH - (clamp 0.0 rangeY (val - minY) / rangeY) * plotH
+
+        coords =
+            List.indexedMap
+                (\idx pt ->
+                    { idx = idx
+                    , x = xFor idx
+                    , y = yFor pt.value
+                    , pt = pt
+                    }
+                )
+                cfg.points
+
+        linePath =
+            case coords of
+                [] ->
+                    ""
+
+                first :: rest ->
+                    "M "
+                        ++ fmtCoord first.x
+                        ++ " "
+                        ++ fmtCoord first.y
+                        ++ String.concat
+                            (List.map (\c -> " L " ++ fmtCoord c.x ++ " " ++ fmtCoord c.y) rest)
+
+        baselineY =
+            padTop + plotH
+
+        areaPath =
+            case ( List.head coords, List.head (List.reverse coords) ) of
+                ( Just first, Just last ) ->
+                    linePath
+                        ++ " L "
+                        ++ fmtCoord last.x
+                        ++ " "
+                        ++ fmtCoord baselineY
+                        ++ " L "
+                        ++ fmtCoord first.x
+                        ++ " "
+                        ++ fmtCoord baselineY
+                        ++ " Z"
+
+                _ ->
+                    ""
+
+        yTicks =
+            [ minY, minY + rangeY / 3.0, minY + (rangeY * 2.0) / 3.0, maxY ]
+
+        xLabelStep =
+            max 1 ((count + 5) // 6)
+
+        showDots =
+            count <= 35
+    in
+    Svg.svg
+        [ SvgAttr.class "chart-svg"
+        , SvgAttr.viewBox ("0 0 " ++ fmtCoord width ++ " " ++ fmtCoord height)
+        ]
+        [ Svg.defs []
+            [ Svg.linearGradient
+                [ SvgAttr.id cfg.gradientId
+                , SvgAttr.x1 "0"
+                , SvgAttr.y1 "0"
+                , SvgAttr.x2 "0"
+                , SvgAttr.y2 "1"
+                ]
+                [ Svg.stop [ SvgAttr.offset "0%", SvgAttr.stopColor cfg.topColor, SvgAttr.stopOpacity "0.34" ] []
+                , Svg.stop [ SvgAttr.offset "75%", SvgAttr.stopColor cfg.bottomColor, SvgAttr.stopOpacity "0.12" ] []
+                , Svg.stop [ SvgAttr.offset "100%", SvgAttr.stopColor cfg.bottomColor, SvgAttr.stopOpacity "0.02" ] []
+                ]
+            ]
+        , Svg.g []
+            (List.map
+                (\tick ->
+                    let
+                        yPos =
+                            yFor tick
+                    in
+                    Svg.g []
+                        [ Svg.line
+                            [ SvgAttr.class "chart-grid-line"
+                            , SvgAttr.x1 (fmtCoord padLeft)
+                            , SvgAttr.y1 (fmtCoord yPos)
+                            , SvgAttr.x2 (fmtCoord (width - padRight))
+                            , SvgAttr.y2 (fmtCoord yPos)
+                            ]
+                            []
+                        , Svg.text_
+                            [ SvgAttr.class "chart-axis-text"
+                            , SvgAttr.x (fmtCoord (padLeft - 8.0))
+                            , SvgAttr.y (fmtCoord (yPos + 4.0))
+                            , SvgAttr.textAnchor "end"
+                            ]
+                            [ Svg.text (formatCompactInt (round tick)) ]
+                        ]
+                )
+                yTicks
+            )
+        , if count >= 2 then
+            Svg.g []
+                [ Svg.path [ SvgAttr.d areaPath, SvgAttr.fill ("url(#" ++ cfg.gradientId ++ ")") ] []
+                , Svg.path [ SvgAttr.d linePath, SvgAttr.class cfg.strokeClass ] []
+                ]
+
+          else
+            Svg.g [] []
+        , Svg.g []
+            (List.map
+                (\c ->
+                    let
+                        isActive =
+                            cfg.hoveredIdx == Just c.idx
+
+                        showLabel =
+                            (modBy xLabelStep c.idx == 0) || (c.idx == count - 1)
+                    in
+                    Svg.g []
+                        [ if showLabel then
+                            Svg.text_
+                                [ SvgAttr.class "chart-axis-text"
+                                , SvgAttr.x (fmtCoord c.x)
+                                , SvgAttr.y (fmtCoord (height - 10.0))
+                                , SvgAttr.textAnchor "middle"
+                                ]
+                                [ Svg.text (shortDate c.pt.date) ]
+
+                          else
+                            Svg.g [] []
+                        , if showDots || isActive || count == 1 then
+                            Svg.circle
+                                [ SvgAttr.cx (fmtCoord c.x)
+                                , SvgAttr.cy (fmtCoord c.y)
+                                , SvgAttr.r
+                                    (if isActive then
+                                        "5"
+
+                                     else
+                                        "2.8"
+                                    )
+                                , SvgAttr.class
+                                    (if isActive then
+                                        "chart-dot active"
+
+                                     else
+                                        "chart-dot"
+                                    )
+                                ]
+                                []
+
+                          else
+                            Svg.g [] []
+                        , Svg.circle
+                            [ SvgAttr.cx (fmtCoord c.x)
+                            , SvgAttr.cy (fmtCoord c.y)
+                            , SvgAttr.r "12"
+                            , SvgAttr.fill "transparent"
+                            , SvgAttr.cursor "pointer"
+                            , onMouseEnter (HoverInsights cfg.chart c.idx)
+                            , onMouseLeave ClearHoverInsights
+                            ]
+                            []
+                        ]
+                )
+                coords
+            )
+        ]
+
+
+viewJoinsLeavesSvg : Maybe Int -> List InsightsDailyPoint -> Svg Msg
+viewJoinsLeavesSvg hoveredIdx days =
+    let
+        width =
+            540.0
+
+        height =
+            215.0
+
+        padLeft =
+            48.0
+
+        padRight =
+            16.0
+
+        padTop =
+            16.0
+
+        padBottom =
+            34.0
+
+        plotW =
+            width - padLeft - padRight
+
+        plotH =
+            height - padTop - padBottom
+
+        baselineY =
+            padTop + plotH
+
+        rawMax =
+            List.foldl
+                (\d m ->
+                    max m (max (toFloat (Maybe.withDefault 0 d.joins)) (toFloat (Maybe.withDefault 0 d.leaves)))
+                )
+                0.0
+                days
+
+        maxY =
+            niceIntUpperBound rawMax
+
+        count =
+            max 1 (List.length days)
+
+        slotW =
+            plotW / toFloat count
+
+        barW =
+            clamp 1.5 14.0 (slotW * 0.36)
+
+        barGap =
+            if slotW >= 8.0 then
+                1.5
+
+            else
+                0.5
+
+        yFor val =
+            padTop + plotH - (clamp 0.0 maxY val / maxY) * plotH
+
+        yTicks =
+            [ 0.0, maxY / 3.0, (maxY * 2.0) / 3.0, maxY ]
+
+        xLabelStep =
+            max 1 ((count + 5) // 6)
+    in
+    Svg.svg
+        [ SvgAttr.class "chart-svg"
+        , SvgAttr.viewBox ("0 0 " ++ fmtCoord width ++ " " ++ fmtCoord height)
+        ]
+        [ Svg.g []
+            (List.map
+                (\tick ->
+                    let
+                        yPos =
+                            yFor tick
+                    in
+                    Svg.g []
+                        [ Svg.line
+                            [ SvgAttr.class "chart-grid-line"
+                            , SvgAttr.x1 (fmtCoord padLeft)
+                            , SvgAttr.y1 (fmtCoord yPos)
+                            , SvgAttr.x2 (fmtCoord (width - padRight))
+                            , SvgAttr.y2 (fmtCoord yPos)
+                            ]
+                            []
+                        , Svg.text_
+                            [ SvgAttr.class "chart-axis-text"
+                            , SvgAttr.x (fmtCoord (padLeft - 8.0))
+                            , SvgAttr.y (fmtCoord (yPos + 4.0))
+                            , SvgAttr.textAnchor "end"
+                            ]
+                            [ Svg.text (formatCompactInt (round tick)) ]
+                        ]
+                )
+                yTicks
+            )
+        , Svg.g []
+            (List.indexedMap
+                (\idx day ->
+                    let
+                        centerX =
+                            padLeft + (toFloat idx + 0.5) * slotW
+
+                        joinsVal =
+                            toFloat (Maybe.withDefault 0 day.joins)
+
+                        leavesVal =
+                            toFloat (Maybe.withDefault 0 day.leaves)
+
+                        joinH =
+                            (clamp 0.0 maxY joinsVal / maxY) * plotH
+
+                        leaveH =
+                            (clamp 0.0 maxY leavesVal / maxY) * plotH
+
+                        isActive =
+                            hoveredIdx == Just idx
+
+                        showLabel =
+                            (modBy xLabelStep idx == 0) || (idx == count - 1)
+                    in
+                    Svg.g []
+                        [ if isActive then
+                            Svg.rect
+                                [ SvgAttr.x (fmtCoord (padLeft + toFloat idx * slotW))
+                                , SvgAttr.y (fmtCoord padTop)
+                                , SvgAttr.width (fmtCoord slotW)
+                                , SvgAttr.height (fmtCoord plotH)
+                                , SvgAttr.fill "#e8f3fd"
+                                ]
+                                []
+
+                          else
+                            Svg.g [] []
+                        , if joinH > 0.0 then
+                            Svg.rect
+                                [ SvgAttr.x (fmtCoord (centerX - barGap / 2.0 - barW))
+                                , SvgAttr.y (fmtCoord (baselineY - joinH))
+                                , SvgAttr.width (fmtCoord barW)
+                                , SvgAttr.height (fmtCoord joinH)
+                                , SvgAttr.rx "1.5"
+                                , SvgAttr.class "chart-bar-join"
+                                ]
+                                []
+
+                          else
+                            Svg.g [] []
+                        , if leaveH > 0.0 then
+                            Svg.rect
+                                [ SvgAttr.x (fmtCoord (centerX + barGap / 2.0))
+                                , SvgAttr.y (fmtCoord (baselineY - leaveH))
+                                , SvgAttr.width (fmtCoord barW)
+                                , SvgAttr.height (fmtCoord leaveH)
+                                , SvgAttr.rx "1.5"
+                                , SvgAttr.class "chart-bar-leave"
+                                ]
+                                []
+
+                          else
+                            Svg.g [] []
+                        , if showLabel then
+                            Svg.text_
+                                [ SvgAttr.class "chart-axis-text"
+                                , SvgAttr.x (fmtCoord centerX)
+                                , SvgAttr.y (fmtCoord (height - 10.0))
+                                , SvgAttr.textAnchor "middle"
+                                ]
+                                [ Svg.text (shortDate day.date) ]
+
+                          else
+                            Svg.g [] []
+                        , Svg.rect
+                            [ SvgAttr.x (fmtCoord (padLeft + toFloat idx * slotW))
+                            , SvgAttr.y (fmtCoord padTop)
+                            , SvgAttr.width (fmtCoord slotW)
+                            , SvgAttr.height (fmtCoord plotH)
+                            , SvgAttr.fill "transparent"
+                            , SvgAttr.cursor "pointer"
+                            , onMouseEnter (HoverInsights ChartJoinsLeaves idx)
+                            , onMouseLeave ClearHoverInsights
+                            ]
+                            []
+                        ]
+                )
+                days
+            )
+        ]
+
+
+viewTopChannelsCard : InsightsPayload -> Html Msg
+viewTopChannelsCard payload =
+    let
+        unavail =
+            payload.metrics.topChannels /= "available"
+
+        maxMsgs =
+            List.foldl (\c m -> max m c.messages) 1 payload.topChannels
+    in
+    section [ class "card" ]
+        [ div [ class "card-header" ]
+            [ div []
+                [ h3 [ class "card-title" ] [ text "Top 10 channels" ]
+                , p [ class "card-subtitle" ]
+                    [ text "Most active channels by human message volume (channel names resolved on worker)" ]
+                ]
+            , if unavail then
+                span [ class "pill pill-warn" ] [ text "Unavailable" ]
+
+              else
+                span [ class "pill pill-neutral" ]
+                    [ text (String.fromInt (List.length payload.topChannels) ++ " shown") ]
+            ]
+        , if unavail then
+            div [ class "empty-state" ] [ text "Unavailable — guild_messages intent is disabled." ]
+
+          else if List.isEmpty payload.topChannels then
+            div [ class "empty-state" ] [ text "No channel message counts recorded in this window yet." ]
+
+          else
+            div [ class "table-scroll" ]
+                [ table [ class "data-table" ]
+                    [ thead []
+                        [ tr []
+                            [ th [] [ text "#" ]
+                            , th [] [ text "Channel" ]
+                            , th [] [ text "Share" ]
+                            , th [ class "num" ] [ text "Messages" ]
+                            ]
+                        ]
+                    , tbody []
+                        (List.indexedMap (viewTopChannelRow maxMsgs) payload.topChannels)
+                    ]
+                ]
+        ]
+
+
+viewTopChannelRow : Int -> Int -> InsightsChannelRow -> Html Msg
+viewTopChannelRow maxMsgs idx row =
+    let
+        barPct =
+            clamp 2.0 100.0 ((toFloat row.messages / toFloat (max 1 maxMsgs)) * 100.0)
+    in
+    tr []
+        [ td [ class "mono muted" ] [ text (String.fromInt (idx + 1)) ]
+        , td []
+            [ div [ class "channel-cell" ]
+                [ span [ class "channel-name" ] [ text ("#" ++ row.channelName) ]
+                , span [ class "mono muted channel-id" ] [ text row.channelId ]
+                ]
+            ]
+        , td [ class "channel-share-col" ]
+            [ div [ class "share-row" ]
+                [ div [ class "share-track" ]
+                    [ div
+                        [ class "share-fill"
+                        , Html.Attributes.style "width" (formatFixed 1 barPct ++ "%")
+                        ]
+                        []
+                    ]
+                , span [ class "mono muted share-pct" ] [ text (formatFixed 1 row.sharePct ++ "%") ]
+                ]
+            ]
+        , td [ class "num kpi-strong" ] [ text (formatInt row.messages) ]
         ]
 
 
@@ -2239,6 +3641,78 @@ niceUpperBound raw =
 
     else
         toFloat (ceiling (padded / 50.0) * 50)
+
+
+niceIntUpperBound : Float -> Float
+niceIntUpperBound raw =
+    let
+        padded =
+            raw * 1.15
+    in
+    if padded <= 3.0 then
+        3.0
+
+    else if padded <= 12.0 then
+        toFloat (ceiling (padded / 3.0) * 3)
+
+    else if padded <= 60.0 then
+        toFloat (ceiling (padded / 10.0) * 10)
+
+    else if padded <= 300.0 then
+        toFloat (ceiling (padded / 30.0) * 30)
+
+    else if padded <= 1500.0 then
+        toFloat (ceiling (padded / 150.0) * 150)
+
+    else
+        toFloat (ceiling (padded / 500.0) * 500)
+
+
+formatInt : Int -> String
+formatInt n =
+    let
+        sign =
+            if n < 0 then
+                "-"
+
+            else
+                ""
+
+        digits =
+            String.fromInt (abs n)
+    in
+    sign ++ insertCommas digits
+
+
+insertCommas : String -> String
+insertCommas digits =
+    let
+        len =
+            String.length digits
+    in
+    if len <= 3 then
+        digits
+
+    else
+        insertCommas (String.left (len - 3) digits) ++ "," ++ String.right 3 digits
+
+
+formatSignedInt : Int -> String
+formatSignedInt n =
+    if n > 0 then
+        "+" ++ formatInt n
+
+    else
+        formatInt n
+
+
+formatCompactInt : Int -> String
+formatCompactInt n =
+    if abs n >= 10000 then
+        formatFixed 1 (toFloat n / 1000.0) ++ "k"
+
+    else
+        formatInt n
 
 
 getAt : Int -> List a -> Maybe a

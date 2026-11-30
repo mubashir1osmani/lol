@@ -234,3 +234,11 @@ class WorkerApiClient:
             f"/internal/claims/{number}?repo={quote(repo, safe='')}",
         )
         return bool(payload.get("released"))
+
+    def fetch_insights(self, *, days: int = 30) -> dict[str, Any]:
+        if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 90:
+            raise ValueError("days must be an integer between 1 and 90")
+        payload = self._request_json("GET", f"/internal/insights?days={days}")
+        if not isinstance(payload.get("daily"), list) or not isinstance(payload.get("totals"), Mapping):
+            raise WorkerApiError("Worker API returned a malformed insights payload.")
+        return payload
