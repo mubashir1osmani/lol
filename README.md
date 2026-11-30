@@ -516,6 +516,39 @@ Set the provider key the model expects (`OPENAI_API_KEY`, and so on).
 `PR_REVIEW_ENABLED=false` leaves the Friday roundup and role commands as they
 were. The gateway still connects so the bot shows online.
 
+### End-to-end PR testing (Render Sandboxes)
+
+When `E2E_SANDBOX_ENABLED=true` and `RENDER_API_KEY` is set on the worker, Aria
+decides after each normal PR review whether to run mock-only end-to-end checks
+in a Render Sandbox (there is no slash command or manual trigger). Drafts,
+docs-only or test-only PRs, and PRs requiring unavailable services (Postgres,
+Redis, real provider APIs) are skipped. When run, Aria restores a nightly
+filesystem snapshot of `main` (rebuilding from scratch only for `litellm/rust/**`,
+`pyproject.toml`, `uv.lock`, or a missing/expired snapshot), runs the standard
+proxy checks plus a PR-specific before/after check and touched unit tests, and
+edits its existing review comment in place with the results table and summary.
+If `RENDER_API_KEY` is missing, E2E disables itself cleanly and logs a warning.
+`RENDER_API_KEY`, `RENDER_WORKSPACE_ID`, and real provider keys never enter any
+sandbox.
+
+| Environment variable | Default / notes |
+| --- | --- |
+| `E2E_SANDBOX_ENABLED` | `false`. Master switch for post-review E2E sandbox runs. |
+| `RENDER_API_KEY` | Unset. Required on the worker when enabled; never passed into sandboxes. |
+| `RENDER_WORKSPACE_ID` | Unset. Optional Render workspace ID on the worker; never passed into sandboxes. |
+| `E2E_SANDBOX_PLAN` | `4c-8g` (`1c-2g`, `2c-4g`, `4c-8g`, or `8c-16g`). |
+| `E2E_MAX_CONCURRENT` | `2` (max concurrent sandboxes running at once, `1`-`4`). |
+| `E2E_SANDBOX_TIMEOUT_SECONDS` | `900` (15-minute max lifetime per sandbox). |
+| `E2E_INSTALL_TIMEOUT_SECONDS` | `600` (10-minute per-step timeout for full installs). |
+| `E2E_BOOT_TIMEOUT_SECONDS` | `120` (2-minute per-step timeout for proxy boot). |
+| `E2E_REQUESTS_TIMEOUT_SECONDS` | `120` (2-minute per-step timeout for HTTP checks). |
+| `E2E_TESTS_TIMEOUT_SECONDS` | `300` (5-minute per-step timeout for touched unit tests). |
+| `E2E_SNAPSHOT_NAME` | `aria-e2e-base-main` (nightly filesystem snapshot name). |
+| `E2E_SNAPSHOT_TIME` | `04:00` (daily UTC `HH:MM` schedule for rebuilding the `main` base snapshot). |
+| `E2E_SNAPSHOT_TTL_SECONDS` | `604800` (7-day TTL for captured base snapshots). |
+| `E2E_SWEEP_INTERVAL_SECONDS` | `3600` (hourly sweep deleting leftover `aria-e2e-*` sandboxes). |
+| `E2E_JUDGE_MODEL` | Unset (falls back to `REVIEW_FAST_MODEL` / `REVIEW_CLASSIFIER_MODEL` / `REVIEW_MODEL`). |
+
 ## Contributor PR backlog board
 
 The bot can keep a GitHub Projects (v2) board synced with community contributor

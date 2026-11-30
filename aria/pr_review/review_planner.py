@@ -188,6 +188,8 @@ class PRReviewOutcome:
     escalated: bool = False
     cooldown_seconds: int = 0
     thread_id: str | None = None
+    snapshot: object = None
+    files: list = field(default_factory=list)
 
 
 @dataclass(frozen=True)
