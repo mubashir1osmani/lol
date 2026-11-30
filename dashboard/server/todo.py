@@ -21,8 +21,10 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from aria.core.config import is_discord_id
+from aria.core.internal_api import build_pr_queue_snapshot
 from aria.core.store import Store
 from aria.pr_review.reviews import discord_safe, redact_secrets
+from dashboard.server.worker_client import WorkerApiClient
 
 log = logging.getLogger(__name__)
 
@@ -181,28 +183,6 @@ def _status(github: Mapping[str, Any] | None, merged_locally: bool) -> str:
     return "unknown"
 
 
-def _better_match(current: Mapping[str, Any] | None, candidate: Mapping[str, Any]) -> Mapping[str, Any]:
-    if current is None:
-        return candidate
-    current_conf = float(current.get("confidence") or 0)
-    candidate_conf = float(candidate.get("confidence") or 0)
-    if candidate_conf > current_conf:
-        return candidate
-    if candidate_conf < current_conf:
-        return current
-    if str(candidate.get("matched_at") or "") > str(current.get("matched_at") or ""):
-        return candidate
-    return current
-
-
-def _earliest_poster(rows: list[dict]) -> dict:
-    return min(rows, key=lambda row: (str(row.get("ts") or ""), str(row.get("message_id") or "")))
-
-
-def _latest_ts(rows: list[dict]) -> str:
-    return max(str(row.get("ts") or "") for row in rows)
-
-
 def unavailable_todo(repository: str, detail: str) -> dict[str, Any]:
     return {
         "available": False,
@@ -216,44 +196,40 @@ def unavailable_todo(repository: str, detail: str) -> dict[str, Any]:
     }
 
 
-def load_discord_todo(
-    store: Store,
-    repository: str,
+def build_discord_todo(
+    snapshot: Mapping[str, Any],
     *,
     now: datetime | None = None,
     github_lookup: Callable[[str, int], Mapping[str, Any] | None] | None = None,
     lookup_limit: int = GITHUB_LOOKUP_LIMIT,
 ) -> dict[str, Any]:
-    """Build the Todo payload from ``pr_link_posters``, links, and optional GitHub metadata."""
-    repo = (repository or "").strip()
+    """Build the Todo payload from a PR queue snapshot and optional GitHub metadata."""
+    repo = str(snapshot.get("repository") or "").strip()
     if not _REPO_RE.fullmatch(repo):
         raise ValueError("Invalid repository")
     moment = now or datetime.now(timezone.utc)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
 
-    grouped: dict[int, list[dict]] = {}
-    for row in store.all_pr_link_posters(repo):
-        number = int(row["pr_number"])
-        grouped.setdefault(number, []).append(row)
-
-    claims = {int(row["number"]): row for row in store.pr_claims(repo)}
-    link_by_discord = {str(row["discord_id"]): row for row in store.all_links()}
-    link_by_login = {str(row["github_login"]).lower(): row for row in store.all_links()}
-    match_by_discord: dict[str, Mapping[str, Any]] = {}
-    match_by_login: dict[str, Mapping[str, Any]] = {}
-    for row in store.all_confirmed_matches():
-        discord_id = str(row.get("discord_id") or "")
-        if is_discord_id(discord_id):
-            match_by_discord[discord_id] = _better_match(match_by_discord.get(discord_id), row)
-        login = str(row.get("github_login") or "").lower()
-        if login:
-            match_by_login[login] = row
+    raw_items = [row for row in (snapshot.get("items") or []) if isinstance(row, Mapping)]
+    raw_map = snapshot.get("login_discord_map")
+    login_discord_map: dict[str, str] = {}
+    if isinstance(raw_map, Mapping):
+        for login_key, did in raw_map.items():
+            key = str(login_key or "").strip().lower()
+            val = str(did or "").strip()
+            if key and is_discord_id(val):
+                login_discord_map[key] = val
 
     github_by_number: dict[int, dict[str, Any]] = {}
-    if github_lookup is not None and grouped:
-        ordered = sorted(grouped, key=lambda number: _latest_ts(grouped[number]), reverse=True)
-        for number in ordered[: max(0, int(lookup_limit))]:
+    if github_lookup is not None and raw_items:
+        ordered = sorted(
+            raw_items,
+            key=lambda row: str(row.get("latest_shared_at") or row.get("shared_at") or ""),
+            reverse=True,
+        )
+        for row in ordered[: max(0, int(lookup_limit))]:
+            number = int(row["pr_number"])
             try:
                 raw = github_lookup(repo, number)
             except Exception:
@@ -264,53 +240,44 @@ def load_discord_todo(
                 github_by_number[number] = normalized
 
     items: list[dict[str, Any]] = []
-    for number, rows in grouped.items():
-        poster = _earliest_poster(rows)
-        poster_id = str(poster.get("discord_id") or "")
-        shared_at = str(poster.get("ts") or "")
+    for row in raw_items:
+        number = int(row["pr_number"])
+        poster_id = str(row.get("poster_discord_id") or "")
+        shared_at = str(row.get("shared_at") or "")
         github = github_by_number.get(number)
-        merged = store.get_pull(repo, number)
+        merged_locally = bool(row.get("merged"))
+
         login = ""
         if github:
             login = _valid_login(github.get("login"))
-        if not login and merged:
-            login = _valid_login(merged.get("github_login"))
-        if not login and is_discord_id(poster_id):
-            linked = link_by_discord.get(poster_id)
-            if linked:
-                login = _valid_login(linked.get("github_login"))
-            if not login:
-                matched = match_by_discord.get(poster_id)
-                if matched:
-                    login = _valid_login(matched.get("github_login"))
+        if not login:
+            login = _valid_login(row.get("merged_login"))
+        if not login:
+            login = _valid_login(row.get("linked_login"))
 
         discord_id = ""
         if login:
-            linked_login = link_by_login.get(login.lower())
-            if linked_login and is_discord_id(str(linked_login.get("discord_id") or "")):
-                discord_id = str(linked_login["discord_id"])
-            else:
-                matched_login = match_by_login.get(login.lower())
-                if matched_login and is_discord_id(str(matched_login.get("discord_id") or "")):
-                    discord_id = str(matched_login["discord_id"])
+            mapped_id = login_discord_map.get(login.lower(), "")
+            if is_discord_id(mapped_id):
+                discord_id = mapped_id
         if not discord_id and is_discord_id(poster_id):
             discord_id = poster_id
 
         title = public_text(github.get("title") if github else "", limit=180)
-        if not title and merged:
-            title = public_text(merged.get("title") or "", limit=180)
+        if not title:
+            title = public_text(row.get("merged_title") or "", limit=180)
         if not title:
             title = f"PR #{number}"
 
         created_raw = str(github.get("created_at") or "") if github else ""
         age_source = parse_timestamp(created_raw) or parse_timestamp(shared_at)
-        claim = claims.get(number)
-        claimed_by = public_text(claim.get("claimed_by") if claim else "", limit=40)
+        claimed_by = public_text(row.get("claimed_by") or "", limit=40)
+        claimed_at = str(row.get("claimed_at") or "") if claimed_by else ""
         items.append({
             "pr_number": number,
             "title": title,
             "pr_url": f"https://github.com/{repo}/pull/{number}",
-            "status": _status(github, merged is not None),
+            "status": _status(github, merged_locally),
             "age": format_age(age_source, moment) if age_source is not None else "",
             "created_at": created_raw,
             "shared_at": shared_at,
@@ -319,7 +286,7 @@ def load_discord_todo(
             "avatar_url": _avatar_url(login, github.get("avatar_url") if github else ""),
             "discord_id": discord_id,
             "claimed_by": claimed_by,
-            "claimed_at": str(claim.get("claimed_at") or "") if claim and claimed_by else "",
+            "claimed_at": claimed_at,
         })
 
     items.sort(key=lambda item: (str(item["shared_at"]), int(item["pr_number"])), reverse=True)
@@ -333,6 +300,42 @@ def load_discord_todo(
         "open_count": sum(1 for item in items if item["status"] in {"open", "draft"}),
         "items": items,
     }
+
+
+def load_discord_todo(
+    store: Store,
+    repository: str,
+    *,
+    now: datetime | None = None,
+    github_lookup: Callable[[str, int], Mapping[str, Any] | None] | None = None,
+    lookup_limit: int = GITHUB_LOOKUP_LIMIT,
+) -> dict[str, Any]:
+    """Build the Todo payload from local SQLite ``pr_link_posters``, links, and GitHub."""
+    snapshot = build_pr_queue_snapshot(store, repository, limit=None)
+    return build_discord_todo(
+        snapshot,
+        now=now,
+        github_lookup=github_lookup,
+        lookup_limit=lookup_limit,
+    )
+
+
+def load_discord_todo_from_worker(
+    worker_client: WorkerApiClient,
+    repository: str,
+    *,
+    now: datetime | None = None,
+    github_lookup: Callable[[str, int], Mapping[str, Any] | None] | None = None,
+    lookup_limit: int = GITHUB_LOOKUP_LIMIT,
+) -> dict[str, Any]:
+    """Build the Todo payload by reading the PR queue from the worker internal API."""
+    snapshot = worker_client.fetch_pr_queue(repository)
+    return build_discord_todo(
+        snapshot,
+        now=now,
+        github_lookup=github_lookup,
+        lookup_limit=lookup_limit,
+    )
 
 
 def fetch_github_pull(

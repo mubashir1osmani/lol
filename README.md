@@ -89,6 +89,8 @@ Use the existing **litellm-discord Background Worker**, one instance:
 | `GITHUB_TOKEN` | Prefer **unset**; only public GitHub reads are needed. Anonymous rate limits are resumable. |
 | `GITHUB_REPOSITORY` | Default `BerriAI/litellm`. Release-note links are restricted to that repository. |
 | `CONTRIBUTOR_ROLES_ENABLED` | `false` (default). Set `true` only after the contributor-role setup below. |
+| `INTERNAL_API_TOKEN` | Optional shared bearer secret (at least 8 non-whitespace chars). When set, the bot starts an authenticated internal HTTP API on `0.0.0.0:$INTERNAL_API_PORT` serving the Discord PR queue (`GET /internal/pr-queue`) and pickup claims (`GET /internal/claims`, `PUT /internal/claims/{number}`, `POST /internal/claims`, `DELETE /internal/claims/{number}`) for `aria-dashboard`. Leaves the internal API completely off when unset. |
+| `INTERNAL_API_PORT` | Default `10000`. TCP port the internal HTTP API binds to on `0.0.0.0` when `INTERNAL_API_TOKEN` is set. |
 
 Requires Python 3.11+ with system timezone data (included in Render's Linux
 runtime). No package install is needed. The bot's only credential needs to be its

@@ -1,0 +1,236 @@
+"""HTTP client for reading and updating Todo state from the worker's internal API.
+
+Pure stdlib only so offline tests run with zero third-party packages.
+All credentials stay server-side and are redacted from any error messages.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from aria.pr_review.reviews import discord_safe, redact_secrets
+
+DEFAULT_WORKER_API_TIMEOUT_SECONDS = 8.0
+MAX_RESPONSE_BYTES = 2_000_000
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_USER_AGENT = "aria-dashboard-worker-client"
+
+
+class _NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        raise RuntimeError("Worker API redirects are disabled")
+
+
+_DEFAULT_OPENER = build_opener(ProxyHandler({}), _NoRedirects()).open
+
+
+class WorkerApiConfigError(ValueError):
+    """Raised when WORKER_API_URL / INTERNAL_API_TOKEN configuration is invalid."""
+
+
+class WorkerApiError(RuntimeError):
+    """Raised when the worker internal API is unreachable or returns an error."""
+
+
+@dataclass(frozen=True)
+class WorkerApiSettings:
+    base_url: str
+    token: str = field(repr=False)
+    timeout_seconds: float = DEFAULT_WORKER_API_TIMEOUT_SECONDS
+
+
+def valid_worker_api_url(raw_url: str) -> str:
+    """Validate ``WORKER_API_URL`` (http or https, hostname required, no credentials)."""
+    url = (raw_url or "").strip().rstrip("/")
+    if not url or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return ""
+    parts = urlsplit(url)
+    if parts.scheme not in {"http", "https"}:
+        return ""
+    if not parts.hostname or parts.username or parts.password:
+        return ""
+    if parts.query or parts.fragment:
+        return ""
+    try:
+        _ = parts.port
+    except ValueError:
+        return ""
+    return url
+
+
+def load_worker_api_settings(env: Mapping[str, str]) -> WorkerApiSettings | None:
+    """Return settings when ``WORKER_API_URL`` is configured, else ``None``.
+
+    When ``WORKER_API_URL`` is set, both a valid URL and ``INTERNAL_API_TOKEN``
+    are required; otherwise raises ``WorkerApiConfigError`` so the Todo tab can
+    display a clear configuration error instead of silently falling back.
+    """
+    raw_url = (env.get("WORKER_API_URL") or "").strip()
+    if not raw_url:
+        return None
+    base_url = valid_worker_api_url(raw_url)
+    if not base_url:
+        raise WorkerApiConfigError("WORKER_API_URL must be a valid http(s) URL (for example http://lol-xxxx:10000).")
+    token = (env.get("INTERNAL_API_TOKEN") or "").strip()
+    if not token or any(ch.isspace() for ch in token):
+        raise WorkerApiConfigError("WORKER_API_URL is set, but INTERNAL_API_TOKEN is missing or invalid.")
+    return WorkerApiSettings(base_url=base_url, token=token)
+
+
+def _sanitize_error(text: str, *, secret: str = "") -> str:
+    cleaned = redact_secrets(str(text or ""))
+    if secret and len(secret) >= 4 and secret in cleaned:
+        cleaned = cleaned.replace(secret, "[redacted]")
+    for env_name in ("INTERNAL_API_TOKEN", "LENS_ADMIN_TOKEN", "DASHBOARD_PASSWORD"):
+        val = (os.environ.get(env_name) or "").strip()
+        if len(val) >= 6 and val in cleaned:
+            cleaned = cleaned.replace(val, "[redacted]")
+    cleaned = discord_safe(cleaned)
+    return " ".join(cleaned.split())[:240]
+
+
+def _extract_error_detail(body: bytes) -> str:
+    if not body:
+        return ""
+    try:
+        parsed = json.loads(body.decode("utf-8", errors="replace"))
+    except ValueError:
+        return ""
+    if isinstance(parsed, Mapping):
+        for key in ("error", "detail"):
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+class WorkerApiClient:
+    """Client for the worker's authenticated internal Todo/claims HTTP API."""
+
+    def __init__(
+        self,
+        settings: WorkerApiSettings,
+        *,
+        opener: Callable[..., Any] | None = None,
+    ) -> None:
+        self.settings = settings
+        self._opener = opener or _DEFAULT_OPENER
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        url = f"{self.settings.base_url}{path}"
+        headers = {
+            "Authorization": f"Bearer {self.settings.token}",
+            "Accept": "application/json",
+            "User-Agent": _USER_AGENT,
+        }
+        data: bytes | None = None
+        if payload is not None:
+            data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        request = Request(url, data=data, headers=headers, method=method)
+        try:
+            with self._opener(request, timeout=self.settings.timeout_seconds) as response:
+                status = getattr(response, "status", None) or response.getcode()
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
+        except HTTPError as err:
+            raw_err = b""
+            try:
+                raw_err = err.read(4096)
+            except Exception:
+                raw_err = b""
+            detail = _sanitize_error(_extract_error_detail(raw_err), secret=self.settings.token)
+            if err.code == 400:
+                raise ValueError(detail or "Invalid request rejected by worker API.") from err
+            if err.code == 401:
+                raise WorkerApiError("Worker API rejected INTERNAL_API_TOKEN (HTTP 401).") from err
+            suffix = f": {detail}" if detail else ""
+            raise WorkerApiError(f"Worker API returned HTTP {err.code}{suffix}") from err
+        except (URLError, TimeoutError, OSError, RuntimeError) as err:
+            reason = getattr(err, "reason", err)
+            cleaned = _sanitize_error(str(reason), secret=self.settings.token)
+            raise WorkerApiError(f"Could not reach worker API ({cleaned or 'connection failed'}).") from err
+
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise WorkerApiError("Worker API response exceeded size limit.")
+        if status != 200:
+            raise WorkerApiError(f"Worker API returned HTTP {status}.")
+        try:
+            decoded = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as err:
+            raise WorkerApiError("Worker API returned invalid JSON.") from err
+        if not isinstance(decoded, dict):
+            raise WorkerApiError("Worker API returned an unexpected payload.")
+        return decoded
+
+    def fetch_pr_queue(self, repository: str, *, limit: int = 500) -> dict[str, Any]:
+        repo = (repository or "").strip()
+        if not _REPO_RE.fullmatch(repo):
+            raise ValueError("Invalid repository")
+        path = f"/internal/pr-queue?repo={quote(repo, safe='')}&limit={int(limit)}"
+        payload = self._request_json("GET", path)
+        if not isinstance(payload.get("items"), list):
+            raise WorkerApiError("Worker API returned a malformed PR queue payload.")
+        return payload
+
+    def fetch_claims(self, repository: str, *, limit: int = 500) -> list[dict[str, Any]]:
+        repo = (repository or "").strip()
+        if not _REPO_RE.fullmatch(repo):
+            raise ValueError("Invalid repository")
+        path = f"/internal/claims?repo={quote(repo, safe='')}&limit={int(limit)}"
+        payload = self._request_json("GET", path)
+        claims = payload.get("claims")
+        if not isinstance(claims, list):
+            raise WorkerApiError("Worker API returned a malformed claims payload.")
+        return [dict(item) for item in claims if isinstance(item, Mapping)]
+
+    def claim_pr(
+        self,
+        repository: str,
+        number: int,
+        claimed_by: str,
+        claimed_at: str,
+    ) -> dict[str, Any]:
+        repo = (repository or "").strip()
+        if not _REPO_RE.fullmatch(repo):
+            raise ValueError("Invalid repository")
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            raise ValueError("Pull request number is required.")
+        payload = self._request_json(
+            "PUT",
+            f"/internal/claims/{number}",
+            payload={
+                "repo": repo,
+                "claimed_by": claimed_by,
+                "claimed_at": claimed_at,
+            },
+        )
+        claim = payload.get("claim")
+        if not isinstance(claim, Mapping):
+            raise WorkerApiError("Worker API returned a malformed claim response.")
+        return dict(claim)
+
+    def release_pr_claim(self, repository: str, number: int) -> bool:
+        repo = (repository or "").strip()
+        if not _REPO_RE.fullmatch(repo):
+            raise ValueError("Invalid repository")
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            raise ValueError("Pull request number is required.")
+        payload = self._request_json(
+            "DELETE",
+            f"/internal/claims/{number}?repo={quote(repo, safe='')}",
+        )
+        return bool(payload.get("released"))

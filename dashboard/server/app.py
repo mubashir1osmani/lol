@@ -31,9 +31,16 @@ from dashboard.server.todo import (
     caching_github_lookup,
     github_token_from_env,
     load_discord_todo,
+    load_discord_todo_from_worker,
     repository_from_env,
     resolve_db_path,
     unavailable_todo,
+)
+from dashboard.server.worker_client import (
+    WorkerApiClient,
+    WorkerApiConfigError,
+    WorkerApiError,
+    load_worker_api_settings,
 )
 
 log = logging.getLogger(__name__)
@@ -66,6 +73,7 @@ def create_app(
     lens_client_factory: Callable[[], LensClient] | None = None,
     frontend_dir: Path | None = None,
     store_factory: Callable[[], Any] | None = None,
+    worker_client_factory: Callable[[], WorkerApiClient | None] | None = None,
     github_pr_lookup: Callable[[str, int], Mapping[str, Any] | None] | None = None,
     clock: Callable[[], Any] | None = None,
 ) -> Any:
@@ -113,13 +121,41 @@ def create_app(
 
         return datetime.now(timezone.utc)
 
+    def _resolve_worker_client() -> tuple[WorkerApiClient | None, str | None]:
+        if worker_client_factory is not None:
+            try:
+                return worker_client_factory(), None
+            except WorkerApiConfigError as err:
+                return None, str(err)
+        try:
+            settings = load_worker_api_settings(_current_env())
+        except WorkerApiConfigError as err:
+            return None, str(err)
+        if settings is None:
+            return None, None
+        return WorkerApiClient(settings), None
+
     def _load_todo() -> dict[str, Any]:
         repo = repository_from_env(_current_env())
+        worker, worker_config_error = _resolve_worker_client()
+        if worker_config_error is not None:
+            return unavailable_todo(repo, worker_config_error)
+        if worker is not None:
+            try:
+                return load_discord_todo_from_worker(
+                    worker,
+                    repo,
+                    now=_todo_now(),
+                    github_lookup=_github_lookup(),
+                )
+            except WorkerApiError as err:
+                log.warning("Dashboard Todo worker API request failed: %s", err)
+                return unavailable_todo(repo, f"Worker API unavailable: {err}")
         store = _open_store()
         if store is None:
             return unavailable_todo(
                 repo,
-                "No contributor database found. Set DASHBOARD_DB_PATH to the bot SQLite file (ROLES_DB_PATH).",
+                "No contributor database found. Set WORKER_API_URL + INTERNAL_API_TOKEN or DASHBOARD_DB_PATH.",
             )
         return load_discord_todo(
             store,
@@ -356,16 +392,7 @@ def create_app(
                 JSONResponse({"detail": "Pull request number is required."}, status_code=400),
                 is_api=True,
             )
-        store = _open_store()
         repo = repository_from_env(_current_env())
-        if store is None:
-            return _add_security_headers(
-                JSONResponse(
-                    {"detail": "No contributor database found. Set DASHBOARD_DB_PATH to record a claim."},
-                    status_code=503,
-                ),
-                is_api=True,
-            )
         from aria.core.store import normalize_claim_name
 
         try:
@@ -377,6 +404,38 @@ def create_app(
             )
         when = _todo_now()
         claimed_at = when.isoformat() if hasattr(when, "isoformat") else str(when)
+        worker, worker_config_error = _resolve_worker_client()
+        if worker_config_error is not None:
+            return _add_security_headers(
+                JSONResponse({"detail": worker_config_error}, status_code=503),
+                is_api=True,
+            )
+        if worker is not None:
+            try:
+                await asyncio.to_thread(worker.claim_pr, repo, number, claimed_by, claimed_at)
+                payload = await asyncio.to_thread(_load_todo)
+            except ValueError as err:
+                return _add_security_headers(
+                    JSONResponse({"detail": str(err)}, status_code=400),
+                    is_api=True,
+                )
+            except WorkerApiError as err:
+                log.warning("Dashboard Todo claim worker API request failed: %s", err)
+                return _add_security_headers(
+                    JSONResponse({"detail": f"Worker API unavailable: {err}"}, status_code=503),
+                    is_api=True,
+                )
+            return _add_security_headers(JSONResponse(payload), is_api=True)
+
+        store = _open_store()
+        if store is None:
+            return _add_security_headers(
+                JSONResponse(
+                    {"detail": "No contributor database found. Set WORKER_API_URL + INTERNAL_API_TOKEN or DASHBOARD_DB_PATH to record a claim."},
+                    status_code=503,
+                ),
+                is_api=True,
+            )
         try:
             await asyncio.to_thread(store.claim_pr, repo, number, claimed_by, claimed_at)
             payload = await asyncio.to_thread(_load_todo)
@@ -401,12 +460,35 @@ def create_app(
                 JSONResponse({"detail": "Pull request number is required."}, status_code=400),
                 is_api=True,
             )
-        store = _open_store()
         repo = repository_from_env(_current_env())
+        worker, worker_config_error = _resolve_worker_client()
+        if worker_config_error is not None:
+            return _add_security_headers(
+                JSONResponse({"detail": worker_config_error}, status_code=503),
+                is_api=True,
+            )
+        if worker is not None:
+            try:
+                await asyncio.to_thread(worker.release_pr_claim, repo, number)
+                payload = await asyncio.to_thread(_load_todo)
+            except ValueError as err:
+                return _add_security_headers(
+                    JSONResponse({"detail": str(err)}, status_code=400),
+                    is_api=True,
+                )
+            except WorkerApiError as err:
+                log.warning("Dashboard Todo release worker API request failed: %s", err)
+                return _add_security_headers(
+                    JSONResponse({"detail": f"Worker API unavailable: {err}"}, status_code=503),
+                    is_api=True,
+                )
+            return _add_security_headers(JSONResponse(payload), is_api=True)
+
+        store = _open_store()
         if store is None:
             return _add_security_headers(
                 JSONResponse(
-                    {"detail": "No contributor database found. Set DASHBOARD_DB_PATH to release a claim."},
+                    {"detail": "No contributor database found. Set WORKER_API_URL + INTERNAL_API_TOKEN or DASHBOARD_DB_PATH to release a claim."},
                     status_code=503,
                 ),
                 is_api=True,

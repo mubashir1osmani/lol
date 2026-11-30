@@ -77,6 +77,11 @@ def _ensure_loop() -> asyncio.AbstractEventLoop:
         return _loop
 
 
+def get_shared_loop() -> asyncio.AbstractEventLoop:
+    """Return the shared persistent asyncio event loop, starting it if needed."""
+    return _ensure_loop()
+
+
 def run_coro_sync(coro: Coroutine[Any, Any, T], *, timeout: float | None = None) -> T:
     """Run ``coro`` on the shared persistent loop, preserving caller contextvars and OTel context."""
     from aria.core.tracing import capture_otel_context, ensure_otel_context
