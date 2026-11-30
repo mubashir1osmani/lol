@@ -161,6 +161,14 @@ class Config:
     e2e_judge_model: str = ""
     internal_api_token: str | None = field(default=None, repr=False)
     internal_api_port: int = 10000
+    kg_enabled: bool | None = None
+    kg_db_path: str = ".data/litellm_kg.db"
+    kg_refresh_hours: int = 24
+    kg_branch: str = "main"
+
+    @property
+    def kg_active(self) -> bool:
+        return self.kg_enabled is not False and Path(self.kg_db_path).is_file()
 
     @property
     def e2e_sandbox_active(self) -> bool:
@@ -303,6 +311,14 @@ def get_config(env: dict[str, str] | None = None) -> Config:
     internal_api_port = _bounded_int(values, "INTERNAL_API_PORT", 10000, 1, 65535)
     if internal_api_token and bind_port == internal_api_port:
         bind_port = _resolve_http_port_collision(values, internal_api_port)
+    kg_enabled = _optional_flag(values, "KG_ENABLED")
+    kg_db_path = values.get("KG_DB_PATH", "").strip() or ".data/litellm_kg.db"
+    if kg_db_path == ":memory:" or "\x00" in kg_db_path:
+        raise ValueError("KG_DB_PATH must be a file path")
+    kg_refresh_hours = _bounded_int(values, "KG_REFRESH_HOURS", 24, 1, 168)
+    kg_branch = values.get("KG_BRANCH", "").strip() or "main"
+    if not re.fullmatch(r"[A-Za-z0-9_./-]{1,120}", kg_branch):
+        raise ValueError("KG_BRANCH must be a valid git branch name")
 
     return Config(
         discord_token=token,
@@ -410,6 +426,10 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         e2e_judge_model=e2e_judge_model,
         internal_api_token=internal_api_token,
         internal_api_port=internal_api_port,
+        kg_enabled=kg_enabled,
+        kg_db_path=kg_db_path,
+        kg_refresh_hours=kg_refresh_hours,
+        kg_branch=kg_branch,
     )
 
 
