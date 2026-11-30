@@ -1,0 +1,1791 @@
+module Main exposing (main)
+
+import Browser
+import Html exposing (Html, a, button, div, form, h1, h2, h3, header, input, label, main_, p, section, span, table, tbody, td, text, th, thead, tr)
+import Html.Attributes exposing (attribute, class, disabled, for, href, id, placeholder, rel, target, type_, value)
+import Html.Events exposing (onClick, onInput, onMouseEnter, onMouseLeave, onSubmit)
+import Http
+import Json.Decode as Decode exposing (Decoder)
+import Json.Encode as Encode
+import Svg exposing (Svg)
+import Svg.Attributes as SvgAttr
+
+
+-- MAIN
+
+
+main : Program Flags Model Msg
+main =
+    Browser.element
+        { init = init
+        , update = update
+        , subscriptions = \_ -> Sub.none
+        , view = view
+        }
+
+
+
+-- TYPES
+
+
+type alias Flags =
+    { today : String
+    }
+
+
+type AuthState
+    = CheckingAuth
+    | Unauthenticated
+    | Authenticated
+
+
+type RemoteData
+    = Loading
+    | Loaded DashboardData
+    | Failed String
+
+
+type alias DateRange =
+    { start : String
+    , end : String
+    , preset : String
+    }
+
+
+type alias Summary =
+    { totalSpendUsd : Float
+    , attributedSpendUsd : Float
+    , unattributedSpendUsd : Float
+    , reviewCount : Int
+    , uniquePrsReviewed : Int
+    , avgCostPerReviewUsd : Float
+    , successCount : Int
+    , errorCount : Int
+    , successRatePct : Float
+    , errorRatePct : Float
+    , avgDurationMs : Float
+    }
+
+
+type alias DailySpend =
+    { date : String
+    , spendUsd : Float
+    , reviewCount : Int
+    , costSpans : Int
+    }
+
+
+type alias PrCostRow =
+    { prNumber : Int
+    , prUrl : String
+    , reviewCount : Int
+    , attributedCostUsd : Float
+    , attributedReviews : Int
+    , errorCount : Int
+    , models : List String
+    , lastReviewedAt : String
+    }
+
+
+type alias RecentReview =
+    { traceId : String
+    , prNumber : Maybe Int
+    , prUrl : String
+    , timestamp : String
+    , costUsd : Maybe Float
+    , costAttributed : Bool
+    , model : String
+    , durationMs : Float
+    , status : String
+    , verdict : String
+    , errorMessage : String
+    }
+
+
+type alias KindCounts =
+    { prReview : Int
+    , recheck : Int
+    , followup : Int
+    , planner : Int
+    , other : Int
+    }
+
+
+type alias DatasetCase =
+    { caseId : String
+    , shortId : String
+    , prNumber : Maybe Int
+    , prUrl : String
+    , kind : String
+    , source : String
+    , isFeedback : Bool
+    , polarity : String
+    , summary : String
+    , expectedPreview : String
+    }
+
+
+type alias DatasetStats =
+    { available : Bool
+    , error : String
+    , datasetId : String
+    , datasetName : String
+    , revision : Int
+    , caseCount : Int
+    , feedbackCaseCount : Int
+    , seedCaseCount : Int
+    , positiveFeedbackCount : Int
+    , negativeFeedbackCount : Int
+    , unlabeledFeedbackCount : Int
+    , approvalRatePct : Maybe Float
+    , kindCounts : KindCounts
+    , recentCases : List DatasetCase
+    }
+
+
+type alias DashboardData =
+    { range : DateRange
+    , repository : String
+    , serviceName : String
+    , summary : Summary
+    , dailySpend : List DailySpend
+    , costPerPr : List PrCostRow
+    , recentReviews : List RecentReview
+    , dataset : DatasetStats
+    }
+
+
+type alias Model =
+    { today : String
+    , authState : AuthState
+    , passwordInput : String
+    , loginError : Maybe String
+    , loginSubmitting : Bool
+    , startInput : String
+    , endInput : String
+    , activePreset : String
+    , dashboard : RemoteData
+    , hoveredDayIndex : Maybe Int
+    , prFilter : String
+    }
+
+
+type Msg
+    = GotDashboard (Result ApiError DashboardData)
+    | PasswordChanged String
+    | SubmitLogin
+    | GotLogin (Result ApiError Bool)
+    | ClickLogout
+    | GotLogout (Result Http.Error ())
+    | SelectPreset String
+    | StartDateChanged String
+    | EndDateChanged String
+    | ApplyCustomRange
+    | RefreshNow
+    | HoverDay Int
+    | ClearHoverDay
+    | PrFilterChanged String
+
+
+type ApiError
+    = Unauthorized
+    | ServerMessage Int String
+    | NetworkProblem String
+
+
+
+-- INIT
+
+
+init : Flags -> ( Model, Cmd Msg )
+init flags =
+    let
+        today =
+            if String.length flags.today == 10 then
+                flags.today
+
+            else
+                "2026-01-01"
+
+        mtdStart =
+            monthStart today
+
+        initialModel =
+            { today = today
+            , authState = CheckingAuth
+            , passwordInput = ""
+            , loginError = Nothing
+            , loginSubmitting = False
+            , startInput = mtdStart
+            , endInput = today
+            , activePreset = "mtd"
+            , dashboard = Loading
+            , hoveredDayIndex = Nothing
+            , prFilter = ""
+            }
+    in
+    ( initialModel, fetchDashboard mtdStart today )
+
+
+
+-- UPDATE
+
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        GotDashboard (Ok data) ->
+            ( { model
+                | authState = Authenticated
+                , dashboard = Loaded data
+                , startInput = data.range.start
+                , endInput = data.range.end
+                , activePreset = data.range.preset
+                , hoveredDayIndex = Nothing
+              }
+            , Cmd.none
+            )
+
+        GotDashboard (Err Unauthorized) ->
+            ( { model
+                | authState = Unauthenticated
+                , dashboard = Loading
+                , loginSubmitting = False
+              }
+            , Cmd.none
+            )
+
+        GotDashboard (Err (ServerMessage _ detail)) ->
+            ( { model
+                | authState = Authenticated
+                , dashboard = Failed detail
+              }
+            , Cmd.none
+            )
+
+        GotDashboard (Err (NetworkProblem detail)) ->
+            ( { model
+                | authState = Authenticated
+                , dashboard = Failed detail
+              }
+            , Cmd.none
+            )
+
+        PasswordChanged val ->
+            ( { model | passwordInput = val, loginError = Nothing }, Cmd.none )
+
+        SubmitLogin ->
+            if String.isEmpty (String.trim model.passwordInput) then
+                ( { model | loginError = Just "Enter the dashboard password." }, Cmd.none )
+
+            else
+                ( { model | loginSubmitting = True, loginError = Nothing }
+                , postLogin model.passwordInput
+                )
+
+        GotLogin (Ok _) ->
+            ( { model
+                | authState = Authenticated
+                , passwordInput = ""
+                , loginError = Nothing
+                , loginSubmitting = False
+                , dashboard = Loading
+              }
+            , fetchDashboard model.startInput model.endInput
+            )
+
+        GotLogin (Err Unauthorized) ->
+            ( { model
+                | loginSubmitting = False
+                , loginError = Just "Invalid password. Please try again."
+              }
+            , Cmd.none
+            )
+
+        GotLogin (Err (ServerMessage _ detail)) ->
+            ( { model
+                | loginSubmitting = False
+                , loginError = Just detail
+              }
+            , Cmd.none
+            )
+
+        GotLogin (Err (NetworkProblem detail)) ->
+            ( { model
+                | loginSubmitting = False
+                , loginError = Just detail
+              }
+            , Cmd.none
+            )
+
+        ClickLogout ->
+            ( { model
+                | authState = Unauthenticated
+                , dashboard = Loading
+                , passwordInput = ""
+                , loginError = Nothing
+              }
+            , postLogout
+            )
+
+        GotLogout _ ->
+            ( model, Cmd.none )
+
+        SelectPreset preset ->
+            let
+                ( newStart, newEnd ) =
+                    case preset of
+                        "7d" ->
+                            ( subtractDays 6 model.today, model.today )
+
+                        "14d" ->
+                            ( subtractDays 13 model.today, model.today )
+
+                        "30d" ->
+                            ( subtractDays 29 model.today, model.today )
+
+                        _ ->
+                            ( monthStart model.today, model.today )
+            in
+            ( { model
+                | startInput = newStart
+                , endInput = newEnd
+                , activePreset = preset
+                , dashboard = Loading
+                , hoveredDayIndex = Nothing
+              }
+            , fetchDashboard newStart newEnd
+            )
+
+        StartDateChanged val ->
+            ( { model | startInput = val, activePreset = "custom" }, Cmd.none )
+
+        EndDateChanged val ->
+            ( { model | endInput = val, activePreset = "custom" }, Cmd.none )
+
+        ApplyCustomRange ->
+            ( { model | dashboard = Loading, hoveredDayIndex = Nothing }
+            , fetchDashboard model.startInput model.endInput
+            )
+
+        RefreshNow ->
+            ( { model | dashboard = Loading, hoveredDayIndex = Nothing }
+            , fetchDashboard model.startInput model.endInput
+            )
+
+        HoverDay idx ->
+            ( { model | hoveredDayIndex = Just idx }, Cmd.none )
+
+        ClearHoverDay ->
+            ( { model | hoveredDayIndex = Nothing }, Cmd.none )
+
+        PrFilterChanged val ->
+            ( { model | prFilter = val }, Cmd.none )
+
+
+
+-- HTTP
+
+
+fetchDashboard : String -> String -> Cmd Msg
+fetchDashboard startDate endDate =
+    let
+        query =
+            if String.isEmpty startDate || String.isEmpty endDate then
+                ""
+
+            else
+                "?start=" ++ startDate ++ "&end=" ++ endDate
+    in
+    Http.request
+        { method = "GET"
+        , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
+        , url = "/api/dashboard" ++ query
+        , body = Http.emptyBody
+        , expect = expectApiJson GotDashboard dashboardDecoder
+        , timeout = Just 25000
+        , tracker = Nothing
+        }
+
+
+postLogin : String -> Cmd Msg
+postLogin password =
+    Http.request
+        { method = "POST"
+        , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
+        , url = "/api/auth/login"
+        , body = Http.jsonBody (Encode.object [ ( "password", Encode.string password ) ])
+        , expect = expectApiJson GotLogin (Decode.field "authenticated" Decode.bool)
+        , timeout = Just 15000
+        , tracker = Nothing
+        }
+
+
+postLogout : Cmd Msg
+postLogout =
+    Http.request
+        { method = "POST"
+        , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
+        , url = "/api/auth/logout"
+        , body = Http.emptyBody
+        , expect = Http.expectWhatever GotLogout
+        , timeout = Just 10000
+        , tracker = Nothing
+        }
+
+
+expectApiJson : (Result ApiError a -> msg) -> Decoder a -> Http.Expect msg
+expectApiJson toMsg decoder =
+    Http.expectStringResponse toMsg <|
+        \response ->
+            case response of
+                Http.BadUrl_ url ->
+                    Err (NetworkProblem ("Invalid request URL: " ++ url))
+
+                Http.Timeout_ ->
+                    Err (NetworkProblem "Request timed out while contacting the server.")
+
+                Http.NetworkError_ ->
+                    Err (NetworkProblem "Network error while contacting the server.")
+
+                Http.BadStatus_ metadata body ->
+                    if metadata.statusCode == 401 then
+                        Err Unauthorized
+
+                    else
+                        let
+                            detail =
+                                case Decode.decodeString (Decode.field "detail" Decode.string) body of
+                                    Ok msg ->
+                                        msg
+
+                                    Err _ ->
+                                        "Server returned HTTP " ++ String.fromInt metadata.statusCode
+                        in
+                        Err (ServerMessage metadata.statusCode detail)
+
+                Http.GoodStatus_ _ body ->
+                    case Decode.decodeString decoder body of
+                        Ok decoded ->
+                            Ok decoded
+
+                        Err err ->
+                            Err (NetworkProblem ("Failed to decode response: " ++ Decode.errorToString err))
+
+
+
+-- DECODERS
+
+
+dashboardDecoder : Decoder DashboardData
+dashboardDecoder =
+    Decode.map8 DashboardData
+        (Decode.field "range" dateRangeDecoder)
+        (Decode.field "repository" Decode.string)
+        (Decode.field "service_name" Decode.string)
+        (Decode.field "summary" summaryDecoder)
+        (Decode.field "daily_spend" (Decode.list dailySpendDecoder))
+        (Decode.field "cost_per_pr" (Decode.list prCostDecoder))
+        (Decode.field "recent_reviews" (Decode.list recentReviewDecoder))
+        (Decode.field "dataset" datasetDecoder)
+
+
+dateRangeDecoder : Decoder DateRange
+dateRangeDecoder =
+    Decode.map3 DateRange
+        (Decode.field "start" Decode.string)
+        (Decode.field "end" Decode.string)
+        (Decode.field "preset" Decode.string)
+
+
+summaryDecoder : Decoder Summary
+summaryDecoder =
+    Decode.succeed Summary
+        |> andMap (Decode.field "total_spend_usd" Decode.float)
+        |> andMap (Decode.field "attributed_spend_usd" Decode.float)
+        |> andMap (Decode.field "unattributed_spend_usd" Decode.float)
+        |> andMap (Decode.field "review_count" Decode.int)
+        |> andMap (Decode.field "unique_prs_reviewed" Decode.int)
+        |> andMap (Decode.field "avg_cost_per_review_usd" Decode.float)
+        |> andMap (Decode.field "success_count" Decode.int)
+        |> andMap (Decode.field "error_count" Decode.int)
+        |> andMap (Decode.field "success_rate_pct" Decode.float)
+        |> andMap (Decode.field "error_rate_pct" Decode.float)
+        |> andMap (Decode.field "avg_duration_ms" Decode.float)
+
+
+dailySpendDecoder : Decoder DailySpend
+dailySpendDecoder =
+    Decode.map4 DailySpend
+        (Decode.field "date" Decode.string)
+        (Decode.field "spend_usd" Decode.float)
+        (Decode.field "review_count" Decode.int)
+        (Decode.field "cost_spans" Decode.int)
+
+
+prCostDecoder : Decoder PrCostRow
+prCostDecoder =
+    Decode.map8 PrCostRow
+        (Decode.field "pr_number" Decode.int)
+        (Decode.field "pr_url" Decode.string)
+        (Decode.field "review_count" Decode.int)
+        (Decode.field "attributed_cost_usd" Decode.float)
+        (Decode.field "attributed_reviews" Decode.int)
+        (Decode.field "error_count" Decode.int)
+        (Decode.field "models" (Decode.list Decode.string))
+        (Decode.field "last_reviewed_at" Decode.string)
+
+
+recentReviewDecoder : Decoder RecentReview
+recentReviewDecoder =
+    Decode.succeed RecentReview
+        |> andMap (Decode.field "trace_id" Decode.string)
+        |> andMap (Decode.field "pr_number" (Decode.nullable Decode.int))
+        |> andMap (Decode.field "pr_url" Decode.string)
+        |> andMap (Decode.field "timestamp" Decode.string)
+        |> andMap (Decode.field "cost_usd" (Decode.nullable Decode.float))
+        |> andMap (Decode.field "cost_attributed" Decode.bool)
+        |> andMap (Decode.field "model" Decode.string)
+        |> andMap (Decode.field "duration_ms" Decode.float)
+        |> andMap (Decode.field "status" Decode.string)
+        |> andMap (Decode.field "verdict" Decode.string)
+        |> andMap (Decode.field "error_message" Decode.string)
+
+
+kindCountsDecoder : Decoder KindCounts
+kindCountsDecoder =
+    Decode.map5 KindCounts
+        (Decode.field "pr_review" Decode.int)
+        (Decode.field "recheck" Decode.int)
+        (Decode.field "followup" Decode.int)
+        (Decode.field "planner" Decode.int)
+        (Decode.field "other" Decode.int)
+
+
+datasetCaseDecoder : Decoder DatasetCase
+datasetCaseDecoder =
+    Decode.succeed DatasetCase
+        |> andMap (Decode.field "case_id" Decode.string)
+        |> andMap
+            (Decode.oneOf
+                [ Decode.field "short_id" Decode.string
+                , Decode.field "case_id" (Decode.map shortCaseId Decode.string)
+                ]
+            )
+        |> andMap (Decode.field "pr_number" (Decode.nullable Decode.int))
+        |> andMap (Decode.field "pr_url" Decode.string)
+        |> andMap (Decode.field "kind" Decode.string)
+        |> andMap (Decode.field "source" Decode.string)
+        |> andMap (Decode.field "is_feedback" Decode.bool)
+        |> andMap (Decode.field "polarity" Decode.string)
+        |> andMap (Decode.field "summary" Decode.string)
+        |> andMap (Decode.field "expected_preview" Decode.string)
+
+
+datasetDecoder : Decoder DatasetStats
+datasetDecoder =
+    Decode.succeed DatasetStats
+        |> andMap (Decode.field "available" Decode.bool)
+        |> andMap (Decode.field "error" Decode.string)
+        |> andMap (Decode.field "dataset_id" Decode.string)
+        |> andMap (Decode.field "dataset_name" Decode.string)
+        |> andMap (Decode.field "revision" Decode.int)
+        |> andMap (Decode.field "case_count" Decode.int)
+        |> andMap (Decode.field "feedback_case_count" Decode.int)
+        |> andMap (Decode.field "seed_case_count" Decode.int)
+        |> andMap (Decode.field "positive_feedback_count" Decode.int)
+        |> andMap (Decode.field "negative_feedback_count" Decode.int)
+        |> andMap (Decode.field "unlabeled_feedback_count" Decode.int)
+        |> andMap (Decode.field "approval_rate_pct" (Decode.nullable Decode.float))
+        |> andMap (Decode.field "kind_counts" kindCountsDecoder)
+        |> andMap (Decode.field "recent_cases" (Decode.list datasetCaseDecoder))
+
+
+andMap : Decoder a -> Decoder (a -> b) -> Decoder b
+andMap =
+    Decode.map2 (|>)
+
+
+
+-- VIEW
+
+
+view : Model -> Html Msg
+view model =
+    case model.authState of
+        CheckingAuth ->
+            div [ class "login-shell" ]
+                [ div [ class "login-card" ]
+                    [ span [ class "login-badge" ] [ text "Aria Dashboard" ]
+                    , h1 [ class "login-title" ] [ text "Connecting..." ]
+                    , p [ class "login-desc" ] [ text "Checking session and loading PR review telemetry." ]
+                    ]
+                ]
+
+        Unauthenticated ->
+            viewLogin model
+
+        Authenticated ->
+            viewDashboardShell model
+
+
+viewLogin : Model -> Html Msg
+viewLogin model =
+    div [ class "login-shell" ]
+        [ div [ class "login-card" ]
+            [ span [ class "login-badge" ] [ text "Aria · LiteLLM Bot" ]
+            , h1 [ class "login-title" ] [ text "PR Reviews Dashboard" ]
+            , p [ class "login-desc" ]
+                [ text "Sign in with the dashboard password to inspect spend, reliability, and review feedback." ]
+            , case model.loginError of
+                Just errMsg ->
+                    div [ class "banner banner-error" ] [ text errMsg ]
+
+                Nothing ->
+                    text ""
+            , form [ onSubmit SubmitLogin ]
+                [ label [ class "field-label", for "dashboard-password" ] [ text "Dashboard password" ]
+                , input
+                    [ id "dashboard-password"
+                    , class "text-input"
+                    , type_ "password"
+                    , attribute "autocomplete" "current-password"
+                    , placeholder "Enter password"
+                    , value model.passwordInput
+                    , onInput PasswordChanged
+                    ]
+                    []
+                , button
+                    [ class "btn btn-primary btn-full"
+                    , type_ "submit"
+                    , disabled model.loginSubmitting
+                    ]
+                    [ text
+                        (if model.loginSubmitting then
+                            "Signing in..."
+
+                         else
+                            "Sign in"
+                        )
+                    ]
+                ]
+            ]
+        ]
+
+
+viewDashboardShell : Model -> Html Msg
+viewDashboardShell model =
+    div [ class "page" ]
+        [ viewTopbar model
+        , main_ []
+            [ case model.dashboard of
+                Loading ->
+                    div [ class "hero-panel" ]
+                        [ div [ class "hero-header" ]
+                            [ h2 [ class "hero-title" ] [ text "PR reviews" ]
+                            , span [ class "hero-meta" ] [ text (model.startInput ++ " to " ++ model.endInput) ]
+                            ]
+                        , div [ class "loading-state" ] [ text "Loading telemetry from Lens..." ]
+                        ]
+
+                Failed errMsg ->
+                    div []
+                        [ div [ class "banner banner-error" ]
+                            [ span [] [ text errMsg ]
+                            , button [ class "btn btn-ghost", type_ "button", onClick RefreshNow ] [ text "Retry" ]
+                            ]
+                        ]
+
+                Loaded data ->
+                    viewLoadedDashboard model data
+            ]
+        ]
+
+
+viewTopbar : Model -> Html Msg
+viewTopbar model =
+    header [ class "topbar" ]
+        [ div [ class "brand" ]
+            [ div [ class "brand-mark" ] [ text "A" ]
+            , div []
+                [ h1 [ class "brand-title" ] [ text "Aria" ]
+                , p [ class "brand-subtitle" ] [ text "LiteLLM Contributor PR Review Telemetry" ]
+                ]
+            ]
+        , div [ class "controls" ]
+            [ div [ class "preset-group" ]
+                [ presetButton model.activePreset "mtd" "MTD"
+                , presetButton model.activePreset "7d" "7d"
+                , presetButton model.activePreset "14d" "14d"
+                , presetButton model.activePreset "30d" "30d"
+                ]
+            , form [ class "date-form", onSubmit ApplyCustomRange ]
+                [ input
+                    [ class "date-input"
+                    , type_ "date"
+                    , value model.startInput
+                    , onInput StartDateChanged
+                    ]
+                    []
+                , span [ class "date-sep" ] [ text "to" ]
+                , input
+                    [ class "date-input"
+                    , type_ "date"
+                    , value model.endInput
+                    , onInput EndDateChanged
+                    ]
+                    []
+                , button [ class "btn btn-primary", type_ "submit" ] [ text "Apply" ]
+                ]
+            , button [ class "btn btn-ghost", type_ "button", onClick RefreshNow ] [ text "Refresh" ]
+            , button [ class "btn btn-ghost", type_ "button", onClick ClickLogout ] [ text "Sign out" ]
+            ]
+        ]
+
+
+presetButton : String -> String -> String -> Html Msg
+presetButton active key labelText =
+    button
+        [ type_ "button"
+        , class
+            (if active == key then
+                "preset-btn active"
+
+             else
+                "preset-btn"
+            )
+        , onClick (SelectPreset key)
+        ]
+        [ text labelText ]
+
+
+viewLoadedDashboard : Model -> DashboardData -> Html Msg
+viewLoadedDashboard model data =
+    div []
+        [ viewHeroPanel data
+        , if data.summary.unattributedSpendUsd > 0.0001 then
+            div [ class "banner banner-info" ]
+                [ span []
+                    [ text
+                        ("Total spend ("
+                            ++ formatUsd data.summary.totalSpendUsd
+                            ++ ") covers all "
+                            ++ data.serviceName
+                            ++ " spans in this window; "
+                            ++ formatUsd data.summary.attributedSpendUsd
+                            ++ " matched review TraceIds directly."
+                        )
+                    ]
+                ]
+
+          else
+            text ""
+        , viewDailySpendCard model.hoveredDayIndex data.dailySpend
+        , viewCostPerPrCard model.prFilter data.costPerPr
+        , viewRecentReviewsCard data.recentReviews
+        , viewDatasetCard data.dataset
+        ]
+
+
+
+-- HERO PANEL ("PR reviews" with 3 KPI cards)
+
+
+viewHeroPanel : DashboardData -> Html Msg
+viewHeroPanel data =
+    let
+        s =
+            data.summary
+
+        d =
+            data.dataset
+
+        reliabilityMain =
+            if s.reviewCount == 0 then
+                "—"
+
+            else
+                formatPercent s.successRatePct
+
+        reliabilitySub =
+            if s.reviewCount == 0 then
+                "No reviews in selected range"
+
+            else
+                String.fromInt s.successCount
+                    ++ " / "
+                    ++ String.fromInt s.reviewCount
+                    ++ " completed without error · "
+                    ++ formatPercent s.errorRatePct
+                    ++ " error rate"
+
+        feedbackRow =
+            case d.approvalRatePct of
+                Just pct ->
+                    div [ class "kpi-sub-secondary" ]
+                        [ span [] [ text "Maintainer approval:" ]
+                        , span [ class "kpi-strong" ] [ text (formatPercent pct) ]
+                        , span [ class "muted" ]
+                            [ text
+                                ("("
+                                    ++ String.fromInt d.positiveFeedbackCount
+                                    ++ " approved / "
+                                    ++ String.fromInt d.negativeFeedbackCount
+                                    ++ " corrected)"
+                                )
+                            ]
+                        ]
+
+                Nothing ->
+                    if d.available then
+                        div [ class "kpi-sub-secondary" ]
+                            [ span []
+                                [ text
+                                    ("Feedback dataset: "
+                                        ++ String.fromInt d.caseCount
+                                        ++ " cases ("
+                                        ++ String.fromInt d.feedbackCaseCount
+                                        ++ " maintainer)"
+                                    )
+                                ]
+                            ]
+
+                    else
+                        div [ class "kpi-sub-secondary" ]
+                            [ span [ class "muted" ] [ text "Maintainer feedback dataset unavailable" ] ]
+    in
+    section [ class "hero-panel" ]
+        [ div [ class "hero-header" ]
+            [ h2 [ class "hero-title" ] [ text "PR reviews" ]
+            , div [ class "hero-meta" ]
+                [ span [] [ text (data.range.start ++ " to " ++ data.range.end) ]
+                , span [] [ text "·" ]
+                , span [] [ text data.repository ]
+                ]
+            ]
+        , div [ class "hero-cards" ]
+            [ div [ class "kpi-card" ]
+                [ div []
+                    [ p [ class "kpi-label" ] [ text "Spend" ]
+                    , p [ class "kpi-value" ] [ text (formatUsd s.totalSpendUsd) ]
+                    ]
+                , div []
+                    [ p [ class "kpi-sub" ]
+                        [ span [ class "kpi-strong" ] [ text (formatUsd s.avgCostPerReviewUsd) ]
+                        , text " avg per review"
+                        ]
+                    , div [ class "kpi-sub-secondary" ]
+                        [ span [] [ text (String.fromInt s.reviewCount ++ " reviews in window") ] ]
+                    ]
+                ]
+            , div [ class "kpi-card" ]
+                [ div []
+                    [ p [ class "kpi-label" ]
+                        [ span [] [ text "How reliable?" ]
+                        , if s.reviewCount > 0 then
+                            statusPillFromErrorRate s.errorRatePct
+
+                          else
+                            text ""
+                        ]
+                    , p [ class "kpi-value" ] [ text reliabilityMain ]
+                    ]
+                , div []
+                    [ p [ class "kpi-sub" ] [ text reliabilitySub ]
+                    , feedbackRow
+                    ]
+                ]
+            , div [ class "kpi-card" ]
+                [ div []
+                    [ p [ class "kpi-label" ] [ text "Contributor PRs reviewed" ]
+                    , p [ class "kpi-value" ] [ text (String.fromInt s.uniquePrsReviewed) ]
+                    ]
+                , div []
+                    [ p [ class "kpi-sub" ]
+                        [ span [ class "kpi-strong" ] [ text (String.fromInt s.reviewCount) ]
+                        , text " total review runs"
+                        ]
+                    , div [ class "kpi-sub-secondary" ]
+                        [ span []
+                            [ text
+                                (if s.reviewCount > 0 then
+                                    "Avg duration " ++ formatDuration s.avgDurationMs
+
+                                 else
+                                    "Waiting for review traces"
+                                )
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+
+statusPillFromErrorRate : Float -> Html Msg
+statusPillFromErrorRate errRate =
+    if errRate <= 5.0 then
+        span [ class "pill pill-ok" ] [ text "Healthy" ]
+
+    else if errRate <= 15.0 then
+        span [ class "pill pill-warn" ] [ text "Watch" ]
+
+    else
+        span [ class "pill pill-err" ] [ text "Elevated errors" ]
+
+
+
+-- DAILY SPEND SVG CHART
+
+
+viewDailySpendCard : Maybe Int -> List DailySpend -> Html Msg
+viewDailySpendCard hoveredIdx days =
+    let
+        hoveredItem =
+            hoveredIdx |> Maybe.andThen (\i -> getAt i days)
+
+        totalPeriodSpend =
+            List.foldl (\d acc -> acc + d.spendUsd) 0.0 days
+    in
+    section [ class "card" ]
+        [ div [ class "card-header" ]
+            [ div []
+                [ h3 [ class "card-title" ] [ text "Daily spend trend" ]
+                , p [ class "card-subtitle" ]
+                    [ text "Service-wide daily LLM spend across the selected date window" ]
+                ]
+            , case hoveredItem of
+                Just day ->
+                    div [ class "chart-tooltip" ]
+                        [ span [ class "kpi-strong" ] [ text day.date ]
+                        , span [] [ text (formatUsd day.spendUsd) ]
+                        , span [ class "muted" ] [ text (String.fromInt day.reviewCount ++ " reviews") ]
+                        ]
+
+                Nothing ->
+                    div [ class "chart-tooltip" ]
+                        [ span [ class "muted" ] [ text "Window total:" ]
+                        , span [ class "kpi-strong" ] [ text (formatUsd totalPeriodSpend) ]
+                        ]
+            ]
+        , if List.isEmpty days then
+            div [ class "empty-state" ] [ text "No daily spend data for this date range." ]
+
+          else
+            div [ class "chart-wrap" ] [ viewSpendSvg hoveredIdx days ]
+        ]
+
+
+viewSpendSvg : Maybe Int -> List DailySpend -> Svg Msg
+viewSpendSvg hoveredIdx days =
+    let
+        width =
+            860.0
+
+        height =
+            235.0
+
+        padLeft =
+            60.0
+
+        padRight =
+            22.0
+
+        padTop =
+            18.0
+
+        padBottom =
+            36.0
+
+        plotW =
+            width - padLeft - padRight
+
+        plotH =
+            height - padTop - padBottom
+
+        rawMax =
+            List.foldl (\d m -> max m d.spendUsd) 0.0 days
+
+        maxY =
+            if rawMax <= 0.0 then
+                1.0
+
+            else
+                niceUpperBound rawMax
+
+        count =
+            List.length days
+
+        xFor idx =
+            if count <= 1 then
+                padLeft + plotW / 2.0
+
+            else
+                padLeft + (toFloat idx / toFloat (count - 1)) * plotW
+
+        yFor val =
+            padTop + plotH - (clamp 0.0 maxY val / maxY) * plotH
+
+        points =
+            List.indexedMap
+                (\idx day ->
+                    { idx = idx
+                    , x = xFor idx
+                    , y = yFor day.spendUsd
+                    , day = day
+                    }
+                )
+                days
+
+        linePath =
+            case points of
+                [] ->
+                    ""
+
+                first :: rest ->
+                    "M "
+                        ++ fmtCoord first.x
+                        ++ " "
+                        ++ fmtCoord first.y
+                        ++ String.concat
+                            (List.map (\pt -> " L " ++ fmtCoord pt.x ++ " " ++ fmtCoord pt.y) rest)
+
+        baselineY =
+            padTop + plotH
+
+        areaPath =
+            case ( List.head points, List.head (List.reverse points) ) of
+                ( Just first, Just last ) ->
+                    linePath
+                        ++ " L "
+                        ++ fmtCoord last.x
+                        ++ " "
+                        ++ fmtCoord baselineY
+                        ++ " L "
+                        ++ fmtCoord first.x
+                        ++ " "
+                        ++ fmtCoord baselineY
+                        ++ " Z"
+
+                _ ->
+                    ""
+
+        yTicks =
+            [ 0.0, maxY / 3.0, (maxY * 2.0) / 3.0, maxY ]
+
+        xLabelStep =
+            max 1 ((count + 6) // 7)
+    in
+    Svg.svg
+        [ SvgAttr.class "chart-svg"
+        , SvgAttr.viewBox ("0 0 " ++ fmtCoord width ++ " " ++ fmtCoord height)
+        ]
+        [ Svg.defs []
+            [ Svg.linearGradient
+                [ SvgAttr.id "ariaSpendFill"
+                , SvgAttr.x1 "0"
+                , SvgAttr.y1 "0"
+                , SvgAttr.x2 "0"
+                , SvgAttr.y2 "1"
+                ]
+                [ Svg.stop [ SvgAttr.offset "0%", SvgAttr.stopColor "#5aa9e6", SvgAttr.stopOpacity "0.42" ] []
+                , Svg.stop [ SvgAttr.offset "70%", SvgAttr.stopColor "#a3d3ff", SvgAttr.stopOpacity "0.14" ] []
+                , Svg.stop [ SvgAttr.offset "100%", SvgAttr.stopColor "#a3d3ff", SvgAttr.stopOpacity "0.02" ] []
+                ]
+            ]
+        , Svg.g []
+            (List.map
+                (\tick ->
+                    let
+                        yPos =
+                            yFor tick
+                    in
+                    Svg.g []
+                        [ Svg.line
+                            [ SvgAttr.class "chart-grid-line"
+                            , SvgAttr.x1 (fmtCoord padLeft)
+                            , SvgAttr.y1 (fmtCoord yPos)
+                            , SvgAttr.x2 (fmtCoord (width - padRight))
+                            , SvgAttr.y2 (fmtCoord yPos)
+                            ]
+                            []
+                        , Svg.text_
+                            [ SvgAttr.class "chart-axis-text"
+                            , SvgAttr.x (fmtCoord (padLeft - 10.0))
+                            , SvgAttr.y (fmtCoord (yPos + 4.0))
+                            , SvgAttr.textAnchor "end"
+                            ]
+                            [ Svg.text (formatUsdShort tick) ]
+                        ]
+                )
+                yTicks
+            )
+        , if count >= 2 then
+            Svg.g []
+                [ Svg.path [ SvgAttr.d areaPath, SvgAttr.fill "url(#ariaSpendFill)" ] []
+                , Svg.path [ SvgAttr.d linePath, SvgAttr.class "chart-line" ] []
+                ]
+
+          else
+            Svg.g [] []
+        , Svg.g []
+            (List.map
+                (\pt ->
+                    let
+                        isActive =
+                            hoveredIdx == Just pt.idx
+
+                        showLabel =
+                            (modBy xLabelStep pt.idx == 0) || (pt.idx == count - 1)
+                    in
+                    Svg.g []
+                        [ if showLabel then
+                            Svg.text_
+                                [ SvgAttr.class "chart-axis-text"
+                                , SvgAttr.x (fmtCoord pt.x)
+                                , SvgAttr.y (fmtCoord (height - 10.0))
+                                , SvgAttr.textAnchor "middle"
+                                ]
+                                [ Svg.text (shortDate pt.day.date) ]
+
+                          else
+                            Svg.g [] []
+                        , Svg.circle
+                            [ SvgAttr.cx (fmtCoord pt.x)
+                            , SvgAttr.cy (fmtCoord pt.y)
+                            , SvgAttr.r
+                                (if isActive then
+                                    "5.5"
+
+                                 else
+                                    "3.5"
+                                )
+                            , SvgAttr.class
+                                (if isActive then
+                                    "chart-dot active"
+
+                                 else
+                                    "chart-dot"
+                                )
+                            ]
+                            []
+                        , Svg.circle
+                            [ SvgAttr.cx (fmtCoord pt.x)
+                            , SvgAttr.cy (fmtCoord pt.y)
+                            , SvgAttr.r "14"
+                            , SvgAttr.fill "transparent"
+                            , SvgAttr.cursor "pointer"
+                            , onMouseEnter (HoverDay pt.idx)
+                            , onMouseLeave ClearHoverDay
+                            ]
+                            []
+                        ]
+                )
+                points
+            )
+        ]
+
+
+
+-- COST PER PR TABLE
+
+
+viewCostPerPrCard : String -> List PrCostRow -> Html Msg
+viewCostPerPrCard filterText rows =
+    let
+        needle =
+            String.toLower (String.trim filterText)
+
+        filtered =
+            if String.isEmpty needle then
+                rows
+
+            else
+                List.filter
+                    (\r ->
+                        String.contains needle (String.fromInt r.prNumber)
+                            || String.contains needle (String.toLower (String.join " " r.models))
+                    )
+                    rows
+    in
+    section [ class "card" ]
+        [ div [ class "card-header" ]
+            [ div []
+                [ h3 [ class "card-title" ] [ text "Cost per PR" ]
+                , p [ class "card-subtitle" ]
+                    [ text "Trace-attributed review spend grouped by pull request" ]
+                ]
+            , input
+                [ class "search-input"
+                , type_ "search"
+                , placeholder "Filter by PR # or model..."
+                , value filterText
+                , onInput PrFilterChanged
+                ]
+                []
+            ]
+        , if List.isEmpty filtered then
+            div [ class "empty-state" ] [ text "No matching PR reviews in this date range." ]
+
+          else
+            div [ class "table-scroll" ]
+                [ table [ class "data-table" ]
+                    [ thead []
+                        [ tr []
+                            [ th [] [ text "PR" ]
+                            , th [ class "num" ] [ text "Reviews" ]
+                            , th [ class "num" ] [ text "Attributed Cost" ]
+                            , th [] [ text "Model" ]
+                            , th [ class "num" ] [ text "Errors" ]
+                            , th [ class "num" ] [ text "Last Reviewed (UTC)" ]
+                            ]
+                        ]
+                    , tbody [] (List.map viewPrCostRow filtered)
+                    ]
+                ]
+        ]
+
+
+viewPrCostRow : PrCostRow -> Html Msg
+viewPrCostRow row =
+    let
+        costText =
+            if row.attributedReviews > 0 then
+                formatUsd row.attributedCostUsd
+
+            else
+                "—"
+
+        modelText =
+            if List.isEmpty row.models then
+                "—"
+
+            else
+                String.join ", " (List.take 2 row.models)
+    in
+    tr []
+        [ td []
+            [ a [ href row.prUrl, target "_blank", rel "noopener noreferrer" ]
+                [ text ("#" ++ String.fromInt row.prNumber) ]
+            ]
+        , td [ class "num" ] [ text (String.fromInt row.reviewCount) ]
+        , td [ class "num" ]
+            [ if row.attributedReviews > 0 then
+                span [ class "kpi-strong" ] [ text costText ]
+
+              else
+                span [ class "muted" ] [ text costText ]
+            ]
+        , td [] [ span [ class "mono" ] [ text modelText ] ]
+        , td [ class "num" ]
+            [ if row.errorCount > 0 then
+                span [ class "pill pill-err" ] [ text (String.fromInt row.errorCount) ]
+
+              else
+                span [ class "muted" ] [ text "0" ]
+            ]
+        , td [ class "num muted" ] [ text (formatTimestamp row.lastReviewedAt) ]
+        ]
+
+
+
+-- RECENT REVIEWS LIST
+
+
+viewRecentReviewsCard : List RecentReview -> Html Msg
+viewRecentReviewsCard reviews =
+    section [ class "card" ]
+        [ div [ class "card-header" ]
+            [ div []
+                [ h3 [ class "card-title" ] [ text "Recent reviews" ]
+                , p [ class "card-subtitle" ]
+                    [ text "Latest aria-pr-review runs with cost, model, duration, and status" ]
+                ]
+            , span [ class "pill pill-neutral" ] [ text (String.fromInt (List.length reviews) ++ " shown") ]
+            ]
+        , if List.isEmpty reviews then
+            div [ class "empty-state" ] [ text "No review runs recorded in this date window." ]
+
+          else
+            div [ class "table-scroll" ]
+                [ table [ class "data-table" ]
+                    [ thead []
+                        [ tr []
+                            [ th [] [ text "PR" ]
+                            , th [] [ text "Time (UTC)" ]
+                            , th [ class "num" ] [ text "Cost" ]
+                            , th [] [ text "Model" ]
+                            , th [ class "num" ] [ text "Duration" ]
+                            , th [] [ text "Status" ]
+                            ]
+                        ]
+                    , tbody [] (List.map viewRecentReviewRow reviews)
+                    ]
+                ]
+        ]
+
+
+viewRecentReviewRow : RecentReview -> Html Msg
+viewRecentReviewRow rev =
+    let
+        prCell =
+            case rev.prNumber of
+                Just num ->
+                    a [ href rev.prUrl, target "_blank", rel "noopener noreferrer" ]
+                        [ text ("#" ++ String.fromInt num) ]
+
+                Nothing ->
+                    span [ class "muted" ] [ text "—" ]
+
+        costCell =
+            case rev.costUsd of
+                Just amount ->
+                    span [ class "kpi-strong" ] [ text (formatUsd amount) ]
+
+                Nothing ->
+                    span [ class "muted" ] [ text "—" ]
+
+        modelCell =
+            if String.isEmpty rev.model then
+                span [ class "muted" ] [ text "—" ]
+
+            else
+                span [ class "pill pill-neutral mono" ] [ text rev.model ]
+    in
+    tr []
+        [ td [] [ prCell ]
+        , td [ class "muted" ] [ text (formatTimestamp rev.timestamp) ]
+        , td [ class "num" ] [ costCell ]
+        , td [] [ modelCell ]
+        , td [ class "num" ] [ text (formatDuration rev.durationMs) ]
+        , td [] [ viewReviewStatusPill rev ]
+        ]
+
+
+viewReviewStatusPill : RecentReview -> Html Msg
+viewReviewStatusPill rev =
+    let
+        lowVerdict =
+            String.toLower (String.trim rev.verdict)
+    in
+    if rev.status == "error" then
+        span [ class "pill pill-err" ] [ text "error" ]
+
+    else if lowVerdict == "looks good" then
+        span [ class "pill pill-ok" ] [ text "looks good" ]
+
+    else if lowVerdict == "needs work" then
+        span [ class "pill pill-warn" ] [ text "needs work" ]
+
+    else if String.contains "standards" lowVerdict then
+        span [ class "pill pill-err" ] [ text rev.verdict ]
+
+    else if not (String.isEmpty rev.verdict) then
+        span [ class "pill pill-neutral" ] [ text rev.verdict ]
+
+    else
+        span [ class "pill pill-ok" ] [ text "ok" ]
+
+
+
+-- FEEDBACK / DATASET PANEL
+
+
+viewDatasetCard : DatasetStats -> Html Msg
+viewDatasetCard ds =
+    let
+        approvalDisplay =
+            case ds.approvalRatePct of
+                Just pct ->
+                    formatPercent pct
+
+                Nothing ->
+                    "—"
+    in
+    section [ class "card" ]
+        [ div [ class "card-header" ]
+            [ div []
+                [ h3 [ class "card-title" ] [ text "Feedback & dataset" ]
+                , p [ class "card-subtitle" ]
+                    [ text (ds.datasetName ++ " · revision " ++ String.fromInt ds.revision) ]
+                ]
+            , if ds.available then
+                span [ class "pill pill-neutral" ] [ text (String.fromInt ds.caseCount ++ " total cases") ]
+
+              else
+                span [ class "pill pill-warn" ] [ text "Unavailable" ]
+            ]
+        , if not ds.available then
+            div [ class "banner banner-error" ]
+                [ text
+                    (if String.isEmpty ds.error then
+                        "Could not load the Lens review dataset."
+
+                     else
+                        ds.error
+                    )
+                ]
+
+          else
+            div []
+                [ div [ class "stat-strip" ]
+                    [ miniStat "Total cases" (String.fromInt ds.caseCount)
+                    , miniStat "Maintainer feedback" (String.fromInt ds.feedbackCaseCount)
+                    , miniStat "Seed cases" (String.fromInt ds.seedCaseCount)
+                    , miniStat "Maintainer approval" approvalDisplay
+                    ]
+                , div [ class "kind-pills" ]
+                    [ span [ class "pill pill-neutral" ]
+                        [ text ("pr_review: " ++ String.fromInt ds.kindCounts.prReview) ]
+                    , span [ class "pill pill-neutral" ]
+                        [ text ("recheck: " ++ String.fromInt ds.kindCounts.recheck) ]
+                    , span [ class "pill pill-neutral" ]
+                        [ text ("followup: " ++ String.fromInt ds.kindCounts.followup) ]
+                    , span [ class "pill pill-neutral" ]
+                        [ text ("planner: " ++ String.fromInt ds.kindCounts.planner) ]
+                    ]
+                , if List.isEmpty ds.recentCases then
+                    div [ class "empty-state" ] [ text "No dataset cases found yet." ]
+
+                  else
+                    div [ class "case-list" ] (List.map viewDatasetCase ds.recentCases)
+                ]
+        ]
+
+
+miniStat : String -> String -> Html Msg
+miniStat labelText valueText =
+    div [ class "mini-stat" ]
+        [ p [ class "mini-stat-label" ] [ text labelText ]
+        , p [ class "mini-stat-value" ] [ text valueText ]
+        ]
+
+
+viewDatasetCase : DatasetCase -> Html Msg
+viewDatasetCase item =
+    let
+        polarityBadge =
+            case item.polarity of
+                "positive" ->
+                    span [ class "pill pill-ok" ] [ text "approved" ]
+
+                "negative" ->
+                    span [ class "pill pill-warn" ] [ text "correction" ]
+
+                "seed" ->
+                    span [ class "pill pill-neutral" ] [ text "seed" ]
+
+                _ ->
+                    span [ class "pill pill-neutral" ] [ text "feedback" ]
+
+        displayShortId =
+            if String.isEmpty (String.trim item.shortId) then
+                shortCaseId item.caseId
+
+            else
+                item.shortId
+
+        cleanSummary =
+            let
+                trimmed =
+                    String.trim item.summary
+            in
+            if String.isEmpty trimmed || trimmed == item.caseId || trimmed == displayShortId then
+                ""
+
+            else
+                trimmed
+        showPreview =
+            let
+                trimmedPreview =
+                    String.trim item.expectedPreview
+            in
+            not (String.isEmpty trimmedPreview)
+                && String.toLower trimmedPreview
+                /= String.toLower cleanSummary
+    in
+    div [ class "case-item" ]
+        [ div [ class "case-top" ]
+            [ div [ class "case-ident" ]
+                [ span [ class "case-id-chip" ] [ text displayShortId ]
+                , case item.prNumber of
+                    Just num ->
+                        a [ class "case-pr-link", href item.prUrl, target "_blank", rel "noopener noreferrer" ]
+                            [ text ("PR #" ++ String.fromInt num) ]
+
+                    Nothing ->
+                        text ""
+                , if not (String.isEmpty cleanSummary) then
+                    span [ class "case-title" ] [ text cleanSummary ]
+
+                  else
+                    text ""
+                ]
+            , div [ class "case-tags" ]
+                [ span [ class "pill pill-neutral" ] [ text item.kind ]
+                , polarityBadge
+                ]
+            ]
+        , if showPreview then
+            p [ class "case-preview" ] [ text item.expectedPreview ]
+
+          else
+            text ""
+        ]
+
+
+shortCaseId : String -> String
+shortCaseId rawId =
+    let
+        trimmed =
+            String.trim rawId
+    in
+    if String.length trimmed > 12 then
+        String.left 8 trimmed
+
+    else
+        trimmed
+
+
+
+-- FORMATTING & DATE HELPERS
+
+
+formatUsd : Float -> String
+formatUsd amount =
+    let
+        safe =
+            if amount < 0 then
+                0
+
+            else
+                amount
+    in
+    if safe > 0 && safe < 0.01 then
+        "$" ++ formatFixed 4 safe
+
+    else
+        "$" ++ formatFixed 2 safe
+
+
+formatUsdShort : Float -> String
+formatUsdShort amount =
+    if amount >= 100 then
+        "$" ++ String.fromInt (round amount)
+
+    else if amount >= 1 || amount == 0 then
+        "$" ++ formatFixed 2 amount
+
+    else
+        "$" ++ formatFixed 3 amount
+
+
+formatPercent : Float -> String
+formatPercent pct =
+    formatFixed 1 pct ++ "%"
+
+
+formatFixed : Int -> Float -> String
+formatFixed decimals value =
+    let
+        factor =
+            toFloat (10 ^ decimals)
+
+        scaled =
+            round (value * factor)
+
+        absScaled =
+            abs scaled
+
+        whole =
+            absScaled // (10 ^ decimals)
+
+        frac =
+            modBy (10 ^ decimals) absScaled
+
+        sign =
+            if scaled < 0 then
+                "-"
+
+            else
+                ""
+    in
+    sign ++ String.fromInt whole ++ "." ++ String.padLeft decimals '0' (String.fromInt frac)
+
+
+formatDuration : Float -> String
+formatDuration ms =
+    if ms < 1000 then
+        String.fromInt (round ms) ++ "ms"
+
+    else
+        let
+            totalSec =
+                ms / 1000.0
+        in
+        if totalSec < 60.0 then
+            formatFixed 1 totalSec ++ "s"
+
+        else
+            let
+                mins =
+                    floor (totalSec / 60.0)
+
+                remSec =
+                    round (totalSec - toFloat (mins * 60))
+            in
+            String.fromInt mins ++ "m " ++ String.fromInt remSec ++ "s"
+
+
+formatTimestamp : String -> String
+formatTimestamp iso =
+    let
+        cleaned =
+            iso
+                |> String.replace "T" " "
+                |> String.replace "Z" ""
+    in
+    String.left 16 cleaned
+
+
+shortDate : String -> String
+shortDate isoDate =
+    if String.length isoDate >= 10 then
+        String.slice 5 10 isoDate
+
+    else
+        isoDate
+
+
+fmtCoord : Float -> String
+fmtCoord x =
+    formatFixed 1 x
+
+
+niceUpperBound : Float -> Float
+niceUpperBound raw =
+    let
+        padded =
+            raw * 1.15
+    in
+    if padded <= 0.1 then
+        0.1
+
+    else if padded <= 0.5 then
+        0.5
+
+    else if padded <= 1.0 then
+        1.0
+
+    else if padded <= 5.0 then
+        toFloat (ceiling padded)
+
+    else if padded <= 25.0 then
+        toFloat (ceiling (padded / 5.0) * 5)
+
+    else if padded <= 100.0 then
+        toFloat (ceiling (padded / 10.0) * 10)
+
+    else
+        toFloat (ceiling (padded / 50.0) * 50)
+
+
+getAt : Int -> List a -> Maybe a
+getAt targetIdx items =
+    items
+        |> List.drop targetIdx
+        |> List.head
+
+
+monthStart : String -> String
+monthStart isoDate =
+    if String.length isoDate >= 7 then
+        String.left 7 isoDate ++ "-01"
+
+    else
+        isoDate
+
+
+subtractDays : Int -> String -> String
+subtractDays count isoDate =
+    case parseIsoDate isoDate of
+        Just ( y, m, d ) ->
+            let
+                ( ny, nm, nd ) =
+                    stepBackDays count y m d
+            in
+            String.padLeft 4 '0' (String.fromInt ny)
+                ++ "-"
+                ++ String.padLeft 2 '0' (String.fromInt nm)
+                ++ "-"
+                ++ String.padLeft 2 '0' (String.fromInt nd)
+
+        Nothing ->
+            isoDate
+
+
+parseIsoDate : String -> Maybe ( Int, Int, Int )
+parseIsoDate text =
+    case String.split "-" (String.left 10 text) of
+        [ ys, ms, ds ] ->
+            Maybe.map3 (\y m d -> ( y, m, d ))
+                (String.toInt ys)
+                (String.toInt ms)
+                (String.toInt ds)
+
+        _ ->
+            Nothing
+
+
+stepBackDays : Int -> Int -> Int -> Int -> ( Int, Int, Int )
+stepBackDays remaining y m d =
+    if remaining <= 0 then
+        ( y, m, d )
+
+    else if d > 1 then
+        stepBackDays (remaining - 1) y m (d - 1)
+
+    else if m > 1 then
+        let
+            prevM =
+                m - 1
+        in
+        stepBackDays (remaining - 1) y prevM (daysInMonth y prevM)
+
+    else
+        let
+            prevY =
+                y - 1
+        in
+        stepBackDays (remaining - 1) prevY 12 31
+
+
+daysInMonth : Int -> Int -> Int
+daysInMonth year month =
+    case month of
+        2 ->
+            if isLeapYear year then
+                29
+
+            else
+                28
+
+        4 ->
+            30
+
+        6 ->
+            30
+
+        9 ->
+            30
+
+        11 ->
+            30
+
+        _ ->
+            31
+
+
+isLeapYear : Int -> Bool
+isLeapYear year =
+    (modBy 4 year == 0 && modBy 100 year /= 0) || modBy 400 year == 0

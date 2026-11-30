@@ -1,0 +1,528 @@
+"""Offline stdlib-only unit tests for the Aria dashboard auth and Lens client."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import unittest
+from datetime import date
+from urllib.error import HTTPError
+
+from dashboard.server import auth, lens_client
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload: object) -> None:
+        self._raw = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self) -> _FakeHTTPResponse:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+
+class DashboardAuthTests(unittest.TestCase):
+    def test_unset_password_rejects_everything(self) -> None:
+        env: dict[str, str] = {}
+        self.assertFalse(auth.is_password_configured(env))
+        self.assertFalse(auth.verify_password("anything", env=env))
+        self.assertFalse(auth.is_authenticated(authorization="Basic YTpi", env=env))
+        with self.assertRaises(ValueError):
+            auth.create_session_token(env=env)
+
+    def test_basic_auth_validation(self) -> None:
+        env = {"DASHBOARD_PASSWORD": "s3cr3t-password"}
+        good = "Basic " + base64.b64encode(b"aria:s3cr3t-password").decode("ascii")
+        good_empty_user = "Basic " + base64.b64encode(b":s3cr3t-password").decode("ascii")
+        bad_pw = "Basic " + base64.b64encode(b"aria:wrong").decode("ascii")
+
+        self.assertTrue(auth.verify_basic_auth_header(good, env=env))
+        self.assertTrue(auth.verify_basic_auth_header(good_empty_user, env=env))
+        self.assertFalse(auth.verify_basic_auth_header(bad_pw, env=env))
+        self.assertFalse(auth.verify_basic_auth_header("Bearer s3cr3t-password", env=env))
+        self.assertFalse(auth.verify_basic_auth_header("Basic not-valid-base64!!!", env=env))
+
+    def test_session_cookie_lifecycle_and_tamper_detection(self) -> None:
+        env = {"DASHBOARD_PASSWORD": "my-password"}
+        token = auth.create_session_token(env=env, now=1_700_000_000, ttl_seconds=3600)
+        self.assertTrue(auth.verify_session_token(token, env=env, now=1_700_000_500))
+        self.assertFalse(auth.verify_session_token(token, env=env, now=1_700_004_000))
+
+        tampered = token[:-1] + ("0" if token[-1] != "0" else "1")
+        self.assertFalse(auth.verify_session_token(tampered, env=env, now=1_700_000_500))
+
+        rotated_env = {"DASHBOARD_PASSWORD": "different-password"}
+        self.assertFalse(auth.verify_session_token(token, env=rotated_env, now=1_700_000_500))
+
+
+class DashboardLensLogicTests(unittest.TestCase):
+    def test_resolve_date_range_defaults_to_month_to_date(self) -> None:
+        today = date(2026, 11, 29)
+        start, end, preset = lens_client.resolve_date_range(today=today)
+        self.assertEqual(start, date(2026, 11, 1))
+        self.assertEqual(end, date(2026, 11, 29))
+        self.assertEqual(preset, "mtd")
+
+        start7, end7, preset7 = lens_client.resolve_date_range("2026-11-23", "2026-11-29", today=today)
+        self.assertEqual((start7, end7, preset7), (date(2026, 11, 23), date(2026, 11, 29), "7d"))
+
+        with self.assertRaises(ValueError):
+            lens_client.resolve_date_range("2026-11-29", "2026-11-01", today=today)
+        with self.assertRaises(ValueError):
+            lens_client.resolve_date_range("not-a-date", "2026-11-29", today=today)
+        with self.assertRaises(ValueError):
+            lens_client.resolve_date_range("2024-01-01", "2026-11-29", today=today)
+
+    def test_load_lens_settings_validation(self) -> None:
+        with self.assertRaises(lens_client.LensConfigError):
+            lens_client.load_lens_settings({"LENS_URL": "https://lens-f7cz.onrender.com"})
+        with self.assertRaises(lens_client.LensConfigError):
+            lens_client.load_lens_settings({
+                "LENS_URL": "http://untrusted.example.com",
+                "LENS_ADMIN_TOKEN": "tok-123",
+            })
+
+        settings = lens_client.load_lens_settings({
+            "LENS_ADMIN_TOKEN": "tok-123",
+        })
+        self.assertEqual(settings.lens_url, lens_client.DEFAULT_LENS_URL)
+        self.assertEqual(settings.service_name, "aria-litellm-discord")
+        self.assertEqual(settings.dataset_id, "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc")
+        self.assertEqual(settings.dataset_name, "aria-pr-review-cases")
+
+    def test_sql_queries_filter_service_agent_and_cost_attribute(self) -> None:
+        daily_sql = lens_client.build_daily_spend_sql(
+            "aria-litellm-discord", date(2026, 11, 1), date(2026, 11, 5)
+        )
+        roots_sql = lens_client.build_review_roots_sql(
+            "aria-litellm-discord", date(2026, 11, 1), date(2026, 11, 5)
+        )
+        traces_sql = lens_client.build_trace_costs_sql(
+            "aria-litellm-discord", date(2026, 11, 1), date(2026, 11, 5)
+        )
+        self.assertIn("FROM otel_traces", daily_sql)
+        self.assertIn("ServiceName = 'aria-litellm-discord'", daily_sql)
+        self.assertIn("gen_ai.cost.total_cost", daily_sql)
+        self.assertIn("SpanAttributes['agent.name'] = 'aria-pr-review'", roots_sql)
+        self.assertIn("2026-11-06 00:00:00", roots_sql)
+        self.assertIn("GROUP BY TraceId", traces_sql)
+
+    def test_aggregate_dashboard_handles_separate_llm_trace_ids(self) -> None:
+        daily_rows = [
+            {"day": "2026-11-01", "spend_usd": 1.25, "cost_spans": 5},
+            {"day": "2026-11-03", "spend_usd": 0.75, "cost_spans": 3},
+        ]
+        review_rows = [
+            {
+                "trace_id": "trace-matched",
+                "span_id": "span-1",
+                "timestamp": "2026-11-03 14:20:00.000000000",
+                "duration_ns": 45_000_000_000,
+                "status_code": "STATUS_CODE_OK",
+                "status_message": "",
+                "model": "",
+                "pr_number": "54722",
+                "session_id": "aria-pr-review:BerriAI/litellm#54722:abcd",
+                "source_title": "PR #54722 review",
+                "metadata": "",
+                "review_status": "",
+                "review_verdict": "looks good",
+                "review_exhausted": "",
+                "llm_model_name": "",
+                "root_cost_usd": 0.0,
+            },
+            {
+                "trace_id": "trace-separate-llm",
+                "span_id": "span-2",
+                "timestamp": "2026-11-01 10:00:00.000000000",
+                "duration_ns": 30_000_000_000,
+                "status_code": "STATUS_CODE_ERROR",
+                "status_message": "Upstream timeout",
+                "model": "claude-sonnet-4-5",
+                "pr_number": "",
+                "session_id": "aria-pr-review:BerriAI/litellm#54800:efgh",
+                "source_title": "PR #54800 review",
+                "metadata": "",
+                "review_status": "error",
+                "review_verdict": "",
+                "review_exhausted": "error",
+                "llm_model_name": "",
+                "root_cost_usd": 0.0,
+            },
+            {
+                "trace_id": "trace-repeat-pr",
+                "span_id": "span-3",
+                "timestamp": "2026-11-01 09:00:00.000000000",
+                "duration_ns": 15_000_000_000,
+                "status_code": "STATUS_CODE_OK",
+                "status_message": "",
+                "model": "",
+                "pr_number": "54722",
+                "session_id": "",
+                "source_title": "",
+                "metadata": "",
+                "review_status": "",
+                "review_verdict": "needs work",
+                "review_exhausted": "",
+                "llm_model_name": "anthropic/claude-sonnet-4-5-20250929",
+                "root_cost_usd": 0.0,
+            },
+        ]
+        trace_cost_rows = [
+            {
+                "trace_id": "trace-matched",
+                "trace_cost_usd": 0.75,
+                "models": ["anthropic/claude-sonnet-4-5-20250929"],
+                "cost_spans": 3,
+            },
+            {
+                # Separate trace ID whose LLM spans are not parented under review root
+                "trace_id": "orphan-llm-trace",
+                "trace_cost_usd": 1.25,
+                "models": ["anthropic/claude-sonnet-4-5"],
+                "cost_spans": 5,
+            },
+        ]
+
+        result = lens_client.aggregate_dashboard_data(
+            daily_spend_rows=daily_rows,
+            review_root_rows=review_rows,
+            trace_cost_rows=trace_cost_rows,
+            start_date=date(2026, 11, 1),
+            end_date=date(2026, 11, 3),
+            preset="custom",
+        )
+
+        summary = result["summary"]
+        self.assertEqual(summary["total_spend_usd"], 2.0)
+        self.assertEqual(summary["attributed_spend_usd"], 0.75)
+        self.assertEqual(summary["unattributed_spend_usd"], 1.25)
+        self.assertEqual(summary["review_count"], 3)
+        self.assertEqual(summary["unique_prs_reviewed"], 2)
+        self.assertAlmostEqual(summary["avg_cost_per_review_usd"], 2.0 / 3.0, places=5)
+        self.assertEqual(summary["success_count"], 2)
+        self.assertEqual(summary["error_count"], 1)
+        self.assertEqual(summary["success_rate_pct"], 66.7)
+        self.assertEqual(summary["error_rate_pct"], 33.3)
+        self.assertEqual(summary["avg_duration_ms"], 30000.0)
+
+        # Daily spend fills gap day 2026-11-02 with 0.0
+        self.assertEqual([d["date"] for d in result["daily_spend"]], ["2026-11-01", "2026-11-02", "2026-11-03"])
+        self.assertEqual(result["daily_spend"][1]["spend_usd"], 0.0)
+        self.assertEqual(result["daily_spend"][0]["review_count"], 2)
+
+        # Cost per PR links to BerriAI/litellm/pull/N
+        pr_rows = result["cost_per_pr"]
+        self.assertEqual(len(pr_rows), 2)
+        self.assertEqual(pr_rows[0]["pr_number"], 54722)
+        self.assertEqual(pr_rows[0]["pr_url"], "https://github.com/BerriAI/litellm/pull/54722")
+        self.assertEqual(pr_rows[0]["review_count"], 2)
+        self.assertEqual(pr_rows[0]["attributed_cost_usd"], 0.75)
+        self.assertEqual(pr_rows[1]["pr_number"], 54800)
+        self.assertEqual(pr_rows[1]["attributed_cost_usd"], 0.0)
+        self.assertEqual(pr_rows[1]["error_count"], 1)
+
+        # Recent reviews preserves unattributed cost as None while attributed has exact float
+        recent = result["recent_reviews"]
+        self.assertEqual(recent[0]["pr_number"], 54722)
+        self.assertEqual(recent[0]["cost_usd"], 0.75)
+        self.assertEqual(recent[0]["model"], "anthropic/claude-sonnet-4-5")
+        self.assertEqual(recent[1]["pr_number"], 54800)
+        self.assertIsNone(recent[1]["cost_usd"])
+        self.assertEqual(recent[1]["status"], "error")
+
+    def test_dataset_summary_computes_feedback_approval_rate(self) -> None:
+        payload = {
+            "id": "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc",
+            "name": "aria-pr-review-cases",
+            "revision": 7,
+            "cases": [
+                {
+                    "id": "seed-1",
+                    "input": {"pr_number": 50001, "title": "Seed PR"},
+                    "expected": "looks good",
+                },
+                {
+                    "id": "fb-54722-pr_review-abcdef012345",
+                    "input": {"pr_number": 54722, "title": "Fix timeout"},
+                    "metadata": {"source": "reaction_positive"},
+                    "expected": "[source: maintainer-feedback 2026-11-28 maintainer]\n\nlooks good",
+                },
+                {
+                    "id": "fb-54723-recheck-abcdef012346",
+                    "input": {"pr_number": 54723, "title": "Add test"},
+                    "metadata": {"source": "reaction_positive"},
+                    "expected": "[source: maintainer-feedback 2026-11-28 maintainer]\n\nlooks good",
+                },
+                {
+                    "id": "fb-54724-pr_review-abcdef012347",
+                    "input": {"pr_number": 54724, "title": "Refactor cache"},
+                    "metadata": {"source": "reaction_negative_reply"},
+                    "expected": "[source: maintainer-feedback 2026-11-29 maintainer]\n\nneeds work\n- litellm/cache.py:12 - false positive",
+                },
+            ],
+        }
+        summary = lens_client.summarize_dataset_payload(payload)
+        self.assertTrue(summary["available"])
+        self.assertEqual(summary["revision"], 7)
+        self.assertEqual(summary["case_count"], 4)
+        self.assertEqual(summary["seed_case_count"], 1)
+        self.assertEqual(summary["feedback_case_count"], 3)
+        self.assertEqual(summary["positive_feedback_count"], 2)
+        self.assertEqual(summary["negative_feedback_count"], 1)
+        self.assertEqual(summary["approval_rate_pct"], 66.7)
+        self.assertEqual(summary["kind_counts"]["pr_review"], 3)
+        self.assertEqual(summary["kind_counts"]["recheck"], 1)
+        self.assertEqual(summary["recent_cases"][0]["pr_number"], 54724)
+        self.assertEqual(summary["recent_cases"][0]["polarity"], "negative")
+        self.assertEqual(summary["recent_cases"][0]["short_id"], "fb-54724-abcdef")
+
+    def test_dataset_cases_use_short_id_and_never_duplicate_long_uuid(self) -> None:
+        long_uuid_1 = "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc"
+        long_uuid_2 = "9a12b34c-5d6e-4f78-9012-abcdef123456"
+        long_uuid_3 = "11223344-5566-4777-8888-999900001111"
+        payload = {
+            "id": long_uuid_1,
+            "name": "aria-pr-review-cases",
+            "revision": 2,
+            "cases": [
+                {
+                    "id": long_uuid_1,
+                    "messages": [
+                        {"role": "system", "content": "Review this PR."},
+                        {"role": "user", "content": "PR #55012: Support native Lens callback\nChanged files: litellm/lens.py"},
+                    ],
+                    "expected": "looks good",
+                },
+                {
+                    "id": long_uuid_2,
+                    "input": {},
+                    "expected": "needs work\n- litellm/router.py:42 - missing retry guard",
+                },
+                {
+                    "id": long_uuid_3,
+                    "input": {
+                        "message": "<@123456789> please review https://github.com/BerriAI/litellm/pull/55099 and see https://docs.example.com/spec"
+                    },
+                    "expected": "looks good <@987654321>",
+                },
+            ],
+        }
+        summary = lens_client.summarize_dataset_payload(payload)
+        cases = summary["recent_cases"]
+        # Reversed order: long_uuid_3, long_uuid_2, long_uuid_1
+        self.assertEqual(cases[0]["short_id"], "11223344")
+        self.assertEqual(cases[0]["pr_number"], 55099)
+        self.assertEqual(cases[0]["pr_url"], "https://github.com/BerriAI/litellm/pull/55099")
+        self.assertNotIn("<@123456789>", cases[0]["summary"])
+        self.assertNotIn("https://", cases[0]["summary"])
+        self.assertIn("PR #55099", cases[0]["summary"])
+        self.assertNotIn("<@987654321>", cases[0]["expected_preview"])
+
+        # Empty input gets a concise distinct title, keeping expected_preview separate (not duplicated)
+        self.assertEqual(cases[1]["short_id"], "9a12b34c")
+        self.assertEqual(cases[1]["summary"], "Review case")
+        self.assertNotEqual(cases[1]["summary"], cases[1]["expected_preview"])
+        self.assertIn("missing retry guard", cases[1]["expected_preview"])
+
+        # Leading redundant "PR #55012:" stripped from summary since PR link is shown beside it
+        self.assertEqual(cases[2]["short_id"], "3cf7148e")
+        self.assertEqual(cases[2]["pr_number"], 55012)
+        self.assertEqual(cases[2]["summary"], "Support native Lens callback")
+        self.assertNotIn(long_uuid_1, cases[2]["summary"])
+
+    def test_dataset_strips_guillemet_and_angle_discord_mentions(self) -> None:
+        payload = {
+            "id": "dataset-mentions",
+            "name": "aria-pr-review-cases",
+            "revision": 3,
+            "cases": [
+                {
+                    "id": "fb-55120-followup-a1b2c3d4",
+                    "input": {
+                        "message": (
+                            "\u2039@1406459939375022130\u203a \u2039@!999888777\u203a "
+                            "\u2039@&555444333\u203a \u2039#111222333\u203a "
+                            "<@444555666> <@&777888999> <#222333444> "
+                            "Check timeout handling on \u2039https://github.com/BerriAI/litellm/pull/55120\u203a"
+                        )
+                    },
+                    "expected": (
+                        "[source: maintainer-feedback] "
+                        "\u2039@1406459939375022130\u203a \u2039@&555444333\u203a \u2039#111222333\u203a "
+                        "needs work: verify retry timeout budget"
+                    ),
+                }
+            ],
+        }
+        summary = lens_client.summarize_dataset_payload(payload)
+        case = summary["recent_cases"][0]
+        self.assertEqual(case["pr_number"], 55120)
+        self.assertEqual(case["summary"], "Check timeout handling on PR #55120")
+        self.assertEqual(case["expected_preview"], "needs work: verify retry timeout budget")
+        for field in (case["summary"], case["expected_preview"]):
+            self.assertNotIn("\u2039", field)
+            self.assertNotIn("\u203a", field)
+            self.assertNotIn("<@", field)
+            self.assertNotIn("<#", field)
+
+    def test_dataset_truncates_on_word_boundary_with_ellipsis(self) -> None:
+        long_title = " ".join(["specification"] * 20)
+        long_expected = (
+            "The provider adapter drops streaming chunks whenever retry backoff expires and "
+            "fails to emit remaining usage telemetry across multiple fallback deployments "
+            "while handling specific edge cases in router cooldown tracking and remaining "
+            "error classification paths under high concurrency load in production"
+        )
+        self.assertGreater(len(long_expected), 280)
+        payload = {
+            "id": "dataset-trunc",
+            "name": "aria-pr-review-cases",
+            "revision": 4,
+            "cases": [
+                {
+                    "id": "case-trunc-1",
+                    "input": {"title": long_title},
+                    "expected": long_expected,
+                }
+            ],
+        }
+        summary = lens_client.summarize_dataset_payload(payload)
+        case = summary["recent_cases"][0]
+
+        self.assertLessEqual(len(case["summary"]), 140)
+        self.assertTrue(case["summary"].endswith("\u2026"))
+        self.assertTrue(case["summary"][:-1].endswith("specification"))
+
+        self.assertLessEqual(len(case["expected_preview"]), 280)
+        self.assertTrue(case["expected_preview"].endswith("\u2026"))
+        # Every word before the ellipsis must be a complete word from the source text
+        last_word = case["expected_preview"][:-1].split()[-1]
+        self.assertIn(last_word, long_expected.split())
+
+    def test_dataset_repairs_source_truncated_descriptions(self) -> None:
+        base = (
+            "The router cooldown calculation updates failure counts across retries and "
+            "persists provider health metadata while checking active deployment limits "
+            "before dispatching requests to secondary fallback targets. "
+        )
+        mid_word = base + "Must be inten"
+        unbalanced_bracket = base + "List length must be exactly [5"
+        unbalanced_paren = base + "Ensure timeout (see config"
+        complete_period = base + "Must be intentional."
+        complete_code = base + "Return `True`"
+        complete_bracket = base + "Allowed values are [1, 2, 3]"
+
+        payload = {
+            "id": "dataset-source-cutoff",
+            "name": "aria-pr-review-cases",
+            "revision": 5,
+            "cases": [
+                {"id": "c-mid", "input": {"title": "Mid word"}, "expected": mid_word},
+                {"id": "c-bracket", "input": {"title": "Unbalanced bracket"}, "expected": unbalanced_bracket},
+                {"id": "c-paren", "input": {"title": "Unbalanced paren"}, "expected": unbalanced_paren},
+                {"id": "c-period", "input": {"title": "Complete period"}, "expected": complete_period},
+                {"id": "c-code", "input": {"title": "Complete code"}, "expected": complete_code},
+                {"id": "c-closed", "input": {"title": "Complete bracket"}, "expected": complete_bracket},
+            ],
+        }
+        summary = lens_client.summarize_dataset_payload(payload)
+        by_id = {c["case_id"]: c["expected_preview"] for c in summary["recent_cases"]}
+
+        self.assertTrue(by_id["c-mid"].endswith("Must be\u2026"))
+        self.assertNotIn("inten", by_id["c-mid"])
+
+        self.assertTrue(by_id["c-bracket"].endswith("exactly\u2026"))
+        self.assertNotIn("[5", by_id["c-bracket"])
+
+        self.assertTrue(by_id["c-paren"].endswith("timeout\u2026"))
+        self.assertNotIn("(see", by_id["c-paren"])
+
+        self.assertEqual(by_id["c-period"], complete_period)
+        self.assertEqual(by_id["c-code"], complete_code)
+        self.assertEqual(by_id["c-closed"], complete_bracket)
+
+    def test_lens_client_sends_bearer_token_and_falls_back_on_dataset_404(self) -> None:
+        calls: list[tuple[str, str, str | None]] = []
+
+        def fake_opener(req, timeout=15.0):
+            calls.append((req.get_method(), req.full_url, req.get_header("Authorization")))
+            if req.full_url.endswith("/v1/traces/query"):
+                body = json.loads(req.data.decode("utf-8"))
+                sql = body["sql"]
+                if "GROUP BY day" in sql:
+                    return _FakeHTTPResponse({"data": [{"day": "2026-11-29", "spend_usd": 0.42, "cost_spans": 2}]})
+                if "GROUP BY TraceId" in sql:
+                    return _FakeHTTPResponse({"data": [{"trace_id": "t1", "trace_cost_usd": 0.42, "models": ["anthropic/claude-sonnet-4-5"], "cost_spans": 2}]})
+                return _FakeHTTPResponse({
+                    "data": [{
+                        "trace_id": "t1",
+                        "span_id": "s1",
+                        "timestamp": "2026-11-29 12:00:00.000000000",
+                        "duration_ns": 12_000_000_000,
+                        "status_code": "STATUS_CODE_OK",
+                        "status_message": "",
+                        "model": "",
+                        "pr_number": "55100",
+                        "session_id": "",
+                        "source_title": "",
+                        "metadata": "",
+                        "review_status": "",
+                        "review_verdict": "looks good",
+                        "review_exhausted": "",
+                        "llm_model_name": "",
+                        "root_cost_usd": 0.0,
+                    }]
+                })
+            if req.full_url.endswith("/lens/admin/datasets/missing-id"):
+                raise HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b"not found"))
+            if req.full_url.endswith("/lens/admin/datasets"):
+                return _FakeHTTPResponse([{"id": "resolved-id", "name": "aria-pr-review-cases"}])
+            if req.full_url.endswith("/lens/admin/datasets/resolved-id"):
+                return _FakeHTTPResponse({"id": "resolved-id", "name": "aria-pr-review-cases", "revision": 3, "cases": []})
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        settings = lens_client.LensSettings(
+            lens_url="https://lens-f7cz.onrender.com",
+            admin_token="super-secret-lens-token",
+            dataset_id="missing-id",
+            dataset_name="aria-pr-review-cases",
+        )
+        client = lens_client.LensClient(settings, opener=fake_opener)
+        dashboard = client.fetch_dashboard(date(2026, 11, 29), date(2026, 11, 29), preset="custom")
+
+        self.assertEqual(dashboard["summary"]["total_spend_usd"], 0.42)
+        self.assertEqual(dashboard["summary"]["review_count"], 1)
+        self.assertEqual(dashboard["dataset"]["dataset_id"], "resolved-id")
+        self.assertEqual(dashboard["dataset"]["revision"], 3)
+        self.assertTrue(all(auth_hdr == "Bearer super-secret-lens-token" for _, _, auth_hdr in calls))
+
+    def test_lens_client_redacts_token_on_error(self) -> None:
+        secret = "lens_admin_secret_987654321"
+
+        def failing_opener(req, timeout=15.0):
+            raise HTTPError(
+                req.full_url,
+                500,
+                "Internal Server Error",
+                {},
+                io.BytesIO(f"bad token Bearer {secret}".encode()),
+            )
+
+        settings = lens_client.LensSettings(
+            lens_url="https://lens-f7cz.onrender.com",
+            admin_token=secret,
+        )
+        client = lens_client.LensClient(settings, opener=failing_opener)
+        with self.assertRaises(lens_client.LensQueryError) as ctx:
+            client.query_traces("SELECT 1")
+        self.assertNotIn(secret, str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

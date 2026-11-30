@@ -113,13 +113,18 @@ def _message_lock(channel_id: str, message_id: str) -> threading.Lock:
 
 def _spawn(target) -> threading.Thread:
     import contextvars
-    from aria.core.tracing import flush_tracing
+    from aria.core.tracing import capture_otel_context, ensure_otel_context, flush_tracing
 
     ctx = contextvars.copy_context()
+    otel_ctx = capture_otel_context()
 
     def _runner() -> None:
         try:
-            ctx.run(target)
+            def _run_with_otel() -> None:
+                with ensure_otel_context(otel_ctx, force=True):
+                    target()
+
+            ctx.run(_run_with_otel)
         except Exception:
             logging.exception("Review worker failed")
         finally:

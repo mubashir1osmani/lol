@@ -38,3 +38,25 @@ jobs:
         run: python3 -E -s -m unittest discover -v
       - name: Check patch whitespace
         run: git diff --check
+
+  dashboard-tests:
+    name: Dashboard Server Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out code without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install dashboard server requirements
+        run: pip install -r dashboard/server/requirements.txt
+      - name: Compile-check dashboard server
+        run: python3 -I -m compileall -q dashboard/server
+      - name: Run dashboard unit and endpoint tests
+        run: |
+          python3 -m unittest tests/test_dashboard.py -v
+          python3 -m unittest discover -s dashboard/tests -v

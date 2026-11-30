@@ -20,6 +20,7 @@ from aria.pr_review.reviews import (
 )
 from aria.core.tracing import (
     AGENT_PR_REVIEW,
+    attach_litellm_parent_span,
     build_trace_metadata,
     configure_litellm_tracing,
     current_agent_name,
@@ -589,6 +590,7 @@ def complete_litellm(
         kwargs["temperature"] = temperature
     if metadata:
         kwargs["metadata"] = metadata
+    attach_litellm_parent_span(kwargs, metadata=metadata)
     response = litellm.completion(**kwargs)
     tracker = active_cost_tracker()
     if tracker is not None:
@@ -794,6 +796,7 @@ def responses_litellm(
         kwargs["previous_response_id"] = previous_response_id
     if metadata:
         kwargs["metadata"] = metadata
+    attach_litellm_parent_span(kwargs, metadata=metadata)
     response = litellm.responses(**kwargs)
     tracker = active_cost_tracker()
     if tracker is not None:

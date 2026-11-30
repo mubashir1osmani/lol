@@ -457,9 +457,19 @@ def _load_discord():
 
 
 def _start_worker(target, args, name: str) -> None:
+    import contextvars
+    from aria.core.tracing import capture_otel_context, ensure_otel_context
+
+    ctx = contextvars.copy_context()
+    otel_ctx = capture_otel_context()
+
     def run():
         try:
-            target(*args)
+            def _run_with_otel() -> None:
+                with ensure_otel_context(otel_ctx, force=True):
+                    target(*args)
+
+            ctx.run(_run_with_otel)
         except Exception:
             logging.exception("%s failed", name)
 
