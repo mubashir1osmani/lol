@@ -3315,12 +3315,40 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
                 "(or one review_bundle call if needed) and call submit_verdict now."
                 + (f"\n\n{noted_digest}" if noted_digest else "")
             )
-            result = _execute_with_model(
-                degrade_target,
-                run_prompt=finalize_prompt,
-                run_turns=min(3, turns),
-                can_degrade=False,
-            )
+            try:
+                result = _execute_with_model(
+                    degrade_target,
+                    run_prompt=finalize_prompt,
+                    run_turns=min(3, turns),
+                    can_degrade=False,
+                )
+            except (TokenBudgetExceeded, CostBudgetExceeded, TimeoutError):
+                raise
+            except Exception as degrade_error:
+                # A retired/unavailable degrade model must not throw away the evidence
+                # already gathered: finish on the fast model instead.
+                if (
+                    ctx.verdict_posted
+                    or not FAST_MODEL
+                    or FAST_MODEL == degrade_target
+                    or type(degrade_error).__name__ == "MaxTurnsExceeded"
+                ):
+                    raise
+                logging.warning(
+                    "Review degrade model %s failed for #%s (%s); finishing on %s",
+                    degrade_target,
+                    ctx.number,
+                    degrade_error,
+                    FAST_MODEL,
+                )
+                ctx.model_used = FAST_MODEL
+                current_span().set_attributes({"review.model": normalize_model_name(FAST_MODEL)})
+                result = _execute_with_model(
+                    FAST_MODEL,
+                    run_prompt=finalize_prompt,
+                    run_turns=min(3, turns),
+                    can_degrade=False,
+                )
         except (TokenBudgetExceeded, CostBudgetExceeded, TimeoutError):
             raise
         except Exception as primary_error:

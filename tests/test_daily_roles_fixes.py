@@ -432,7 +432,7 @@ class DailyRolesTracingAndReliabilityTests(unittest.TestCase):
         for llm_s in llm_spans:
             self.assertEqual(llm_s.trace_id, root.trace_id)
             self.assertIn(llm_s.parent_id, match_spans)
-            self.assertEqual(llm_s.attributes.get(OPENINFERENCE_LLM_MODEL_ATTR), "anthropic/claude-sonnet-4-5")
+            self.assertEqual(llm_s.attributes.get(OPENINFERENCE_LLM_MODEL_ATTR), "anthropic/claude-sonnet-5-5")
             parent_match = by_id[llm_s.parent_id]
             self.assertEqual(by_id[parent_match.parent_id].name, "role_matcher")
 

@@ -11,6 +11,26 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aria.engagement.roles import DEFAULT_ROLE_NAMES, ROLE_ID_ENV, ROLE_KEYS, ROLE_NAME_ENV
 
+
+# Anthropic retired these model IDs on 2026-11-30 (calls now return
+# ``not_found_error``). Remap stale env values instead of failing every review.
+RETIRED_MODEL_REPLACEMENTS = {
+    "claude-sonnet-4-5": "claude-sonnet-5-5",
+    "claude-sonnet-4-5-20250929": "claude-sonnet-5-5",
+}
+
+
+def replace_retired_model(model: str, name: str = "model") -> str:
+    """Return ``model`` with a retired model ID swapped for its replacement (provider prefix kept)."""
+    value = (model or "").strip()
+    prefix, sep, base = value.rpartition("/")
+    replacement = RETIRED_MODEL_REPLACEMENTS.get(base.lower())
+    if not replacement:
+        return value
+    new_value = f"{prefix}{sep}{replacement}"
+    logging.warning("%s=%s is retired; using %s instead", name, value, new_value)
+    return new_value
+
 # Same accounts as reviews.DEFAULT_REVIEW_BOTS. Kept here so config does not
 # import the review modules (those import the poller, which imports config).
 _DEFAULT_REVIEW_BOTS = ("cursor[bot]", "greptile-apps[bot]", "veria-ai[bot]")
@@ -288,7 +308,8 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         raise ValueError("PR_BOARD_STATUS_FIELD must be a single-line field name")
     match_model = values.get("MATCH_MODEL", "").strip()
     if match_model and not re.fullmatch(r"[A-Za-z0-9_./:+-]{1,200}", match_model):
-        raise ValueError("MATCH_MODEL must be a LiteLLM model name, like anthropic/claude-sonnet-4-5")
+        raise ValueError("MATCH_MODEL must be a LiteLLM model name, like anthropic/claude-sonnet-5-5")
+    match_model = replace_retired_model(match_model, "MATCH_MODEL")
     support_channels = _optional_channel_ids(values, "SUPPORT_AGENT_CHANNEL_IDS")
     support_exclude_channels = _optional_channel_ids(values, "SUPPORT_AGENT_EXCLUDE_CHANNEL_IDS")
     support_model = values.get("SUPPORT_AGENT_MODEL", "").strip()
@@ -713,7 +734,7 @@ def _optional_model(values: dict[str, str], name: str) -> str:
     value = values.get(name, "").strip()
     if value and not re.fullmatch(r"[A-Za-z0-9_./:+-]{1,200}", value):
         raise ValueError(f"{name} must be a LiteLLM model name")
-    return value
+    return replace_retired_model(value, name)
 
 
 def _review_settings(values: dict[str, str]) -> dict:
@@ -730,6 +751,7 @@ def _review_settings(values: dict[str, str]) -> dict:
     model = values.get("REVIEW_MODEL", "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_./:+-]{1,200}", model):
         raise ValueError("REVIEW_MODEL must be a LiteLLM model name, like openai/gpt-4o-mini")
+    model = replace_retired_model(model, "REVIEW_MODEL")
     strong_model = _optional_model(values, "REVIEW_STRONG_MODEL")
     standard_model = _optional_model(values, "REVIEW_STANDARD_MODEL")
     fallback_model = _optional_model(values, "REVIEW_FALLBACK_MODEL")
