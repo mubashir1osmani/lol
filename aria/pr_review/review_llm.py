@@ -78,8 +78,12 @@ def anthropic_cache_injection_points(model: str | None) -> list[dict[str, object
     if not is_anthropic_model(model):
         return None
     return [
+        # tools + system prompt
         {"location": "message", "role": "system"},
-        {"location": "message", "role": "user", "index": 0},
+        # first user prompt (task + prefetched diffs/CI): LiteLLM targets ``index`` before
+        # ``role``, so the old ``role=user, index=0`` hit the system message again.
+        {"location": "message", "index": 1},
+        # rolling breakpoint on the newest message
         {"location": "message", "index": -1},
     ]
 

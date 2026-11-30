@@ -346,7 +346,7 @@ def plan_review_request(
     all_extracted = _dedupe_ints(extract_pr_numbers_ordered(message, repo, allow_hash=allow_hash))
     hash_prs = tuple(n for n in all_extracted if n not in url_prs)
 
-    route = select_review_model(config, "intent")
+    route = select_review_model(config, "plan")
     h_intent, h_prs, h_asks, h_reason = _heuristic_plan(
         config,
         message,
@@ -559,7 +559,7 @@ def plan_pr_risk_map(
     )
 
     det_map = deterministic_risk_map(title, files, body)
-    route = select_review_model(config, "intent")
+    route = select_review_model(config, "substep")
     trivial = set(det_map.get("pr_type") or ()) <= {"tests_only", "docs_or_ci"} and bool(det_map.get("pr_type"))
     should_call_llm = not trivial and bool(files) and (
         complete_fn is not None or _has_model_credentials(route.primary)
@@ -793,7 +793,6 @@ def compose_consolidated_review(
     order, scrubs AI tells, and splits cleanly for Discord's 2000-char limit.
     """
     from aria.pr_review.review_llm import active_cost_tracker
-    from aria.core.routing import FAST_MODEL, ModelRoute
     from aria.core.tracing import (
         AGENT_PR_REVIEW,
         OPENINFERENCE_SPAN_KIND_CHAIN,
@@ -813,16 +812,6 @@ def compose_consolidated_review(
     if tracker is not None and complete_fn is None:
         if tracker.is_over_budget():
             budget_skipped_compose = True
-        elif tracker.should_degrade():
-            degraded_primary = route.fallback or FAST_MODEL
-            route = ModelRoute(
-                task=route.task,
-                primary=degraded_primary,
-                fallback=FAST_MODEL if degraded_primary != FAST_MODEL else None,
-                tier="standard" if degraded_primary != FAST_MODEL else "fast",
-                reason="budget_degraded_compose",
-                escalated=False,
-            )
 
     with child_span(
         "pr_review_compose",

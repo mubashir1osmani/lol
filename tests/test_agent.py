@@ -617,6 +617,7 @@ class AgentsSdkTests(unittest.TestCase):
         sdk, calls = self._sdk(run)
         ctx = ReviewContext(config=config, store=None, number=12, thread_id="900")
         with mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk), \
+                mock.patch("aria.pr_review.review_agent._prefetch_review_context", return_value=""), \
                 mock.patch.dict(os.environ, env or {}, clear=False):
             if env is None:
                 os.environ.pop("OPENAI_API_KEY", None)
@@ -692,7 +693,13 @@ class AgentsSdkTests(unittest.TestCase):
             return SimpleNamespace(final_output="verdict posted")
 
         wide, _calls = self._run(
-            replace(config, review_usage_cap=1_000_000, review_timeout_seconds=0, review_max_steps=0),
+            replace(
+                config,
+                review_usage_cap=1_000_000,
+                review_timeout_seconds=0,
+                review_max_steps=0,
+                review_max_cost_usd=0.0,
+            ),
             recounted_input,
         )
         self.assertIsNone(wide.exhausted)
@@ -708,7 +715,7 @@ class AgentsSdkTests(unittest.TestCase):
             return SimpleNamespace(final_output="still going")
 
         open_cap, _calls = self._run(
-            replace(config, review_usage_cap=0, review_timeout_seconds=0),
+            replace(config, review_usage_cap=0, review_timeout_seconds=0, review_max_cost_usd=0.0),
             unlimited_output,
         )
         self.assertIsNone(open_cap.exhausted)

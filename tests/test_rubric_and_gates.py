@@ -963,7 +963,10 @@ class LiveEvalAndForcedFinalTurnTests(unittest.TestCase):
                 context.verdict_ready = False
                 raise MaxTurnsExceeded()
 
-            with mock.patch("aria.pr_review.review_agent._load_sdk", return_value=make_sdk(run_case_a)):
+            with (
+                mock.patch("aria.pr_review.review_agent._load_sdk", return_value=make_sdk(run_case_a)),
+                mock.patch("aria.pr_review.review_agent._prefetch_review_context", return_value=""),
+            ):
                 res_a = _run_sdk_session(ctx, "review #50744", cfg)
 
             self.assertIsNone(res_a.exhausted)
@@ -995,7 +998,10 @@ class LiveEvalAndForcedFinalTurnTests(unittest.TestCase):
                 context.verdict_ready = False
                 return SimpleNamespace(final_output="verdict submitted")
 
-            with mock.patch("aria.pr_review.review_agent._load_sdk", return_value=make_sdk(run_case_b)):
+            with (
+                mock.patch("aria.pr_review.review_agent._load_sdk", return_value=make_sdk(run_case_b)),
+                mock.patch("aria.pr_review.review_agent._prefetch_review_context", return_value=""),
+            ):
                 res_b = _run_sdk_session(ctx, "review #36837", cfg)
 
             self.assertIsNone(res_b.exhausted)

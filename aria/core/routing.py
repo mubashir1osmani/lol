@@ -475,6 +475,35 @@ def is_complex_pr(
     return (bool(reasons), ",".join(reasons))
 
 
+# Only these model families may run any review step (plan, substep, review, follow-up,
+# compose, wrap-up). Small/fast models (haiku, *-mini, flash, nano, ...) are never eligible.
+REVIEW_CAPABLE_MODEL_FAMILIES = ("claude-opus-", "claude-sonnet-")
+REVIEW_CAPABLE_MODELS = (STRONG_REVIEW_MODEL, FALLBACK_REVIEW_MODEL)
+
+
+def is_review_capable_model(model: str | None) -> bool:
+    """True only for models allowed to do review work (Opus / Sonnet 5+ families)."""
+    low = (model or "").strip().lower()
+    if not low:
+        return False
+    if low in {m.lower() for m in REVIEW_CAPABLE_MODELS}:
+        return True
+    base = low.rpartition("/")[2]
+    if not base.startswith(REVIEW_CAPABLE_MODEL_FAMILIES):
+        return False
+    return not any(tok in base for tok in ("haiku", "mini", "nano", "flash", "lite"))
+
+
+def _capable_or(model: str, default: str, name: str) -> str:
+    value = (model or "").strip()
+    if not value:
+        return default
+    if is_review_capable_model(value):
+        return value
+    logging.warning("%s=%s is not review-capable; using %s", name, value, default)
+    return default
+
+
 def select_review_model(
     config,
     task: str = "review",
@@ -484,61 +513,50 @@ def select_review_model(
     pr_count: int = 1,
     file_paths: tuple[str, ...] | list[str] = (),
 ) -> ModelRoute:
-    """Small code-driven autorouter for ``pr_review_agent``.
+    """Model route for ``pr_review_agent``.
 
-    - ``intent`` / ``classify``: cheap fast model (default ``anthropic/claude-haiku-4-5``).
-    - ``review`` / ``compose``: strong Opus model (default ``anthropic/claude-opus-5-5``),
-      auto-escalating on large/complex diffs or multi-PR requests, with Sonnet
-      (default ``anthropic/claude-sonnet-5-5``) as automatic fallback on error.
+    - ``intent`` / ``classify``: message triage before any review exists (fast model).
+    - Every review step (``plan``, ``substep``, ``triage``, ``summarize``, ``review``,
+      ``followup``, ``compose``) routes only within the review-capable set:
+      primary ``anthropic/claude-opus-5-5`` (``REVIEW_STRONG_MODEL``), fallback
+      ``anthropic/claude-sonnet-5-5`` (``REVIEW_FALLBACK_MODEL``) on error. Configured
+      models outside that set are ignored. Budget pressure forces an early
+      ``submit_verdict`` on the same model instead of switching to a weaker one.
     """
     normalized_task = (task or "review").strip().lower()
-    fast = (
-        getattr(config, "review_classifier_model", None)
-        or getattr(config, "fast_model", None)
-        or FAST_MODEL
-    )
-    if normalized_task in {"intent", "classify", "plan", "substep", "summarize", "triage"}:
+    if normalized_task in {"intent", "classify"}:
+        fast = (
+            getattr(config, "review_classifier_model", None)
+            or getattr(config, "fast_model", None)
+            or FAST_MODEL
+        )
         return ModelRoute(
             task=normalized_task,
             primary=fast,
             fallback=None,
             tier="fast",
-            reason="fast_substep" if normalized_task not in {"intent", "classify", "plan"} else "intent_classification",
+            reason="intent_classification",
             escalated=False,
         )
 
-    configured_strong = (getattr(config, "review_strong_model", None) or "").strip()
-    configured_standard = (getattr(config, "review_standard_model", None) or "").strip()
-    configured_fallback = (getattr(config, "review_fallback_model", None) or "").strip()
+    strong = _capable_or(getattr(config, "review_strong_model", None) or "", STRONG_REVIEW_MODEL, "REVIEW_STRONG_MODEL")
     configured_review = (getattr(config, "review_model", None) or "").strip()
-
-    if configured_strong:
-        strong = configured_strong
-    elif (
-        configured_review
-        and not _is_anthropic_model(configured_review)
-        and not os.environ.get("ANTHROPIC_API_KEY", "").strip()
-    ):
-        strong = configured_review
-    else:
-        strong = STRONG_REVIEW_MODEL
-
-    if configured_fallback:
-        fallback: str | None = configured_fallback
-    elif (
-        configured_review
-        and configured_review != strong
-        and ("sonnet" in configured_review.lower() or not _is_anthropic_model(configured_review))
-    ):
-        fallback = configured_review
-    elif _is_anthropic_model(strong) and strong != FALLBACK_REVIEW_MODEL:
-        fallback = FALLBACK_REVIEW_MODEL
-    else:
-        fallback = None
-
+    fallback_source = (getattr(config, "review_fallback_model", None) or "").strip()
+    if not fallback_source and configured_review and configured_review != strong and is_review_capable_model(configured_review):
+        fallback_source = configured_review
+    fallback: str | None = _capable_or(fallback_source, FALLBACK_REVIEW_MODEL, "REVIEW_FALLBACK_MODEL")
     if fallback == strong:
-        fallback = None
+        fallback = FALLBACK_REVIEW_MODEL if strong != FALLBACK_REVIEW_MODEL else None
 
+    if normalized_task in {"plan", "substep", "summarize", "triage", "followup"}:
+        return ModelRoute(
+            task=normalized_task,
+            primary=strong,
+            fallback=fallback,
+            tier="strong",
+            reason="review_step_capable_only",
+            escalated=False,
+        )
     if normalized_task == "compose":
         multi = int(pr_count or 1) >= COMPLEX_PR_COUNT
         return ModelRoute(
@@ -549,51 +567,19 @@ def select_review_model(
             reason="multi_pr_compose" if multi else "compose_default",
             escalated=multi,
         )
-
-    if normalized_task == "followup":
-        primary = configured_standard or fallback or fast
-        tier = "fast" if primary == fast else "standard"
-        followup_fb = fast if primary != fast else None
-        return ModelRoute(
-            task="followup",
-            primary=primary,
-            fallback=followup_fb,
-            tier=tier,
-            reason="followup_cheaper_model",
-            escalated=False,
-        )
-
     complex_flag, complex_reason = is_complex_pr(
         diff_lines=diff_lines,
         changed_files=changed_files,
         pr_count=pr_count,
         file_paths=file_paths,
     )
-    if complex_flag:
-        return ModelRoute(
-            task="review",
-            primary=strong,
-            fallback=fallback,
-            tier="strong",
-            reason=f"escalated:{complex_reason}",
-            escalated=True,
-        )
-    if configured_standard:
-        return ModelRoute(
-            task="review",
-            primary=configured_standard,
-            fallback=fallback if configured_standard != fallback else None,
-            tier="standard",
-            reason="standard_override",
-            escalated=False,
-        )
     return ModelRoute(
         task="review",
         primary=strong,
         fallback=fallback,
         tier="strong",
-        reason="review_default",
-        escalated=False,
+        reason=f"escalated:{complex_reason}" if complex_flag else "review_default",
+        escalated=complex_flag,
     )
 
 

@@ -16,6 +16,7 @@ from aria.core import api
 from aria.pr_review import review_github
 from aria.core.config import Config, get_config
 from aria.core.interactions import REVIEW_SLASH_COMMANDS, SLASH_COMMANDS, handle_interaction
+from aria.core.routing import STRONG_REVIEW_MODEL
 from aria.pr_review.review_agent import tool_submit_verdict
 from aria.pr_review.review_github import Snapshot, gather_snapshot
 from aria.pr_review.review_job import handle_channel_message, perform_review, poll_review_channels, schedule_webhook_recheck
@@ -449,6 +450,7 @@ class DiscordPostTests(unittest.TestCase):
         sdk, calls = _fake_sdk(lambda context: tool_submit_verdict(context, verdict))
 
         with mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=self._snapshot()) as gather, \
+                mock.patch("aria.pr_review.review_agent._files", return_value=[]), \
                 mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk), \
                 mock.patch("aria.pr_review.review_job.fetch_recent_messages", return_value=[]), \
                 mock.patch("aria.pr_review.review_job.start_public_thread", return_value={"id": "900"}) as thread, \
@@ -460,7 +462,7 @@ class DiscordPostTests(unittest.TestCase):
         self.assertEqual(result["thread_id"], "900")
         gather.assert_called_once()
         self.assertGreaterEqual(calls["n"], 1)
-        self.assertEqual(calls["model"], "openai/gpt-4o-mini")
+        self.assertEqual(calls["model"], STRONG_REVIEW_MODEL)
         self.assertGreaterEqual(calls["settings"]["max_tokens"], 4096)
         thread.assert_called_once()
         comment.assert_not_called()
@@ -484,6 +486,7 @@ class DiscordPostTests(unittest.TestCase):
         sdk, _calls = _fake_sdk(lambda context: tool_submit_verdict(context, {"summary": "draft", "blocking": []}))
 
         with mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=snapshot), \
+                mock.patch("aria.pr_review.review_agent._files", return_value=[]), \
                 mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk), \
                 mock.patch("aria.pr_review.review_job.fetch_recent_messages", return_value=[]), \
                 mock.patch("aria.pr_review.review_job.start_public_thread", return_value={"id": "900"}), \

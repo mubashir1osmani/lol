@@ -545,14 +545,13 @@ class PromptCachingAndCostControlTests(unittest.TestCase):
         self.assertEqual(tracker.cache_read_tokens, 10000)
         self.assertGreater(tracker.cost_usd, 0.0)
 
-    def test_routing_uses_cheaper_models_for_substeps_and_followups(self) -> None:
-        for substep in ("intent", "classify", "plan", "substep", "summarize", "triage"):
-            route = routing.select_review_model(self.config, substep)
-            self.assertEqual(route.primary, routing.FAST_MODEL)
-
-        followup = routing.select_review_model(self.config, "followup")
-        self.assertNotEqual(followup.primary, routing.STRONG_REVIEW_MODEL)
-        self.assertEqual(followup.primary, routing.FALLBACK_REVIEW_MODEL)
+    def test_routing_uses_only_capable_models_for_review_steps(self) -> None:
+        for triage in ("intent", "classify"):
+            self.assertEqual(routing.select_review_model(self.config, triage).primary, routing.FAST_MODEL)
+        for step in ("plan", "substep", "summarize", "triage", "followup"):
+            route = routing.select_review_model(self.config, step)
+            self.assertEqual(route.primary, routing.STRONG_REVIEW_MODEL)
+            self.assertEqual(route.fallback, routing.FALLBACK_REVIEW_MODEL)
 
         review = routing.select_review_model(self.config, "review")
         self.assertEqual(review.primary, routing.STRONG_REVIEW_MODEL)
@@ -657,31 +656,30 @@ class PromptCachingAndCostControlTests(unittest.TestCase):
             async def run(agent_obj, _prompt, *, context, max_turns, hooks):
                 run_models.append(agent_obj.model.model)
                 await agent_obj.model.get_response(model_settings=agent_obj.model_settings)
-                if len(run_models) == 1:
-                    # Turn 1 on Opus: crosses 60% of $0.50 budget (~$0.339) while requesting tools -> triggers degrade!
-                    resp1 = {
-                        "usage": {
-                            "input_tokens": 50000,
-                            "output_tokens": 5000,
-                            "cache_read_input_tokens": 8000,
-                        },
-                        "output": [{"type": "function_call", "name": "read_file_diff"}],
-                    }
-                    await hooks.on_llm_end(None, agent_obj, resp1)
-                else:
-                    # Finalize turn on degraded Sonnet: submits verdict cleanly with cache hits!
-                    resp2 = {
-                        "usage": {
-                            "input_tokens": 12000,
-                            "output_tokens": 500,
-                            "cache_read_input_tokens": 10000,
-                        },
-                        "output": [],
-                    }
-                    context.verdict_posted = True
-                    context.verdict = "looks good"
-                    context.verdict_ready = True
-                    await hooks.on_llm_end(None, agent_obj, resp2)
+                # Turn 1 on Opus: crosses 60% of $0.50 budget (~$0.339) while requesting tools -> cost wrap-up.
+                resp1 = {
+                    "usage": {
+                        "input_tokens": 50000,
+                        "output_tokens": 5000,
+                        "cache_read_input_tokens": 8000,
+                    },
+                    "output": [{"type": "function_call", "name": "read_file_diff"}],
+                }
+                await hooks.on_llm_end(None, agent_obj, resp1)
+                # Turn 2 stays on Opus (no weaker-model degrade) and submits the verdict with cache hits.
+                await agent_obj.model.get_response(model_settings=agent_obj.model_settings)
+                resp2 = {
+                    "usage": {
+                        "input_tokens": 12000,
+                        "output_tokens": 500,
+                        "cache_read_input_tokens": 10000,
+                    },
+                    "output": [],
+                }
+                context.verdict_posted = True
+                context.verdict = "looks good"
+                context.verdict_ready = True
+                await hooks.on_llm_end(None, agent_obj, resp2)
                 return types.SimpleNamespace(final_output="looks good")
 
         fake_sdk = types.SimpleNamespace(
@@ -698,7 +696,10 @@ class PromptCachingAndCostControlTests(unittest.TestCase):
 
         cfg = _make_config(self._tmp.name, review_max_cost_usd=0.50)
         outer_sid = "pr_review_agent:333333333333333333:msg-999"
-        with mock.patch.object(review_agent, "_load_sdk", return_value=fake_sdk):
+        with (
+            mock.patch.object(review_agent, "_load_sdk", return_value=fake_sdk),
+            mock.patch.object(review_agent, "_prefetch_review_context", return_value=""),
+        ):
             with tracing.agent_span(tracing.AGENT_PR_REVIEW, session_id=outer_sid):
                 result = review_agent.run_review_session(
                     cfg,
@@ -709,15 +710,15 @@ class PromptCachingAndCostControlTests(unittest.TestCase):
                     post_to_discord=False,
                 )
 
-        # Degraded from Opus to Sonnet when crossing 60% budget.
-        self.assertEqual(run_models, [routing.STRONG_REVIEW_MODEL, routing.FALLBACK_REVIEW_MODEL])
+        # Crossing 60% of budget wraps up on Opus in the same run (no Sonnet/Haiku degrade).
+        self.assertEqual(run_models, [routing.STRONG_REVIEW_MODEL])
         self.assertTrue(result.budget_degraded)
         self.assertEqual(result.cache_read_tokens, 18000)
         self.assertGreater(result.cost_usd, 0.0)
 
         # SDK model calls carried the outer session.id and normalized llm.model_name.
         self.assertEqual(seen_in_get_response[0], (outer_sid, routing.STRONG_REVIEW_MODEL))
-        self.assertEqual(seen_in_get_response[1], (outer_sid, routing.FALLBACK_REVIEW_MODEL))
+        self.assertEqual(seen_in_get_response[1], (outer_sid, routing.STRONG_REVIEW_MODEL))
 
         # ModelSettings injected Anthropic cache_control_injection_points and inherited outer session_id.
         self.assertIn("cache_control_injection_points", seen_model_settings[0].get("extra_args") or {})

@@ -558,6 +558,7 @@ class LensTraceContinuityTests(unittest.TestCase):
                 self.assertTrue(configure_litellm_tracing())
                 with (
                     mock.patch.object(review_agent, "_load_sdk", return_value=fake_sdk),
+                    mock.patch.object(review_agent, "_prefetch_review_context", return_value=""),
                     mock.patch.object(review_agent, "_sdk_tools", return_value=[]),
                     mock.patch.object(review_agent, "tool_review_bundle", return_value='{"ok": true}'),
                     mock.patch.dict(review_agent._HANDLERS, {"review_bundle": lambda _c, _a: '{"ok": true}'}),

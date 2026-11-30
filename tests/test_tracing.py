@@ -559,9 +559,12 @@ class AgentSpanWrappingTests(unittest.TestCase):
                 },
                 clear=True,
             ):
-                with mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk):
-                    with mock.patch("aria.pr_review.review_agent._post_text"):
-                        run_review_session(config, None, 4242, "999", mode="review")
+                with (
+                    mock.patch("aria.pr_review.review_agent._load_sdk", return_value=sdk),
+                    mock.patch("aria.pr_review.review_agent._prefetch_review_context", return_value=""),
+                    mock.patch("aria.pr_review.review_agent._post_text"),
+                ):
+                    run_review_session(config, None, 4242, "999", mode="review")
 
         self.assertEqual(state["trace_agent_calls"], [AGENT_PR_REVIEW])
         # LitellmModel is passed directly (no _TracedSDKModel proxy subclass).
