@@ -79,6 +79,7 @@ from aria.core.tracing import (
     log_decision,
     make_run_session_id,
 )
+from aria.engagement.coauthors import fetch_pr_coauthors
 from aria.engagement.weekly import (
     EXCLUDED_AUTHOR_ASSOCIATIONS,
     WeeklyFetchError,
@@ -385,7 +386,42 @@ def _ingest_community_pull(
         org_members=org_members,
         org=org,
     ):
-        return None, True
+        # Store can only attach one author per PR number. When the PR author is
+        # staff, credit the first eligible human co-author instead.
+        credited = None
+        try:
+            people = fetch_pr_coauthors(
+                config.github_repository,
+                number,
+                token,
+                pull=pull,
+                list_pr_commits=False,
+            )
+        except Exception as error:
+            logging.info("Could not load co-authors for excluded PR #%s: %s", number, error)
+            people = []
+        for person in people:
+            cand_login = person.get("login") or ""
+            cand_type = person.get("type") or "User"
+            cand_id = person.get("user_id")
+            if not isinstance(cand_id, int) or cand_id <= 0:
+                continue
+            if _is_excluded_author(
+                cand_login,
+                cand_type,
+                "",
+                config.maintainer_logins,
+                org_members=org_members,
+                org=org,
+            ):
+                continue
+            credited = person
+            break
+        if credited is None:
+            return None, True
+        login = credited["login"]
+        user_id = credited["user_id"]
+        user_type = str(credited.get("type") or "User")
     labels = _label_names(pull)
     need_files = _needs_pull_files(store, config.github_repository, user_id, login, labels)
     files = get_files(config.github_repository, number, token) if need_files else []
@@ -1198,14 +1234,9 @@ def poll_merged_prs_for_roles(
                 search_row = rows_by_number.get(number)
                 if search_row is not None:
                     search_login = str(search_row.get("login") or "").strip()
-                    if search_login and _is_excluded_author(
-                        search_login,
-                        str(search_row.get("type") or ""),
-                        str(search_row.get("author_association") or ""),
-                        config.maintainer_logins,
-                        org_members=org_members,
-                        org=org,
-                    ):
+                    search_type = str(search_row.get("type") or "")
+                    # Bots have no community co-author to credit; skip without a REST fetch.
+                    if search_login and _bot_login(search_login, search_type):
                         skipped_excluded += 1
                         _record_watermark(search_row.get("closed_at"))
                         continue
