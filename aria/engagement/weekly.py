@@ -24,6 +24,7 @@ from aria.core.api import (
 from aria.core.api import fetch_recent_messages as _real_fetch_recent_messages
 from aria.core.api import github_get_json as _real_github_get_json
 from aria.core.config import is_discord_id
+from aria.engagement.coauthors import expand_rows_with_coauthors
 from aria.engagement.matcher import MatchDetail, MatchDiagnostics, match_community_contributors_with_diagnostics
 from aria.core.routing import FAST_MODEL
 from aria.core.schedule import UTC, iso, parse_time
@@ -553,6 +554,10 @@ def community_groups(
     Excludes bots, MAINTAINER_GITHUB_LOGINS, GitHub org public members,
     BerriAI staff handles, and PRs whose author_association is not
     CONTRIBUTOR or FIRST_TIME_CONTRIBUTOR (such as MEMBER/OWNER/COLLABORATOR).
+    Rows marked ``is_coauthor`` skip the author_association check so a
+    community co-author can be credited when the PR author is excluded.
+    Co-authors who are themselves maintainers, org members, staff, or bots
+    are still dropped.
     """
     skip = {login.lower() for login in maintainers} | {login.lower() for login in org_members}
     grouped: dict[str, dict] = {}
@@ -565,8 +570,9 @@ def community_groups(
             or _org_staff_login(login, org)
         ):
             continue
+        is_coauthor = bool(item.get("is_coauthor"))
         association = (item.get("author_association") or "").strip().upper()
-        if association not in COMMUNITY_AUTHOR_ASSOCIATIONS:
+        if not is_coauthor and association not in COMMUNITY_AUTHOR_ASSOCIATIONS:
             continue
         user_id = item.get("user_id")
         discord_id = links.get(user_id)
@@ -579,11 +585,14 @@ def community_groups(
             "first_time": False,
             "pulls": [],
         })
-        if association == "FIRST_TIME_CONTRIBUTOR" or item.get("first_time"):
+        if not is_coauthor and (association == "FIRST_TIME_CONTRIBUTOR" or item.get("first_time")):
             bucket["first_time"] = True
+        pull_number = item["number"]
+        if any(pull.get("number") == pull_number for pull in bucket["pulls"]):
+            continue
         bucket["pulls"].append({
-            "number": item["number"],
-            "title": item.get("title") or f"#{item['number']}",
+            "number": pull_number,
+            "title": item.get("title") or f"#{pull_number}",
             "url": item.get("url") or "",
             "author_association": association,
         })
@@ -1020,6 +1029,18 @@ def build_weekly_report(
         until=moment,
         pace=pace,
         deadline=(deadline - 45.0) if deadline is not None else None,
+    )
+    rows = expand_rows_with_coauthors(
+        rows,
+        config.github_repository,
+        token,
+        getter=lambda url, tok, **_kw: _github_get(url, tok),
+        maintainers=config.maintainer_logins,
+        org_members=org_members,
+        org=org,
+        deadline=(deadline - 25.0) if deadline is not None else None,
+        staff_login=_org_staff_login,
+        community_associations=COMMUNITY_AUTHOR_ASSOCIATIONS,
     )
     raw_groups = community_groups(
         rows,

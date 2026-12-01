@@ -175,6 +175,7 @@ def _github_request_allowed(method: str, path: str) -> bool:
         or re.fullmatch(pull + r"/comments", path)
         or re.fullmatch(issue, path)
         or re.fullmatch(issue + r"/comments", path)
+        or re.fullmatch(commit, path)
         or re.fullmatch(commit + r"/check-runs", path)
         or re.fullmatch(commit + r"/status", path)
         or re.fullmatch(rf"/repos/{_OWNER_REPO}/actions/runs", path)
@@ -187,7 +188,7 @@ def _github_request_allowed(method: str, path: str) -> bool:
         or re.fullmatch(rf"/repos/{_OWNER_REPO}/collaborators/[A-Za-z0-9-]+/permission", path)
         or re.fullmatch(r"/orgs/[A-Za-z0-9._-]+/public_members", path)
         or re.fullmatch(r"/users/[A-Za-z0-9-]+", path)
-        or path in {"/search/issues", "/search/code", "/user"}
+        or path in {"/search/issues", "/search/code", "/search/users", "/user"}
     ):
         return True
     # The only GitHub write: an optional invite comment on a merged pull request.

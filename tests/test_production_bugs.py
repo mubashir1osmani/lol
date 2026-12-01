@@ -691,11 +691,16 @@ class GitHubProfileEnrichmentRegressionTests(unittest.TestCase):
         self.assertEqual(diag.matched_count, 1)
         self.assertEqual(matched_groups[0]["discord_id"], "900000000000000001")
 
-    def test_roles_poll_skips_excluded_search_rows_without_rest_fetch(self) -> None:
-        """Excluded authors from per-day search rows must not trigger per-PR REST fetches."""
+    def test_roles_poll_skips_bot_search_rows_without_rest_fetch(self) -> None:
+        """Bot authors from per-day search rows must not trigger per-PR REST fetches."""
         store = Store(self.db_path)
         now = datetime(2026, 11, 28, 18, 0, 0, tzinfo=UTC)
         fetched_pulls: list[int] = []
+        authors = {
+            54901: {"login": "dependabot[bot]", "id": 54901, "type": "Bot", "author_association": "NONE"},
+            54902: {"login": "ishaan-jaff", "id": 54902, "type": "User", "author_association": "MEMBER"},
+            54903: {"login": "Bytechoreographer", "id": 55501, "type": "User", "author_association": "CONTRIBUTOR"},
+        }
 
         def fake_search_rows(repo, start, end, token):
             return [
@@ -706,14 +711,15 @@ class GitHubProfileEnrichmentRegressionTests(unittest.TestCase):
 
         def fake_pull_fetcher(repo, number, token):
             fetched_pulls.append(number)
+            author = authors[number]
             return {
                 "number": number,
                 "title": "Community PR",
                 "merged": True,
                 "merged_at": iso(now - timedelta(hours=2)),
                 "draft": False,
-                "author_association": "CONTRIBUTOR",
-                "user": {"login": "Bytechoreographer", "id": 55501, "type": "User"},
+                "author_association": author["author_association"],
+                "user": {"login": author["login"], "id": author["id"], "type": author["type"]},
             }
 
         def fake_graphql(token, query, variables):
@@ -758,8 +764,8 @@ class GitHubProfileEnrichmentRegressionTests(unittest.TestCase):
                 count_fetcher=lambda repo, login, tok: 1,
             )
         self.assertIsNotNone(res)
-        # Only the community contributor PR (#54903) triggered a REST pull fetch!
-        self.assertEqual(fetched_pulls, [54903])
+        # Bots are skipped from search metadata; staff PRs are fetched so co-authors can be credited.
+        self.assertEqual(fetched_pulls, [54902, 54903])
         self.assertEqual(res.skipped_excluded, 2)
         self.assertEqual(res.stored, 1)
         self.assertEqual(res.authors_matched, 1)
