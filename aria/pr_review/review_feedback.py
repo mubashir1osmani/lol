@@ -53,6 +53,8 @@ from aria.pr_review.review_examples import (
     KIND_PLANNER,
     KIND_PR_REVIEW,
     KIND_RECHECK,
+    OUTCOME_CASE_ID_RE,
+    OUTCOME_SOURCE_PREFIX,
     VALID_KINDS,
     _extract_case_input,
     _infer_case_kind,
@@ -430,10 +432,15 @@ def is_feedback_case(case: object) -> bool:
     if not isinstance(case, dict):
         return False
     case_id = str(case.get("id") or "")
-    if case_id.startswith("fb-"):
+    if case_id.startswith("fb-") or OUTCOME_CASE_ID_RE.match(case_id):
         return True
     expected = str(case.get("expected") or "")
-    return _FEEDBACK_HEADER_RE.match(expected) is not None
+    return _FEEDBACK_HEADER_RE.match(expected) is not None or _is_outcome_header(expected)
+
+
+def _is_outcome_header(expected: str) -> bool:
+    _body, header = strip_expected_source_header(expected)
+    return header.strip().lower().startswith(OUTCOME_SOURCE_PREFIX)
 
 
 def extract_case_pr_number(case: dict) -> int | None:
@@ -442,6 +449,9 @@ def extract_case_pr_number(case: dict) -> int | None:
     id_match = _FB_CASE_ID_RE.match(case_id)
     if id_match:
         return int(id_match.group(1))
+    outcome_match = OUTCOME_CASE_ID_RE.match(case_id)
+    if outcome_match:
+        return int(outcome_match.group(1))
     input_text, _sys_hint, structured = _extract_case_input(case)
     if isinstance(structured, dict):
         for key in ("pr_number", "number"):
@@ -461,7 +471,13 @@ def extract_case_pr_number(case: dict) -> int | None:
 
 
 def case_dedupe_key(case: dict) -> str:
-    """Compute a deterministic dedupe key from ``(pr_number, kind, content_hash)``."""
+    """Compute a deterministic dedupe key from ``(pr_number, kind, content_hash)``.
+
+    Outcome cases dedupe per ``(pr_number, outcome)`` so a rewritten lesson never duplicates.
+    """
+    outcome_id = OUTCOME_CASE_ID_RE.match(str(case.get("id") or ""))
+    if outcome_id:
+        return f"pr{outcome_id.group(1)}:outcome:{outcome_id.group(2)}"
     raw_expected = str(case.get("expected") or "")
     stripped_expected, source_header = strip_expected_source_header(raw_expected)
     input_text, system_hint, structured = _extract_case_input(case)
@@ -525,6 +541,19 @@ def merge_dataset_cases(
         if key in seen_keys:
             continue
         seen_keys.add(key)
+        new_outcome = OUTCOME_CASE_ID_RE.match(str(raw.get("id") or ""))
+        if new_outcome:
+            # The latest real outcome wins: drop an earlier outcome case for the same PR
+            # (for example ``merged_clean`` once the PR is later reverted). Seed and
+            # maintainer cases are never touched.
+            stale_prefix = f"pr{new_outcome.group(1)}:outcome:"
+            merged = [
+                item for item in merged
+                if not (
+                    OUTCOME_CASE_ID_RE.match(str(item.get("id") or ""))
+                    and case_dedupe_key(item).startswith(stale_prefix)
+                )
+            ]
         merged.append(dict(raw))
         added += 1
 
@@ -702,6 +731,18 @@ def write_cases_to_lens(
             if isinstance(resp, dict) and isinstance(resp.get("revision"), int) and not isinstance(resp.get("revision"), bool):
                 new_rev = resp["revision"]
             reset_examples_cache()
+            existing_ids = {str(c.get("id")) for c in existing_cases if isinstance(c, dict)}
+            merged_ids = {str(c.get("id")) for c in merged_cases}
+            for case in cases_to_add:
+                case_id = str(case.get("id") or "")
+                if OUTCOME_CASE_ID_RE.match(case_id) and case_id in merged_ids and case_id not in existing_ids:
+                    log.info(
+                        "Outcome learning: saved case %s to Lens dataset %s (revision %d -> %d)",
+                        case_id,
+                        resolved_id,
+                        base_revision,
+                        new_rev,
+                    )
             log.info(
                 "Saved %d new feedback case(s) to Lens dataset %s (revision %d -> %d, total=%d)",
                 added_count,
