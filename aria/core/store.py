@@ -302,6 +302,32 @@ CREATE TABLE IF NOT EXISTS feedback_queue (
     last_error TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS review_findings_log (
+    repository TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL DEFAULT '',
+    verdict TEXT NOT NULL DEFAULT '',
+    issues_json TEXT NOT NULL DEFAULT '[]',
+    reviewed_at TEXT NOT NULL,
+    PRIMARY KEY (repository, number, reviewed_at)
+);
+
+CREATE TABLE IF NOT EXISTS review_outcomes (
+    repository TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    outcome TEXT NOT NULL DEFAULT '',
+    label TEXT NOT NULL DEFAULT '',
+    case_id TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'watching',
+    next_check_at TEXT NOT NULL DEFAULT '',
+    checked_at TEXT NOT NULL DEFAULT '',
+    labelled_at TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (repository, number)
+);
+
 CREATE TABLE IF NOT EXISTS feedback_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -1666,7 +1692,135 @@ class Store:
                 f"UPDATE review_threads SET {', '.join(updates)} WHERE repository = ? AND number = ?",
                 tuple(params),
             )
+            if verdict:
+                # Append-only copy of what Aria said, because review_threads is overwritten by
+                # every re-review and recheck and outcome learning needs the first verdict.
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO review_findings_log
+                        (repository, number, head_sha, verdict, issues_json, reviewed_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        repository,
+                        number,
+                        head_sha or "",
+                        str(verdict)[:80],
+                        json.dumps(list(raised_issues or []), ensure_ascii=False),
+                        reviewed_at,
+                    ),
+                )
             self._conn.commit()
+
+    def review_findings_history(self, repository: str, number: int) -> list[dict]:
+        """Every recorded Aria verdict for a PR, oldest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT repository, number, head_sha, verdict, issues_json, reviewed_at
+                FROM review_findings_log
+                WHERE repository = ? AND number = ?
+                ORDER BY reviewed_at ASC
+                """,
+                (repository, number),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def reviewed_threads_for_outcomes(self, repository: str) -> list[dict]:
+        """Review threads that carry a recorded verdict, oldest review first."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT repository, number, thread_id, last_reviewed_at, head_sha,
+                       raised_issues_json, last_verdict, merged_at, merge_commit_sha, closed_unmerged_at
+                FROM review_threads
+                WHERE lower(repository) = ?
+                  AND last_reviewed_at IS NOT NULL
+                  AND last_verdict IS NOT NULL AND last_verdict != ''
+                ORDER BY last_reviewed_at ASC, number ASC
+                """,
+                (repository.strip().lower(),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def review_outcomes_map(self, repository: str) -> dict[int, dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM review_outcomes WHERE lower(repository) = ?",
+                (repository.strip().lower(),),
+            ).fetchall()
+        return {int(row["number"]): dict(row) for row in rows}
+
+    def save_review_outcome(
+        self,
+        repository: str,
+        number: int,
+        *,
+        outcome: str = "",
+        label: str = "",
+        case_id: str = "",
+        state: str = "watching",
+        next_check_at: str = "",
+        checked_at: str = "",
+        labelled_at: str = "",
+        detail: str = "",
+        error: str = "",
+    ) -> None:
+        """Upsert the outcome-learning tracking row for a reviewed PR (idempotent)."""
+        self._review_key(repository, number)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO review_outcomes (
+                    repository, number, outcome, label, case_id, state, next_check_at,
+                    checked_at, labelled_at, detail, attempts, last_error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (repository, number) DO UPDATE SET
+                    outcome = excluded.outcome,
+                    label = CASE WHEN excluded.label != '' THEN excluded.label ELSE review_outcomes.label END,
+                    case_id = CASE WHEN excluded.case_id != '' THEN excluded.case_id ELSE review_outcomes.case_id END,
+                    state = excluded.state,
+                    next_check_at = excluded.next_check_at,
+                    checked_at = excluded.checked_at,
+                    labelled_at = CASE WHEN excluded.labelled_at != '' THEN excluded.labelled_at ELSE review_outcomes.labelled_at END,
+                    detail = excluded.detail,
+                    attempts = CASE WHEN excluded.last_error != '' THEN review_outcomes.attempts + 1 ELSE 0 END,
+                    last_error = excluded.last_error
+                """,
+                (
+                    repository,
+                    number,
+                    outcome,
+                    label,
+                    case_id,
+                    state,
+                    next_check_at,
+                    checked_at,
+                    labelled_at,
+                    str(detail or "")[:500],
+                    1 if error else 0,
+                    str(error or "")[:300],
+                ),
+            )
+            self._conn.commit()
+
+    def review_outcome_counts(self, repository: str) -> dict[str, int]:
+        """Counts of outcome-learning rows by ``label`` (plus ``pending`` and ``skipped``)."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT CASE
+                         WHEN label != '' THEN label
+                         WHEN state = 'final' THEN 'skipped'
+                         ELSE 'pending'
+                       END AS bucket, COUNT(*) AS n
+                FROM review_outcomes
+                WHERE lower(repository) = ?
+                GROUP BY bucket
+                """,
+                (repository.strip().lower(),),
+            ).fetchall()
+        return {str(row["bucket"]): int(row["n"]) for row in rows}
 
     def mark_review_recheck_done(
         self,

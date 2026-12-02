@@ -119,7 +119,7 @@ _ASK = re.compile(
     r"(?i)\b(reviews?|reviewer|ptal|lgtm|take a look|have a look|needs? a look|ready for review)\b"
 )
 _SECRET_RE = re.compile(
-    r"(?i)(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|"
+    r"(?i)(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|"
     r"xox[baprs]-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._\-]{8,})"
 )
 _JSON_FENCE_BLOCK_RE = re.compile(r"```(?:[A-Za-z0-9_-]+)?\s*\n?(.*?)```", re.DOTALL)

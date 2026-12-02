@@ -44,6 +44,26 @@ DEFAULT_HTTP_TIMEOUT_SECONDS = 8.0
 DEFAULT_MAX_EXAMPLES = 3
 DEFAULT_TOKEN_BUDGET = 1500
 
+# Cases Aria writes itself from the real outcomes of PRs it reviewed (merged clean, reverted,
+# hotfixed). Header: ``[source: outcome-auto <date> label=<label> outcome=<outcome>]``.
+OUTCOME_SOURCE_PREFIX = "outcome-auto"
+OUTCOME_CASE_ID_RE = re.compile(
+    r"^oc-([1-9][0-9]*)-(merged_clean|reverted|fixed_after_review|closed_unmerged)$"
+)
+LABEL_CORRECT_APPROVAL = "correct_approval"
+LABEL_CORRECT_CATCH = "correct_catch"
+LABEL_FALSE_POSITIVE = "false_positive"
+LABEL_MISSED_ISSUE = "missed_issue"
+LABEL_WEAK_SIGNAL = "weak_signal"
+# Retrieval multiplier: lessons from mistakes teach more than confirmations.
+OUTCOME_LABEL_WEIGHTS: dict[str, float] = {
+    LABEL_MISSED_ISSUE: 1.35,
+    LABEL_FALSE_POSITIVE: 1.25,
+    LABEL_CORRECT_CATCH: 1.10,
+    LABEL_CORRECT_APPROVAL: 1.0,
+}
+_OUTCOME_LABEL_RE = re.compile(r"\blabel=([a-z_]+)")
+
 _USER_AGENT = "litellm-contributor-discord-bot"
 _SOURCE_HEADER_RE = re.compile(r"^\s*\[source\s*:([^\]]*)\]\s*$", re.IGNORECASE)
 _INLINE_SOURCE_HEADER_RE = re.compile(r"^\s*\[source\s*:([^\]]*)\]\s*\n+", re.IGNORECASE)
@@ -85,6 +105,20 @@ class ReviewExample:
     file_paths: tuple[str, ...] = ()
     tokens: frozenset[str] = frozenset()
     path_tokens: frozenset[str] = frozenset()
+    label: str = ""
+
+    @property
+    def weight(self) -> float:
+        return OUTCOME_LABEL_WEIGHTS.get(self.label, 1.0)
+
+
+def outcome_label_from_header(source_header: str) -> str:
+    """Return the outcome label from an ``outcome-auto`` source header, or ``""``."""
+    header = (source_header or "").strip().lower()
+    if not header.startswith(OUTCOME_SOURCE_PREFIX):
+        return ""
+    match = _OUTCOME_LABEL_RE.search(header)
+    return match.group(1) if match else ""
 
 
 @dataclass(frozen=True)
@@ -307,6 +341,10 @@ def _infer_case_kind(
     clean_expected: str,
 ) -> str:
     """Classify a dataset case into ``pr_review``, ``recheck``, ``followup``, or ``planner``."""
+    # 0. Outcome-learning cases are always first-pass review examples.
+    if (source_header or "").strip().lower().startswith(OUTCOME_SOURCE_PREFIX):
+        return KIND_PR_REVIEW
+
     # 1. Explicit kind on case or metadata.
     for candidate in (
         case.get("kind"),
@@ -477,6 +515,7 @@ def parse_dataset_cases(payload: object) -> tuple[ReviewExample, ...]:
                 file_paths=file_paths,
                 tokens=tokens,
                 path_tokens=path_tokens,
+                label=outcome_label_from_header(source_header),
             )
         )
     return tuple(examples)
@@ -775,7 +814,7 @@ def select_similar_examples(
         else:
             combined = text_sim
         raw_overlap = len(q_tokens & ex.tokens) + 2 * len(q_path_tokens & ex.path_tokens)
-        scored.append((combined, raw_overlap, -idx, ex))
+        scored.append((combined * ex.weight, raw_overlap, -idx, ex))
 
     scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
     return [item[3] for item in scored[:limit]]

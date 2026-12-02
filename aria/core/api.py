@@ -175,6 +175,7 @@ def _github_request_allowed(method: str, path: str) -> bool:
         or re.fullmatch(pull + r"/comments", path)
         or re.fullmatch(issue, path)
         or re.fullmatch(issue + r"/comments", path)
+        or re.fullmatch(issue + r"/timeline", path)  # outcome learning: reverts and fixes cross-reference the PR
         or re.fullmatch(commit, path)
         or re.fullmatch(commit + r"/check-runs", path)
         or re.fullmatch(commit + r"/status", path)

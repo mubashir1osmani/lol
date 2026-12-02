@@ -32,6 +32,11 @@ from aria.pr_review.review_feedback import (
     poll_github_maintainer_feedback,
 )
 from aria.pr_review.review_job import poll_review_channels, recover_pending_reviews
+from aria.pr_review.review_outcomes import (
+    outcome_learning_enabled,
+    poll_interval_seconds as outcome_poll_interval_seconds,
+    poll_review_outcomes,
+)
 from aria.engagement.roles_sync import (
     log_roles_daily_boot_status,
     rehydrate_grants_from_discord,
@@ -417,6 +422,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
     next_lifecycle_poll = 0.0
     next_commit_poll = 0.0
     next_feedback_poll = 0.0
+    next_outcome_poll = 0.0
     next_kb_refresh = 0.0
     next_kg_refresh = 0.0
     next_e2e_sweep = 0.0
@@ -454,6 +460,13 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
                     flush_feedback_queue(store)
             except Exception:
                 logging.exception("PR review feedback poll/flush failed")
+        if reviews and time.monotonic() >= next_outcome_poll:
+            next_outcome_poll = time.monotonic() + outcome_poll_interval_seconds()
+            try:
+                if outcome_learning_enabled() and is_lens_feedback_configured():
+                    poll_review_outcomes(config, store)
+            except Exception:
+                logging.exception("PR review outcome learning poll failed")
         if support_kb and time.monotonic() >= next_kb_refresh:
             next_kb_refresh = time.monotonic() + 3600.0
             try:
