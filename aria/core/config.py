@@ -150,6 +150,7 @@ class Config:
     merged_weekday: int = 4
     merged_time: str = "10:00"
     merged_timezone: str = "America/Toronto"
+    weekly_repost_once: str | None = None
     answers_enabled: bool = True
     typesafe_api_key: str | None = field(default=None, repr=False)
     review_decision_model: str = "jev-latest"
@@ -435,6 +436,7 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         merged_weekday=_weekday(values),
         merged_time=_clock(values, "MERGED_POST_TIME", "10:00"),
         merged_timezone=_timezone(values),
+        weekly_repost_once=_optional_iso_week(values, "WEEKLY_REPOST_ONCE"),
         answers_enabled=_flag(values, "ANSWERS_ENABLED", True),
         typesafe_api_key=values.get("TYPESAFE_API_KEY", "").strip() or None,
         review_decision_model=values.get("REVIEW_DECISION_MODEL", "").strip() or "jev-latest",
@@ -608,6 +610,21 @@ def _timezone(values: dict[str, str]) -> str:
     except (ValueError, ZoneInfoNotFoundError) as error:
         raise ValueError("MERGED_POST_TIMEZONE must be an installed IANA timezone") from error
     return name
+
+
+def _optional_iso_week(values: dict[str, str], name: str) -> str | None:
+    raw = values.get(name, "").strip().upper()
+    if not raw:
+        return None
+    match = re.fullmatch(r"([0-9]{4})-W(0[1-9]|[1-4][0-9]|5[0-3])", raw)
+    if not match:
+        raise ValueError(f"{name} must be an ISO week like 2026-W49")
+    year, week = int(match.group(1)), int(match.group(2))
+    try:
+        datetime.fromisocalendar(year, week, 1)
+    except ValueError as error:
+        raise ValueError(f"{name} must be a valid ISO week like 2026-W49") from error
+    return f"{year:04d}-W{week:02d}"
 
 
 def _threshold(values: dict[str, str]) -> float:
