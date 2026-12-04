@@ -1337,19 +1337,36 @@ class Store:
             self._conn.commit()
             return cursor.rowcount > 0
 
-    def last_merged_week(self, repository: str) -> dict | None:
+    def last_merged_week(
+        self,
+        repository: str,
+        *,
+        exclude_week_key: str | None = None,
+    ) -> dict | None:
         """Return the most recent posted weekly summary for ``repository``."""
         with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT week_key, posted_at, via
-                FROM merged_weeks
-                WHERE lower(repository) = lower(?)
-                ORDER BY posted_at DESC
-                LIMIT 1
-                """,
-                (repository,),
-            ).fetchone()
+            if exclude_week_key:
+                row = self._conn.execute(
+                    """
+                    SELECT week_key, posted_at, via
+                    FROM merged_weeks
+                    WHERE lower(repository) = lower(?) AND week_key != ?
+                    ORDER BY posted_at DESC
+                    LIMIT 1
+                    """,
+                    (repository, exclude_week_key),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT week_key, posted_at, via
+                    FROM merged_weeks
+                    WHERE lower(repository) = lower(?)
+                    ORDER BY posted_at DESC
+                    LIMIT 1
+                    """,
+                    (repository,),
+                ).fetchone()
         return dict(row) if row else None
 
     def mark_merged_week(
@@ -1359,9 +1376,24 @@ class Store:
         posted_at: str,
         *,
         via: str = "scheduler",
+        replace: bool = False,
     ) -> bool:
-        """Return False when this week was already recorded."""
+        """Return False when this week was already recorded (unless ``replace=True``)."""
         with self._lock:
+            if replace:
+                self._conn.execute(
+                    "DELETE FROM merged_weeks WHERE lower(repository) = lower(?) AND week_key = ?",
+                    (repository, week_key),
+                )
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO merged_weeks (repository, week_key, posted_at, via)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (repository, week_key, posted_at, via),
+                )
+                self._conn.commit()
+                return cursor.rowcount == 1
             existing = self._conn.execute(
                 "SELECT 1 FROM merged_weeks WHERE lower(repository) = lower(?) AND week_key = ?",
                 (repository, week_key),

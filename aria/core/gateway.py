@@ -208,7 +208,9 @@ class Gateway:
             else bool(self._members_intent_override)
         )
         intents = build_intents(discord, members=effective_members)
-        client = discord.Client(intents=intents)
+        # Bound discord.py's in-memory message cache (default is 1000 full Message objects)
+        # to reduce steady-state RAM on 512 MiB workers.
+        client = discord.Client(intents=intents, max_messages=100)
         self.client = client
         self._commands_synced = False
         had_connected = False

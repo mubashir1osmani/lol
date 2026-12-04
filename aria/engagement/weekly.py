@@ -1,6 +1,7 @@
 """Friday summary of community pull requests merged since the previous Friday post."""
 
 import base64
+import gc
 import json
 import logging
 import os
@@ -9,7 +10,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -207,16 +208,28 @@ def resolve_weekly_channel_id(
     return None
 
 
-def weekly_lookback_since(store, repository: str, moment: datetime) -> datetime:
+def weekly_lookback_since(
+    store,
+    repository: str,
+    moment: datetime,
+    *,
+    exclude_week_key: str | None = None,
+) -> datetime:
     """Cover the week since the previous Friday post, defaulting to 7 days."""
     default_since = moment - timedelta(days=7)
     if store is None or not repository or not hasattr(store, "last_merged_week"):
         return default_since
+    skip_key = exclude_week_key or week_key(moment)
     try:
-        last = store.last_merged_week(repository)
+        try:
+            last = store.last_merged_week(repository, exclude_week_key=skip_key)
+        except TypeError:
+            last = store.last_merged_week(repository)
     except Exception:
         return default_since
     if not last or not isinstance(last.get("posted_at"), str):
+        return default_since
+    if skip_key and last.get("week_key") == skip_key:
         return default_since
     try:
         previous = parse_time(last["posted_at"])
@@ -231,6 +244,62 @@ def weekly_lookback_since(store, repository: str, moment: datetime) -> datetime:
 def week_key(moment: datetime) -> str:
     year, week, _day = moment.isocalendar()
     return f"{year}-W{week:02d}"
+
+
+def scheduled_week_moment(target_week: str, weekday: int, hhmm: str, timezone: str) -> datetime:
+    """Return the UTC timestamp of the scheduled weekly post for ISO week ``YYYY-WNN``."""
+    match = re.fullmatch(r"([0-9]{4})-W([0-9]{2})", (target_week or "").strip().upper())
+    if not match:
+        raise ValueError(f"Invalid ISO week key: {target_week!r}")
+    iso_year = int(match.group(1))
+    iso_week = int(match.group(2))
+    hour, minute = (int(part) for part in hhmm.split(":", 1))
+    local_day = date.fromisocalendar(iso_year, iso_week, weekday + 1)
+    local_dt = datetime(local_day.year, local_day.month, local_day.day, hour, minute, tzinfo=ZoneInfo(timezone))
+    return local_dt.astimezone(UTC)
+
+
+def weekly_repost_window(config, store, target_week: str, moment: datetime) -> tuple[datetime, datetime]:
+    """Compute the [since, until] window for a forced repost of ``target_week``.
+
+    Matches the exact window a normal scheduled post for ``target_week`` would cover:
+    - ``until``: ``min(moment, target_week's scheduled post timestamp)`` so late or
+      post-rollover reposts do not absorb merges from after the scheduled cutoff.
+    - ``since``: the immediately preceding ISO week's ``posted_at`` if recorded and within
+      ``[1h, WEEKLY_LOOKBACK_MAX_DAYS]`` of ``until``; otherwise the immediately preceding
+      week's scheduled post timestamp (never falling back to a 2-week-old row).
+    """
+    tz = ZoneInfo(config.merged_timezone)
+    hour, minute = (int(part) for part in config.merged_time.split(":", 1))
+    target_scheduled = scheduled_week_moment(
+        target_week,
+        config.merged_weekday,
+        config.merged_time,
+        config.merged_timezone,
+    )
+    prev_local_day = target_scheduled.astimezone(tz).date() - timedelta(days=7)
+    prev_scheduled = datetime(
+        prev_local_day.year,
+        prev_local_day.month,
+        prev_local_day.day,
+        hour,
+        minute,
+        tzinfo=tz,
+    ).astimezone(UTC)
+    prev_key = week_key(prev_scheduled.astimezone(tz))
+    window_until = min(moment.astimezone(UTC), target_scheduled)
+
+    prev_info = _merged_week_info(store, config.github_repository, prev_key) if store is not None else None
+    if prev_info and isinstance(prev_info.get("posted_at"), str):
+        try:
+            previous = parse_time(prev_info["posted_at"])
+        except Exception:
+            previous = None
+        if previous is not None:
+            elapsed = window_until - previous
+            if timedelta(hours=1) <= elapsed <= timedelta(days=WEEKLY_LOOKBACK_MAX_DAYS):
+                return previous, window_until
+    return prev_scheduled, window_until
 
 
 def weekly_is_due(now: datetime, weekday: int, hhmm: str, timezone: str, last_key: str | None) -> bool:
@@ -921,9 +990,11 @@ def _search_merged_pages(
                 )
                 day_warned = True
             items = payload.get("items") if isinstance(payload, dict) else None
+            payload = None
             if not isinstance(items, list):
                 break
-            day_count += len(items)
+            page_item_count = len(items)
+            day_count += page_item_count
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -946,7 +1017,8 @@ def _search_merged_pages(
                     if isinstance(item.get("author_association"), str) else "",
                     "closed_at": item.get("closed_at") if isinstance(item.get("closed_at"), str) else "",
                 })
-            if len(items) < 100:
+            items = None
+            if page_item_count < 100:
                 break
             if page == page_cap and not day_warned and day_count >= 1000:
                 logging.warning(
@@ -1043,6 +1115,7 @@ def build_weekly_report(
     now: datetime | None = None,
     *,
     since: datetime | None = None,
+    until: datetime | None = None,
     guild=None,
     loop=None,
     pace: bool = False,
@@ -1061,6 +1134,7 @@ def build_weekly_report(
     t_start = time.monotonic()
     deadline = (t_start + deadline_seconds) if deadline_seconds is not None else None
     moment = now or datetime.now(UTC)
+    window_until = until if until is not None else moment
     window_since = since if since is not None else weekly_lookback_since(store, config.github_repository, moment)
     token = config.github_token or getattr(config, "github_actor_token", None)
     org = config.github_repository.split("/", 1)[0] if "/" in config.github_repository else ""
@@ -1070,10 +1144,11 @@ def build_weekly_report(
         config.github_repository,
         window_since,
         token,
-        until=moment,
+        until=window_until,
         pace=pace,
         deadline=(deadline - 45.0) if deadline is not None else None,
     )
+    merged_pr_count = len(rows)
     if not rate_limited:
         coauthor_graphql_caller = (
             graphql_caller
@@ -1100,6 +1175,7 @@ def build_weekly_report(
         )
         if coauthor_rate_limited:
             rate_limited = True
+    coauthor_credits = max(0, len(rows) - merged_pr_count)
     raw_groups = community_groups(
         rows,
         config.maintainer_logins,
@@ -1107,11 +1183,18 @@ def build_weekly_report(
         org_members=org_members,
         org=org,
     )
+    rows.clear()
+    if merged_pr_count >= 100:
+        gc.collect()
     logging.info(
-        "Weekly report: fetched %d merged PRs across %d community authors in %.2fs (rate_limited=%s)",
-        len(rows),
+        "Weekly report: fetched %d merged PRs (+%d co-author credits) across %d community authors in %.2fs "
+        "(window=%s..%s, rate_limited=%s)",
+        merged_pr_count,
+        coauthor_credits,
         len(raw_groups),
         time.monotonic() - t_fetch,
+        iso(window_since),
+        iso(window_until),
         rate_limited,
     )
     t_match = time.monotonic()
@@ -1566,6 +1649,9 @@ def _post_weekly_locked(
     week_key_override: str | None = None,
     defer_on_incomplete: bool = False,
     posted_state: dict[str, bool] | None = None,
+    since_override: datetime | None = None,
+    until_override: datetime | None = None,
+    replace_merged_week: bool = False,
 ) -> str | None:
     moment = now or datetime.now(UTC)
     local = moment.astimezone(ZoneInfo(config.merged_timezone))
@@ -1707,14 +1793,21 @@ def _post_weekly_locked(
     )
     try:
         with eng_cm as eng_span:
+            build_kwargs: dict[str, object] = {
+                "guild": guild,
+                "loop": loop,
+                "pace": False,
+                "deadline_seconds": None,
+            }
+            if since_override is not None:
+                build_kwargs["since"] = since_override
+            if until_override is not None:
+                build_kwargs["until"] = until_override
             report = build_weekly_report(
                 config,
                 store,
                 moment,
-                guild=guild,
-                loop=loop,
-                pace=False,
-                deadline_seconds=None,
+                **build_kwargs,
             )
             if eng_span is not None:
                 eng_span.set_output({
@@ -1803,7 +1896,17 @@ def _post_weekly_locked(
                 recorded = True
                 if posted_state is not None:
                     posted_state["sent"] = True
-                if not store.mark_merged_week(repo, key, iso(moment), via=mark_via):
+                try:
+                    marked = store.mark_merged_week(
+                        repo,
+                        key,
+                        iso(moment),
+                        via=mark_via,
+                        replace=replace_merged_week,
+                    )
+                except TypeError:
+                    marked = store.mark_merged_week(repo, key, iso(moment), via=mark_via)
+                if not marked:
                     logging.info("Weekly merge summary for %s was already recorded in SQLite", key)
     except Exception:
         logging.exception("Weekly merge summary failed while posting to channel %s for %s", channel, key)
@@ -1912,12 +2015,12 @@ def run_weekly_repost_once(
     clock=time.monotonic,
     once_per_boot: bool = False,
 ) -> str | None:
-    """Clear ``WEEKLY_REPOST_ONCE`` from ``merged_weeks`` and force-post once per persistent disk marker.
+    """Force-post ``WEEKLY_REPOST_ONCE`` once per persistent disk marker using its exact scheduled window.
 
-    Holds ``_weekly_post_lock`` across the clear, build, post, and marker write so the normal
-    weekly scheduler cannot race in between. If the repost does not succeed before posting any
-    chunk, the prior ``merged_weeks`` row is restored and the marker is NOT written so a later
-    restart can retry without causing a duplicate.
+    Holds ``_weekly_post_lock`` across the build, post, and marker write so the normal weekly
+    scheduler cannot race in between. Leaves any existing ``merged_weeks`` row untouched until
+    the first chunk posts to Discord (atomically upserting it then), so even a mid-build OOM
+    kill (``SIGKILL``) cannot leave the week unmarked for the scheduler or lose retryability.
     """
     target_week = (getattr(config, "weekly_repost_once", None) or "").strip().upper()
     if not target_week or store is None:
@@ -1952,8 +2055,6 @@ def run_weekly_repost_once(
                 _weekly_repost_attempted.discard(attempt_key)
         return None
 
-    prior_row: dict | None = None
-    cleared = False
     posted_state = {"sent": False}
     try:
         if marker.exists():
@@ -1968,13 +2069,13 @@ def run_weekly_repost_once(
             return None
 
         moment = now or datetime.now(UTC)
-        prior_row = _merged_week_info(store, repo, target_week)
-        cleared = bool(store.clear_merged_week(repo, target_week))
+        repost_since, repost_until = weekly_repost_window(config, store, target_week, moment)
         logging.info(
-            "Starting one-shot weekly repost for %s (WEEKLY_REPOST_ONCE=%s, cleared_merged_week=%s, marker=%s)",
+            "Starting one-shot weekly repost for %s (WEEKLY_REPOST_ONCE=%s, window=%s..%s, marker=%s)",
             target_week,
             target_week,
-            cleared,
+            iso(repost_since),
+            iso(repost_until),
             marker,
         )
 
@@ -1992,15 +2093,11 @@ def run_weekly_repost_once(
             week_key_override=target_week,
             defer_on_incomplete=True,
             posted_state=posted_state,
+            since_override=repost_since,
+            until_override=repost_until,
+            replace_merged_week=True,
         )
         if result is None:
-            if cleared and prior_row is not None and not posted_state["sent"]:
-                store.mark_merged_week(
-                    repo,
-                    target_week,
-                    prior_row.get("posted_at") or iso(moment),
-                    via=prior_row.get("via") or "scheduler",
-                )
             logging.warning(
                 "Weekly one-shot repost for %s did not post; marker %s not written so a later restart can retry",
                 target_week,
@@ -2025,16 +2122,6 @@ def run_weekly_repost_once(
         )
         return result
     except Exception:
-        if cleared and prior_row is not None and not posted_state["sent"]:
-            try:
-                store.mark_merged_week(
-                    repo,
-                    target_week,
-                    prior_row.get("posted_at") or iso(now or datetime.now(UTC)),
-                    via=prior_row.get("via") or "scheduler",
-                )
-            except Exception:
-                logging.exception("Could not restore prior merged_weeks row for %s after repost failure", target_week)
         logging.warning(
             "Weekly one-shot repost for %s failed; marker %s not written so a later restart can retry",
             target_week,
