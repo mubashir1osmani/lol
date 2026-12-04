@@ -23,12 +23,15 @@ contributors to run /link-github:
 
 from __future__ import annotations
 
+from array import array
 import asyncio
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 import difflib
+import gc
 import hashlib
+import heapq
 import inspect
 import json
 import logging
@@ -80,6 +83,7 @@ MESSAGE_EVIDENCE_STRONG_THRESHOLD = 0.90
 MEMBER_MESSAGE_SCAN_MAX_PAGES = 2
 MAX_MEMBER_MESSAGE_SCANS_PER_RUN = 25
 MAX_CANDIDATES_PER_AUTHOR = 5
+MAX_FUZZY_CANDIDATES_TO_SCORE = 150
 FUZZY_CANDIDATE_THRESHOLD = 0.72
 MATCH_CACHE_TTL_DAYS = 30
 GITHUB_USER_CACHE_TTL_DAYS = 7
@@ -88,11 +92,11 @@ PRIORITY_POOL_JOINED_DAYS = 7
 RECENT_POSTERS_MAX_PER_GUILD = 5000
 GRAPHQL_PROFILE_BATCH_SIZE = 50
 PROFILE_README_MAX_BYTES = 4096
-ENRICH_WORKERS = 8
+ENRICH_WORKERS = 4
 ENRICH_RATE_LIMIT_MAX_RETRIES = 4
 ENRICH_RATE_LIMIT_BASE_DELAY = 2.0
 ENRICH_RATE_LIMIT_MAX_DELAY = 60.0
-LLM_SELECT_WORKERS = 8
+LLM_SELECT_WORKERS = 4
 REST_MEMBERS_CACHE_TTL_SECONDS = 900.0
 GUILD_FETCH_TIMEOUT_SECONDS = 60.0
 
@@ -271,7 +275,7 @@ def recent_poster_ids_for_guild(
         return frozenset(uid for uid, seen_at in bucket.items() if seen_at >= cutoff)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GitHubAuthorProfile:
     login: str
     user_id: int | None = None
@@ -288,7 +292,7 @@ class GitHubAuthorProfile:
     email_locals: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DiscordMemberInfo:
     discord_id: str
     username: str = ""
@@ -299,14 +303,14 @@ class DiscordMemberInfo:
     role_ids: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PRLinkPosterEvidence:
     discord_id: str
     pr_numbers: tuple[int, ...]
     message_texts: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LLMSelectionResult:
     discord_id: str | None
     confidence: float
@@ -317,7 +321,7 @@ class LLMSelectionResult:
     response_call_id: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CandidatePair:
     profile: GitHubAuthorProfile
     member: DiscordMemberInfo
@@ -325,7 +329,7 @@ class CandidatePair:
     signals: tuple[str, ...]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MatchDetail:
     github_login: str
     discord_id: str
@@ -337,7 +341,7 @@ class MatchDetail:
     evidence: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MatchDiagnostics:
     contributor_count: int
     member_count: int
@@ -935,6 +939,8 @@ def fetch_github_profiles_graphql(
                 profiles[login_val.casefold()] = prof_obj
         if on_batch is not None and batch_profiles:
             on_batch(batch_profiles)
+        payload = None
+        data = None
     return profiles, rate_limited
 
 
@@ -1052,6 +1058,8 @@ def _fetch_commit_signals_graphql(
                     local = _extract_email_local(str(author.get("email") or ""))
                     if local and local.casefold() not in {e.casefold() for e in e_locals}:
                         e_locals.append(local)
+        payload = None
+        repo_data = None
 
     out: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
     for login_key in set(names_by_login) | set(emails_by_login):
@@ -1751,86 +1759,146 @@ def _member_tokens(member: DiscordMemberInfo) -> tuple[set[str], set[str], set[s
 
 
 class _MemberIndex:
-    """Precomputed O(1) lookup tables over a guild's members for fast matching at scale."""
+    """Compact O(1) exact-lookup + trigram inverted index over guild members.
+
+    Stores single int indices (upgrading to list[int] only on collisions) and
+    compact uint32 ``array('I')`` trigram postings to keep memory bounded on
+    large guilds while avoiding O(n*m) fuzzy comparisons.
+    """
+
+    __slots__ = (
+        "members",
+        "by_id",
+        "entry_idx_by_id",
+        "by_raw",
+        "by_strict",
+        "by_base",
+        "by_trigram",
+        "by_short_edge",
+    )
 
     def __init__(self, members: list[DiscordMemberInfo]):
         self.members = list(members)
-        self.by_id: dict[str, DiscordMemberInfo] = {m.discord_id: m for m in members}
+        self.by_id: dict[str, DiscordMemberInfo] = {}
         self.entry_idx_by_id: dict[str, int] = {}
-        self.by_raw: dict[str, list[DiscordMemberInfo]] = {}
-        self.by_strict: dict[str, list[DiscordMemberInfo]] = {}
-        self.by_base: dict[str, list[DiscordMemberInfo]] = {}
-        # Username/global_name-only tables for exact_login (never matches server nicknames).
-        self.login_by_raw: dict[str, list[DiscordMemberInfo]] = {}
-        self.login_by_strict: dict[str, list[DiscordMemberInfo]] = {}
-        self.login_by_base: dict[str, list[DiscordMemberInfo]] = {}
-        self.by_bigram: dict[str, list[int]] = {}
-        self.entries: list[tuple[DiscordMemberInfo, set[str], set[str], set[str], tuple[str, ...]]] = []
+        self.by_raw: dict[str, int | list[int]] = {}
+        self.by_strict: dict[str, int | list[int]] = {}
+        self.by_base: dict[str, int | list[int]] = {}
+        self.by_trigram: dict[str, array] = {}
+        self.by_short_edge: dict[str, array] = {}
 
-        for idx, member in enumerate(members):
+        by_raw = self.by_raw
+        by_strict = self.by_strict
+        by_base = self.by_base
+        by_trigram = self.by_trigram
+        by_short_edge = self.by_short_edge
+        by_id = self.by_id
+        entry_idx_by_id = self.entry_idx_by_id
+
+        for idx, member in enumerate(self.members):
+            by_id[member.discord_id] = member
+            entry_idx_by_id[member.discord_id] = idx
             raw_l, strict_s, base_s = _member_tokens(member)
-            norms = tuple(sorted({t for t in (strict_s | base_s) if len(t) >= 3}))
-            self.entries.append((member, raw_l, strict_s, base_s, norms))
-            self.entry_idx_by_id[member.discord_id] = idx
             for tok in raw_l:
-                self.by_raw.setdefault(tok, []).append(member)
+                _add_index_posting(by_raw, tok, idx)
             for tok in strict_s:
-                self.by_strict.setdefault(tok, []).append(member)
+                _add_index_posting(by_strict, tok, idx)
             for tok in base_s:
-                self.by_base.setdefault(tok, []).append(member)
+                _add_index_posting(by_base, tok, idx)
 
-            l_raw, l_strict, l_base = _tokens_for_fields(_member_login_fields(member))
-            for tok in l_raw:
-                self.login_by_raw.setdefault(tok, []).append(member)
-            for tok in l_strict:
-                self.login_by_strict.setdefault(tok, []).append(member)
-            for tok in l_base:
-                self.login_by_base.setdefault(tok, []).append(member)
-
-            seen_bigrams: set[str] = set()
-            for norm in norms:
-                if len(norm) < 4:
+            seen_trigrams: set[str] = set()
+            seen_edges: set[str] = set()
+            for norm in strict_s | base_s:
+                nlen = len(norm)
+                if nlen < 4:
                     continue
-                for pos in range(len(norm) - 1):
-                    bg = norm[pos: pos + 2]
-                    if bg not in seen_bigrams:
-                        seen_bigrams.add(bg)
-                        self.by_bigram.setdefault(bg, []).append(idx)
+                for pos in range(nlen - 2):
+                    tg = norm[pos: pos + 3]
+                    if tg not in seen_trigrams:
+                        seen_trigrams.add(tg)
+                        bucket = by_trigram.get(tg)
+                        if bucket is None:
+                            bucket = array("I")
+                            by_trigram[tg] = bucket
+                        bucket.append(idx)
+                if nlen <= 5:
+                    for edge in (norm[:2], norm[-2:]):
+                        if edge not in seen_edges:
+                            seen_edges.add(edge)
+                            ebucket = by_short_edge.get(edge)
+                            if ebucket is None:
+                                ebucket = array("I")
+                                by_short_edge[edge] = ebucket
+                            ebucket.append(idx)
 
-    @staticmethod
-    def _lookup_tables(
-        value: str,
-        raw_map: dict[str, list[DiscordMemberInfo]],
-        strict_map: dict[str, list[DiscordMemberInfo]],
-        base_map: dict[str, list[DiscordMemberInfo]],
-    ) -> list[DiscordMemberInfo]:
+    def _members_for_key(self, table: dict[str, int | list[int]], key: str) -> list[DiscordMemberInfo]:
+        posting = table.get(key)
+        if posting is None:
+            return []
+        if isinstance(posting, int):
+            return [self.members[posting]]
+        return [self.members[i] for i in posting]
+
+    def _indices_for_key(self, table: dict[str, int | list[int]], key: str) -> tuple[int, ...]:
+        posting = table.get(key)
+        if posting is None:
+            return ()
+        if isinstance(posting, int):
+            return (posting,)
+        return tuple(posting)
+
+    def exact_login_hits(self, value: str) -> list[DiscordMemberInfo]:
+        """Match exact_login ONLY against Discord username and global_name (never nick)."""
+        cleaned = (value or "").strip()
+        if not cleaned:
+            return []
+        hits_by_id: dict[str, DiscordMemberInfo] = {}
+        lowered = cleaned.casefold()
+        strict = normalize_strict(cleaned)
+
+        candidate_indices: set[int] = set()
+        if len(lowered) >= 3:
+            candidate_indices.update(self._indices_for_key(self.by_raw, lowered))
+        if len(strict) >= 4:
+            candidate_indices.update(self._indices_for_key(self.by_strict, strict))
+        for idx in candidate_indices:
+            member = self.members[idx]
+            l_raw, l_strict, _l_base = _tokens_for_fields(_member_login_fields(member))
+            if _exact_strict_match(cleaned, l_raw, l_strict):
+                hits_by_id[member.discord_id] = member
+        if hits_by_id:
+            return list(hits_by_id.values())
+
+        base = normalize_base(cleaned)
+        if len(base) >= 4:
+            for idx in self._indices_for_key(self.by_base, base):
+                member = self.members[idx]
+                _l_raw, _l_strict, l_base = _tokens_for_fields(_member_login_fields(member))
+                if _exact_base_match(cleaned, l_base):
+                    hits_by_id[member.discord_id] = member
+        return list(hits_by_id.values())
+
+    def exact_tier_hits(self, value: str) -> list[DiscordMemberInfo]:
+        """Match exact/strict normalized form first; strip trailing digit suffixes only if no strict hit."""
         cleaned = (value or "").strip()
         if not cleaned:
             return []
         hits_by_id: dict[str, DiscordMemberInfo] = {}
         lowered = cleaned.casefold()
         if len(lowered) >= 3:
-            for member in raw_map.get(lowered, ()):
+            for member in self._members_for_key(self.by_raw, lowered):
                 hits_by_id[member.discord_id] = member
         strict = normalize_strict(cleaned)
         if len(strict) >= 4:
-            for member in strict_map.get(strict, ()):
+            for member in self._members_for_key(self.by_strict, strict):
                 hits_by_id[member.discord_id] = member
         if hits_by_id:
             return list(hits_by_id.values())
         base = normalize_base(cleaned)
         if len(base) >= 4:
-            for member in base_map.get(base, ()):
+            for member in self._members_for_key(self.by_base, base):
                 hits_by_id[member.discord_id] = member
         return list(hits_by_id.values())
-
-    def exact_login_hits(self, value: str) -> list[DiscordMemberInfo]:
-        """Match exact_login ONLY against Discord username and global_name (never nick)."""
-        return self._lookup_tables(value, self.login_by_raw, self.login_by_strict, self.login_by_base)
-
-    def exact_tier_hits(self, value: str) -> list[DiscordMemberInfo]:
-        """Match exact/strict normalized form first; strip trailing digit suffixes only if no strict hit."""
-        return self._lookup_tables(value, self.by_raw, self.by_strict, self.by_base)
 
     def exact_field_indices(self, value: str) -> set[int]:
         """Indices of members matching ``value`` via raw, strict, or base token."""
@@ -1840,16 +1908,13 @@ class _MemberIndex:
         out: set[int] = set()
         lowered = cleaned.casefold()
         if len(lowered) >= 3:
-            for member in self.by_raw.get(lowered, ()):
-                out.add(self.entry_idx_by_id[member.discord_id])
+            out.update(self._indices_for_key(self.by_raw, lowered))
         strict = normalize_strict(cleaned)
         if len(strict) >= 4:
-            for member in self.by_strict.get(strict, ()):
-                out.add(self.entry_idx_by_id[member.discord_id])
+            out.update(self._indices_for_key(self.by_strict, strict))
         base = normalize_base(cleaned)
         if len(base) >= 4:
-            for member in self.by_base.get(base, ()):
-                out.add(self.entry_idx_by_id[member.discord_id])
+            out.update(self._indices_for_key(self.by_base, base))
         return out
 
     def initial_pattern_indices(self, full_name: str) -> set[int]:
@@ -1863,11 +1928,57 @@ class _MemberIndex:
         out: set[int] = set()
         for pattern in (f"{first[0]}{last}", f"{first}{last[0]}", f"{last}{first}"):
             if len(pattern) >= 4:
-                for member in self.by_strict.get(pattern, ()):
-                    out.add(self.entry_idx_by_id[member.discord_id])
-                for member in self.by_base.get(pattern, ()):
-                    out.add(self.entry_idx_by_id[member.discord_id])
+                out.update(self._indices_for_key(self.by_strict, pattern))
+                out.update(self._indices_for_key(self.by_base, pattern))
         return out
+
+    def fuzzy_candidate_indices(
+        self,
+        source_norms: list[tuple[str, str]],
+        *,
+        limit: int = MAX_FUZZY_CANDIDATES_TO_SCORE,
+    ) -> list[int]:
+        """Return at most ``limit`` member indices ranked by trigram overlap (bounded, never O(m))."""
+        if not source_norms or not self.members or limit <= 0:
+            return []
+        max_posting = max(400, len(self.members) // 5)
+        scores: dict[int, int] = {}
+        unique_norms = list(dict.fromkeys(norm for _label, norm in source_norms if len(norm) >= 4))
+        for src_norm in unique_norms:
+            tgs = list(dict.fromkeys(src_norm[pos: pos + 3] for pos in range(len(src_norm) - 2)))
+            buckets = [(len(b), b) for tg in tgs if (b := self.by_trigram.get(tg)) is not None]
+            rare_buckets = [b for blen, b in buckets if blen <= max_posting]
+            if rare_buckets:
+                for bucket in rare_buckets:
+                    for idx in bucket:
+                        scores[idx] = scores.get(idx, 0) + 1
+            elif buckets:
+                # Every trigram was ultra-common; sample the rarest posting list up to max_posting.
+                buckets.sort(key=lambda item: item[0])
+                for idx in buckets[0][1][:max_posting]:
+                    scores[idx] = scores.get(idx, 0) + 1
+            if len(src_norm) <= 5:
+                for edge in dict.fromkeys((src_norm[:2], src_norm[-2:])):
+                    ebucket = self.by_short_edge.get(edge)
+                    if ebucket is not None:
+                        for idx in ebucket[:max_posting]:
+                            scores[idx] = scores.get(idx, 0) + 1
+        if len(scores) <= limit:
+            return sorted(scores.keys())
+        top = heapq.nlargest(limit, scores.items(), key=lambda item: (item[1], -item[0]))
+        return [idx for idx, _score in top]
+
+
+def _add_index_posting(table: dict[str, int | list[int]], key: str, idx: int) -> None:
+    existing = table.get(key)
+    if existing is None:
+        table[key] = idx
+    elif isinstance(existing, int):
+        if existing != idx:
+            table[key] = [existing, idx]
+    else:
+        if existing[-1] != idx:
+            existing.append(idx)
 
 
 def _exact_strict_match(value: str, raw_lower: set[str], strict_set: set[str]) -> bool:
@@ -2282,6 +2393,7 @@ def _excluded_staff_discord_ids(
             pass
 
     maintainer_role_id = getattr(config, "review_maintainer_role_id", None)
+    staff_strict = {ns for s in staff_logins if (ns := normalize_strict(s))}
     for member in guild_members:
         if maintainer_role_id and maintainer_role_id in member.role_ids:
             excluded.add(member.discord_id)
@@ -2290,7 +2402,7 @@ def _excluded_staff_discord_ids(
         for field in fields:
             low = field.strip().lower()
             strict = normalize_strict(field)
-            if low in staff_logins or (strict and strict in {normalize_strict(s) for s in staff_logins}):
+            if low in staff_logins or (strict and strict in staff_strict):
                 excluded.add(member.discord_id)
                 break
             if is_berri and (
@@ -2410,7 +2522,7 @@ def score_author_against_members(
                 if snippet:
                     sigs.append(f"pr_link_msg:{snippet}")
 
-    # Tier (d) candidate collection: top-5 guild candidates for list-wise LLM (>= 2 independent signals).
+    # Tier (d) candidate collection: exact/initial/evidence hits plus a bounded trigram shortlist.
     source_norms = _profile_source_norms(profile)
     candidate_indices: set[int] = set()
     for uid in ambiguous_strong:
@@ -2431,17 +2543,15 @@ def score_author_against_members(
         candidate_indices.update(index.initial_pattern_indices(commit_name))
     for email_local in profile.email_locals:
         candidate_indices.update(index.exact_field_indices(email_local))
-    for _label, src_norm in source_norms:
-        for pos in range(len(src_norm) - 1):
-            hits_idx = index.by_bigram.get(src_norm[pos: pos + 2])
-            if hits_idx:
-                candidate_indices.update(hits_idx)
+    candidate_indices.update(index.fuzzy_candidate_indices(source_norms, limit=MAX_FUZZY_CANDIDATES_TO_SCORE))
 
     candidates: list[CandidatePair] = []
     for idx in sorted(candidate_indices):
-        member, raw_l, strict_s, base_s, norms = index.entries[idx]
+        member = index.members[idx]
         if member.discord_id in rejected_discord_ids:
             continue
+        raw_l, strict_s, base_s = _member_tokens(member)
+        norms = tuple(sorted({t for t in (strict_s | base_s) if len(t) >= 3}))
         extra_sigs: list[str] = []
         base_floor = 0.0
         if member.discord_id in ambiguous_strong:
@@ -3490,9 +3600,18 @@ def scan_member_message_evidence(
     }
 
 
-def _member_matches_any_github_login(member: DiscordMemberInfo, author_logins: set[str]) -> bool:
+def _member_matches_any_github_login(
+    member: DiscordMemberInfo,
+    author_logins: set[str],
+    *,
+    strict_logins: set[str] | frozenset[str] | None = None,
+) -> bool:
     """Return True when the member's Discord username or global_name directly matches a GitHub login."""
-    strict_logins = {normalize_strict(login) for login in author_logins if normalize_strict(login)}
+    resolved_strict = (
+        strict_logins
+        if strict_logins is not None
+        else {ns for login in author_logins if (ns := normalize_strict(login))}
+    )
     for raw in (member.username, member.global_name):
         cleaned = (raw or "").strip()
         if not cleaned:
@@ -3500,7 +3619,7 @@ def _member_matches_any_github_login(member: DiscordMemberInfo, author_logins: s
         if cleaned.lower() in author_logins:
             return True
         strict = normalize_strict(cleaned)
-        if strict and strict in strict_logins:
+        if strict and strict in resolved_strict:
             return True
     return False
 
@@ -4203,6 +4322,13 @@ def _match_community_contributors_with_diagnostics_impl(
                 resolved[login_key] = (group, member.discord_id, method, confidence)
                 evidence_by_login[login_key] = _strong_evidence(login_key, member, method)
 
+        # Release the full guild index before message scanning and LLM disambiguation;
+        # full_scores_cache already holds every author's top candidates and member_by_id
+        # remains available for O(1) ID lookups.
+        member_index = None
+        if len(guild_members) >= 1000:
+            gc.collect()
+
         # Message-evidence step: for Discord members whose username/global_name does not
         # match a GitHub login and who are not yet linked to a GitHub profile, reuse durable
         # member_identity_notes or scan their guild messages (PR/issue links, GitHub URLs/handles,
@@ -4215,94 +4341,98 @@ def _match_community_contributors_with_diagnostics_impl(
         if unmatched_groups:
             unmatched_login_set = {g["login"].strip().casefold() for g in unmatched_groups}
             all_author_logins = {g["login"].strip().lower() for g in groups}
+            all_author_strict = frozenset(ns for login in all_author_logins if (ns := normalize_strict(login)))
 
-            already_mapped_discord_ids: set[str] = {uid for (_g, uid, _m, _c) in resolved.values()}
-            for m_uid in manual_map.values():
-                if is_discord_id(str(m_uid)):
-                    already_mapped_discord_ids.add(str(m_uid))
-            if store is not None:
-                if hasattr(store, "all_links"):
-                    try:
-                        for row in store.all_links():
-                            if is_discord_id(str(row.get("discord_id") or "")):
-                                already_mapped_discord_ids.add(str(row["discord_id"]))
-                    except Exception:
-                        pass
-                if hasattr(store, "all_confirmed_matches"):
-                    try:
-                        for row in store.all_confirmed_matches():
-                            if is_discord_id(str(row.get("discord_id") or "")):
-                                already_mapped_discord_ids.add(str(row["discord_id"]))
-                    except Exception:
-                        pass
+            if can_scan_messages and scans_used < MAX_MEMBER_MESSAGE_SCANS_PER_RUN:
+                already_mapped_discord_ids: set[str] = {uid for (_g, uid, _m, _c) in resolved.values()}
+                for m_uid in manual_map.values():
+                    if is_discord_id(str(m_uid)):
+                        already_mapped_discord_ids.add(str(m_uid))
+                if store is not None:
+                    if hasattr(store, "all_links"):
+                        try:
+                            for row in store.all_links():
+                                if is_discord_id(str(row.get("discord_id") or "")):
+                                    already_mapped_discord_ids.add(str(row["discord_id"]))
+                        except Exception:
+                            pass
+                    if hasattr(store, "all_confirmed_matches"):
+                        try:
+                            for row in store.all_confirmed_matches():
+                                if is_discord_id(str(row.get("discord_id") or "")):
+                                    already_mapped_discord_ids.add(str(row["discord_id"]))
+                        except Exception:
+                            pass
 
-            # Build prioritized list of unlinked, non-staff members to scan if uncached.
-            ordered_member_ids: list[str] = []
-            seen_member_ids: set[str] = set()
+                # Lazily scan prioritized unlinked, non-staff members and stop as soon as the
+                # per-run scan cap is reached rather than materializing a full-guild queue.
+                seen_member_ids: set[str] = set()
 
-            def _enqueue_member(uid: str) -> None:
-                if (
-                    not is_discord_id(uid)
-                    or uid in seen_member_ids
-                    or uid not in member_by_id
-                    or uid in excluded_staff_ids
-                    or uid in already_mapped_discord_ids
-                ):
-                    return
-                member = member_by_id[uid]
-                if _member_matches_any_github_login(member, all_author_logins):
-                    return
-                seen_member_ids.add(uid)
-                ordered_member_ids.append(uid)
+                def _iter_prioritized_member_ids():
+                    # 1. Members who already have a persisted note pointing to an unmatched author.
+                    for login_key in unmatched_login_set:
+                        for note in identity_notes_by_login.get(login_key, ()):
+                            yield str(note.get("discord_id") or "")
+                    # 2. Candidate shortlist + PR-link posters for unmatched authors.
+                    for login_key in unmatched_login_set:
+                        for cand in full_scores_cache[login_key][1]:
+                            yield cand.member.discord_id
+                        for ev in pr_link_evidence_by_login.get(login_key, ()):
+                            yield ev.discord_id
+                    # 3. Priority-pool recent members, then remaining unmatched guild members.
+                    for member in recent_members:
+                        yield member.discord_id
+                    for member in guild_members:
+                        yield member.discord_id
 
-            # 1. Members who already have a persisted note pointing to an unmatched author.
-            for login_key in unmatched_login_set:
-                for note in identity_notes_by_login.get(login_key, ()):
-                    _enqueue_member(str(note.get("discord_id") or ""))
-            # 2. Candidate shortlist + PR-link posters for unmatched authors.
-            for login_key in unmatched_login_set:
-                for cand in full_scores_cache[login_key][1]:
-                    _enqueue_member(cand.member.discord_id)
-                for ev in pr_link_evidence_by_login.get(login_key, ()):
-                    _enqueue_member(ev.discord_id)
-            # 3. Priority-pool recent members, then remaining unmatched guild members.
-            for member in recent_members:
-                _enqueue_member(member.discord_id)
-            for member in guild_members:
-                _enqueue_member(member.discord_id)
-
-            for uid in ordered_member_ids:
-                existing_note = identity_notes_by_member.get(uid)
-                pr_rows_m = pr_link_rows_by_member.get(uid, ())
-                newest_pr_mid = max((_snowflake_int(r.get("message_id")) for r in pr_rows_m), default=0)
-                needs_scan = (
-                    existing_note is None
-                    or bool(existing_note.get("needs_refresh"))
-                    or newest_pr_mid > _snowflake_int(existing_note.get("last_message_id"))
-                )
-                if not needs_scan:
-                    continue
-                if not can_scan_messages or scans_used >= MAX_MEMBER_MESSAGE_SCANS_PER_RUN:
-                    continue
-                scanned = scan_member_message_evidence(
-                    uid,
-                    str(guild_id) if guild_id else None,
-                    discord_token,
-                    repository,
-                    store=store,
-                    now=moment,
-                    pr_number_to_author=pr_number_to_author,
-                    author_pr_files=author_pr_files,
-                    author_pr_titles=author_pr_titles,
-                    multi_author_ids=multi_author_ids,
-                    pr_link_messages_for_member=list(pr_rows_m),
-                    message_searcher=message_searcher,
-                    allow_live_search=live_message_search,
-                    sleep_fn=sleep_fn,
-                )
-                scans_used += 1
-                if scanned is not None:
-                    identity_notes_by_member[uid] = scanned
+                for uid in _iter_prioritized_member_ids():
+                    if scans_used >= MAX_MEMBER_MESSAGE_SCANS_PER_RUN:
+                        break
+                    if (
+                        not is_discord_id(uid)
+                        or uid in seen_member_ids
+                        or uid not in member_by_id
+                        or uid in excluded_staff_ids
+                        or uid in already_mapped_discord_ids
+                    ):
+                        continue
+                    seen_member_ids.add(uid)
+                    member = member_by_id[uid]
+                    if _member_matches_any_github_login(
+                        member,
+                        all_author_logins,
+                        strict_logins=all_author_strict,
+                    ):
+                        continue
+                    existing_note = identity_notes_by_member.get(uid)
+                    pr_rows_m = pr_link_rows_by_member.get(uid, ())
+                    newest_pr_mid = max((_snowflake_int(r.get("message_id")) for r in pr_rows_m), default=0)
+                    needs_scan = (
+                        existing_note is None
+                        or bool(existing_note.get("needs_refresh"))
+                        or newest_pr_mid > _snowflake_int(existing_note.get("last_message_id"))
+                    )
+                    if not needs_scan:
+                        continue
+                    scanned = scan_member_message_evidence(
+                        uid,
+                        str(guild_id) if guild_id else None,
+                        discord_token,
+                        repository,
+                        store=store,
+                        now=moment,
+                        pr_number_to_author=pr_number_to_author,
+                        author_pr_files=author_pr_files,
+                        author_pr_titles=author_pr_titles,
+                        multi_author_ids=multi_author_ids,
+                        pr_link_messages_for_member=list(pr_rows_m),
+                        message_searcher=message_searcher,
+                        allow_live_search=live_message_search,
+                        sleep_fn=sleep_fn,
+                    )
+                    scans_used += 1
+                    if scanned is not None:
+                        identity_notes_by_member[uid] = scanned
 
             # Rebuild login -> notes mapping after any fresh scans.
             identity_notes_by_login = {}
@@ -4485,6 +4615,7 @@ def _match_community_contributors_with_diagnostics_impl(
                         resolved[login_key] = (pending_by_login[login_key], member.discord_id, method, confidence)
                         if login_key in recent_ev:
                             evidence_by_login[login_key] = recent_ev[login_key]
+            recent_index = None
 
         # Pass 2: full member list LLM fallback ONLY for authors still unmatched after Pass 1.
         full_candidates: list[CandidatePair] = []
