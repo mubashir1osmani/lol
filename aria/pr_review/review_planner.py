@@ -27,6 +27,7 @@ from aria.pr_review.review_examples import (
 )
 from aria.pr_review.reviews import (
     DISCORD_MESSAGE_LIMIT,
+    MAX_PRS_PER_MESSAGE,
     MAX_REVIEW_BULLETS,
     VERDICT_LOOKS_GOOD,
     VERDICT_NEEDS_WORK,
@@ -46,7 +47,7 @@ from aria.pr_review.reviews import (
 from aria.core.routing import complete_with_fallback, select_review_model
 
 VALID_INTENTS = frozenset({"review", "re_review", "question", "other"})
-MAX_PRS_PER_PLAN = 8
+MAX_PRS_PER_PLAN = MAX_PRS_PER_MESSAGE
 _SAFE_CHUNK_LIMIT = 1900
 
 _QUESTION_HINT_RE = re.compile(
@@ -273,7 +274,8 @@ def _heuristic_plan(
     config,
     message: dict,
     *,
-    url_prs: tuple[int, ...],
+    explicit_prs: tuple[int, ...],
+    all_extracted: tuple[int, ...],
     hash_prs: tuple[int, ...],
     thread_pr_numbers: tuple[int, ...],
     in_thread: bool,
@@ -286,32 +288,34 @@ def _heuristic_plan(
         if skip_reason:
             return "other", (), (), skip_reason
         if wants_recheck(text):
-            if url_prs or hash_prs:
-                explicit = _dedupe_ints([*url_prs, *hash_prs])
-                targets = explicit if not _ALL_PRS_HINT_RE.search(text) else _dedupe_ints([*thread_pr_numbers, *explicit])
+            if all_extracted:
+                targets = (
+                    all_extracted
+                    if not _ALL_PRS_HINT_RE.search(text)
+                    else _dedupe_ints([*thread_pr_numbers, *all_extracted])
+                )
             else:
                 targets = thread_pr_numbers
             return "re_review", targets, asks, "thread_recheck_request"
-        if url_prs and asks_for_review(text):
-            return "review", _dedupe_ints([*url_prs, *hash_prs]), asks, "thread_new_pr_review"
+        if explicit_prs and asks_for_review(text):
+            return "review", all_extracted, asks, "thread_new_pr_review"
         if _QUESTION_HINT_RE.search(text):
-            targets = _dedupe_ints([*url_prs, *hash_prs]) or thread_pr_numbers[:1]
+            targets = all_extracted or thread_pr_numbers[:1]
             return "question", targets, asks, "thread_followup_question"
         if (mentions_bot_in_text(config, message) or replies_to_bot(config, message)) and text.strip():
-            targets = _dedupe_ints([*url_prs, *hash_prs]) or thread_pr_numbers[:1]
+            targets = all_extracted or thread_pr_numbers[:1]
             return "question", targets, asks, "thread_direct_address"
         if not text.strip():
             return "other", (), (), "empty_thread_message"
         return "other", (), (), "thread_not_addressed_to_bot"
 
     # Channel message.
-    if url_prs:
-        combined = _dedupe_ints([*url_prs, *hash_prs])
+    if explicit_prs:
         if wants_recheck(text):
-            return "re_review", combined, asks, "explicit_recheck_with_pr_url"
+            return "re_review", all_extracted, asks, "explicit_recheck_with_pr_url"
         if getattr(config, "review_require_ask", False) and not asks_for_review(text):
-            return "other", combined, asks, "missing_review_ask"
-        return "review", combined, asks, "pr_url_review_request"
+            return "other", all_extracted, asks, "missing_review_ask"
+        return "review", all_extracted, asks, "pr_url_review_request"
 
     if wants_recheck(text) and hash_prs:
         return "re_review", hash_prs, asks, "recheck_with_hash_pr"
@@ -332,7 +336,7 @@ def plan_review_request(
 
     Runs inside its own ``pr_review_plan`` child span and logs the full plan as span attributes.
     Uses the autorouter's fast model (Haiku) when classification is enabled and available,
-    with deterministic URL extraction always preserving every PR URL in order.
+    with deterministic PR URL and pull-shorthand extraction always preserving every explicit PR in order.
     """
     from aria.core.tracing import (
         AGENT_PR_REVIEW,
@@ -351,16 +355,18 @@ def plan_review_request(
     thread_prs = _dedupe_ints(list(thread_pr_numbers))
     in_thread = bool(thread_prs or (thread_history or "").strip())
 
-    url_prs = _dedupe_ints(extract_pr_numbers_ordered(message, repo, allow_hash=False))
-    allow_hash = bool(in_thread or url_prs or repo.lower() in text.lower())
-    all_extracted = _dedupe_ints(extract_pr_numbers_ordered(message, repo, allow_hash=allow_hash))
-    hash_prs = tuple(n for n in all_extracted if n not in url_prs)
+    url_prs = _dedupe_ints(extract_pr_numbers_ordered(message, repo, allow_hash=False, allow_shorthand=False))
+    explicit_prs = _dedupe_ints(extract_pr_numbers_ordered(message, repo, allow_hash=False, allow_shorthand=True))
+    allow_hash = bool(in_thread or explicit_prs or repo.lower() in text.lower())
+    all_extracted = _dedupe_ints(extract_pr_numbers_ordered(message, repo, allow_hash=allow_hash, allow_shorthand=True))
+    hash_prs = tuple(n for n in all_extracted if n not in explicit_prs)
 
     route = select_review_model(config, "plan")
     h_intent, h_prs, h_asks, h_reason = _heuristic_plan(
         config,
         message,
-        url_prs=url_prs,
+        explicit_prs=explicit_prs,
+        all_extracted=all_extracted,
         hash_prs=hash_prs,
         thread_pr_numbers=thread_prs,
         in_thread=in_thread,
@@ -373,6 +379,7 @@ def plan_review_request(
             "repository": repo,
             "content": text[:800],
             "extracted_url_prs": list(url_prs),
+            "extracted_explicit_prs": list(explicit_prs),
             "thread_pr_numbers": list(thread_prs),
             "in_thread": in_thread,
         },
@@ -396,7 +403,7 @@ def plan_review_request(
             or (
                 bool(getattr(config, "review_classify", False))
                 and bool(text.strip())
-                and (bool(url_prs) or in_thread or asks_for_review(text) or wants_recheck(text))
+                and (bool(explicit_prs) or in_thread or asks_for_review(text) or wants_recheck(text))
                 and _has_model_credentials(route.primary)
             )
         )
@@ -452,11 +459,14 @@ def plan_review_request(
                         specific_asks = tuple(clean_asks[:3]) or h_asks
                     raw_prs = parsed.get("pr_numbers")
                     llm_prs = _dedupe_ints(raw_prs) if isinstance(raw_prs, list) else ()
-                    # Never drop PR URLs deterministically extracted from the message!
-                    if url_prs:
+                    # Never drop explicit PR URLs or pull/<N> shorthands extracted from the message.
+                    if explicit_prs:
                         valid_pool = set(all_extracted) | set(thread_prs)
-                        merged = list(url_prs) + [n for n in llm_prs if n in valid_pool] + list(hash_prs)
-                        pr_numbers = _dedupe_ints(merged)
+                        llm_valid = [n for n in llm_prs if n in valid_pool]
+                        chosen_set = set(explicit_prs) | (set(llm_valid) if llm_valid else set(all_extracted))
+                        ordered_from_msg = [n for n in all_extracted if n in chosen_set]
+                        extra_from_thread = [n for n in llm_valid if n not in ordered_from_msg]
+                        pr_numbers = _dedupe_ints(ordered_from_msg + extra_from_thread)
                     elif in_thread:
                         valid_pool = set(thread_prs) | set(all_extracted)
                         filtered = [n for n in llm_prs if n in valid_pool]
@@ -466,8 +476,10 @@ def plan_review_request(
                             pr_numbers = _dedupe_ints(filtered)
                         else:
                             pr_numbers = h_prs
-                    elif llm_prs and set(llm_prs).issubset(set(all_extracted)):
-                        pr_numbers = llm_prs
+                    elif llm_prs:
+                        filtered = [n for n in llm_prs if n in set(all_extracted)]
+                        if filtered:
+                            pr_numbers = _dedupe_ints(filtered)
             except Exception as error:
                 logging.warning("Fast intent planner (%s) failed; using heuristic plan: %s", route.primary, error)
 
@@ -954,7 +966,7 @@ def compose_consolidated_review(
                         extra={"step": "pr_review_compose", "pr_count": len(ordered_nums)},
                     ),
                     temperature=0.1,
-                    max_tokens=1800,
+                    max_tokens=min(4000, max(1800, 600 * max(1, len(ordered_nums)))),
                     complete_fn=complete_fn,
                 )
                 model_used = normalize_model_name(used_model)

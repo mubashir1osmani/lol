@@ -68,11 +68,34 @@ class FindPrReferencesTests(unittest.TestCase):
         self.assertEqual(nums("pull request 54147"), [54147])
         self.assertEqual(nums("#54147"), [54147])
         self.assertEqual(nums("#54147", bare=False), [])
+        self.assertEqual(nums("pull/51831"), [51831])
+        self.assertEqual(nums("pull/51831", bare=False), [])
+        self.assertEqual(nums("pull/51831/files"), [51831])
+        self.assertEqual(nums("src/pull/51831/handler.py"), [])
+        self.assertEqual(nums("./pull/51831 and pull/51831.py and pull/51831/head"), [])
+        self.assertEqual(nums("other/repo/pull/51831"), [])
+        self.assertEqual(nums("https://github.com.evil.test/BerriAI/litellm/pull/51831"), [])
         self.assertEqual(nums("posted in <#1391835163780186154>"), [])
         self.assertEqual(nums("step #2 and pr 5"), [])
         self.assertEqual(nums("https://github.com/other/repo/pull/54147"), [])
         strong = dict(find_pr_references("#54147 and https://github.com/BerriAI/litellm/pull/54147", REPO, allow_bare=True))
         self.assertTrue(strong[54147])
+
+        xinglan_text = (
+            "Hi team! Could someone please help review these bug-fix PRs when you have a chance? "
+            "All checks passed, clean and mergeable with upstream, and local QA passed:\n"
+            "pull/51752 (https://github.com/BerriAI/litellm/pull/51752)\n"
+            "pull/51831\n"
+            "pull/51818\n"
+            "pull/51809\n"
+            "pull/51732\n"
+            "pull/51720\n"
+            "Thanks!"
+        )
+        self.assertEqual(
+            find_pr_references(xinglan_text, REPO, allow_bare=True),
+            [(51752, True), (51831, False), (51818, False), (51809, False), (51732, False), (51720, False)],
+        )
 
 
 class _Base(unittest.TestCase):
@@ -464,6 +487,38 @@ class BareNumberVerificationTests(_Base):
             )
         self.assertEqual(lookup.numbers, [54147])
         self.assertTrue(all(tok == "ghp_test_token_value" for _url, tok in self.github_calls))
+
+    def test_lookup_and_thread_adoption_select_all_six_mixed_url_and_pull_shorthand_prs(self) -> None:
+        xinglan_text = (
+            "Hi team! Could someone please help review these bug-fix PRs when you have a chance? "
+            "All checks passed, clean and mergeable with upstream, and local QA passed:\n"
+            "pull/51752 (https://github.com/BerriAI/litellm/pull/51752)\n"
+            "pull/51831\n"
+            "pull/51818\n"
+            "pull/51809\n"
+            "pull/51732\n"
+            "pull/51720\n"
+            "Thanks!"
+        )
+        expected = [51752, 51831, 51818, 51809, 51732, 51720]
+        with ExitStack() as stack:
+            self._patch(stack)
+            lookup = lookup_conversation_prs(
+                self.config,
+                self._thread_ask(xinglan_text),
+                fetch_recent=review_job.fetch_recent_messages,
+                fetch_one=review_job.fetch_message,
+                fetch_chan=review_job.fetch_channel,
+            )
+            self.assertEqual(lookup.numbers, expected)
+            adopted = review_job.adopt_thread_for_review(
+                self.config,
+                self.store,
+                THREAD,
+                self._thread_ask(xinglan_text),
+                parent_id=PARENT,
+            )
+            self.assertEqual([int(r["number"]) for r in adopted], sorted(expected))
 
 
 if __name__ == "__main__":

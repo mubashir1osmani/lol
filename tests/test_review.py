@@ -23,6 +23,7 @@ from aria.pr_review.review_job import handle_channel_message, perform_review, po
 from aria.pr_review.review_llm import chunk_diff, complete_litellm, parse_review_json, run_llm_review
 from aria.pr_review.reviews import (
     DEFAULT_REVIEW_BOTS,
+    MAX_PRS_PER_MESSAGE,
     asks_for_review,
     assess_gate,
     cooldown_remaining,
@@ -118,8 +119,11 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(should_review_message({"content": url, "author": {"bot": False}, "type": 7}, "BerriAI/litellm", require_ask=False), [])
         other = {"content": "https://github.com/other/litellm/pull/4", "author": {"bot": False}}
         self.assertEqual(should_review_message(other, "BerriAI/litellm", require_ask=False), [])
-        many = " ".join(f"https://github.com/BerriAI/litellm/pull/{n}" for n in range(1, 6))
-        self.assertEqual(should_review_message({"content": many, "author": {"bot": False}}, "BerriAI/litellm", require_ask=False), [1, 2, 3])
+        many = " ".join(f"https://github.com/BerriAI/litellm/pull/{n}" for n in range(1, MAX_PRS_PER_MESSAGE + 4))
+        self.assertEqual(
+            should_review_message({"content": many, "author": {"bot": False}}, "BerriAI/litellm", require_ask=False),
+            list(range(1, MAX_PRS_PER_MESSAGE + 1)),
+        )
 
     def test_webhook_recheck_events(self):
         self.assertEqual(recheck_number("pull_request", {"action": "synchronize", "pull_request": {"number": 5}}), 5)

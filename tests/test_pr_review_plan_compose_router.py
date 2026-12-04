@@ -18,6 +18,7 @@ from aria.core.config import Config, get_config
 from aria.engagement.poller import extract_pr_numbers_ordered
 from aria.pr_review.review_agent import AgentResult, ReviewContext, _run_sdk_session
 from aria.pr_review.review_planner import (
+    MAX_PRS_PER_PLAN,
     PRReviewOutcome,
     ReviewPlan,
     compose_consolidated_review,
@@ -90,6 +91,20 @@ def _trace_id(span) -> int | None:
     return getattr(ctx, "trace_id", None)
 
 
+XINGLAN_SIX_PR_MESSAGE = (
+    "Hi team! Could someone please help review these bug-fix PRs when you have a chance? "
+    "All checks passed, clean and mergeable with upstream, and local QA passed:\n"
+    "pull/51752 (https://github.com/BerriAI/litellm/pull/51752)\n"
+    "pull/51831\n"
+    "pull/51818\n"
+    "pull/51809\n"
+    "pull/51732\n"
+    "pull/51720\n"
+    "Thanks!"
+)
+XINGLAN_SIX_PR_NUMBERS = [51752, 51831, 51818, 51809, 51732, 51720]
+
+
 class UrlExtractionAndDedupeTests(unittest.TestCase):
     def test_extract_pr_numbers_ordered_handles_query_params_subpaths_punctuation_and_dedupe(self) -> None:
         msg = {
@@ -105,6 +120,64 @@ class UrlExtractionAndDedupeTests(unittest.TestCase):
         nums = extract_pr_numbers_ordered(msg, "BerriAI/litellm", allow_hash=False)
         # First-seen order preserved, duplicates removed, query/fragment/subpath/punctuation handled!
         self.assertEqual(nums, [54852, 54805])
+
+    def test_extract_pr_numbers_ordered_matches_pull_shorthand_in_order_and_rejects_paths(self) -> None:
+        msg = {"content": XINGLAN_SIX_PR_MESSAGE, "author": {"bot": False}}
+        self.assertEqual(
+            extract_pr_numbers_ordered(msg, "BerriAI/litellm", allow_shorthand=True),
+            XINGLAN_SIX_PR_NUMBERS,
+        )
+        # Strict URL-only mode stays unchanged for non-review callers (e.g. weekly discovery).
+        self.assertEqual(
+            extract_pr_numbers_ordered(msg, "BerriAI/litellm", allow_hash=False, allow_shorthand=False),
+            [51752],
+        )
+
+        # Interleaved shorthand before full URL keeps exact text order.
+        interleaved = {
+            "content": "please review pull/51700, https://github.com/BerriAI/litellm/pull/51752, and pull/51831/files.",
+            "author": {"bot": False},
+        }
+        self.assertEqual(
+            extract_pr_numbers_ordered(interleaved, "BerriAI/litellm", allow_shorthand=True),
+            [51700, 51752, 51831],
+        )
+
+        # File paths, other repos, lookalike hosts, issues, and channel mentions must never match.
+        noise_cases = [
+            "src/pull/51831/handler.py",
+            "./pull/51831",
+            "../pull/51831",
+            "foo/bar/pull/51831",
+            "pull/51831.py",
+            "pull/51831.json",
+            "pull/51831/handler.py",
+            "pull/51831/files.py",
+            "git fetch origin pull/51831/head",
+            "pull/51831-draft",
+            "pull/51831_backup",
+            "my-pull/51831",
+            "my_pull/51831",
+            "a.pull/51831",
+            "other/repo/pull/51831",
+            "other/litellm/pull/51831",
+            "https://github.com/other/repo/pull/51831",
+            "https://github.com.evil.test/BerriAI/litellm/pull/51831",
+            "https://evil.test/github.com/BerriAI/litellm/pull/51831",
+            "https://github.com/BerriAI/litellm/issues/51831",
+            "posted in <#1391835163780186154>",
+            "pull/051831",
+        ]
+        for text in noise_cases:
+            with self.subTest(text=text):
+                self.assertEqual(
+                    extract_pr_numbers_ordered({"content": text}, "BerriAI/litellm", allow_shorthand=True),
+                    [],
+                )
+                self.assertEqual(
+                    extract_pr_numbers_ordered({"content": text}, "BerriAI/litellm", allow_hash=True),
+                    [],
+                )
 
 
 class AutorouterModelSelectionTests(unittest.TestCase):
@@ -687,6 +760,143 @@ class EndToEndMultiPrPlanExecuteComposeTests(unittest.TestCase):
         self.assertEqual(re_plan.intent, "re_review")
         self.assertEqual(re_plan.pr_numbers, (54805, 54852))
         self.assertTrue(re_plan.should_act)
+
+    def test_mixed_url_and_pull_shorthand_list_plans_and_reviews_all_six_prs(self) -> None:
+        """Regression: xinglan's 6-PR message (1 full URL + 5 pull/N shorthands) must review all 6."""
+        from aria.core import message_router
+
+        message_router.reset_router_state()
+        msg = {
+            "id": "1576292666428109777",
+            "channel_id": "1391835163780186154",
+            "guild_id": "123456789012345678",
+            "author": {"id": "222000000000000777", "username": "xinglan", "bot": False},
+            "content": XINGLAN_SIX_PR_MESSAGE,
+        }
+
+        # 1) Router classifies as PR review and preserves all 6 PR numbers (heuristic fallback, no API keys).
+        route_dec = message_router.classify_route(
+            replace(self.config, review_classify=False),
+            "1391835163780186154",
+            msg,
+        )
+        self.assertEqual(route_dec.target, message_router.ROUTE_PR_REVIEW)
+        self.assertEqual(list(route_dec.pr_numbers), XINGLAN_SIX_PR_NUMBERS)
+
+        # 2) Planner heuristic mode selects all 6 PRs in order.
+        h_plan = plan_review_request(replace(self.config, review_classify=False), msg)
+        self.assertEqual(h_plan.intent, "review")
+        self.assertTrue(h_plan.should_act)
+        self.assertEqual(list(h_plan.pr_numbers), XINGLAN_SIX_PR_NUMBERS)
+
+        # 3) Planner fast LLM mode keeps all 6 PRs even if LLM only lists the URL PR and hallucinates another.
+        llm_plan = plan_review_request(
+            self.config,
+            msg,
+            complete_fn=lambda _m, _msgs, **_kw: json.dumps({
+                "intent": "review",
+                "pr_numbers": [51752, 999999],
+                "specific_asks": [],
+                "reason": "review request",
+            }),
+        )
+        self.assertEqual(llm_plan.intent, "review")
+        self.assertTrue(llm_plan.should_act)
+        self.assertEqual(list(llm_plan.pr_numbers), XINGLAN_SIX_PR_NUMBERS)
+
+        # 4) All-shorthand list with NO full GitHub URL and NO repo name also selects all 6 PRs.
+        all_shorthand_msg = dict(
+            msg,
+            content=(
+                "Hi team! Could someone please help review these bug-fix PRs?\n"
+                + "\n".join(f"pull/{n}" for n in XINGLAN_SIX_PR_NUMBERS)
+            ),
+        )
+        shorthand_plan = plan_review_request(replace(self.config, review_classify=False), all_shorthand_msg)
+        self.assertEqual(shorthand_plan.intent, "review")
+        self.assertTrue(shorthand_plan.should_act)
+        self.assertEqual(list(shorthand_plan.pr_numbers), XINGLAN_SIX_PR_NUMBERS)
+
+        # 5) Bare issue reference alongside explicit PRs is not forced in when LLM excludes the issue.
+        issue_and_prs_msg = dict(
+            msg,
+            content="Fixes #12345. Please review https://github.com/BerriAI/litellm/pull/51752 and pull/51831",
+        )
+        issue_filtered_plan = plan_review_request(
+            self.config,
+            issue_and_prs_msg,
+            complete_fn=lambda _m, _msgs, **_kw: json.dumps({
+                "intent": "review",
+                "pr_numbers": [51752, 51831],
+                "specific_asks": [],
+                "reason": "two PRs fixing issue 12345",
+            }),
+        )
+        self.assertEqual(list(issue_filtered_plan.pr_numbers), [51752, 51831])
+
+        # 6) Safety ceiling caps abusive oversized lists at MAX_PRS_PER_PLAN.
+        oversized_nums = list(range(60001, 60001 + MAX_PRS_PER_PLAN + 5))
+        oversized_msg = dict(
+            msg,
+            content="please review " + " ".join(f"pull/{n}" for n in oversized_nums),
+        )
+        capped_plan = plan_review_request(replace(self.config, review_classify=False), oversized_msg)
+        self.assertEqual(list(capped_plan.pr_numbers), oversized_nums[:MAX_PRS_PER_PLAN])
+
+        # 7) Full channel review path plans and executes all 6 PRs in order and covers all 6 in the reply.
+        reviewed_order: list[int] = []
+        posted_messages: list[str] = []
+        created_threads: list[str] = []
+
+        def fake_perform(_cfg, _store, number, **_kw):
+            reviewed_order.append(int(number))
+            return {
+                "status": "reviewed",
+                "pr_number": int(number),
+                "verdict": VERDICT_LOOKS_GOOD,
+                "verdict_posted": True,
+                "ready": True,
+                "bullets": [],
+                "findings": [],
+                "head_sha": "f" * 40,
+            }
+
+        with (
+            mock.patch.object(review_job, "acknowledge_message"),
+            mock.patch.object(
+                review_job,
+                "start_public_thread",
+                side_effect=lambda _c, _m, _t, name: (created_threads.append(name), {"id": "1576292666428109777"})[1],
+            ),
+            mock.patch.object(review_job, "perform_review", side_effect=fake_perform),
+            mock.patch.object(
+                review_job,
+                "post_message",
+                side_effect=lambda _c, _t, payload, **_kw: (
+                    posted_messages.append(str(payload.get("content") or "")),
+                    {"id": f"88800000000000777{len(posted_messages)}"},
+                )[1],
+            ),
+        ):
+            pr_review_agent.handle_routed_message(
+                replace(self.config, review_classify=False),
+                self.store,
+                "1391835163780186154",
+                msg,
+                route_info=route_dec.to_trace_dict(),
+                compose_complete_fn=None,
+            )
+            import threading
+
+            for t in list(threading.enumerate()):
+                if t.name == "pr-review":
+                    t.join(timeout=5.0)
+
+        self.assertEqual(reviewed_order, XINGLAN_SIX_PR_NUMBERS)
+        self.assertEqual(created_threads, ["pr 51752 + 5 more review"])
+        combined_reply = "\n".join(posted_messages)
+        for num in XINGLAN_SIX_PR_NUMBERS:
+            self.assertIn(f"#{num}", combined_reply)
 
     def test_durable_sqlite_dedupe_prevents_reposting_same_message_across_restarts_while_allowing_new_request(self) -> None:
         """Even if in-process dedupe state is cleared (restart) and cooldown expires,
