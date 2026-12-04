@@ -5,6 +5,7 @@ import math
 import re
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterator
 from typing import Any
 from urllib.error import HTTPError
@@ -531,21 +532,39 @@ def _request_json(
     return json.loads(body) if body else None
 
 
-_conditional_cache: dict[str, tuple[str, bytes]] = {}
+_CONDITIONAL_CACHE_MAX_ENTRIES = 64
+_CONDITIONAL_CACHE_MAX_BYTES = 4 * 1024 * 1024
+_CONDITIONAL_CACHE_MAX_ITEM_BYTES = 1 * 1024 * 1024
+_conditional_cache_lock = threading.Lock()
+_conditional_cache: OrderedDict[str, tuple[str, bytes]] = OrderedDict()
+
+
+def _conditional_cache_total_bytes() -> int:
+    return sum(len(entry[1]) for entry in _conditional_cache.values())
 
 
 def conditional_get(url: str, headers: dict[str, str]) -> bytes:
-    cached = _conditional_cache.get(url)
+    with _conditional_cache_lock:
+        cached = _conditional_cache.get(url)
+        if cached is not None:
+            _conditional_cache.move_to_end(url)
     if cached:
         headers = {**headers, "If-None-Match": cached[0]}
     status, response_headers, body = _http(Request(url, headers=headers))
     if status == 304 and cached:
         return cached[1]
     etag = response_headers.get("ETag")
-    if etag:
-        _conditional_cache[url] = (etag, body)
-    else:
-        _conditional_cache.pop(url, None)
+    with _conditional_cache_lock:
+        if etag and len(body) <= _CONDITIONAL_CACHE_MAX_ITEM_BYTES:
+            _conditional_cache[url] = (etag, body)
+            _conditional_cache.move_to_end(url)
+            while (
+                len(_conditional_cache) > _CONDITIONAL_CACHE_MAX_ENTRIES
+                or _conditional_cache_total_bytes() > _CONDITIONAL_CACHE_MAX_BYTES
+            ) and len(_conditional_cache) > 1:
+                _conditional_cache.popitem(last=False)
+        else:
+            _conditional_cache.pop(url, None)
     return body
 
 
