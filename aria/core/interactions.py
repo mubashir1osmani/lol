@@ -285,9 +285,9 @@ def _finish_merged_preview(
         chunks = list(report.chunks)
         if report.matched_count == 0 and report.diagnostics is not None and chunks:
             diag_line = report.diagnostics.summary_line()
-            candidate = f"{chunks[0]}\n\n{diag_line}"
+            candidate = f"{chunks[-1]}\n\n{diag_line}"
             if len(candidate) <= 1900:
-                chunks[0] = candidate
+                chunks[-1] = candidate
     except WeeklyFetchError as error:
         logging.warning("Weekly merge preview GitHub fetch failed: %s", error)
         if error.rate_limited:
@@ -302,7 +302,7 @@ def _finish_merged_preview(
         chunks = ["couldn't load this week's merges. try again in a minute."]
 
     if not chunks:
-        chunks = ["no discord-matched community pull requests merged in the last 7 days."]
+        chunks = ["no community pull requests merged in the last 7 days."]
     try:
         edit_original_interaction(application_id, interaction_token, {
             "content": chunks[0],
