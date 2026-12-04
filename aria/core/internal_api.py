@@ -1,23 +1,26 @@
-"""Internal HTTP API served by the worker for the Aria dashboard.
+"""Internal HTTP API served by the worker for the Aria dashboard and Lens evals.
 
-Binds to ``0.0.0.0`` on ``INTERNAL_API_PORT`` (default ``10000``) only when
-``INTERNAL_API_TOKEN`` is configured. Runs on the worker's shared persistent
-asyncio loop, using ``aiohttp.web`` when installed (reusing discord.py/litellm
-dependencies) and falling back to a stdlib ``asyncio`` HTTP/1.1 server so
-offline tests run with zero third-party packages.
+Binds to ``0.0.0.0`` on ``INTERNAL_API_PORT`` (default ``10000``) when
+``INTERNAL_API_TOKEN`` or ``ARIA_EVAL_TOKEN`` is configured. Runs on the
+worker's shared persistent asyncio loop, using ``aiohttp.web`` when installed
+(reusing discord.py/litellm dependencies) and falling back to a stdlib
+``asyncio`` HTTP/1.1 server so offline tests run with zero third-party packages.
 
-Every request requires ``Authorization: Bearer <INTERNAL_API_TOKEN>``.
+Every request requires ``Authorization: Bearer <token>``.
+``INTERNAL_API_TOKEN`` authorizes all ``/internal/*`` endpoints;
+``ARIA_EVAL_TOKEN`` (when set) additionally authorizes ``POST /internal/eval``.
 """
 
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, replace
 import hmac
 import json
 import logging
 import re
+import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
 from typing import Any
@@ -39,6 +42,7 @@ log = logging.getLogger(__name__)
 DEFAULT_INTERNAL_API_HOST = "0.0.0.0"
 DEFAULT_INTERNAL_API_PORT = 10000
 MAX_BODY_BYTES = 8_192
+MAX_EVAL_BODY_BYTES = 262_144
 MAX_HEADER_BYTES = 16_384
 MAX_REQUEST_LINE_BYTES = 2_048
 MAX_HEADER_COUNT = 64
@@ -48,14 +52,31 @@ MAX_QUEUE_ITEMS = 500
 MAX_CLAIM_ITEMS = 500
 MAX_LOGIN_MAP_ENTRIES = 2_000
 MAX_PR_NUMBER = 10_000_000
+MAX_EVAL_PR_NUMBERS = 5
+MAX_IDEMPOTENCY_KEY_CHARS = 256
+_EVAL_PATH = "/internal/eval"
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _LOGIN_RE = re.compile(r"^[A-Za-z0-9-]+$")
 _POSITIVE_INT_RE = re.compile(r"^[1-9][0-9]*$")
+_PLAIN_PR_INPUT_RE = re.compile(r"^\s*PR\s+#([1-9][0-9]*)(?:\s*[:\n]|$)")
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
 }
+
+
+class _InflightEval:
+    __slots__ = ("event", "response", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.response: dict[str, Any] | None = None
+        self.error: BaseException | None = None
+
+
+_EVAL_INFLIGHT_LOCK = threading.Lock()
+_EVAL_INFLIGHT: dict[tuple[int, str], _InflightEval] = {}
 
 
 def verify_bearer_token(authorization: str | None, expected_token: str) -> bool:
@@ -68,6 +89,25 @@ def verify_bearer_token(authorization: str | None, expected_token: str) -> bool:
     if not provided or any(ch.isspace() for ch in provided):
         return False
     return hmac.compare_digest(provided.encode("utf-8"), expected_token.encode("utf-8"))
+
+
+def verify_internal_auth(
+    authorization: str | None,
+    *,
+    path: str,
+    internal_token: str | None,
+    eval_token: str | None = None,
+) -> bool:
+    """Authorize a request against ``INTERNAL_API_TOKEN`` (all paths) or ``ARIA_EVAL_TOKEN`` (``/internal/eval``)."""
+    if internal_token and verify_bearer_token(authorization, internal_token):
+        return True
+    if path == _EVAL_PATH and eval_token and verify_bearer_token(authorization, eval_token):
+        return True
+    return False
+
+
+def _max_body_bytes_for_path(path: str) -> int:
+    return MAX_EVAL_BODY_BYTES if path == _EVAL_PATH else MAX_BODY_BYTES
 
 
 def _clean_text(raw: object, *, limit: int) -> str:
@@ -308,10 +348,511 @@ def _parse_json_object(body: bytes) -> dict[str, Any]:
     return decoded
 
 
+def _parse_eval_pr_int(raw: object) -> int:
+    if isinstance(raw, bool):
+        raise ValueError("Pull request number must be a positive integer")
+    if isinstance(raw, int):
+        return _parse_pr_number(raw)
+    if isinstance(raw, str) and _POSITIVE_INT_RE.fullmatch(raw.strip()):
+        return _parse_pr_number(int(raw.strip()))
+    raise ValueError("Pull request number must be a positive integer")
+
+
+def _extract_eval_pr_numbers(obj: Mapping[str, Any]) -> list[int]:
+    numbers: list[int] = []
+    seen: set[int] = set()
+
+    def _add(val: object) -> None:
+        num = _parse_eval_pr_int(val)
+        if num not in seen:
+            seen.add(num)
+            numbers.append(num)
+
+    raw_list = obj.get("pr_numbers")
+    if raw_list is not None:
+        if not isinstance(raw_list, list):
+            raise ValueError("pr_numbers must be a list of positive integers")
+        for item in raw_list:
+            _add(item)
+    if obj.get("pr_number") is not None:
+        _add(obj.get("pr_number"))
+    if not numbers:
+        for list_key in ("extracted_pr_numbers", "thread_pr_numbers"):
+            candidate = obj.get(list_key)
+            if isinstance(candidate, list) and candidate:
+                for item in candidate:
+                    _add(item)
+                if numbers:
+                    break
+    if len(numbers) > MAX_EVAL_PR_NUMBERS:
+        raise ValueError(f"At most {MAX_EVAL_PR_NUMBERS} PR numbers are supported per eval request")
+    return numbers
+
+
+def _clean_idempotency_value(raw: object, *, field_name: str) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"{field_name} must be a string")
+    text = raw.strip()
+    if len(text) > MAX_IDEMPOTENCY_KEY_CHARS:
+        raise ValueError(f"{field_name} exceeds {MAX_IDEMPOTENCY_KEY_CHARS} characters")
+    if any(ord(ch) < 32 for ch in text):
+        raise ValueError(f"{field_name} contains control characters")
+    return text
+
+
+def parse_eval_input(raw_input: object, *, default_repository: str) -> dict[str, Any]:
+    """Parse a Lens eval ``input`` field into either a ``pr_review`` or ``support`` spec."""
+    if raw_input is None:
+        raise ValueError("input is required")
+
+    if isinstance(raw_input, list):
+        # OpenAI-style messages list fallback: pick the last user message content.
+        for item in reversed(raw_input):
+            if isinstance(item, dict) and str(item.get("role") or "").lower() == "user":
+                return parse_eval_input(item.get("content"), default_repository=default_repository)
+        for item in reversed(raw_input):
+            if isinstance(item, dict) and item.get("content") is not None:
+                return parse_eval_input(item.get("content"), default_repository=default_repository)
+        raise ValueError("input is required")
+
+    structured: dict[str, Any] | None = None
+    plain_text = ""
+
+    if isinstance(raw_input, dict):
+        structured = dict(raw_input)
+    elif isinstance(raw_input, str):
+        stripped = raw_input.strip()
+        if not stripped:
+            raise ValueError("input is required")
+        if stripped.startswith(("{", "[")):
+            try:
+                decoded = json.loads(stripped)
+            except json.JSONDecodeError:
+                decoded = None
+            if isinstance(decoded, dict):
+                structured = decoded
+            elif isinstance(decoded, list):
+                return parse_eval_input(decoded, default_repository=default_repository)
+        if structured is None:
+            plain_text = stripped
+    else:
+        raise ValueError("input must be a non-empty string or JSON object")
+
+    if structured is not None:
+        pr_numbers = _extract_eval_pr_numbers(structured)
+        if pr_numbers:
+            repo = _validate_repository(structured.get("repository"), default=default_repository)
+            content = ""
+            for key in ("content", "message", "text"):
+                val = structured.get(key)
+                if isinstance(val, str) and val.strip():
+                    content = val.strip()[:4000]
+                    break
+            history = ""
+            for key in ("thread_history", "history"):
+                val = structured.get(key)
+                if isinstance(val, str) and val.strip():
+                    history = val.strip()[:4000]
+                    break
+            raw_asks = structured.get("specific_asks")
+            asks: list[str] = []
+            if isinstance(raw_asks, list):
+                asks = [str(a).strip()[:200] for a in raw_asks if isinstance(a, str) and a.strip()][:5]
+            raw_thread = str(structured.get("thread_id") or "").strip()
+            thread_id = raw_thread if raw_thread and len(raw_thread) <= 64 else f"eval-{pr_numbers[0]}"
+            return {
+                "mode": "pr_review",
+                "repository": repo,
+                "pr_numbers": pr_numbers,
+                "content": content,
+                "thread_history": history,
+                "thread_id": thread_id,
+                "specific_asks": asks,
+            }
+
+        question = ""
+        for key in ("question", "content", "message", "text"):
+            val = structured.get(key)
+            if isinstance(val, str) and val.strip():
+                question = val.strip()[:4000]
+                break
+        if not question:
+            raise ValueError("input must include pr_number, pr_numbers, or a non-empty question/content")
+        channel_id = str(structured.get("channel_id") or "eval-support").strip()[:64] or "eval-support"
+        tier = str(structured.get("tier") or "").strip()[:32]
+        return {
+            "mode": "support",
+            "question": question,
+            "channel_id": channel_id,
+            "tier": tier,
+        }
+
+    plain_pr = _PLAIN_PR_INPUT_RE.match(plain_text)
+    if plain_pr:
+        pr_num = _parse_pr_number(int(plain_pr.group(1)))
+        repo = _validate_repository(None, default=default_repository)
+        return {
+            "mode": "pr_review",
+            "repository": repo,
+            "pr_numbers": [pr_num],
+            "content": plain_text[:4000],
+            "thread_history": "",
+            "thread_id": f"eval-{pr_num}",
+            "specific_asks": [],
+        }
+
+    return {
+        "mode": "support",
+        "question": plain_text[:4000],
+        "channel_id": "eval-support",
+        "tier": "",
+    }
+
+
+def _eval_fallback_config(default_repository: str) -> Config:
+    return Config(
+        discord_token="eval-disabled-discord-token",
+        contributions_channel_id="111111111111111111",
+        announcements_channel_id="222222222222222222",
+        github_repository=default_repository,
+        review_dry_run=True,
+        e2e_sandbox_enabled=False,
+        review_maintainer_role_id=None,
+        github_actor_token=None,
+    )
+
+
+def _combined_eval_verdict(outcomes: list[Any]) -> str:
+    from aria.pr_review.reviews import (
+        VERDICT_BELOW_STANDARDS,
+        VERDICT_LOOKS_GOOD,
+        VERDICT_NEEDS_WORK,
+    )
+
+    reviewed = [o for o in outcomes if getattr(o, "status", "") == "reviewed"]
+    if not reviewed:
+        return "error"
+    verdicts = [str(getattr(o, "verdict", "") or "").strip().lower() for o in reviewed]
+    if any(v == VERDICT_BELOW_STANDARDS for v in verdicts):
+        return VERDICT_BELOW_STANDARDS
+    if any(v == VERDICT_NEEDS_WORK for v in verdicts):
+        return VERDICT_NEEDS_WORK
+    if all(v == VERDICT_LOOKS_GOOD for v in verdicts) and len(reviewed) == len(outcomes):
+        return VERDICT_LOOKS_GOOD
+    return next((v for v in verdicts if v), VERDICT_NEEDS_WORK)
+
+
+def run_eval_request(
+    parsed_input: Mapping[str, Any],
+    *,
+    config: Config | None,
+    store: Store,
+    default_repository: str,
+) -> dict[str, Any]:
+    """Execute one side-effect-free PR review or support eval through Aria's real pipeline."""
+    mode = str(parsed_input.get("mode") or "")
+    base_cfg = config if config is not None else _eval_fallback_config(default_repository)
+
+    if mode == "pr_review":
+        from aria.pr_review.citations import render_verdict_reply
+        from aria.pr_review.review_agent import run_review_session
+        from aria.pr_review.review_planner import (
+            PRReviewOutcome,
+            ReviewPlan,
+            compose_consolidated_review,
+        )
+
+        repository = str(parsed_input.get("repository") or default_repository)
+        pr_numbers = [int(n) for n in (parsed_input.get("pr_numbers") or ())]
+        if not pr_numbers:
+            raise ValueError("pr_numbers must not be empty")
+        content = str(parsed_input.get("content") or "")
+        history = str(parsed_input.get("thread_history") or "")
+        thread_id = str(parsed_input.get("thread_id") or f"eval-{pr_numbers[0]}")
+        specific_asks = tuple(str(a) for a in (parsed_input.get("specific_asks") or ()) if str(a).strip())
+
+        eval_cfg = replace(
+            base_cfg,
+            github_repository=repository,
+            review_dry_run=True,
+            e2e_sandbox_enabled=False,
+            review_maintainer_role_id=None,
+            github_actor_token=None,
+        )
+
+        outcomes: list[PRReviewOutcome] = []
+        eval_store = Store(":memory:")
+        try:
+            for number in pr_numbers:
+                try:
+                    result = run_review_session(
+                        eval_cfg,
+                        eval_store,
+                        number,
+                        thread_id,
+                        mode="review",
+                        history=history,
+                        post_to_discord=False,
+                        specific_asks=specific_asks,
+                        total_prs_in_plan=len(pr_numbers),
+                    )
+                except Exception as err:
+                    log.warning("Eval PR review failed for %s#%s: %s", repository, number, err)
+                    outcomes.append(
+                        PRReviewOutcome(
+                            number=number,
+                            status="error",
+                            error_detail=str(err) or "reviewer hit an error",
+                            thread_id=thread_id,
+                        )
+                    )
+                    continue
+
+                verdict_posted = bool(getattr(result, "verdict_posted", False))
+                exhausted = getattr(result, "exhausted", None)
+                if not verdict_posted and exhausted:
+                    outcomes.append(
+                        PRReviewOutcome(
+                            number=number,
+                            status="error",
+                            title=str(getattr(result, "pr_title", "") or ""),
+                            error_detail=str(getattr(result, "text", "") or f"review exhausted ({exhausted})"),
+                            head_sha=str(getattr(result, "head_sha", "") or ""),
+                            model_used=str(getattr(result, "model_used", "") or ""),
+                            fallback_used=bool(getattr(result, "fallback_used", False)),
+                            escalated=bool(getattr(result, "escalated", False)),
+                            thread_id=thread_id,
+                        )
+                    )
+                else:
+                    outcomes.append(
+                        PRReviewOutcome(
+                            number=number,
+                            status="reviewed",
+                            title=str(getattr(result, "pr_title", "") or ""),
+                            verdict=str(getattr(result, "verdict", "") or ""),
+                            ready=bool(getattr(result, "ready", False)),
+                            bullets=tuple(getattr(result, "bullets", ()) or ()),
+                            findings=list(getattr(result, "findings", ()) or ()),
+                            head_sha=str(getattr(result, "head_sha", "") or ""),
+                            author_id=getattr(result, "author_id", None),
+                            model_used=str(getattr(result, "model_used", "") or ""),
+                            fallback_used=bool(getattr(result, "fallback_used", False)),
+                            escalated=bool(getattr(result, "escalated", False)),
+                            thread_id=thread_id,
+                            snapshot=getattr(result, "snapshot", None),
+                            files=list(getattr(result, "files", ()) or ()),
+                            reply=getattr(result, "reply", None)
+                            if isinstance(getattr(result, "reply", None), dict)
+                            else None,
+                        )
+                    )
+        finally:
+            eval_store.close()
+
+        plan = ReviewPlan(
+            intent="review",
+            pr_numbers=tuple(pr_numbers),
+            specific_asks=specific_asks,
+            should_act=True,
+            reason="eval",
+            model_id="eval",
+            source="eval",
+            raw_text=content,
+        )
+        composed = compose_consolidated_review(eval_cfg, plan, outcomes)
+        reply_text = (composed.text or "").strip()
+        if not reply_text and len(outcomes) == 1 and outcomes[0].reply:
+            reply_text = render_verdict_reply(outcomes[0].reply).strip()
+        reply_text = discord_safe(redact_secrets(reply_text)).strip()
+
+        verdict = _combined_eval_verdict(outcomes)
+        all_ready = bool(outcomes) and all(o.status == "reviewed" and o.ready for o in outcomes)
+        if not reply_text:
+            reply_text = f"{verdict}." if verdict else "review did not produce a reply."
+
+        output_obj: dict[str, Any] = {
+            "verdict": verdict,
+            "reply": reply_text,
+            "ready": all_ready,
+            "repository": repository,
+            "pr_numbers": pr_numbers,
+        }
+        if len(outcomes) > 1:
+            output_obj["outcomes"] = [
+                {
+                    "pr_number": o.number,
+                    "status": o.status,
+                    "verdict": o.verdict,
+                    "ready": bool(o.ready),
+                }
+                for o in outcomes
+            ]
+        output_str = json.dumps(output_obj, ensure_ascii=False)
+        return {
+            "output": output_str,
+            "mode": "pr_review",
+            "verdict": verdict,
+            "reply": reply_text,
+            "ready": all_ready,
+            "repository": repository,
+            "pr_numbers": pr_numbers,
+        }
+
+    if mode == "support":
+        from aria.support.support_agent import answer_support_question
+
+        question = str(parsed_input.get("question") or "").strip()
+        if not question:
+            raise ValueError("input is required")
+        channel_id = str(parsed_input.get("channel_id") or "eval-support")
+        tier = str(parsed_input.get("tier") or "").strip()
+        eval_cfg = replace(base_cfg, review_dry_run=True)
+        route_info: dict[str, Any] = {
+            "target": "aria-support",
+            "intent": "support_question",
+            "reason": "support_question",
+            "source": "eval",
+        }
+        if tier:
+            route_info["tier"] = tier
+
+        outcome = answer_support_question(
+            eval_cfg,
+            channel_id,
+            question,
+            store=store,
+            poster=lambda _ch, _text: "",
+            bypass_cooldown=True,
+            message_id=None,
+            route_info=route_info,
+        )
+        reply_text = discord_safe(redact_secrets(outcome.reply or "")).strip()
+        if reply_text:
+            output_str = reply_text
+        else:
+            output_str = json.dumps(
+                {
+                    "action": outcome.action,
+                    "reason": outcome.reason or "silent",
+                    "reply": "",
+                },
+                ensure_ascii=False,
+            )
+        return {
+            "output": output_str,
+            "mode": "support",
+            "action": outcome.action,
+            "reason": outcome.reason,
+            "reply": reply_text,
+            "citations": list(outcome.citations),
+        }
+
+    raise ValueError(f"Unsupported eval mode: {mode}")
+
+
+def _handle_eval_request(
+    store: Store,
+    default_repository: str,
+    body: bytes,
+    *,
+    idempotency_key: str | None,
+    now_fn: Callable[[], datetime],
+    config: Config | None,
+    eval_runner: Callable[[dict[str, Any]], dict[str, Any]] | None,
+) -> tuple[int, dict[str, Any]]:
+    payload = _parse_json_object(body)
+    clean_idem = _clean_idempotency_value(idempotency_key, field_name="Idempotency-Key")
+    clean_req_id = _clean_idempotency_value(payload.get("request_id"), field_name="request_id")
+    parsed_input = parse_eval_input(payload.get("input"), default_repository=default_repository)
+
+    dedupe_keys: list[str] = []
+    for candidate in (clean_idem, clean_req_id):
+        if candidate and candidate not in dedupe_keys:
+            dedupe_keys.append(candidate)
+
+    store_scope = id(store)
+    inflight: _InflightEval | None = None
+    owned = False
+
+    if dedupe_keys:
+        with _EVAL_INFLIGHT_LOCK:
+            for key in dedupe_keys:
+                cached = store.get_eval_response(key)
+                if cached is not None and isinstance(cached.get("output"), str) and cached["output"].strip():
+                    return 200, dict(cached)
+            for key in dedupe_keys:
+                existing = _EVAL_INFLIGHT.get((store_scope, key))
+                if existing is not None:
+                    inflight = existing
+                    break
+            if inflight is None:
+                inflight = _InflightEval()
+                owned = True
+                for key in dedupe_keys:
+                    _EVAL_INFLIGHT[(store_scope, key)] = inflight
+
+        if not owned and inflight is not None:
+            inflight.event.wait(timeout=300.0)
+            if inflight.response is not None:
+                return 200, dict(inflight.response)
+            for key in dedupe_keys:
+                cached = store.get_eval_response(key)
+                if cached is not None and isinstance(cached.get("output"), str) and cached["output"].strip():
+                    return 200, dict(cached)
+            return 500, {"error": "eval request failed"}
+
+    try:
+        if eval_runner is not None:
+            result = eval_runner(parsed_input)
+        else:
+            result = run_eval_request(
+                parsed_input,
+                config=config,
+                store=store,
+                default_repository=default_repository,
+            )
+        if not isinstance(result, dict):
+            raise RuntimeError("Eval runner returned non-object response")
+        raw_output = result.get("output")
+        if not isinstance(raw_output, str) or not raw_output.strip():
+            raise RuntimeError("Eval runner returned empty output")
+        response = dict(result)
+        response["output"] = discord_safe(redact_secrets(raw_output)).strip()
+        if not response["output"]:
+            raise RuntimeError("Eval runner returned empty sanitized output")
+        if clean_req_id and "request_id" not in response:
+            response["request_id"] = clean_req_id
+
+        if dedupe_keys:
+            moment = now_fn()
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            created_at = moment.astimezone(timezone.utc).isoformat()
+            for key in dedupe_keys:
+                store.save_eval_response(key, response, created_at)
+            if inflight is not None:
+                inflight.response = response
+        return 200, response
+    except Exception as err:
+        if inflight is not None and owned:
+            inflight.error = err
+        raise
+    finally:
+        if owned and inflight is not None:
+            with _EVAL_INFLIGHT_LOCK:
+                for key in dedupe_keys:
+                    if _EVAL_INFLIGHT.get((store_scope, key)) is inflight:
+                        _EVAL_INFLIGHT.pop((store_scope, key), None)
+            inflight.event.set()
+
+
 def dispatch_internal_request(
     store: Store,
     default_repository: str,
-    expected_token: str,
+    expected_token: str | None,
     *,
     method: str,
     target: str,
@@ -321,21 +862,42 @@ def dispatch_internal_request(
     default_guild_id: str | None = None,
     default_members_intent: bool = False,
     channel_resolver: Callable[[str, str], str | None] | None = None,
+    eval_token: str | None = None,
+    idempotency_key: str | None = None,
+    config: Config | None = None,
+    eval_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Authenticate, validate, and execute one internal API request."""
-    if not verify_bearer_token(authorization, expected_token):
-        return 401, {"error": "unauthorized"}
-
-    if len(body) > MAX_BODY_BYTES:
-        return 413, {"error": "payload too large"}
-
     verb = (method or "").upper()
     parts = urlsplit(target or "/")
     path = parts.path or "/"
     query = parse_qs(parts.query, keep_blank_values=True)
     now_fn = now or (lambda: datetime.now(timezone.utc))
 
+    if not verify_internal_auth(
+        authorization,
+        path=path,
+        internal_token=expected_token,
+        eval_token=eval_token,
+    ):
+        return 401, {"error": "unauthorized"}
+
+    if len(body) > _max_body_bytes_for_path(path):
+        return 413, {"error": "payload too large"}
+
     try:
+        if path == _EVAL_PATH:
+            if verb != "POST":
+                return 405, {"error": "method not allowed"}
+            return _handle_eval_request(
+                store,
+                default_repository,
+                body,
+                idempotency_key=idempotency_key,
+                now_fn=now_fn,
+                config=config,
+                eval_runner=eval_runner,
+            )
         if path == "/internal/insights":
             if verb != "GET":
                 return 405, {"error": "method not allowed"}
@@ -475,7 +1037,10 @@ async def _handle_asyncio_connection(
     *,
     store: Store,
     default_repository: str,
-    expected_token: str,
+    expected_token: str | None,
+    eval_token: str | None = None,
+    config: Config | None = None,
+    eval_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     default_guild_id: str | None = None,
     default_members_intent: bool = False,
     channel_resolver_getter: Callable[[], Callable[[str, str], str | None] | None] | None = None,
@@ -545,8 +1110,14 @@ async def _handle_asyncio_connection(
             name, value = decoded.split(":", 1)
             headers[name.strip().lower()] = value.strip()
 
+        req_path = urlsplit(target or "/").path or "/"
         auth_header = headers.get("authorization")
-        if not verify_bearer_token(auth_header, expected_token):
+        if not verify_internal_auth(
+            auth_header,
+            path=req_path,
+            internal_token=expected_token,
+            eval_token=eval_token,
+        ):
             writer.write(_format_http_response(401, {"error": "unauthorized"}))
             await writer.drain()
             return
@@ -556,6 +1127,7 @@ async def _handle_asyncio_connection(
             await writer.drain()
             return
 
+        max_body = _max_body_bytes_for_path(req_path)
         body = b""
         raw_cl = headers.get("content-length")
         if raw_cl is not None:
@@ -569,7 +1141,7 @@ async def _handle_asyncio_connection(
                 writer.write(_format_http_response(400, {"error": "invalid Content-Length"}))
                 await writer.drain()
                 return
-            if content_length > MAX_BODY_BYTES:
+            if content_length > max_body:
                 writer.write(_format_http_response(413, {"error": "payload too large"}))
                 await writer.drain()
                 return
@@ -596,6 +1168,10 @@ async def _handle_asyncio_connection(
                 default_guild_id=default_guild_id,
                 default_members_intent=default_members_intent,
                 channel_resolver=resolver,
+                eval_token=eval_token,
+                idempotency_key=headers.get("idempotency-key"),
+                config=config,
+                eval_runner=eval_runner,
             )
         except Exception:
             log.exception("Internal API request failed")
@@ -614,8 +1190,11 @@ async def _handle_asyncio_connection(
 def _build_aiohttp_app(
     store: Store,
     default_repository: str,
-    expected_token: str,
+    expected_token: str | None,
     *,
+    eval_token: str | None = None,
+    config: Config | None = None,
+    eval_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     default_guild_id: str | None = None,
     default_members_intent: bool = False,
     channel_resolver_getter: Callable[[], Callable[[str, str], str | None] | None] | None = None,
@@ -623,14 +1202,21 @@ def _build_aiohttp_app(
     from aiohttp import web
 
     async def handle_any(request: Any) -> Any:
+        req_path = urlsplit(request.raw_path or "/").path or "/"
         auth_header = request.headers.get("Authorization")
-        if not verify_bearer_token(auth_header, expected_token):
+        if not verify_internal_auth(
+            auth_header,
+            path=req_path,
+            internal_token=expected_token,
+            eval_token=eval_token,
+        ):
             return web.Response(
                 status=401,
                 body=_encode_json_body({"error": "unauthorized"}),
                 content_type="application/json",
                 headers=_SECURITY_HEADERS,
             )
+        max_body = _max_body_bytes_for_path(req_path)
         raw_cl = request.headers.get("Content-Length")
         if raw_cl is not None:
             try:
@@ -649,7 +1235,7 @@ def _build_aiohttp_app(
                     content_type="application/json",
                     headers=_SECURITY_HEADERS,
                 )
-            if cl_value > MAX_BODY_BYTES:
+            if cl_value > max_body:
                 return web.Response(
                     status=413,
                     body=_encode_json_body({"error": "payload too large"}),
@@ -659,6 +1245,13 @@ def _build_aiohttp_app(
         try:
             body = await request.read()
         except web.HTTPRequestEntityTooLarge:
+            return web.Response(
+                status=413,
+                body=_encode_json_body({"error": "payload too large"}),
+                content_type="application/json",
+                headers=_SECURITY_HEADERS,
+            )
+        if len(body) > max_body:
             return web.Response(
                 status=413,
                 body=_encode_json_body({"error": "payload too large"}),
@@ -679,6 +1272,10 @@ def _build_aiohttp_app(
                 default_guild_id=default_guild_id,
                 default_members_intent=default_members_intent,
                 channel_resolver=resolver,
+                eval_token=eval_token,
+                idempotency_key=request.headers.get("Idempotency-Key"),
+                config=config,
+                eval_runner=eval_runner,
             )
         except Exception:
             log.exception("Internal API request failed")
@@ -690,7 +1287,7 @@ def _build_aiohttp_app(
             headers=_SECURITY_HEADERS,
         )
 
-    app = web.Application(client_max_size=MAX_BODY_BYTES)
+    app = web.Application(client_max_size=max(MAX_BODY_BYTES, MAX_EVAL_BODY_BYTES))
     app.router.add_route("*", "/{tail:.*}", handle_any)
     return app
 
@@ -746,11 +1343,13 @@ def start_internal_api_server(
     loop: asyncio.AbstractEventLoop | None = None,
     prefer_aiohttp: bool = True,
     channel_resolver: Callable[[str, str], str | None] | None = None,
+    eval_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> InternalAPIServer:
     """Start the internal HTTP API on the worker's asyncio loop."""
-    token = (config.internal_api_token or "").strip()
-    if not token:
-        raise ValueError("INTERNAL_API_TOKEN must be set to start the internal API")
+    token = (config.internal_api_token or "").strip() or None
+    eval_token = (getattr(config, "aria_eval_token", None) or "").strip() or None
+    if not token and not eval_token:
+        raise ValueError("INTERNAL_API_TOKEN or ARIA_EVAL_TOKEN must be set to start the internal API")
 
     bind_port = config.internal_api_port if port is None else int(port)
     target_loop = loop or get_shared_loop()
@@ -769,6 +1368,9 @@ def start_internal_api_server(
             active_store,
             config.github_repository,
             token,
+            eval_token=eval_token,
+            config=config,
+            eval_runner=eval_runner,
             default_guild_id=default_guild_id,
             default_members_intent=default_members_intent,
             channel_resolver_getter=lambda: resolver_holder[0],
@@ -803,6 +1405,9 @@ def start_internal_api_server(
                 store=active_store,
                 default_repository=config.github_repository,
                 expected_token=token,
+                eval_token=eval_token,
+                config=config,
+                eval_runner=eval_runner,
                 default_guild_id=default_guild_id,
                 default_members_intent=default_members_intent,
                 channel_resolver_getter=lambda: resolver_holder[0],
@@ -857,8 +1462,8 @@ def start_internal_api_if_configured(
     config: Config,
     store: Store | None = None,
 ) -> InternalAPIServer | None:
-    """Start the internal API server only when ``INTERNAL_API_TOKEN`` is set."""
-    if not config.internal_api_token:
+    """Start the internal API server when ``INTERNAL_API_TOKEN`` or ``ARIA_EVAL_TOKEN`` is set."""
+    if not config.internal_api_token and not getattr(config, "aria_eval_token", None):
         return None
     try:
         return start_internal_api_server(config, store=store)

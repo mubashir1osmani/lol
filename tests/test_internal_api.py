@@ -15,10 +15,12 @@ from aria.core.internal_api import (
     MAX_BODY_BYTES,
     build_pr_queue_snapshot,
     dispatch_internal_request,
+    parse_eval_input,
     start_internal_api_if_configured,
     start_internal_api_server,
     stop_internal_api_server,
     verify_bearer_token,
+    verify_internal_auth,
 )
 from aria.core.store import Store
 from dashboard.server.todo import load_discord_todo_from_worker
@@ -586,6 +588,480 @@ class WorkerClientMockTests(unittest.TestCase):
         self.addCleanup(mem.close)
         snap = build_pr_queue_snapshot(mem, _REPO)
         self.assertEqual(snap["items"], [])
+
+
+_EVAL_TOKEN = "aria-eval-secret-token-98765"
+
+
+class InternalEvalEndpointTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.close)
+        self.now = lambda: datetime(2026, 12, 4, 1, 15, tzinfo=timezone.utc)
+
+    def test_config_and_auth_for_internal_and_eval_tokens(self) -> None:
+        cfg = get_config(_base_env(INTERNAL_API_TOKEN=_TOKEN, ARIA_EVAL_TOKEN=_EVAL_TOKEN))
+        self.assertEqual(cfg.aria_eval_token, _EVAL_TOKEN)
+        self.assertNotIn(_EVAL_TOKEN, repr(cfg))
+
+        for bad_token in ("short", "has space"):
+            with self.subTest(bad_token=bad_token), self.assertRaises(ValueError):
+                get_config(_base_env(ARIA_EVAL_TOKEN=bad_token))
+
+        # INTERNAL_API_TOKEN works on /internal/eval even when ARIA_EVAL_TOKEN is unset.
+        self.assertTrue(
+            verify_internal_auth(
+                f"Bearer {_TOKEN}",
+                path="/internal/eval",
+                internal_token=_TOKEN,
+                eval_token=None,
+            )
+        )
+        # ARIA_EVAL_TOKEN works on /internal/eval, but NOT on other /internal/* routes.
+        self.assertTrue(
+            verify_internal_auth(
+                f"Bearer {_EVAL_TOKEN}",
+                path="/internal/eval",
+                internal_token=_TOKEN,
+                eval_token=_EVAL_TOKEN,
+            )
+        )
+        self.assertFalse(
+            verify_internal_auth(
+                f"Bearer {_EVAL_TOKEN}",
+                path="/internal/claims",
+                internal_token=_TOKEN,
+                eval_token=_EVAL_TOKEN,
+            )
+        )
+        self.assertFalse(
+            verify_internal_auth(
+                f"Bearer {_EVAL_TOKEN}",
+                path="/internal/pr-queue",
+                internal_token=_TOKEN,
+                eval_token=_EVAL_TOKEN,
+            )
+        )
+
+        # Missing / wrong bearer rejected on /internal/eval.
+        for bad_auth in (None, "", "Bearer wrong-token", _EVAL_TOKEN):
+            status, body = dispatch_internal_request(
+                self.store,
+                _REPO,
+                _TOKEN,
+                eval_token=_EVAL_TOKEN,
+                method="POST",
+                target="/internal/eval",
+                authorization=bad_auth,
+                body=b'{"input":"hello"}',
+                now=self.now,
+            )
+            self.assertEqual(status, 401)
+            self.assertEqual(body, {"error": "unauthorized"})
+
+        # Non-POST method rejected with 405.
+        status, _ = dispatch_internal_request(
+            self.store,
+            _REPO,
+            _TOKEN,
+            eval_token=_EVAL_TOKEN,
+            method="GET",
+            target="/internal/eval",
+            authorization=f"Bearer {_EVAL_TOKEN}",
+            now=self.now,
+        )
+        self.assertEqual(status, 405)
+
+    def test_parse_eval_input_handles_pr_review_and_support_shapes(self) -> None:
+        p1 = parse_eval_input(
+            json.dumps({"repository": "BerriAI/litellm", "pr_number": 40655}),
+            default_repository=_REPO,
+        )
+        self.assertEqual(p1["mode"], "pr_review")
+        self.assertEqual(p1["pr_numbers"], [40655])
+        self.assertEqual(p1["repository"], "BerriAI/litellm")
+
+        p2 = parse_eval_input(
+            json.dumps({
+                "repository": "BerriAI/litellm",
+                "pr_numbers": [56004],
+                "thread_id": "1578059371357675610",
+                "content": "please review #56004",
+            }),
+            default_repository=_REPO,
+        )
+        self.assertEqual(p2["mode"], "pr_review")
+        self.assertEqual(p2["pr_numbers"], [56004])
+        self.assertEqual(p2["content"], "please review #56004")
+
+        p3 = parse_eval_input(
+            "PR #56004: Add compression unit tests\nFiles: tests/unit/compression/test_compress.py",
+            default_repository=_REPO,
+        )
+        self.assertEqual(p3["mode"], "pr_review")
+        self.assertEqual(p3["pr_numbers"], [56004])
+
+        p4 = parse_eval_input(
+            "Hey team, I'm still getting No module named 'prisma.builder' on proxy startup in 1.112.1.",
+            default_repository=_REPO,
+        )
+        self.assertEqual(p4["mode"], "support")
+        self.assertIn("prisma.builder", p4["question"])
+
+    def test_eval_pr_review_needs_work_matches_verdict_and_has_no_side_effects(self) -> None:
+        from unittest import mock
+        from aria.pr_review.citations import render_verdict_reply
+        from aria.pr_review.review_agent import AgentResult
+        from aria.pr_review.reviews import VERDICT_NEEDS_WORK
+
+        cfg = get_config(_base_env(INTERNAL_API_TOKEN=_TOKEN, ARIA_EVAL_TOKEN=_EVAL_TOKEN))
+        reply_struct = {
+            "repository": "BerriAI/litellm",
+            "number": 56004,
+            "verdict": VERDICT_NEEDS_WORK,
+            "findings": [
+                {
+                    "path": "tests/unit/compression/test_compress.py",
+                    "line": 274,
+                    "side": "RIGHT",
+                    "text": (
+                        "Avoid bare `cast(str, ...)` in tests (LIT006 increased 0 -> 3); "
+                        "narrow the value with an `isinstance(..., str)` check instead."
+                    ),
+                    "link": (
+                        "https://github.com/BerriAI/litellm/pull/56004/files"
+                        "#diff-1111111111111111111111111111111111111111111111111111111111111111R274"
+                    ),
+                }
+            ],
+            "gate_reasons": ["CI is waiting on maintainer approval."],
+            "other_bullets": [],
+            "reviewer_notes": [],
+            "review_incomplete": False,
+            "reviewed_files": [],
+            "praise": "",
+        }
+        rendered_body = render_verdict_reply(reply_struct)
+        fake_result = AgentResult(
+            text="done",
+            verdict=VERDICT_NEEDS_WORK,
+            verdict_posted=True,
+            ready=False,
+            findings=list(reply_struct["findings"]),
+            bullets=[reply_struct["findings"][0]["text"]],
+            head_sha="a" * 40,
+            pr_title="Add compression tests",
+            model_used="anthropic/claude-sonnet-5-5",
+            posted_body=rendered_body,
+            reply=reply_struct,
+        )
+
+        seen_calls: list[dict] = []
+
+        def fake_run_review_session(eval_cfg, eval_store, number, thread_id, **kwargs):
+            seen_calls.append({
+                "number": number,
+                "post_to_discord": kwargs.get("post_to_discord"),
+                "dry_run": eval_cfg.review_dry_run,
+                "actor_token": eval_cfg.github_actor_token,
+                "role_id": eval_cfg.review_maintainer_role_id,
+                "e2e": eval_cfg.e2e_sandbox_enabled,
+            })
+            return fake_result
+
+        req_body = json.dumps({
+            "input": json.dumps({
+                "repository": "BerriAI/litellm",
+                "pr_numbers": [56004],
+                "thread_id": "1578059371357675610",
+                "content": "can you review #56004?",
+            }),
+            "request_id": "trial-1-case-56004",
+        }).encode("utf-8")
+
+        with (
+            mock.patch("aria.pr_review.review_agent.run_review_session", side_effect=fake_run_review_session),
+            mock.patch("aria.core.api.post_message", side_effect=AssertionError("must not post to Discord")),
+            mock.patch("aria.core.api.edit_message", side_effect=AssertionError("must not edit Discord")),
+            mock.patch("aria.core.api.start_public_thread", side_effect=AssertionError("must not create Discord thread")),
+            mock.patch("aria.pr_review.triggers.apply_triggers", side_effect=AssertionError("must not trigger bots")),
+        ):
+            status, payload = dispatch_internal_request(
+                self.store,
+                _REPO,
+                _TOKEN,
+                eval_token=_EVAL_TOKEN,
+                config=cfg,
+                method="POST",
+                target="/internal/eval",
+                authorization=f"Bearer {_EVAL_TOKEN}",
+                idempotency_key="idem-56004",
+                body=req_body,
+                now=self.now,
+            )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(len(seen_calls), 1)
+        self.assertFalse(seen_calls[0]["post_to_discord"])
+        self.assertTrue(seen_calls[0]["dry_run"])
+        self.assertIsNone(seen_calls[0]["actor_token"])
+        self.assertIsNone(seen_calls[0]["role_id"])
+        self.assertFalse(seen_calls[0]["e2e"])
+
+        self.assertIsInstance(payload.get("output"), str)
+        self.assertTrue(payload["output"].strip())
+        parsed_out = json.loads(payload["output"])
+        self.assertEqual(parsed_out["verdict"], VERDICT_NEEDS_WORK)
+        self.assertFalse(parsed_out["ready"])
+        reply_lower = parsed_out["reply"].lower()
+        self.assertIn("pull/56004/files#diff-", reply_lower)
+        self.assertIn("r274", reply_lower)
+        self.assertIn("lit006", reply_lower)
+        self.assertNotIn("looks good", reply_lower)
+        self.assertNotIn("everything looks good", reply_lower)
+        self.assertNotIn("didn't spot any code issues", reply_lower)
+        # Production store was not mutated with review thread rows.
+        self.assertIsNone(self.store.review_thread("BerriAI/litellm", 56004))
+
+    def test_eval_support_question_returns_reply_not_silent_with_sonnet_5_5(self) -> None:
+        import sys
+        import types
+        from unittest import mock
+
+        cfg = get_config(
+            _base_env(
+                INTERNAL_API_TOKEN=_TOKEN,
+                ARIA_EVAL_TOKEN=_EVAL_TOKEN,
+                REVIEW_MODEL="anthropic/claude-sonnet-5-5",
+            )
+        )
+        # Populate cached KB in self.store so no live network fetch happens.
+        now_iso = datetime.now(timezone.utc).isoformat()
+        self.store.save_kb_documents(
+            [
+                {
+                    "doc_id": "docs:prisma",
+                    "source": "docs",
+                    "title": "Proxy Server Prisma Setup and Troubleshooting",
+                    "url": "https://docs.litellm.ai/docs/proxy/deploy",
+                    "content": (
+                        "If LiteLLM proxy crashes on startup with No module named 'prisma.builder' "
+                        "or prisma_engine.py errors after upgrading, run `prisma generate` inside "
+                        "the venv or reinstall `litellm[proxy]` so the Prisma Python client matches."
+                    ),
+                    "fetched_at": now_iso,
+                }
+            ]
+        )
+        self.store.kb_meta_set("last_refreshed_at", now_iso)
+
+        prisma_question = (
+            "Hey team, I'm still getting the major Prisma error that stopped me upgrading to "
+            "1.111 in 1.112.1. pip install into a venv, Python 3.12, prisma 0.15.0, Postgres. "
+            "Same error from prisma_engine.py, No module named 'prisma.builder', and the proxy "
+            "just crash-loops on startup. Migrations ran fine, it's only the startup that breaks."
+        )
+
+        class _FakeUnsupportedParamsError(Exception):
+            pass
+
+        def fake_responses(**kwargs):
+            if "temperature" in kwargs and "claude-sonnet-5-5" in str(kwargs.get("model") or ""):
+                raise _FakeUnsupportedParamsError(
+                    "claude-sonnet-5-5 does not support temperature=0.2. Only temperature=1 is supported."
+                )
+            return types.SimpleNamespace(
+                id="resp_eval_prisma_1",
+                output_text=json.dumps({
+                    "action": "reply",
+                    "confidence": 0.9,
+                    "reply": (
+                        "run `prisma generate` inside your venv (or reinstall `litellm[proxy]`) "
+                        "so the prisma client matches the engine. "
+                        "https://docs.litellm.ai/docs/proxy/deploy"
+                    ),
+                    "citations": ["https://docs.litellm.ai/docs/proxy/deploy"],
+                }),
+                usage=None,
+            )
+
+        fake_litellm = types.SimpleNamespace(responses=fake_responses)
+        req_body = json.dumps({
+            "input": json.dumps({"question": prisma_question, "tier": "COMPLEX"}),
+            "request_id": "trial-support-prisma-1",
+        }).encode("utf-8")
+
+        with (
+            mock.patch.dict(sys.modules, {"litellm": fake_litellm}),
+            mock.patch("aria.support.support_agent.fetch_docs_text", return_value=""),
+            mock.patch("aria.core.api.post_message", side_effect=AssertionError("must not post to Discord")),
+            mock.patch("aria.support.support_agent.post_message", side_effect=AssertionError("must not post to Discord")),
+        ):
+            status, payload = dispatch_internal_request(
+                self.store,
+                _REPO,
+                _TOKEN,
+                eval_token=_EVAL_TOKEN,
+                config=cfg,
+                method="POST",
+                target="/internal/eval",
+                authorization=f"Bearer {_TOKEN}",
+                idempotency_key="idem-support-prisma-1",
+                body=req_body,
+                now=self.now,
+            )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(payload.get("mode"), "support")
+        self.assertEqual(payload.get("action"), "reply")
+        self.assertIsInstance(payload.get("output"), str)
+        self.assertIn("prisma generate", payload["output"])
+        self.assertIn("https://docs.litellm.ai/docs/proxy/deploy", payload["output"])
+
+    def test_eval_deduplicates_idempotency_key_and_request_id_over_http(self) -> None:
+        import threading
+
+        calls = 0
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_runner(parsed: dict) -> dict:
+            nonlocal calls
+            calls += 1
+            started.set()
+            release.wait(timeout=5.0)
+            return {
+                "output": json.dumps({
+                    "verdict": "needs work",
+                    "reply": "needs work\n\n- tests/unit/compression/test_compress.py:274 fix bare cast.",
+                }),
+                "mode": parsed["mode"],
+                "verdict": "needs work",
+            }
+
+        # Concurrent requests with the same Idempotency-Key run the pipeline only once.
+        req_body = json.dumps({
+            "input": json.dumps({"repository": _REPO, "pr_number": 56004}),
+            "request_id": "req-dup-1",
+        }).encode("utf-8")
+
+        results: list[tuple[int, dict]] = []
+
+        def worker() -> None:
+            res = dispatch_internal_request(
+                self.store,
+                _REPO,
+                _TOKEN,
+                eval_token=_EVAL_TOKEN,
+                method="POST",
+                target="/internal/eval",
+                authorization=f"Bearer {_EVAL_TOKEN}",
+                idempotency_key="idem-dup-1",
+                body=req_body,
+                now=self.now,
+                eval_runner=slow_runner,
+            )
+            results.append(res)
+
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        self.assertTrue(started.wait(timeout=2.0))
+        t2.start()
+        release.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+        self.assertEqual(calls, 1)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0][0], 200)
+        self.assertEqual(results[1][0], 200)
+        self.assertEqual(results[0][1]["output"], results[1][1]["output"])
+
+        # Subsequent retry matching only request_id (different/absent Idempotency-Key) also dedupes!
+        status3, payload3 = dispatch_internal_request(
+            self.store,
+            _REPO,
+            _TOKEN,
+            eval_token=_EVAL_TOKEN,
+            method="POST",
+            target="/internal/eval",
+            authorization=f"Bearer {_TOKEN}",
+            body=req_body,
+            now=self.now,
+            eval_runner=slow_runner,
+        )
+        self.assertEqual(status3, 200)
+        self.assertEqual(calls, 1)
+        self.assertEqual(payload3["output"], results[0][1]["output"])
+
+        # End-to-end HTTP test using ARIA_EVAL_TOKEN only (no INTERNAL_API_TOKEN set).
+        http_calls = 0
+
+        def http_runner(parsed: dict) -> dict:
+            nonlocal http_calls
+            http_calls += 1
+            return {"output": f"reply for {parsed['question']}", "mode": "support"}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_eval_only = get_config(
+                _base_env(
+                    ARIA_EVAL_TOKEN=_EVAL_TOKEN,
+                    ROLES_DB_PATH=f"{tmpdir}/eval.db",
+                )
+            )
+            server = start_internal_api_server(
+                cfg_eval_only,
+                host="127.0.0.1",
+                port=0,
+                prefer_aiohttp=False,
+                eval_runner=http_runner,
+            )
+            self.addCleanup(stop_internal_api_server, server)
+
+            def _http_post(path: str, headers: dict[str, str], payload_obj: dict) -> tuple[int, dict]:
+                conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5.0)
+                try:
+                    raw = json.dumps(payload_obj).encode("utf-8")
+                    hdrs = {"Content-Type": "application/json", **headers}
+                    conn.request("POST", path, body=raw, headers=hdrs)
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            # Unauthenticated -> 401
+            st_unauth, _ = _http_post("/internal/eval", {}, {"input": "how do fallbacks work?"})
+            self.assertEqual(st_unauth, 401)
+
+            # ARIA_EVAL_TOKEN cannot access /internal/claims -> 401
+            st_claims, _ = _http_post(
+                "/internal/claims",
+                {"Authorization": f"Bearer {_EVAL_TOKEN}"},
+                {"number": 1, "claimed_by": "test"},
+            )
+            self.assertEqual(st_claims, 401)
+
+            # Authenticated POST /internal/eval with Idempotency-Key -> 200 & deduped on retry
+            hdrs = {
+                "Authorization": f"Bearer {_EVAL_TOKEN}",
+                "Idempotency-Key": "http-trial-key-1",
+            }
+            st1, body1 = _http_post(
+                "/internal/eval",
+                hdrs,
+                {"input": "how do fallbacks work?", "request_id": "http-req-1"},
+            )
+            st2, body2 = _http_post(
+                "/internal/eval",
+                hdrs,
+                {"input": "how do fallbacks work?", "request_id": "http-req-1"},
+            )
+            self.assertEqual(st1, 200)
+            self.assertEqual(st2, 200)
+            self.assertEqual(body1["output"], "reply for how do fallbacks work?")
+            self.assertEqual(body1["output"], body2["output"])
+            self.assertEqual(http_calls, 1)
 
 
 if __name__ == "__main__":

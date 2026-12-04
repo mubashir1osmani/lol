@@ -348,6 +348,14 @@ CREATE TABLE IF NOT EXISTS pr_claims (
     PRIMARY KEY (repository, number)
 );
 
+CREATE TABLE IF NOT EXISTS eval_idempotency (
+    idempotency_key TEXT PRIMARY KEY,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS eval_idempotency_created_at
+    ON eval_idempotency (created_at);
+
 CREATE TABLE IF NOT EXISTS insights_daily (
     guild_id TEXT NOT NULL,
     day TEXT NOT NULL,
@@ -3313,6 +3321,58 @@ class Store:
             }
             for row in rows
         ]
+
+    def get_eval_response(self, key: str) -> dict | None:
+        """Return a cached eval response dict for ``key``, or None if unseen."""
+        clean_key = (key or "").strip()
+        if not clean_key:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT response_json FROM eval_idempotency WHERE idempotency_key = ?",
+                (clean_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            decoded = json.loads(row["response_json"])
+        except (TypeError, ValueError):
+            return None
+        return decoded if isinstance(decoded, dict) else None
+
+    def save_eval_response(
+        self,
+        key: str,
+        response: dict,
+        created_at: str,
+        *,
+        max_entries: int = 2000,
+    ) -> None:
+        """Persist a completed eval response for idempotent retries, keeping the table bounded."""
+        clean_key = (key or "").strip()
+        if not clean_key or not isinstance(response, dict):
+            return
+        encoded = json.dumps(response, separators=(",", ":"), ensure_ascii=False)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO eval_idempotency (idempotency_key, response_json, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (clean_key, encoded, created_at),
+            )
+            if max_entries > 0:
+                self._conn.execute(
+                    """
+                    DELETE FROM eval_idempotency
+                    WHERE idempotency_key IN (
+                        SELECT idempotency_key FROM eval_idempotency
+                        ORDER BY created_at DESC
+                        LIMIT -1 OFFSET ?
+                    )
+                    """,
+                    (int(max_entries),),
+                )
 
     @staticmethod
     def _review_key(repository: str, number: int) -> None:

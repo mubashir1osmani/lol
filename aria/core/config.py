@@ -189,6 +189,7 @@ class Config:
     e2e_sweep_interval_seconds: int = 3600
     e2e_judge_model: str = ""
     internal_api_token: str | None = field(default=None, repr=False)
+    aria_eval_token: str | None = field(default=None, repr=False)
     internal_api_port: int = 10000
     kg_enabled: bool = False
     kg_db_path: str = ".data/litellm_kg.db"
@@ -341,8 +342,12 @@ def get_config(env: dict[str, str] | None = None) -> Config:
     internal_api_token = (
         _secret("INTERNAL_API_TOKEN", values, minimum=8) if raw_internal_token else None
     )
+    raw_eval_token = values.get("ARIA_EVAL_TOKEN", "").strip()
+    aria_eval_token = (
+        _secret("ARIA_EVAL_TOKEN", values, minimum=8) if raw_eval_token else None
+    )
     internal_api_port = _bounded_int(values, "INTERNAL_API_PORT", 10000, 1, 65535)
-    if internal_api_token and bind_port == internal_api_port:
+    if (internal_api_token or aria_eval_token) and bind_port == internal_api_port:
         bind_port = _resolve_http_port_collision(values, internal_api_port)
     kg_enabled = _flag(values, "KG_ENABLED", False)
     kg_db_path = values.get("KG_DB_PATH", "").strip() or ".data/litellm_kg.db"
@@ -469,6 +474,7 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         e2e_sweep_interval_seconds=e2e_sweep_interval_seconds,
         e2e_judge_model=e2e_judge_model,
         internal_api_token=internal_api_token,
+        aria_eval_token=aria_eval_token,
         internal_api_port=internal_api_port,
         kg_enabled=kg_enabled,
         kg_db_path=kg_db_path,
