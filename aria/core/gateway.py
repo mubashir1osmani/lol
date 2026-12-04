@@ -51,7 +51,7 @@ from aria.pr_review.review_feedback import (
 from aria.engagement.roles_sync import log_roles_daily_boot_status, rehydrate_grants_from_discord
 from aria.core.store import Store
 from aria.support.support_agent import is_support_channel_allowed
-from aria.engagement.weekly import log_weekly_boot_status
+from aria.engagement.weekly import log_weekly_boot_status, run_weekly_repost_once
 
 
 DEFAULT_BOT_STATUS_TEXT = "skedaddling 🏃‍♂️"
@@ -560,7 +560,8 @@ def _start_insights_snapshot_task(client, config: Config, store: Store | None):
 def _start_weekly_task(discord, client, config, store):
     """Check every 60s so Render restarts before or after scheduled runs never miss or double-post."""
     roles_daily = bool(config.contributor_roles_enabled)
-    if store is None or (not config.merged_weekly_enabled and not roles_daily):
+    weekly_repost = bool(config.weekly_repost_once)
+    if store is None or (not config.merged_weekly_enabled and not roles_daily and not weekly_repost):
         return None
     from discord.ext import tasks
 
@@ -596,6 +597,18 @@ def _start_weekly_task(discord, client, config, store):
         loop = asyncio.get_running_loop()
         if config.merged_weekly_enabled:
             await asyncio.to_thread(log_weekly_boot_status, config, store, guild=guild)
+        if weekly_repost:
+            try:
+                await asyncio.to_thread(
+                    run_weekly_repost_once,
+                    config,
+                    store,
+                    guild=guild,
+                    loop=loop,
+                    once_per_boot=True,
+                )
+            except Exception:
+                logging.exception("Boot one-shot weekly repost failed")
         if roles_daily:
             await asyncio.to_thread(log_roles_daily_boot_status, config, store)
             try:
