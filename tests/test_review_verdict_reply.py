@@ -138,15 +138,17 @@ class VerdictAwareRenderingTests(unittest.TestCase):
         self.assertEqual(render_verdict_reply({"verdict": VERDICT_LOOKS_GOOD}), APPROVAL_TEXT)
         cut = render_verdict_reply({"verdict": VERDICT_LOOKS_GOOD, "review_incomplete": True, "reviewed_files": ["a.py"]})
         self.assertNotIn("looks good", cut.lower())
-        self.assertEqual(cut, "Thank you for the PR! I focused on `a.py` and didn't spot any code issues there.")
+        self.assertNotIn("didn't spot any code issues", cut.lower())
+        self.assertEqual(cut, "Thank you for the PR! I focused on `a.py`, and this still needs another look before a maintainer can take it.")
 
     def test_gate_only_needs_work_gets_holding_message(self) -> None:
         text = render_verdict_reply({"verdict": VERDICT_NEEDS_WORK, "gate_reasons": list(GATE_51974)})
         self.assertEqual(
             text,
-            "Thank you for the PR! I didn't spot any code issues in what I read. "
-            "It's waiting on CI approval and bot reviews from greptile and veria before a maintainer can take it.",
+            "Thank you for the PR! It's waiting on CI approval and bot reviews from greptile and veria before a maintainer can take it.",
         )
+        self.assertNotIn("didn't spot any code issues", text.lower())
+        self.assertNotIn("looks good", text.lower())
         self.assertTrue(reply_matches_verdict(text, {"verdict": VERDICT_NEEDS_WORK})[0])
 
     def test_partial_review_names_focus_files_without_limit_talk(self) -> None:
@@ -160,11 +162,12 @@ class VerdictAwareRenderingTests(unittest.TestCase):
         self.assertEqual(
             text,
             "Thank you for the PR! I focused on `litellm/router_rust/invoke/streaming.py` and "
-            "`litellm/router_utils/cooldown_handlers.py` and didn't spot any code issues there. "
+            "`litellm/router_utils/cooldown_handlers.py`. "
             "It's still waiting on CI approval and bot reviews from greptile and veria before a maintainer can take it.",
         )
         self.assertFalse(mentions_review_limits(text))
         self.assertNotIn("looks good", text.lower())
+        self.assertNotIn("didn't spot any code issues", text.lower())
         self.assertTrue(reply_matches_verdict(text, reply)[0])
 
     def test_partial_review_with_findings_has_no_maintainer_handoff(self) -> None:
@@ -362,10 +365,11 @@ class SubmitVerdictCitationTests(unittest.TestCase):
         self.assertEqual(
             body,
             "Thank you for the PR! I focused on `litellm/router_rust/invoke/streaming.py` and "
-            "`litellm/router_utils/cooldown_handlers.py` and didn't spot any code issues there. "
+            "`litellm/router_utils/cooldown_handlers.py`. "
             "It's still waiting on CI approval and bot reviews from greptile and veria before a maintainer can take it.",
         )
         self.assertFalse(mentions_review_limits(body))
+        self.assertNotIn("didn't spot any code issues", body.lower())
         self.assertNotIn("health.py", body)
 
         # Same result through the plan path (collect -> compose -> post), with compose's draft.
@@ -422,8 +426,223 @@ class FindingsCountTests(unittest.TestCase):
         self.assertEqual(pr_attrs[0]["review.status_items_count"], 3)
         posted = post.call_args_list[0].args[2]["content"]
         self.assertNotIn("looks good", posted.lower())
+        self.assertNotIn("didn't spot any code issues", posted.lower())
         self.assertIn("waiting on CI approval", posted)
         self.assertEqual(result["status"], "posted")
+
+
+class ProductionFailureTraceRegressions(unittest.TestCase):
+    """Regressions for PR #56004 (dropped LIT006 lint finding) and PR #40655 (.md house rule)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(os.path.join(self.tmp.name, "t.db"))
+        self.config = _config(os.path.join(self.tmp.name, "t.db"))
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _ctx(self, number: int, files: list[dict]) -> ReviewContext:
+        ctx = ReviewContext(
+            config=self.config,
+            store=self.store,
+            number=number,
+            thread_id="1578059371357675610",
+            post_to_discord=False,
+        )
+        ctx.files = list(files)
+        ctx.snapshot = _snapshot(number)
+        return ctx
+
+    def test_56004_lit006_finding_kept_with_suppression_rule_quote_or_paraphrase(self) -> None:
+        """PR #56004: verified LIT006 0 -> 3 finding must not be dropped when rule quotes # cast-ok or paraphrases."""
+        test_path = "tests/unit/compression/test_compress.py"
+        patch = (
+            "@@ -270,3 +270,7 @@ def test_compress_payload():\n"
+            "     payload = build()\n"
+            "+    a = cast(str, payload['a'])\n"
+            "+    b = cast(str, payload['b'])\n"
+            "+    c = cast(str, payload['c'])\n"
+            "     assert a and b and c\n"
+        )
+        files = [{"filename": test_path, "status": "modified", "patch": patch}]
+        head_text = "\n" * 270 + (
+            "    payload = build()\n"
+            "    a = cast(str, payload['a'])\n"
+            "    b = cast(str, payload['b'])\n"
+            "    c = cast(str, payload['c'])\n"
+            "    assert a and b and c\n"
+        )
+        rules_corpus = (
+            "litellm/scripts/check_type_discipline.py\n"
+            "LIT006: Avoid bare typing.cast() calls. Suppress with `# cast-ok: <reason>` when justified.\n"
+        )
+        lint_deltas = {
+            test_path: {
+                "path": test_path,
+                "counts": {"LIT006": {"base": 0, "head": 3, "delta": 3}},
+                "increased": {"LIT006": {"base": 0, "head": 3, "delta": 3}},
+            }
+        }
+        gate_56004 = (
+            "github actions awaiting maintainer approval (workflow runs action_required)",
+            "cursor[bot] has not reviewed this pr",
+            "greptile-apps[bot] has not reviewed this pr",
+            "veria-ai[bot] has not reviewed this pr",
+        )
+        finding_text = (
+            "New tests add three bare cast(str, ...) calls which raise LIT006 from 0 to 3; "
+            "use narrow assertions or add `# cast-ok: <reason>` on each call."
+        )
+
+        # Case 1: quoted rule text includes "Suppress with `# cast-ok: <reason>`"
+        # Case 2: paraphrased rule text is not a verbatim substring of rules_corpus
+        for rule_quote, delta_evidence in (
+            (
+                "litellm/scripts/check_type_discipline.py:42 LIT006: Avoid bare typing.cast(). Suppress with `# cast-ok: <reason>`",
+                "LIT006 base 0 -> head 3",
+            ),
+            (
+                "Bare cast() calls violate the repository type-discipline rule unless justified.",
+                {"counts": {"LIT006": {"base": 0, "head": 3, "delta": 3}}},
+            ),
+        ):
+            with self.subTest(rule_quote=rule_quote[:30]):
+                ctx = self._ctx(56004, files)
+                ctx.raw_file_cache[(test_path, "head")] = (head_text, None)
+                ctx.rules_corpus = rules_corpus
+                ctx.lint_deltas = dict(lint_deltas)
+                with mock.patch.object(review_agent, "assess_gate", return_value=_gate(gate_56004)):
+                    out = json.loads(tool_submit_verdict(ctx, {
+                        "verdict": VERDICT_NEEDS_WORK,
+                        "findings": [{
+                            "severity": "bug",
+                            "path": test_path,
+                            "line": 272,
+                            "text": finding_text,
+                            "evidence": {
+                                "quote": "a = cast(str, payload['a'])",
+                                "rule": rule_quote,
+                                "lint_delta": delta_evidence,
+                            },
+                        }],
+                    }))
+                self.assertFalse(out.get("resubmit_required", False))
+                self.assertEqual(out["verdict"], VERDICT_NEEDS_WORK)
+                self.assertEqual(out["dropped"], [])
+                self.assertEqual(len(ctx.verdict_findings), 1)
+                self.assertTrue(ctx.verdict_posted)
+                body = render_verdict_reply(ctx.verdict_reply)
+                expected_link = pr_diff_link(REPO, 56004, test_path, 272)
+                self.assertIn(expected_link, body)
+                self.assertIn("cast(str", body)
+                self.assertNotIn("looks good", body.lower())
+                self.assertNotIn("everything looks good", body.lower())
+                self.assertNotIn("didn't spot any code issues", body.lower())
+                self.assertFalse(mentions_review_limits(body))
+                ok, reason = reply_matches_verdict(body, ctx.verdict_reply)
+                self.assertTrue(ok, reason)
+
+    def test_40655_md_house_rule_stays_needs_work_and_blocks_approval_continuation(self) -> None:
+        """PR #40655: needs-work with .md house-rule finding must stay needs-work and never sound like approval."""
+        md_path = "litellm/router_strategy/complexity_router/README.md"
+        md_patch = (
+            "@@ -456,3 +456,5 @@ ## Notes\n"
+            " existing line\n"
+            "+added contributor note\n"
+            "+second note\n"
+        )
+        files = [{"filename": md_path, "status": "modified", "patch": md_patch}]
+        ctx = self._ctx(40655, files)
+        ctx.post_to_discord = True
+        posted_msgs: list[str] = []
+
+        def fake_post(_cid, _tok, payload, **_kw):
+            posted_msgs.append(payload["content"])
+            return {"id": f"msg-{len(posted_msgs)}", "channel_id": _cid}
+
+        with (
+            mock.patch.object(review_agent, "assess_gate", return_value=_gate()),
+            mock.patch.object(review_agent, "post_message", side_effect=fake_post),
+        ):
+            out = json.loads(tool_submit_verdict(ctx, {
+                "verdict": VERDICT_NEEDS_WORK,
+                "summary": "The code change looks correct.",
+                "findings": [{
+                    "severity": "suggestion",
+                    "path": md_path,
+                    "line": 457,
+                    "text": "Contributor PRs shouldn't add or change .md files; please revert the edits to README.md before merging.",
+                }],
+            }))
+            # A later model continuation trying to post or overwrite with approval wording is refused.
+            cont_post = json.loads(execute_tool(ctx, "post_message", {"content": "The code change looks correct."}))
+            cont_edit = json.loads(execute_tool(ctx, "update_message", {
+                "message_id": "msg-1",
+                "content": "Thank you for the PR! Everything looks good on my end.",
+            }))
+
+        self.assertEqual(out["verdict"], VERDICT_NEEDS_WORK)
+        self.assertFalse(out["ready"])
+        self.assertIn("error", cont_post)
+        self.assertIn("error", cont_edit)
+        self.assertEqual(len(posted_msgs), 1)
+        body = posted_msgs[0]
+        self.assertIn(pr_diff_link(REPO, 40655, md_path, 457), body)
+        self.assertIn("README.md", body)
+        for forbidden in ("looks good", "everything looks good", "didn't spot any code issues", "no code issues", "code change looks correct"):
+            self.assertNotIn(forbidden, body.lower())
+
+        # Compose self-check must also reject rewrites that say "The code change looks correct" or "didn't spot any code issues".
+        plan = ReviewPlan(intent="review", pr_numbers=(40655,), specific_asks=(), should_act=True, reason="t",
+                          model_id="t", source="t", raw_text="review 40655", user_id="")
+        outcome = PRReviewOutcome(
+            number=40655,
+            status="reviewed",
+            verdict=VERDICT_NEEDS_WORK,
+            ready=False,
+            bullets=tuple(out["reasons"]),
+            findings=list(ctx.verdict_findings),
+            reply=ctx.verdict_reply,
+        )
+        for bad_rewrite in (
+            "Thank you for the PR! The code change looks correct, just revert README.md.",
+            "Thank you for the PR! I didn't spot any code issues in what I read.",
+            "Thank you for the PR! Everything looks good on my end.",
+        ):
+            with mock.patch.dict(os.environ, NO_KEYS):
+                composed = compose_consolidated_review(
+                    SimpleNamespace(),
+                    plan,
+                    [outcome],
+                    complete_fn=lambda *_a, _r=bad_rewrite, **_k: _r,
+                )
+            self.assertFalse(composed.self_check_passed, bad_rewrite)
+            self.assertIn(pr_diff_link(REPO, 40655, md_path, 457), composed.text)
+            self.assertNotIn("looks good", composed.text.lower())
+            self.assertNotIn("didn't spot any code issues", composed.text.lower())
+            self.assertNotIn("code change looks correct", composed.text.lower())
+
+    def test_40655_deterministic_md_other_bullet_ignores_approval_praise(self) -> None:
+        """Even when .md is caught deterministically with approval praise in summary, reply stays needs-work."""
+        reply = {
+            "verdict": VERDICT_NEEDS_WORK,
+            "findings": [],
+            "other_bullets": [
+                "litellm/router_strategy/complexity_router/README.md: no .md files in PRs. Remove this markdown file from the PR."
+            ],
+            "praise": "The code change looks good.",
+        }
+        body = render_verdict_reply(reply)
+        self.assertIn("README.md", body)
+        self.assertNotIn("looks good", body.lower())
+        self.assertNotIn("didn't spot any code issues", body.lower())
+        ok, why = reply_matches_verdict(body, reply)
+        self.assertTrue(ok, why)
+        # Self-check rejects a rewrite that drops README.md from other_bullets.
+        ok_dropped, _ = reply_matches_verdict("Thank you for the PR! Please update this PR before merging.", reply)
+        self.assertFalse(ok_dropped)
 
 
 if __name__ == "__main__":

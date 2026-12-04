@@ -537,5 +537,159 @@ class KBRankingAndCitationTests(unittest.TestCase):
         self.assertIn("router_settings", PROMPT)
 
 
+class SupportSonnetTemperatureRegressionTests(unittest.TestCase):
+    """Regression for Lens trace 89cfbafeb8d965ef36be2dadc45989ad (claude-sonnet-5-5 temperature error)."""
+
+    def setUp(self) -> None:
+        reset_support_cooldowns()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name) / "state.db")
+
+    def tearDown(self) -> None:
+        reset_support_cooldowns()
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_routed_prisma_support_question_on_claude_sonnet_5_5_omits_temperature_and_replies(self) -> None:
+        import sys
+        import types
+        from unittest import mock
+        from aria.pr_review.review_llm import responses_litellm
+        from aria.support.support_agent import handle_routed_message
+
+        class UnsupportedParamsError(Exception):
+            pass
+
+        seen_kwargs: list[dict] = []
+
+        def fake_litellm_responses(**kwargs):
+            seen_kwargs.append(dict(kwargs))
+            model_name = str(kwargs.get("model") or "")
+            if "claude-sonnet-5" in model_name and "temperature" in kwargs:
+                raise UnsupportedParamsError(
+                    "claude-sonnet-5-5 does not support temperature=0.2. Only temperature=1 is supported."
+                )
+            decision = {
+                "action": "reply",
+                "confidence": 0.88,
+                "reply": (
+                    "Run `prisma generate` against the proxy schema inside the venv (or install `litellm[proxy]` "
+                    "with a clean venv) so `prisma.builder` is generated before startup. "
+                    "https://docs.litellm.ai/docs/proxy/deploy"
+                ),
+                "citations": ["https://docs.litellm.ai/docs/proxy/deploy"],
+            }
+            return {
+                "id": "resp_prisma_1",
+                "output": [
+                    {
+                        "type": "function_call",
+                        "call_id": "call_prisma_1",
+                        "name": "submit_support_decision",
+                        "arguments": json.dumps(decision),
+                    }
+                ],
+            }
+
+        fake_litellm = types.ModuleType("litellm")
+        fake_litellm.responses = fake_litellm_responses
+
+        llms_txt = (
+            "# Proxy Server\n"
+            "- [Deploy LiteLLM Proxy](https://docs.litellm.ai/docs/proxy/deploy.md): "
+            "Install litellm proxy with Prisma and Postgres, run prisma generate to fix prisma_engine.py startup errors.\n"
+        )
+        doc_pages = {
+            "https://docs.litellm.ai/docs/proxy/deploy.md": (
+                "# Deploy LiteLLM Proxy\n"
+                "If `prisma_engine.py` fails on startup with `No module named 'prisma.builder'`, "
+                "run `prisma generate` inside your virtualenv against the LiteLLM `schema.prisma`."
+            )
+        }
+        kb = LiteLLMKnowledgeBase(
+            store=self.store,
+            llms_txt_fetcher=lambda: llms_txt,
+            blog_rss_fetcher=lambda: "",
+            readme_fetcher=lambda: "",
+            doc_page_fetcher=lambda url: doc_pages.get(url, ""),
+        )
+        kb.refresh()
+
+        cfg = Config(
+            discord_token="tok-test",
+            contributions_channel_id="111111111111111111",
+            announcements_channel_id="222222222222222222",
+            github_repository="BerriAI/litellm",
+            roles_db_path=str(Path(self.tmp.name) / "state.db"),
+            review_model="anthropic/claude-sonnet-5-5",
+            fast_model="anthropic/claude-haiku-4-5",
+        )
+        posted: list[tuple[str, str]] = []
+        message = {
+            "id": "1578100000000000001",
+            "guild_id": "222222222222222222",
+            "author": {"id": "777", "bot": False},
+            "content": (
+                "Hey team, I'm still getting the major Prisma error that stopped me upgrading to 1.111 in 1.112.1. "
+                "pip install into a venv, Python 3.12, prisma 0.15.0, Postgres. Same error from prisma_engine.py, "
+                "No module named 'prisma.builder', and the proxy just crash-loops on startup. "
+                "Migrations ran fine, it's only the startup that breaks."
+            ),
+        }
+        route_info = {
+            "target": "aria-support",
+            "intent": "support_question",
+            "jev_route": "support_question",
+            "should_reply": True,
+            "tier": "COMPLEX",
+            "reason": "should_reply=0.72 route=support_question",
+            "source": "jev",
+            "model": "jev-1.14.0",
+        }
+
+        with mock.patch.dict(sys.modules, {"litellm": fake_litellm}):
+            outcome = handle_routed_message(
+                cfg,
+                self.store,
+                "444444444444444444",
+                message,
+                kb=kb,
+                poster=lambda cid, body: (posted.append((cid, body)), {"id": "999001"})[1],
+                route_info=route_info,
+            )
+
+        self.assertEqual(outcome.action, "reply")
+        self.assertTrue(outcome.posted)
+        self.assertEqual(len(posted), 1)
+        self.assertIn("prisma generate", posted[0][1])
+        self.assertEqual(len(seen_kwargs), 1)
+        self.assertEqual(seen_kwargs[0]["model"], "anthropic/claude-sonnet-5-5")
+        self.assertNotIn("temperature", seen_kwargs[0])
+        self.assertTrue(seen_kwargs[0].get("drop_params"))
+
+        # Models that support custom temperature still receive it, and an unexpected
+        # UnsupportedParamsError for temperature retries once without temperature.
+        seen_kwargs.clear()
+        calls_for_future_model = {"n": 0}
+
+        def fake_future_model(**kwargs):
+            seen_kwargs.append(dict(kwargs))
+            calls_for_future_model["n"] += 1
+            if kwargs.get("model") == "anthropic/claude-future-6" and "temperature" in kwargs:
+                raise UnsupportedParamsError("claude-future-6 does not support temperature=0.2")
+            return {"id": "resp_ok", "output": [{"type": "output_text", "text": "ok"}]}
+
+        fake_litellm.responses = fake_future_model
+        with mock.patch.dict(sys.modules, {"litellm": fake_litellm}):
+            res_haiku = responses_litellm("anthropic/claude-haiku-4-5", "hi", temperature=0.2)
+            res_future = responses_litellm("anthropic/claude-future-6", "hi", temperature=0.2)
+
+        self.assertEqual(res_haiku.text, "ok")
+        self.assertEqual(res_future.text, "ok")
+        self.assertEqual(seen_kwargs[0]["temperature"], 0.2)
+        self.assertIn("temperature", seen_kwargs[1])
+        self.assertNotIn("temperature", seen_kwargs[2])
+
+
 if __name__ == "__main__":
     unittest.main()

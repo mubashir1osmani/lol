@@ -258,6 +258,41 @@ def _record_request_outcome(
         logging.warning("Could not update review_requests status for #%s (msg %s)", number, message_id)
 
 
+def _capture_posted_review_trace_if_configured(
+    config: Config,
+    store: Store,
+    *,
+    pr_number: int,
+    posted_body: str,
+    verdict: str = "",
+    title: str = "",
+    head_sha: str = "",
+    files: list | tuple | None = None,
+    model_used: str = "",
+    posted_message_id: str = "",
+) -> None:
+    """Capture a finished posted PR review trace into Lens dataset ``aria-pr-review-cases`` (fail-open)."""
+    if getattr(config, "review_dry_run", False):
+        return
+    try:
+        from aria.pr_review.review_feedback import capture_posted_review_trace
+
+        capture_posted_review_trace(
+            store,
+            pr_number=pr_number,
+            repository=config.github_repository,
+            posted_body=posted_body,
+            verdict=verdict,
+            title=title,
+            head_sha=head_sha,
+            files=files,
+            model_used=model_used,
+            posted_message_id=posted_message_id,
+        )
+    except Exception:
+        logging.warning("Posted review trace capture failed for #%s; review result preserved", pr_number, exc_info=True)
+
+
 def _trigger_e2e_if_enabled(
     config: Config,
     store: Store,
@@ -637,6 +672,18 @@ def _perform_review(
         )
         _record_request_outcome(store, repository, number, request_message_id, status="done", increment_attempts=True)
         if result.verdict_posted and primary_msg_id:
+            _capture_posted_review_trace_if_configured(
+                config,
+                store,
+                pr_number=number,
+                posted_body=getattr(result, "posted_body", "") or "",
+                verdict=verdict,
+                title=getattr(result, "pr_title", "") or "",
+                head_sha=getattr(result, "head_sha", "") or "",
+                files=getattr(result, "files", None),
+                model_used=getattr(result, "model_used", "") or "",
+                posted_message_id=primary_msg_id,
+            )
             _trigger_e2e_if_enabled(
                 config,
                 store,
@@ -2085,6 +2132,25 @@ def _execute_review_plan_body(
                 status="done", increment_attempts=True,
             )
             if posted_ids and not config.review_dry_run:
+                from aria.pr_review.review_planner import _pr_section
+
+                captured_body = (
+                    _pr_section(composed.text, outcome.number, ordered_prs)
+                    if len(ordered_prs) > 1 and composed.text
+                    else (composed.text or (chunks_to_post[0] if chunks_to_post else ""))
+                )
+                _capture_posted_review_trace_if_configured(
+                    config,
+                    store,
+                    pr_number=outcome.number,
+                    posted_body=captured_body,
+                    verdict=outcome.verdict or "",
+                    title=outcome.title or "",
+                    head_sha=outcome.head_sha or "",
+                    files=getattr(outcome, "files", None),
+                    model_used=outcome.model_used or "",
+                    posted_message_id=posted_ids[0],
+                )
                 _trigger_e2e_if_enabled(
                     config,
                     store,

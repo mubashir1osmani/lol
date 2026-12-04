@@ -27,7 +27,7 @@ projects:
             name: lens
             runtime: image
             image:
-              url: ghcr.io/berriai/lens:0.6.0
+              url: ghcr.io/berriai/lens:0.9.0
             plan: standard
             healthCheckPath: /health/ready
             envVars:

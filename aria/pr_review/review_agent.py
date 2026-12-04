@@ -1960,6 +1960,8 @@ def tool_lookup_contributor(ctx: ReviewContext, _args: dict) -> str:
 
 
 def _post_text(ctx: ReviewContext, content: str, *, user_id: str | None = None, role_id: str | None = None) -> dict:
+    if not ctx.post_to_discord:
+        return {"id": "", "suppressed": True}
     text = redact(content).strip()
     if user_id or role_id:
         text = text.replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
@@ -1982,6 +1984,10 @@ def _post_text(ctx: ReviewContext, content: str, *, user_id: str | None = None, 
 
 
 def tool_post_message(ctx: ReviewContext, args: dict) -> str:
+    if not ctx.post_to_discord:
+        return _json({"suppressed": True, "note": "posting is disabled for this session; call submit_verdict instead"})
+    if ctx.verdict_posted and getattr(ctx, "mode", "review") == "review":
+        return _json({"error": "verdict already posted; do not post additional review messages"})
     if ctx.posts_left <= 0:
         return _json({"error": "too many messages this run"})
     content = args.get("content")
@@ -1993,6 +1999,10 @@ def tool_post_message(ctx: ReviewContext, args: dict) -> str:
 
 
 def tool_update_message(ctx: ReviewContext, args: dict) -> str:
+    if not ctx.post_to_discord:
+        return _json({"error": "posting is disabled for this session"})
+    if ctx.verdict_posted and getattr(ctx, "mode", "review") == "review":
+        return _json({"error": "verdict already posted; do not edit the submitted verdict message"})
     message_id = args.get("message_id")
     content = args.get("content")
     if not isinstance(message_id, str) or message_id not in ctx.posted_ids:
@@ -2262,10 +2272,10 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
     link = ctx.store.link_for_github_user(pull.author_id) if pull.author_id else None
     user_id = link["discord_id"] if link else None
     role_id = ctx.config.review_maintainer_role_id
+    chunks = split_discord_messages(body)
+    if chunks:
+        ctx.verdict_posted_body = chunks[0]
     if ctx.post_to_discord:
-        chunks = split_discord_messages(body)
-        if chunks:
-            ctx.verdict_posted_body = chunks[0]
         tag = tag_line(user_id, role_id, ready=ready)
         if tag:
             chunks.append(tag)
@@ -2369,6 +2379,8 @@ def _build_verdict_reply(
 
 
 def tool_ping_maintainer(ctx: ReviewContext, _args: dict) -> str:
+    if not ctx.post_to_discord:
+        return _json({"pinged": False, "suppressed": True})
     role_id = ctx.config.review_maintainer_role_id
     if not role_id:
         return _json({"error": "no maintainer role is configured"})

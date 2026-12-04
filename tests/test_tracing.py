@@ -701,7 +701,7 @@ class RenderBlueprintAndDependencyTests(unittest.TestCase):
         self.assertIn("name: aria-litellm-discord", text)
         self.assertIn("name: lens-clickhouse", text)
         self.assertIn("name: lens", text)
-        self.assertIn("ghcr.io/berriai/lens:0.6.0", text)
+        self.assertIn("ghcr.io/berriai/lens:0.9.0", text)
         self.assertIn("healthCheckPath: /health/ready", text)
         self.assertIn("key: PORT", text)
         self.assertIn('value: "4318"', text)

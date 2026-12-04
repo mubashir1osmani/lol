@@ -1150,6 +1150,37 @@ def current_otel_span():
     return None
 
 
+def current_trace_context() -> tuple[str, str]:
+    """Return ``(trace_id_hex, span_id_hex)`` for the active OTel span, or ``("", "")``."""
+    span = current_otel_span()
+    if span is None:
+        return "", ""
+    get_ctx = getattr(span, "get_span_context", None)
+    if not callable(get_ctx):
+        return "", ""
+    try:
+        span_ctx = get_ctx()
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return "", ""
+    if span_ctx is None:
+        return "", ""
+    if hasattr(span_ctx, "is_valid") and not span_ctx.is_valid:
+        return "", ""
+    raw_trace_id = getattr(span_ctx, "trace_id", None)
+    raw_span_id = getattr(span_ctx, "span_id", None)
+    trace_hex = (
+        f"{raw_trace_id:032x}"
+        if isinstance(raw_trace_id, int) and not isinstance(raw_trace_id, bool) and raw_trace_id > 0
+        else ""
+    )
+    span_hex = (
+        f"{raw_span_id:016x}"
+        if isinstance(raw_span_id, int) and not isinstance(raw_span_id, bool) and raw_span_id > 0
+        else ""
+    )
+    return trace_hex, span_hex
+
+
 @contextmanager
 def ensure_otel_context(captured_context, *, force: bool = False) -> Iterator[None]:
     """Attach ``captured_context`` if the current thread/task lost its active OTel span (or when ``force`` is True)."""

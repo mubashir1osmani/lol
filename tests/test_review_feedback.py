@@ -35,6 +35,7 @@ from aria.pr_review.review_feedback import (
     MAX_DATASET_CASES,
     build_feedback_case,
     case_dedupe_key,
+    extract_case_pr_number,
     flush_feedback_queue,
     handle_feedback_command,
     handle_reaction_feedback,
@@ -1177,6 +1178,191 @@ class MaintainerGatingAndTriggerTests(unittest.TestCase):
         w_res = write_cases_to_lens([case], lens_url=LENS_URL, admin_token=LENS_TOKEN, opener=server.opener)
         self.assertFalse(w_res.ok)
         self.assertEqual(w_res.reason, "http_500")
+
+
+class PostedReviewTraceCaptureTests(unittest.TestCase):
+    """Automatic capture of finished posted PR review traces into Lens aria-pr-review-cases."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name) / "state.db")
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_build_and_capture_posted_review_trace_reuses_existing_lens_env_and_does_not_leak_unlabelled_examples(self) -> None:
+        from aria.pr_review.review_examples import parse_dataset_cases
+        from aria.pr_review.review_feedback import (
+            build_posted_review_trace_case,
+            capture_posted_review_trace,
+        )
+
+        # Unconfigured (no LENS_URL / LENS_ADMIN_TOKEN): skips silently without touching queue.
+        with mock.patch.dict(os.environ, {"LENS_URL": "", "LENS_ADMIN_TOKEN": ""}):
+            skipped = capture_posted_review_trace(
+                self.store,
+                pr_number=56004,
+                posted_body="Thank you for the PR! Here are some things that can be done differently:",
+                verdict="needs work",
+            )
+        self.assertTrue(skipped["skipped"])
+        self.assertEqual(self.store.pending_feedback_cases(), [])
+
+        # Build sanitized case with trace_id + span_id and verify secret/mention sanitization.
+        case = build_posted_review_trace_case(
+            pr_number=56004,
+            repository="BerriAI/litellm",
+            posted_body="Thank you @everyone token ghp_1234567890abcdefghij1234567890",
+            verdict="needs work",
+            title="fix: compression test",
+            head_sha="a" * 40,
+            files=[{"filename": "tests/unit/compression/test_compress.py", "patch": "@@ -270,1 +270,2 @@\n+a = cast(str, x)\n"}],
+            model_used="anthropic/claude-opus-5-5",
+            trace_id="a087a7fc5f758a54e481dab39552ab7e",
+            span_id="1234567890abcdef",
+        )
+        self.assertEqual(case["id"], "tr-56004-a087a7fc5f75")
+        self.assertEqual(case["expected"], "")
+        self.assertTrue(case["included"])
+        self.assertEqual(case["source"]["trace_id"], "a087a7fc5f758a54e481dab39552ab7e")
+        self.assertEqual(case["source"]["span_id"], "1234567890abcdef")
+        self.assertNotIn("ghp_1234567890", case["reply"])
+        self.assertNotIn("@everyone", case["reply"])
+        self.assertEqual(extract_case_pr_number(case), 56004)
+        self.assertTrue(is_feedback_case(case))
+        # Unlabelled trace cases are NOT injected as few-shot ground-truth examples.
+        self.assertEqual(parse_dataset_cases({"cases": [case]}), ())
+        # Once a human labels `expected` in Lens, review_examples picks it up.
+        labelled = dict(case, expected="Needs work: remove bare cast(str, ...) calls.")
+        self.assertEqual(len(parse_dataset_cases({"cases": [labelled]})), 1)
+
+        # Capture end-to-end with existing LENS_URL + LENS_ADMIN_TOKEN (no new env var).
+        server = _FakeLensServer(revision=19)
+        with mock.patch.dict(os.environ, {"LENS_URL": LENS_URL, "LENS_ADMIN_TOKEN": LENS_TOKEN}):
+            res = capture_posted_review_trace(
+                self.store,
+                pr_number=56004,
+                posted_body="Thank you for the PR! Here are some things that can be done differently:",
+                verdict="needs work",
+                title="fix: compression test",
+                files=[{"filename": "tests/unit/compression/test_compress.py", "patch": "@@ -1,1 +1,2 @@\n+x\n"}],
+                model_used="anthropic/claude-opus-5-5",
+                trace_id="a087a7fc5f758a54e481dab39552ab7e",
+                span_id="1234567890abcdef",
+                opener=server.opener,
+            )
+            # Duplicate capture for same PR + trace_id is deduped cleanly.
+            res_dup = capture_posted_review_trace(
+                self.store,
+                pr_number=56004,
+                posted_body="Thank you for the PR! Here are some things that can be done differently:",
+                verdict="needs work",
+                trace_id="a087a7fc5f758a54e481dab39552ab7e",
+                span_id="1234567890abcdef",
+                opener=server.opener,
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["revision"], 20)
+        self.assertEqual(server.cases[-1]["id"], "tr-56004-a087a7fc5f75")
+        self.assertEqual(server.cases[-1]["source"]["trace_id"], "a087a7fc5f758a54e481dab39552ab7e")
+        self.assertTrue(res_dup["ok"])
+        matching = [c for c in server.cases if c.get("id") == "tr-56004-a087a7fc5f75"]
+        self.assertEqual(len(matching), 1)
+
+    def test_merge_evicts_unlabelled_traces_before_labelled_feedback_and_seed_cases(self) -> None:
+        from aria.pr_review.review_feedback import build_posted_review_trace_case
+
+        seed = {"id": "seed-1", "included": True, "input": "PR #1: seed", "expected": "seed review"}
+        fb = build_feedback_case(
+            kind=KIND_PR_REVIEW,
+            pr_number=2,
+            expected_body="maintainer correction",
+            maintainer="alice",
+            date_str="2026-12-03",
+        )
+        tr_old = build_posted_review_trace_case(
+            pr_number=3,
+            posted_body="old trace",
+            trace_id="11111111111111111111111111111111",
+        )
+        tr_new = build_posted_review_trace_case(
+            pr_number=4,
+            posted_body="new trace",
+            trace_id="22222222222222222222222222222222",
+        )
+        merged, added = merge_dataset_cases([seed, fb, tr_old], [tr_new], max_cases=3)
+        self.assertEqual(added, 1)
+        ids = [c["id"] for c in merged]
+        self.assertIn("seed-1", ids)
+        self.assertIn(fb["id"], ids)
+        self.assertIn(tr_new["id"], ids)
+        self.assertNotIn(tr_old["id"], ids)
+
+    def test_execute_review_plan_captures_posted_review_trace_when_lens_configured(self) -> None:
+        from aria.pr_review import review_job
+        from aria.pr_review.review_planner import ReviewPlan
+
+        cfg = _make_config(Path(self.tmp.name) / "state.db")
+        review_job.reset_plan_dedupe_for_tests()
+        captured_calls: list[dict] = []
+
+        def fake_perform(_cfg, _store, number, **_kw):
+            return {
+                "status": "reviewed",
+                "verdict": "needs work",
+                "verdict_posted": True,
+                "ready": False,
+                "head_sha": "b" * 40,
+                "pr_title": "fix: test",
+                "model_used": "anthropic/claude-opus-5-5",
+                "files": [{"filename": "tests/test_x.py", "patch": "@@ -1,1 +1,2 @@\n+x = 1\n"}],
+                "bullets": ["tests/test_x.py:2: fix x"],
+                "findings": [{"path": "tests/test_x.py", "line": 2, "text": "fix x"}],
+                "reply": {
+                    "verdict": "needs work",
+                    "findings": [{"path": "tests/test_x.py", "line": 2, "text": "fix x"}],
+                },
+            }
+
+        plan = ReviewPlan(
+            intent="review",
+            pr_numbers=(56004,),
+            specific_asks=(),
+            should_act=True,
+            reason="t",
+            model_id="t",
+            source="t",
+            raw_text="review 56004",
+            user_id="",
+        )
+        with (
+            mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "", "OPENAI_API_KEY": ""}),
+            mock.patch.object(review_job, "start_public_thread", return_value={"id": "1578059371357675610"}),
+            mock.patch.object(review_job, "perform_review", side_effect=fake_perform),
+            mock.patch.object(
+                review_job,
+                "post_message",
+                return_value={"id": "1578059371357675699", "channel_id": "1578059371357675610"},
+            ),
+            mock.patch(
+                "aria.pr_review.review_feedback.capture_posted_review_trace",
+                side_effect=lambda _store, **kw: captured_calls.append(kw) or {"ok": True},
+            ),
+        ):
+            res = review_job.execute_review_plan(
+                cfg,
+                self.store,
+                plan,
+                channel_id="1391835163780186154",
+                message_id="1578059371357675610",
+            )
+        self.assertEqual(res["status"], "posted")
+        self.assertEqual(len(captured_calls), 1)
+        self.assertEqual(captured_calls[0]["pr_number"], 56004)
+        self.assertEqual(captured_calls[0]["verdict"], "needs work")
+        self.assertEqual(captured_calls[0]["posted_message_id"], "1578059371357675699")
+        self.assertIn("tests/test_x.py:2", captured_calls[0]["posted_body"])
 
 
 if __name__ == "__main__":
