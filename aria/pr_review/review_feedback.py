@@ -136,6 +136,8 @@ FEEDBACK_SLASH_COMMANDS = [
 
 _PR_NUM_TEXT_RE = re.compile(r"(?i)\b(?:pr|pull\s+request)\s*#([1-9][0-9]*)\b")
 _FB_CASE_ID_RE = re.compile(r"^fb-([1-9][0-9]*)-(pr_review|recheck|followup|planner)-([0-9a-f]{8,})$")
+TRACE_CASE_ID_RE = re.compile(r"^tr-([1-9][0-9]*)-([0-9a-f]{8,})$")
+_HEX_ID_RE = re.compile(r"^[0-9a-f]{8,64}$")
 _FEEDBACK_HEADER_RE = re.compile(r"^\s*\[source\s*:\s*maintainer-feedback\b", re.IGNORECASE)
 _GITHUB_LOGIN_RE = re.compile(r"^[A-Za-z0-9-]+$")
 
@@ -428,14 +430,23 @@ def build_feedback_case(
 
 
 def is_feedback_case(case: object) -> bool:
-    """True when ``case`` is a maintainer-feedback case rather than a seed case."""
+    """True when ``case`` is a feedback, outcome, or auto-captured trace case rather than a seed case."""
     if not isinstance(case, dict):
         return False
     case_id = str(case.get("id") or "")
-    if case_id.startswith("fb-") or OUTCOME_CASE_ID_RE.match(case_id):
+    if case_id.startswith("fb-") or OUTCOME_CASE_ID_RE.match(case_id) or TRACE_CASE_ID_RE.match(case_id):
         return True
     expected = str(case.get("expected") or "")
     return _FEEDBACK_HEADER_RE.match(expected) is not None or _is_outcome_header(expected)
+
+
+def _is_unlabelled_trace_case(case: object) -> bool:
+    if not isinstance(case, dict):
+        return False
+    case_id = str(case.get("id") or "")
+    if not TRACE_CASE_ID_RE.match(case_id):
+        return False
+    return not str(case.get("expected") or "").strip()
 
 
 def _is_outcome_header(expected: str) -> bool:
@@ -452,6 +463,9 @@ def extract_case_pr_number(case: dict) -> int | None:
     outcome_match = OUTCOME_CASE_ID_RE.match(case_id)
     if outcome_match:
         return int(outcome_match.group(1))
+    trace_match = TRACE_CASE_ID_RE.match(case_id)
+    if trace_match:
+        return int(trace_match.group(1))
     input_text, _sys_hint, structured = _extract_case_input(case)
     if isinstance(structured, dict):
         for key in ("pr_number", "number"):
@@ -474,15 +488,19 @@ def case_dedupe_key(case: dict) -> str:
     """Compute a deterministic dedupe key from ``(pr_number, kind, content_hash)``.
 
     Outcome cases dedupe per ``(pr_number, outcome)`` so a rewritten lesson never duplicates.
+    Auto-captured posted review traces dedupe per ``(pr_number, trace_key)``.
     """
-    outcome_id = OUTCOME_CASE_ID_RE.match(str(case.get("id") or ""))
+    case_id = str(case.get("id") or "")
+    outcome_id = OUTCOME_CASE_ID_RE.match(case_id)
     if outcome_id:
         return f"pr{outcome_id.group(1)}:outcome:{outcome_id.group(2)}"
+    trace_id_match = TRACE_CASE_ID_RE.match(case_id)
+    if trace_id_match:
+        return f"pr{trace_id_match.group(1)}:trace:{trace_id_match.group(2)}"
     raw_expected = str(case.get("expected") or "")
     stripped_expected, source_header = strip_expected_source_header(raw_expected)
     input_text, system_hint, structured = _extract_case_input(case)
 
-    case_id = str(case.get("id") or "")
     id_match = _FB_CASE_ID_RE.match(case_id)
     if id_match:
         kind = id_match.group(2)
@@ -513,7 +531,8 @@ def merge_dataset_cases(
     """Append ``new_cases`` onto ``existing_cases``, dedupe, and enforce the cap.
 
     Seed cases (non-feedback cases) are always preserved. When the total exceeds
-    ``max_cases``, the oldest feedback cases are evicted first.
+    ``max_cases``, oldest unlabelled trace cases are evicted first, followed by
+    oldest feedback/outcome cases.
     Returns ``(final_cases, added_count)``.
     """
     cap = max(1, int(max_cases))
@@ -559,11 +578,17 @@ def merge_dataset_cases(
 
     if len(merged) > cap:
         seed_count = sum(1 for item in merged if not is_feedback_case(item))
-        feedback_indices = [idx for idx, item in enumerate(merged) if is_feedback_case(item)]
+        unlabelled_trace_indices = [idx for idx, item in enumerate(merged) if _is_unlabelled_trace_case(item)]
+        other_feedback_indices = [
+            idx
+            for idx, item in enumerate(merged)
+            if is_feedback_case(item) and not _is_unlabelled_trace_case(item)
+        ]
+        eviction_order = unlabelled_trace_indices + other_feedback_indices
         feedback_budget = max(0, cap - seed_count)
-        evict_count = max(0, len(feedback_indices) - feedback_budget)
+        evict_count = max(0, len(eviction_order) - feedback_budget)
         if evict_count > 0:
-            evict_set = set(feedback_indices[:evict_count])
+            evict_set = set(eviction_order[:evict_count])
             merged = [item for idx, item in enumerate(merged) if idx not in evict_set]
 
     return merged, added
@@ -1821,3 +1846,152 @@ def poll_github_maintainer_feedback(
     )
     summary["flushed"] = int(flush_res.get("flushed") or 0)
     return summary
+
+
+def build_posted_review_trace_case(
+    *,
+    pr_number: int,
+    repository: str = "BerriAI/litellm",
+    posted_body: str,
+    verdict: str = "",
+    title: str = "",
+    head_sha: str = "",
+    files: Sequence[dict] | None = None,
+    model_used: str = "",
+    trace_id: str = "",
+    span_id: str = "",
+    posted_message_id: str = "",
+) -> dict[str, object]:
+    """Build a sanitized, Lens-native dataset case for a finished posted PR review trace.
+
+    Leaves ``expected`` empty so ``review_examples`` does not inject unlabelled bot output
+    into future prompts until a maintainer labels it in Lens.
+    """
+    file_paths: list[str] = []
+    hunk_parts: list[str] = []
+    for entry in files or ():
+        if isinstance(entry, dict):
+            fname = str(entry.get("filename") or entry.get("path") or "").strip()
+            if fname and fname not in file_paths:
+                file_paths.append(fname)
+            patch = entry.get("patch") if isinstance(entry.get("patch"), str) else ""
+            if fname and patch and len(hunk_parts) < 6:
+                hunk_parts.append(f"{fname}\n{patch}")
+        elif isinstance(entry, str) and entry.strip():
+            fname = entry.strip()
+            if fname not in file_paths:
+                file_paths.append(fname)
+
+    hunks = "\n".join(hunk_parts)[:3500]
+    input_text = build_case_input(
+        KIND_PR_REVIEW,
+        pr_number=pr_number,
+        repository=repository,
+        title=title,
+        file_paths=file_paths[:16],
+        diff_hunks=hunks,
+        reviewed_sha=head_sha,
+    )
+    clean_reply = sanitize_feedback_text(posted_body)[:2400]
+    clean_trace_id = (trace_id or "").strip().lower()
+    if not _HEX_ID_RE.match(clean_trace_id):
+        clean_trace_id = ""
+    clean_span_id = (span_id or "").strip().lower()
+    if not _HEX_ID_RE.match(clean_span_id):
+        clean_span_id = ""
+
+    if clean_trace_id:
+        key_suffix = clean_trace_id[:12]
+    else:
+        raw_sig = f"{pr_number}\n{head_sha}\n{verdict}\n{posted_message_id}\n{clean_reply}"
+        key_suffix = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:12]
+
+    return {
+        "id": f"tr-{int(pr_number)}-{key_suffix}",
+        "messages": [{"role": "user", "content": input_text, "name": "", "tool_calls": []}],
+        "reply": clean_reply,
+        "tool_calls": [],
+        "expected": "",
+        "included": True,
+        "source": {
+            "trace_id": clean_trace_id,
+            "trace_ref": clean_trace_id,
+            "span_id": clean_span_id,
+            "finding_id": "",
+            "lens_id": "",
+        },
+        "agent_version": sanitize_feedback_text(model_used)[:120],
+    }
+
+
+def capture_posted_review_trace(
+    store: Store,
+    *,
+    pr_number: int,
+    repository: str = "BerriAI/litellm",
+    posted_body: str,
+    verdict: str = "",
+    title: str = "",
+    head_sha: str = "",
+    files: Sequence[dict] | None = None,
+    model_used: str = "",
+    trace_id: str | None = None,
+    span_id: str | None = None,
+    posted_message_id: str = "",
+    now: datetime | None = None,
+    lens_url: str | None = None,
+    admin_token: str | None = None,
+    dataset_id: str | None = None,
+    dataset_name: str | None = None,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+    opener: Callable[..., object] | None = None,
+) -> dict[str, object]:
+    """Queue and flush a finished posted PR review trace to Lens ``aria-pr-review-cases``.
+
+    Uses existing ``LENS_URL`` and ``LENS_ADMIN_TOKEN`` (no new env vars). Skips silently
+    when Lens feedback is unconfigured and fails open on all errors.
+    """
+    if not is_lens_feedback_configured(lens_url=lens_url, admin_token=admin_token):
+        return {"ok": False, "skipped": True, "queued": False, "flushed": 0, "reason": "unconfigured"}
+    if not isinstance(pr_number, int) or pr_number <= 0 or not (posted_body or "").strip():
+        return {"ok": False, "skipped": True, "queued": False, "flushed": 0, "reason": "empty"}
+
+    resolved_trace_id = trace_id
+    resolved_span_id = span_id
+    if resolved_trace_id is None or resolved_span_id is None:
+        from aria.core.tracing import current_trace_context
+
+        active_trace_id, active_span_id = current_trace_context()
+        if resolved_trace_id is None:
+            resolved_trace_id = active_trace_id
+        if resolved_span_id is None:
+            resolved_span_id = active_span_id
+
+    case = build_posted_review_trace_case(
+        pr_number=pr_number,
+        repository=repository,
+        posted_body=posted_body,
+        verdict=verdict,
+        title=title,
+        head_sha=head_sha,
+        files=files,
+        model_used=model_used,
+        trace_id=resolved_trace_id or "",
+        span_id=resolved_span_id or "",
+        posted_message_id=posted_message_id,
+    )
+    return record_and_flush_feedback(
+        store,
+        case,
+        pr_number=pr_number,
+        kind=KIND_PR_REVIEW,
+        source="posted_review_trace",
+        maintainer="",
+        now=now,
+        lens_url=lens_url,
+        admin_token=admin_token,
+        dataset_id=dataset_id,
+        dataset_name=dataset_name,
+        timeout=timeout,
+        opener=opener,
+    )
