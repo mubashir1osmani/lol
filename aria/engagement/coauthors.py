@@ -133,17 +133,32 @@ def _graphql_commit_email_users(commit: dict) -> dict[str, dict[str, Any]]:
     return mapped
 
 
+def _collect_trailers_from_text(
+    text: object,
+    trailers: list[tuple[str, str]],
+    seen_emails: set[str],
+) -> None:
+    if not isinstance(text, str) or not text:
+        return
+    if "co-authored-by:" not in text.lower():
+        return
+    for name, email in parse_co_authored_by(text):
+        key = email.casefold()
+        if key in seen_emails:
+            continue
+        seen_emails.add(key)
+        trailers.append((name, email))
+
+
 def _parse_graphql_pr_node(node: dict) -> dict[str, Any]:
-    texts: list[str] = []
+    """Extract only Co-authored-by trailers and needed email->user mappings, discarding raw bodies/messages."""
+    trailers: list[tuple[str, str]] = []
+    seen_emails: set[str] = set()
     email_users: dict[str, dict[str, Any]] = {}
-    body = node.get("body")
-    if isinstance(body, str) and body:
-        texts.append(body)
+    _collect_trailers_from_text(node.get("body"), trailers, seen_emails)
     merge_commit = node.get("mergeCommit")
     if isinstance(merge_commit, dict):
-        msg = merge_commit.get("message")
-        if isinstance(msg, str) and msg:
-            texts.append(msg)
+        _collect_trailers_from_text(merge_commit.get("message"), trailers, seen_emails)
         email_users.update(_graphql_commit_email_users(merge_commit))
     commits_conn = node.get("commits")
     has_more_commits = False
@@ -157,12 +172,22 @@ def _parse_graphql_pr_node(node: dict) -> dict[str, Any]:
                 commit = entry.get("commit") if isinstance(entry, dict) else None
                 if not isinstance(commit, dict):
                     continue
-                msg = commit.get("message")
-                if isinstance(msg, str) and msg:
-                    texts.append(msg)
+                _collect_trailers_from_text(commit.get("message"), trailers, seen_emails)
                 email_users.update(_graphql_commit_email_users(commit))
+    # Prune commit author/committer email maps to only emails that actually appear in
+    # unresolved trailers unless additional REST commit pages still need scanning.
+    if not has_more_commits:
+        needed_emails = {
+            email.casefold()
+            for _name, email in trailers
+            if login_from_noreply_email(email)[0] is None
+        }
+        if needed_emails:
+            email_users = {k: v for k, v in email_users.items() if k in needed_emails}
+        else:
+            email_users = {}
     return {
-        "texts": texts,
+        "trailers": tuple(trailers),
         "email_users": email_users,
         "has_more_commits": has_more_commits,
     }
@@ -284,6 +309,8 @@ def _fetch_prs_coauthor_data_graphql(
                 parsed[num] = _parse_graphql_pr_node(node)
             else:
                 fallback_numbers.append(num)
+        payload = None
+        repo_data = None
 
     return parsed, fallback_numbers, rate_limited
 
@@ -398,6 +425,47 @@ def _call_getter(
             logging.info("Co-author lookup failed for %s: %s", url, error)
             return None
     return None
+
+
+def _scan_pr_commits_rest(
+    repository: str,
+    number: int,
+    token: str | None,
+    getter: Getter,
+    *,
+    trailers: list[tuple[str, str]],
+    seen_emails: set[str],
+    email_users: dict[str, dict[str, Any]],
+    deadline: float | None = None,
+    max_pages: int = 3,
+    raise_on_rate_limit: bool = False,
+    sleep_fn=time.sleep,
+) -> None:
+    """Stream REST PR commit pages one page at a time without retaining raw commit payloads."""
+    for page in range(1, max(1, max_pages) + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        payload = _call_getter(
+            getter,
+            f"{GITHUB_API}/repos/{repository}/pulls/{number}/commits?per_page=100&page={page}",
+            token,
+            raise_on_rate_limit=raise_on_rate_limit,
+            deadline=deadline,
+            sleep_fn=sleep_fn,
+        )
+        if not isinstance(payload, list):
+            break
+        page_len = len(payload)
+        for commit in payload:
+            if not isinstance(commit, dict):
+                continue
+            commit_obj = commit.get("commit")
+            if isinstance(commit_obj, dict):
+                _collect_trailers_from_text(commit_obj.get("message"), trailers, seen_emails)
+            email_users.update(_commit_email_users(commit))
+        payload = None
+        if page_len < 100:
+            break
 
 
 def _iter_pr_commits(
@@ -619,7 +687,8 @@ def fetch_pr_coauthors(
     if deadline is not None and time.monotonic() >= deadline:
         return []
     get = getter or github_get_json
-    texts: list[str] = []
+    trailers: list[tuple[str, str]] = []
+    seen_emails: set[str] = set()
     email_users: dict[str, dict[str, Any]] = {}
 
     loaded_pull = pull if isinstance(pull, dict) else None
@@ -633,12 +702,12 @@ def fetch_pr_coauthors(
             sleep_fn=sleep_fn,
         )
         loaded_pull = loaded_pull if isinstance(loaded_pull, dict) else None
+    merge_sha = None
     if loaded_pull:
-        body = loaded_pull.get("body")
-        if isinstance(body, str) and body:
-            texts.append(body)
+        _collect_trailers_from_text(loaded_pull.get("body"), trailers, seen_emails)
+        merge_sha = loaded_pull.get("merge_commit_sha")
+        loaded_pull = None
 
-    merge_sha = loaded_pull.get("merge_commit_sha") if loaded_pull else None
     if isinstance(merge_sha, str) and _SHA.fullmatch(merge_sha):
         if deadline is None or time.monotonic() < deadline:
             commit = _call_getter(
@@ -650,42 +719,28 @@ def fetch_pr_coauthors(
                 sleep_fn=sleep_fn,
             )
             if isinstance(commit, dict):
-                message = (commit.get("commit") or {}).get("message") if isinstance(commit.get("commit"), dict) else None
-                if isinstance(message, str) and message:
-                    texts.append(message)
+                commit_obj = commit.get("commit")
+                if isinstance(commit_obj, dict):
+                    _collect_trailers_from_text(commit_obj.get("message"), trailers, seen_emails)
                 email_users.update(_commit_email_users(commit))
-
-    trailers = []
-    seen_emails: set[str] = set()
-    for text in texts:
-        for name, email in parse_co_authored_by(text):
-            if email.casefold() in seen_emails:
-                continue
-            seen_emails.add(email.casefold())
-            trailers.append((name, email))
+            commit = None
 
     need_pr_commits = list_pr_commits or (
         bool(trailers) and any(login_from_noreply_email(email)[0] is None and email.casefold() not in email_users for _, email in trailers)
     )
     if need_pr_commits and (deadline is None or time.monotonic() < deadline):
-        pr_commits = _iter_pr_commits(
+        _scan_pr_commits_rest(
             repository,
             number,
             token,
             get,
+            trailers=trailers,
+            seen_emails=seen_emails,
+            email_users=email_users,
             deadline=deadline,
             raise_on_rate_limit=raise_on_rate_limit,
             sleep_fn=sleep_fn,
         )
-        for commit in pr_commits:
-            message = (commit.get("commit") or {}).get("message") if isinstance(commit.get("commit"), dict) else None
-            if isinstance(message, str) and message:
-                for name, email in parse_co_authored_by(message):
-                    if email.casefold() in seen_emails:
-                        continue
-                    seen_emails.add(email.casefold())
-                    trailers.append((name, email))
-            email_users.update(_commit_email_users(commit))
 
     if not trailers:
         return []
@@ -713,13 +768,17 @@ def _author_excluded(
     *,
     community_associations: frozenset[str],
     staff_login,
+    maintainers_lower: frozenset[str] | None = None,
+    org_members_lower: frozenset[str] | None = None,
 ) -> bool:
     if not login or _is_bot_login(login, user_type):
         return True
     lowered = login.strip().lower()
-    if lowered in {m.lower() for m in maintainers if m}:
+    m_low = maintainers_lower if maintainers_lower is not None else frozenset(m.lower() for m in maintainers if m)
+    if lowered in m_low:
         return True
-    if org_members and lowered in {m.lower() for m in org_members}:
+    o_low = org_members_lower if org_members_lower is not None else frozenset(m.lower() for m in org_members if m)
+    if o_low and lowered in o_low:
         return True
     if staff_login and staff_login(login, org):
         return True
@@ -762,6 +821,8 @@ def expand_rows_with_coauthors_with_status(
     associations = community_associations or frozenset({"CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"})
     staff = staff_login or _default_staff
     get = getter or github_get_json
+    maintainers_lower = frozenset(m.lower() for m in maintainers if m)
+    org_members_lower = frozenset(m.lower() for m in org_members if m)
 
     indexed = list(rows)
     # Look at staff/maintainer PRs first: that is how community co-authors are otherwise dropped.
@@ -776,6 +837,8 @@ def expand_rows_with_coauthors_with_status(
             org,
             community_associations=associations,
             staff_login=staff,
+            maintainers_lower=maintainers_lower,
+            org_members_lower=org_members_lower,
         )
         number = item.get("number") if isinstance(item.get("number"), int) else 0
         return (0 if excluded else 1, number or 0)
@@ -788,137 +851,144 @@ def expand_rows_with_coauthors_with_status(
             seen.add((login.casefold(), number))
 
     prioritized = sorted(indexed, key=_priority)
+    items_by_pr: dict[int, list[dict]] = {}
     unique_pr_numbers: list[int] = []
-    seen_pr_nums: set[int] = set()
     for item in prioritized:
         number = item.get("number")
-        if isinstance(number, int) and number > 0 and number not in seen_pr_nums:
-            seen_pr_nums.add(number)
-            unique_pr_numbers.append(number)
+        if isinstance(number, int) and number > 0:
+            if number not in items_by_pr:
+                unique_pr_numbers.append(number)
+                items_by_pr[number] = []
+            items_by_pr[number].append(item)
 
-    gql_pr_data: dict[int, dict[str, Any]] = {}
     rate_limited = False
     use_graphql = graphql_caller is not None or (getter is None and bool(token))
-    if use_graphql and unique_pr_numbers and (deadline is None or time.monotonic() < deadline):
-        gql_pr_data, _fallback_nums, gql_rate_limited = _fetch_prs_coauthor_data_graphql(
-            repository,
-            unique_pr_numbers,
-            token,
-            graphql_caller=graphql_caller,
-            deadline=deadline,
-            sleep_fn=sleep_fn,
-        )
-        if gql_rate_limited:
-            rate_limited = True
-
     email_search_cache: dict[str, dict[str, Any] | None] = {}
     user_cache: dict[str, dict[str, Any] | None] = {}
     extra: list[dict] = []
     skipped = 0
-    for item in prioritized:
+
+    def _record_coauthors(pr_items: list[dict], number: int, people: list[dict[str, Any]]) -> None:
+        if not people:
+            return
+        for item in pr_items:
+            author_login = (item.get("login") or "").strip().casefold()
+            for person in people:
+                login = (person.get("login") or "").strip()
+                if not login or login.casefold() == author_login:
+                    continue
+                key = (login.casefold(), number)
+                if key in seen:
+                    continue
+                seen.add(key)
+                extra.append({
+                    "number": number,
+                    "title": item.get("title") or f"#{number}",
+                    "url": item.get("url") or "",
+                    "login": login,
+                    "type": person.get("type") or "User",
+                    "user_id": person.get("user_id"),
+                    "author_association": "",
+                    "closed_at": item.get("closed_at") or "",
+                    "is_coauthor": True,
+                })
+
+    def _resolve_gql_entry(number: int, gql_entry: dict[str, Any]) -> list[dict[str, Any]]:
+        trailers = list(gql_entry.get("trailers") or ())
+        seen_emails = {email.casefold() for _name, email in trailers}
+        email_users = dict(gql_entry.get("email_users") or {})
+        if gql_entry.get("has_more_commits") and (deadline is None or time.monotonic() < deadline):
+            _scan_pr_commits_rest(
+                repository,
+                number,
+                token,
+                get,
+                trailers=trailers,
+                seen_emails=seen_emails,
+                email_users=email_users,
+                deadline=deadline,
+                raise_on_rate_limit=True,
+                sleep_fn=sleep_fn,
+            )
+        if not trailers:
+            return []
+        return _resolve_trailers(
+            trailers,
+            email_users=email_users,
+            token=token,
+            getter=get,
+            deadline=deadline,
+            email_search_cache=email_search_cache,
+            user_cache=user_cache,
+            raise_on_rate_limit=True,
+            sleep_fn=sleep_fn,
+        )
+
+    # Stream GraphQL in bounded batches so raw responses and per-PR email maps are freed
+    # immediately instead of accumulating across all merged PRs in the weekly window.
+    batch_step = COAUTHOR_GRAPHQL_BATCH_SIZE
+    for offset in range(0, len(unique_pr_numbers), batch_step):
+        batch_nums = unique_pr_numbers[offset: offset + batch_step]
         if deadline is not None and time.monotonic() >= deadline:
-            skipped += 1
+            skipped += sum(len(items_by_pr[n]) for n in batch_nums)
             continue
-        number = item.get("number")
-        if not isinstance(number, int) or number <= 0:
-            continue
-        try:
-            gql_entry = gql_pr_data.get(number)
-            if gql_entry is not None:
-                texts = list(gql_entry.get("texts") or ())
-                email_users = dict(gql_entry.get("email_users") or {})
-                trailers: list[tuple[str, str]] = []
-                seen_emails: set[str] = set()
-                for text in texts:
-                    for name, email in parse_co_authored_by(text):
-                        if email.casefold() in seen_emails:
-                            continue
-                        seen_emails.add(email.casefold())
-                        trailers.append((name, email))
-                if gql_entry.get("has_more_commits") and (deadline is None or time.monotonic() < deadline):
-                    pr_commits = _iter_pr_commits(
+
+        batch_gql_data: dict[int, dict[str, Any]] = {}
+        if use_graphql and not rate_limited:
+            batch_gql_data, _fallback_nums, gql_rate_limited = _fetch_prs_coauthor_data_graphql(
+                repository,
+                batch_nums,
+                token,
+                graphql_caller=graphql_caller,
+                batch_size=batch_step,
+                deadline=deadline,
+                sleep_fn=sleep_fn,
+            )
+            if gql_rate_limited:
+                rate_limited = True
+
+        for number in batch_nums:
+            pr_items = items_by_pr[number]
+            if deadline is not None and time.monotonic() >= deadline:
+                skipped += len(pr_items)
+                continue
+            try:
+                gql_entry = batch_gql_data.pop(number, None)
+                if gql_entry is not None:
+                    people = _resolve_gql_entry(number, gql_entry)
+                elif rate_limited:
+                    skipped += len(pr_items)
+                    continue
+                else:
+                    people = fetch_pr_coauthors(
                         repository,
                         number,
                         token,
-                        get,
-                        deadline=deadline,
-                        raise_on_rate_limit=True,
-                        sleep_fn=sleep_fn,
-                    )
-                    for commit in pr_commits:
-                        msg = (commit.get("commit") or {}).get("message") if isinstance(commit.get("commit"), dict) else None
-                        if isinstance(msg, str) and msg:
-                            for name, email in parse_co_authored_by(msg):
-                                if email.casefold() in seen_emails:
-                                    continue
-                                seen_emails.add(email.casefold())
-                                trailers.append((name, email))
-                        email_users.update(_commit_email_users(commit))
-                people = (
-                    _resolve_trailers(
-                        trailers,
-                        email_users=email_users,
-                        token=token,
+                        pull=None,
                         getter=get,
+                        list_pr_commits=True,
                         deadline=deadline,
                         email_search_cache=email_search_cache,
                         user_cache=user_cache,
                         raise_on_rate_limit=True,
                         sleep_fn=sleep_fn,
                     )
-                    if trailers
-                    else []
-                )
-            elif rate_limited:
-                skipped += 1
-                continue
-            else:
-                people = fetch_pr_coauthors(
+            except _CoAuthorRateLimitError as error:
+                logging.warning(
+                    "Co-author enrichment hit GitHub rate limit on %s#%s: %s",
                     repository,
                     number,
-                    token,
-                    pull=None,
-                    getter=get,
-                    list_pr_commits=True,
-                    deadline=deadline,
-                    email_search_cache=email_search_cache,
-                    user_cache=user_cache,
-                    raise_on_rate_limit=True,
-                    sleep_fn=sleep_fn,
+                    error,
                 )
-        except _CoAuthorRateLimitError as error:
-            logging.warning(
-                "Co-author enrichment hit GitHub rate limit on %s#%s: %s",
-                repository,
-                number,
-                error,
-            )
-            rate_limited = True
-            skipped += 1
-            continue
-        except Exception as error:
-            logging.info("Could not load co-authors for %s#%s: %s", repository, number, error)
-            continue
-        author_login = (item.get("login") or "").strip().casefold()
-        for person in people:
-            login = (person.get("login") or "").strip()
-            if not login or login.casefold() == author_login:
+                rate_limited = True
+                skipped += len(pr_items)
                 continue
-            key = (login.casefold(), number)
-            if key in seen:
+            except Exception as error:
+                logging.info("Could not load co-authors for %s#%s: %s", repository, number, error)
                 continue
-            seen.add(key)
-            extra.append({
-                "number": number,
-                "title": item.get("title") or f"#{number}",
-                "url": item.get("url") or "",
-                "login": login,
-                "type": person.get("type") or "User",
-                "user_id": person.get("user_id"),
-                "author_association": "",
-                "closed_at": item.get("closed_at") or "",
-                "is_coauthor": True,
-            })
+            _record_coauthors(pr_items, number, people)
+        batch_gql_data.clear()
+
     if skipped:
         logging.warning(
             "Co-author enrichment stopped early; skipped %d remaining PRs (rate_limited=%s)",
