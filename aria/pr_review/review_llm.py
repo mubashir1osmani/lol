@@ -764,6 +764,14 @@ def is_lost_context_response(parsed: dict | None, raw_text: str = "") -> bool:
     return any(_LOST_CONTEXT_RE.search(text) for text in candidates)
 
 
+def _is_unsupported_temperature_error(error: BaseException) -> bool:
+    name = type(error).__name__.lower()
+    text = str(error).lower()
+    if "temperature" not in text:
+        return False
+    return "unsupportedparam" in name or "does not support" in text or "only temperature" in text
+
+
 def responses_litellm(
     model: str,
     input_data: str | list[dict],
@@ -783,13 +791,17 @@ def responses_litellm(
     except ImportError as error:
         raise RuntimeError("litellm is not installed") from error
     configure_litellm_tracing()
+    from aria.core.routing import supports_custom_temperature
+
     kwargs: dict = {
         "model": model,
         "input": input_data,
-        "temperature": temperature,
         "max_output_tokens": max_output_tokens,
         "timeout": timeout,
+        "drop_params": True,
     }
+    if supports_custom_temperature(model):
+        kwargs["temperature"] = temperature
     if instructions:
         kwargs["instructions"] = instructions
     if tools:
@@ -801,7 +813,14 @@ def responses_litellm(
     if metadata:
         kwargs["metadata"] = metadata
     attach_litellm_parent_span(kwargs, metadata=metadata)
-    response = litellm.responses(**kwargs)
+    try:
+        response = litellm.responses(**kwargs)
+    except Exception as error:
+        if "temperature" in kwargs and _is_unsupported_temperature_error(error):
+            retry_kwargs = {k: v for k, v in kwargs.items() if k != "temperature"}
+            response = litellm.responses(**retry_kwargs)
+        else:
+            raise
     tracker = active_cost_tracker()
     if tracker is not None:
         toks = extract_usage_tokens(response)
