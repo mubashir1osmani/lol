@@ -19,15 +19,17 @@ from aria.core.api import (
     fetch_guild_channels,
     fetch_recent_messages,
     github_get_json,
+    github_graphql,
     post_message,
 )
 from aria.core.api import fetch_recent_messages as _real_fetch_recent_messages
 from aria.core.api import github_get_json as _real_github_get_json
 from aria.core.config import is_discord_id
-from aria.engagement.coauthors import expand_rows_with_coauthors
+from aria.engagement.coauthors import expand_rows_with_coauthors_with_status
 from aria.engagement.matcher import MatchDetail, MatchDiagnostics, match_community_contributors_with_diagnostics
 from aria.core.routing import FAST_MODEL
 from aria.core.schedule import UTC, iso, parse_time
+from aria.pr_review.reviews import discord_safe, redact_secrets
 
 _WEEKDAYS = {
     "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
@@ -43,7 +45,7 @@ DEFAULT_WEEKLY_CHANNEL_NAME = "announcements"
 _POSTABLE_CHANNEL_TYPES = frozenset({0, 5})  # GUILD_TEXT, GUILD_ANNOUNCEMENT
 WEEKLY_LOOKBACK_MAX_DAYS = 14
 WEEKLY_ZERO_MATCH_RETRY_SECONDS = 900.0
-WEEKLY_BUILD_DEADLINE_SECONDS = 90.0
+WEEKLY_BUILD_DEADLINE_SECONDS: float | None = None
 
 COMMUNITY_AUTHOR_ASSOCIATIONS = frozenset({"CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"})
 EXCLUDED_AUTHOR_ASSOCIATIONS = frozenset({"MEMBER", "OWNER", "COLLABORATOR"})
@@ -58,6 +60,7 @@ _weekly_retry_after: dict[tuple[str, str], float] = {}
 _weekly_last_skip_log: dict[tuple[str, str], str] = {}
 
 _MENTION_ID = re.compile(r"<@([1-9][0-9]{0,19})>")
+_SAFE_GITHUB_LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$")
 _LEADING_BRACKET_TAG = re.compile(r"^\s*\[[^\]]{1,40}\]\s*")
 _TICKET_PREFIX = re.compile(r"^\s*(?:[A-Z]{2,12}-[0-9]+|GH-[0-9]+|#[0-9]+)\s*[:\-–—]?\s*", re.IGNORECASE)
 _CONVENTIONAL_PREFIX = re.compile(
@@ -115,6 +118,13 @@ class WeeklyReport:
     match_details: tuple[MatchDetail, ...] = ()
     issues_url: str = ""
     diagnostics: MatchDiagnostics | None = None
+    contributor_count: int | None = None
+
+    @property
+    def total_contributors(self) -> int:
+        if self.contributor_count is not None:
+            return self.contributor_count
+        return self.matched_count + self.skipped_count
 
 
 def reset_org_members_cache() -> None:
@@ -430,7 +440,7 @@ def summarize_pr_titles(
             return fallbacks
         llm_timeout = min(20.0, max(3.0, remaining))
     else:
-        llm_timeout = 20.0
+        llm_timeout = 30.0
 
     model = (
         getattr(config, "review_classifier_model", None)
@@ -578,13 +588,18 @@ def community_groups(
         discord_id = links.get(user_id)
         if require_discord and not (discord_id and is_discord_id(str(discord_id))):
             continue
-        bucket = grouped.setdefault(login, {
-            "login": login,
+        login_key = login.strip().casefold()
+        bucket = grouped.setdefault(login_key, {
+            "login": login.strip(),
             "user_id": user_id if isinstance(user_id, int) else None,
             "discord_id": str(discord_id) if discord_id and is_discord_id(str(discord_id)) else None,
             "first_time": False,
             "pulls": [],
         })
+        if bucket["user_id"] is None and isinstance(user_id, int):
+            bucket["user_id"] = user_id
+        if bucket["discord_id"] is None and discord_id and is_discord_id(str(discord_id)):
+            bucket["discord_id"] = str(discord_id)
         if not is_coauthor and (association == "FIRST_TIME_CONTRIBUTOR" or item.get("first_time")):
             bucket["first_time"] = True
         pull_number = item["number"]
@@ -595,6 +610,7 @@ def community_groups(
             "title": item.get("title") or f"#{pull_number}",
             "url": item.get("url") or "",
             "author_association": association,
+            "is_coauthor": is_coauthor,
         })
     return sorted(grouped.values(), key=lambda group: (-len(group["pulls"]), group["login"].lower()))
 
@@ -615,6 +631,27 @@ def chunk_mention_user_ids(chunk: str) -> list[str]:
     return ordered
 
 
+def _safe_github_label(login: str) -> str:
+    """Format an unmatched GitHub login safely without triggering Discord mentions or embeds."""
+    raw = (login or "").strip()
+    if not raw:
+        return ""
+    if _SAFE_GITHUB_LOGIN.fullmatch(raw):
+        return f"[{raw}](<https://github.com/{raw}>)"
+    cleaned = discord_safe(redact_secrets(raw))
+    cleaned = _DISALLOWED_MENTIONS.sub("", cleaned)
+    cleaned = cleaned.replace("@", "@\u200b")
+    cleaned = re.sub(r"[\r\n<>[\]()]+", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _contributor_label(group: dict) -> str:
+    discord_id = group.get("discord_id")
+    if discord_id and is_discord_id(str(discord_id)):
+        return f"<@{discord_id}>"
+    return _safe_github_label(str(group.get("login") or ""))
+
+
 def _pull_entry(pull: dict, summaries: dict[int, str] | None = None) -> str:
     number = pull.get("number")
     summary = (
@@ -622,6 +659,7 @@ def _pull_entry(pull: dict, summaries: dict[int, str] | None = None) -> str:
         if summaries and isinstance(number, int) and number in summaries
         else pull.get("summary") or clean_pr_title(pull.get("title") or "", number=number if isinstance(number, int) else None)
     )
+    summary = discord_safe(redact_secrets(str(summary or "")))
     url = pull.get("url") or ""
     return f"{summary} (<{url}>)" if url else summary
 
@@ -634,11 +672,11 @@ def _contributor_lines(
     first_line_limit: int | None = None,
 ) -> list[str]:
     """Render one line per contributor, splitting only if a single line exceeds ``limit``."""
-    discord_id = group.get("discord_id")
-    if not discord_id or not is_discord_id(str(discord_id)):
-        raise ValueError("Weekly contributor lines require a resolved Discord user ID")
+    label = _contributor_label(group)
+    if not label:
+        raise ValueError("Weekly contributor lines require a Discord user ID or GitHub login")
     badge = " 🎉" if group.get("first_time") else ""
-    prefix = f"<@{discord_id}>{badge} - "
+    prefix = f"{label}{badge} - "
     entries = [_pull_entry(pull, summaries) for pull in group.get("pulls", ())]
     if not entries:
         return []
@@ -657,7 +695,7 @@ def _contributor_lines(
             current = candidate
         else:
             lines.append(current)
-            current = f"<@{discord_id}> - {entry}"
+            current = f"{label} - {entry}"
             active_limit = limit
     lines.append(current)
     return lines
@@ -697,16 +735,16 @@ def weekly_chunks(
 ) -> list[str]:
     """Render the weekly thank-you post, splitting cleanly only when over ``limit``."""
     start = since.date().isoformat()
-    matched = [group for group in groups if group.get("discord_id") and is_discord_id(str(group["discord_id"]))]
-    if not matched:
-        empty = f"no discord-matched community pull requests merged since {start}."
+    credited = [group for group in groups if _contributor_label(group) and group.get("pulls")]
+    if not credited:
+        empty = f"no community pull requests merged since {start}."
         if note:
             empty = f"{empty}\n\n{note}"
         return [empty[:limit]]
 
     first_line_budget = max(200, limit - _utf16_len(WEEKLY_HEADER) - 2)
     rendered_lines: list[str] = []
-    for idx, group in enumerate(matched):
+    for idx, group in enumerate(credited):
         rendered_lines.extend(
             _contributor_lines(
                 group,
@@ -851,9 +889,9 @@ def _search_merged_pages(
                     f"{GITHUB_API}/search/issues?{params}",
                     token,
                     pace=pace,
-                    attempts=2,
+                    attempts=3 if deadline is None else 2,
                     timeout=15.0,
-                    max_retry_delay=5.0,
+                    max_retry_delay=65.0 if deadline is None else 5.0,
                 )
             except Exception as error:
                 if _is_rate_limit_error(error):
@@ -967,23 +1005,27 @@ def _mark_first_time_contributors(
         if not login or not re.fullmatch(r"[A-Za-z0-9-]+", login):
             updated.append(group)
             continue
+        authored_count = sum(1 for pull in group.get("pulls", ()) if not pull.get("is_coauthor"))
+        if authored_count <= 0:
+            updated.append(group)
+            continue
         first_time = False
         try:
             params = urlencode({
                 "q": f"repo:{repository} is:pr is:merged author:{login}",
                 "per_page": 1,
             })
-            req_timeout = min(8.0, max(2.0, deadline - time.monotonic())) if deadline is not None else 8.0
+            req_timeout = min(8.0, max(2.0, deadline - time.monotonic())) if deadline is not None else 10.0
             payload = _github_get(
                 f"{GITHUB_API}/search/issues?{params}",
                 token,
                 pace=False,
-                attempts=1,
+                attempts=3 if deadline is None else 1,
                 timeout=req_timeout,
-                max_retry_delay=0.0,
+                max_retry_delay=65.0 if deadline is None else 0.0,
             )
             total = payload.get("total_count") if isinstance(payload, dict) else None
-            if isinstance(total, int) and total > 0 and total <= len(group.get("pulls", ())):
+            if isinstance(total, int) and total > 0 and total <= authored_count:
                 first_time = True
         except Exception as error:
             if _is_rate_limit_error(error):
@@ -1030,18 +1072,32 @@ def build_weekly_report(
         pace=pace,
         deadline=(deadline - 45.0) if deadline is not None else None,
     )
-    rows = expand_rows_with_coauthors(
-        rows,
-        config.github_repository,
-        token,
-        getter=lambda url, tok, **_kw: _github_get(url, tok),
-        maintainers=config.maintainer_logins,
-        org_members=org_members,
-        org=org,
-        deadline=(deadline - 25.0) if deadline is not None else None,
-        staff_login=_org_staff_login,
-        community_associations=COMMUNITY_AUTHOR_ASSOCIATIONS,
-    )
+    if not rate_limited:
+        coauthor_graphql_caller = (
+            graphql_caller
+            if graphql_caller is not None
+            else (github_graphql if github_get_json is _real_github_get_json and token else None)
+        )
+        rows, coauthor_rate_limited = expand_rows_with_coauthors_with_status(
+            rows,
+            config.github_repository,
+            token,
+            getter=lambda url, tok, **_kw: _github_get(
+                url,
+                tok,
+                attempts=3 if deadline is None else 2,
+                max_retry_delay=65.0 if deadline is None else 5.0,
+            ),
+            graphql_caller=coauthor_graphql_caller,
+            maintainers=config.maintainer_logins,
+            org_members=org_members,
+            org=org,
+            deadline=(deadline - 25.0) if deadline is not None else None,
+            staff_login=_org_staff_login,
+            community_associations=COMMUNITY_AUTHOR_ASSOCIATIONS,
+        )
+        if coauthor_rate_limited:
+            rate_limited = True
     raw_groups = community_groups(
         rows,
         config.maintainer_logins,
@@ -1075,16 +1131,28 @@ def build_weekly_report(
         deadline=deadline,
         org_members=org_members,
     )
-    if matched and not rate_limited:
-        matched = _mark_first_time_contributors(
-            matched,
+    matched_by_login = {
+        group["login"].strip().casefold(): group
+        for group in matched
+    }
+    credited_groups: list[dict] = []
+    for group in raw_groups:
+        login_key = group["login"].strip().casefold()
+        if login_key in matched_by_login:
+            credited_groups.append(matched_by_login[login_key])
+        else:
+            credited_groups.append({**group, "discord_id": None})
+    if credited_groups and not rate_limited:
+        credited_groups = _mark_first_time_contributors(
+            credited_groups,
             config.github_repository,
             token,
             deadline=(deadline - 10.0) if deadline is not None else None,
         )
     logging.info(
-        "Weekly merge summary: %d contributors matched in Discord, %d unmatched skipped "
+        "Weekly merge summary: %d contributors credited (%d matched in Discord, %d credited by GitHub login) "
         "(matched=%d/%d, elapsed=%.2fs, members=%d, source=%s, llm=%s)",
+        len(credited_groups),
         len(matched),
         skipped,
         len(matched),
@@ -1097,21 +1165,21 @@ def build_weekly_report(
     summaries = (
         summarize_pr_titles(
             config,
-            matched,
+            credited_groups,
             summarizer=title_summarizer,
             deadline=deadline,
             previous_response_id=diagnostics.last_response_id,
             previous_call_id=diagnostics.last_response_call_id,
         )
-        if matched
+        if credited_groups
         else {}
     )
-    issues_url = good_first_issue_url(config.github_repository, token) if matched else ""
+    issues_url = good_first_issue_url(config.github_repository, token) if credited_groups else ""
     note = ""
     if rate_limited:
         note = "(stopped early because of github search rate limits; set GITHUB_TOKEN for higher limits.)"
     chunks = weekly_chunks(
-        matched,
+        credited_groups,
         since=window_since,
         limit=limit,
         max_chunks=max_chunks,
@@ -1120,8 +1188,9 @@ def build_weekly_report(
         issues_url=issues_url,
     )
     logging.info(
-        "Weekly report: built %d chunks (%d contributors) in %.2fs total",
+        "Weekly report: built %d chunks (%d contributors, %d discord-matched) in %.2fs total",
         len(chunks),
+        len(credited_groups),
         len(matched),
         time.monotonic() - t_start,
     )
@@ -1134,6 +1203,7 @@ def build_weekly_report(
         match_details=tuple(details),
         issues_url=issues_url,
         diagnostics=diagnostics,
+        contributor_count=len(credited_groups),
     )
 
 
@@ -1590,10 +1660,15 @@ def post_weekly_if_due(
                     guild=guild,
                     loop=loop,
                     pace=False,
-                    deadline_seconds=WEEKLY_BUILD_DEADLINE_SECONDS,
+                    deadline_seconds=None,
                 )
                 if eng_span is not None:
-                    eng_span.set_output({"matched_count": report.matched_count, "skipped": report.skipped_count})
+                    eng_span.set_output({
+                        "contributors": report.total_contributors,
+                        "matched_count": report.matched_count,
+                        "skipped": report.skipped_count,
+                        "rate_limited": report.rate_limited,
+                    })
         except WeeklyFetchError as error:
             if error.rate_limited:
                 wait_note = (
@@ -1614,13 +1689,40 @@ def post_weekly_if_due(
             logging.exception("Weekly merge summary report build failed for %s", key)
             raise
 
-        if report.matched_count == 0:
+        if report.rate_limited and not force:
+            logging.warning(
+                "Weekly merge summary for %s deferred due to GitHub rate limit during report build "
+                "(%d contributors seen so far; week left unmarked in SQLite; will retry automatically)",
+                key,
+                report.total_contributors,
+            )
+            return None
+
+        if report.total_contributors == 0:
             diag = report.diagnostics.summary_line() if report.diagnostics is not None else ""
             if not force:
                 with _weekly_state_lock:
                     _weekly_retry_after[(repo.lower(), key)] = clock() + WEEKLY_ZERO_MATCH_RETRY_SECONDS
             logging.warning(
-                "Weekly merge summary skipped for %s: 0 discord-matched contributors %s "
+                "Weekly merge summary skipped for %s: 0 community contributors %s "
+                "(week left unmarked in SQLite; will retry in %ds)",
+                key,
+                diag,
+                int(WEEKLY_ZERO_MATCH_RETRY_SECONDS),
+            )
+            return None
+
+        if (
+            not force
+            and report.matched_count == 0
+            and report.diagnostics is not None
+            and report.diagnostics.member_count == 0
+        ):
+            diag = report.diagnostics.summary_line()
+            with _weekly_state_lock:
+                _weekly_retry_after[(repo.lower(), key)] = clock() + WEEKLY_ZERO_MATCH_RETRY_SECONDS
+            logging.warning(
+                "Weekly merge summary deferred for %s: Discord guild member list unavailable %s "
                 "(week left unmarked in SQLite; will retry in %ds)",
                 key,
                 diag,
@@ -1666,10 +1768,11 @@ def post_weekly_if_due(
                 except Exception as error:
                     logging.warning("Could not persist weekly match for %s: %s", detail.github_login, error)
         logging.info(
-            "Posted weekly merge summary for %s to channel %s via %s (%d contributors, %d chunks)",
+            "Posted weekly merge summary for %s to channel %s via %s (%d contributors, %d discord-matched, %d chunks)",
             key,
             channel,
             mark_via,
+            report.total_contributors,
             report.matched_count,
             len(report.chunks),
         )

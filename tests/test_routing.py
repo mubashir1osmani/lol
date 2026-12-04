@@ -178,7 +178,7 @@ class WeeklyTests(unittest.TestCase):
             "<https://github.com/BerriAI/litellm/issues>"
         ))
         self.assertNotIn("octocat", text)
-        self.assertNotIn("newbie", text)
+        self.assertIn("[newbie](<https://github.com/newbie>) 🎉 - first pr (<https://github.com/BerriAI/litellm/pull/18>)", text)
         for excluded in ("public-org-member", "core-member", "repo-owner", "collab", "yuneng-berri", "ishaan", "cursor[bot]"):
             self.assertNotIn(excluded, text)
 
@@ -374,9 +374,9 @@ class WeeklyTests(unittest.TestCase):
         for uid in ("100000000000000001", "200000000000000002", "200000000000000003", "200000000000000004", "200000000000000005", "200000000000000006"):
             self.assertIn(f"<@{uid}>", body)
         self.assertNotIn("200000000000000007", body)
-        self.assertNotIn("gh-fuzzy-low", body)
-        self.assertNotIn("totally-unknown", body)
-        self.assertTrue(any("6 contributors matched in Discord, 2 unmatched skipped" in entry for entry in logs.output))
+        self.assertIn("[gh-fuzzy-low](<https://github.com/gh-fuzzy-low>)", body)
+        self.assertIn("[totally-unknown](<https://github.com/totally-unknown>)", body)
+        self.assertTrue(any("8 contributors credited (6 matched in Discord, 2 credited by GitHub login)" in entry for entry in logs.output))
 
         # Second run reuses SQLite persisted matches for the 5 auto-matched users AND negative cache for skipped:
         # 0 GitHub profile calls AND 0 LLM calls on rerun!
@@ -731,11 +731,14 @@ class WeeklyTests(unittest.TestCase):
         self.assertTrue(all_chunks[0].startswith("thank you to this week's contributors 🙏\n\n"))
         self.assertIn("(<https://github.com/BerriAI/litellm/pull/", combined)
         self.assertNotIn("contrib-", combined)
-        self.assertNotIn("unmatched-", combined)
+        for i in range(3):
+            self.assertIn(f"[unmatched-{i:02d}](<https://github.com/unmatched-{i:02d}>)", combined)
         self.assertNotIn("staff-org", combined)
         self.assertNotIn("core-dev", combined)
         contributor_lines = [line for line in combined.splitlines() if line.startswith("<@")]
         self.assertEqual(len(contributor_lines), 22)
+        unmatched_lines = [line for line in combined.splitlines() if line.startswith("[unmatched-")]
+        self.assertEqual(len(unmatched_lines), 3)
         # Half of the 22 contributors are FIRST_TIME_CONTRIBUTOR and get the 🎉 badge.
         self.assertEqual(sum(1 for line in contributor_lines if " 🎉 - " in line), 11)
         self.assertIn(
@@ -1169,7 +1172,8 @@ class WeeklyTests(unittest.TestCase):
 
         self.assertEqual(len(edits), 1)
         zero_text = edits[0][2]["content"]
-        self.assertIn("no discord-matched community pull requests merged since", zero_text)
+        self.assertIn("[alice-dev](<https://github.com/alice-dev>) 🎉 - add gemini cache (<https://github.com/BerriAI/litellm/pull/501>)", zero_text)
+        self.assertIn("[bob-dev](<https://github.com/bob-dev>) - handle timeout (<https://github.com/BerriAI/litellm/pull/502>)", zero_text)
         self.assertIn("checked 2 contributors against 0 members", zero_text)
         self.assertIn("no_guild_members=2", zero_text)
 
@@ -1669,8 +1673,15 @@ class FridaySchedulerReliabilityTests(unittest.TestCase):
         posted = []
         send = lambda ch, _tok, msg: posted.append((ch, msg))
 
-        # Transient 0-match run with member_count > 0 must NOT mark merged_weeks in SQLite.
-        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=self._make_fake_github(include_match=False)):
+        # Transient 0-contributor run must NOT mark merged_weeks in SQLite.
+        def empty_github(url, _token=None, **_kwargs):
+            if "/public_members" in url:
+                return []
+            if "/search/issues" in url:
+                return {"items": []}
+            return []
+
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=empty_github):
             self.assertIsNone(post_weekly_if_due(cfg, store, fri, post=send, guild=guild, clock=lambda: now_mono[0]))
         self.assertFalse(store.merged_week_posted("BerriAI/litellm", "2026-W48"))
         self.assertEqual(posted, [])
