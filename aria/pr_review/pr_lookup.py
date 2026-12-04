@@ -27,8 +27,10 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from aria.core.config import Config, is_discord_id
+from aria.pr_review.reviews import MAX_PRS_PER_MESSAGE
 
 _MIN_BARE_PR = 100  # ignore "#1"/"pr 2" style noise; litellm PRs are 5 digits
 _MAX_PR = 10_000_000
@@ -36,7 +38,7 @@ _PR_VERIFY_TRUE_TTL = 3600.0
 _PR_VERIFY_ISSUE_TTL = 3600.0
 _PR_VERIFY_NOT_FOUND_TTL = 300.0
 _PR_VERIFY_CACHE_MAX = 1024
-_MAX_VERIFY_CALLS_PER_LOOKUP = 10
+_MAX_VERIFY_CALLS_PER_LOOKUP = 15
 
 _pr_verify_lock = threading.Lock()
 _pr_verify_cache: dict[tuple[str, int], tuple[bool, float]] = {}
@@ -156,21 +158,35 @@ def verify_pull_request(
     return False
 
 
+_URL_RE = re.compile(r"https?://[^\s<>`\"']+", re.IGNORECASE)
+_URL_TRAILING_PUNCT = ".,;!?:)]}'\"`*_~"
+
+
 def _repo_patterns(repository: str) -> list[re.Pattern[str]]:
     owner, _, name = repository.partition("/")
     o, n = re.escape(owner), re.escape(name)
     return [
-        # https://github.com/BerriAI/litellm/pull/123, github.com/BerriAI/litellm/pull/123/files, BerriAI/litellm/pull/123
-        re.compile(rf"(?i)(?:https?://)?(?:www\.)?(?:github\.com/)?{o}/{n}/pull/([1-9][0-9]{{0,7}})\b"),
-        # litellm/pull/123 (no owner)
-        re.compile(rf"(?i)(?<![A-Za-z0-9_/.-]){n}/pull/([1-9][0-9]{{0,7}})\b"),
+        # github.com/BerriAI/litellm/pull/123 (no scheme)
+        re.compile(
+            rf"(?i)(?<![A-Za-z0-9_/.\\@-])(?:www\.)?github\.com/{o}/{n}/pull/([1-9][0-9]{{0,7}})"
+            r"(?:/(?:files|commits|checks))?(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])"
+        ),
+        # BerriAI/litellm/pull/123 or litellm/pull/123
+        re.compile(
+            rf"(?i)(?<![A-Za-z0-9_/.\\-])(?:{o}/)?{n}/pull/([1-9][0-9]{{0,7}})"
+            r"(?:/(?:files|commits|checks))?(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])"
+        ),
         # BerriAI/litellm#123, litellm#123
-        re.compile(rf"(?i)(?<![A-Za-z0-9_/.-])(?:{o}/)?{n}#([1-9][0-9]{{0,7}})\b"),
+        re.compile(rf"(?i)(?<![A-Za-z0-9_/.\\-])(?:{o}/)?{n}#([1-9][0-9]{{0,7}})\b"),
         # GitHub unfurl title: "... · Pull Request #123 · BerriAI/litellm"
         re.compile(rf"(?i)pull request #([1-9][0-9]{{0,7}})\b[^\n]{{0,80}}{o}/{n}"),
     ]
 
 
+# Bare "pull/123" (optional /files, /commits, /checks), never inside file paths or other-repo URLs.
+_PULL_SHORTHAND_RE = re.compile(
+    r"(?i)(?<![<A-Za-z0-9_/.\\-])pull/([1-9][0-9]{0,7})(?:/(?:files|commits|checks))?(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])"
+)
 # "#123", "pr 123", "PR #123", "pull 123", "pull request 123"; never Discord "<#channel>" mentions.
 _BARE_RE = re.compile(r"(?i)(?<![<A-Za-z0-9_/#])(?:#|\b(?:pr|pull(?:\s+request)?)\s*#?\s*)([1-9][0-9]{0,7})\b")
 
@@ -188,12 +204,34 @@ def message_text(message: dict) -> str:
 
 def find_pr_references(text: str, repository: str, *, allow_bare: bool) -> list[tuple[int, bool]]:
     """Ordered ``(number, strong)`` PR references in ``text`` (deduplicated, first form wins)."""
+    raw_text = text or ""
     hits: list[tuple[int, int, bool]] = []
+    mask_chars = list(raw_text)
+    for match in _URL_RE.finditer(raw_text):
+        cleaned = match.group(0).rstrip(_URL_TRAILING_PUNCT)
+        end = match.start() + len(cleaned)
+        for idx in range(match.start(), end):
+            mask_chars[idx] = " "
+        try:
+            url = urlsplit(cleaned)
+        except ValueError:
+            continue
+        if url.hostname not in {"github.com", "www.github.com"} or url.username or url.password:
+            continue
+        path_match = re.fullmatch(r"/([^/]+/[^/]+)/pull/([1-9][0-9]{0,7})(?:/.*)?", url.path)
+        if path_match and path_match[1].lower() == repository.lower():
+            hits.append((match.start(), int(path_match[2]), True))
+
+    masked_text = "".join(mask_chars)
     for pattern in _repo_patterns(repository):
-        for match in pattern.finditer(text or ""):
+        for match in pattern.finditer(masked_text):
             hits.append((match.start(), int(match.group(1)), True))
     if allow_bare:
-        for match in _BARE_RE.finditer(text or ""):
+        for match in _PULL_SHORTHAND_RE.finditer(masked_text):
+            num = int(match.group(1))
+            if 1 <= num < _MAX_PR:
+                hits.append((match.start(), num, False))
+        for match in _BARE_RE.finditer(masked_text):
             num = int(match.group(1))
             if _MIN_BARE_PR <= num < _MAX_PR:
                 hits.append((match.start(), num, False))
@@ -252,7 +290,7 @@ def lookup_conversation_prs(
     verify_pr: Callable[[str, int, str | None], bool | None] | None = None,
     github_get: Callable | None = None,
     history_limit: int = 50,
-    max_prs: int = 3,
+    max_prs: int = MAX_PRS_PER_MESSAGE,
 ) -> PRLookup:
     """Resolve the PR(s) a review ask refers to. Never raises; Discord read failures are logged."""
     from aria.core import api as _api

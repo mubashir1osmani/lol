@@ -32,6 +32,7 @@ from aria.pr_review.review_agent import (
     run_review_session,
 )
 from aria.pr_review.review_feedback import maybe_capture_thread_feedback
+from aria.pr_review.review_planner import MAX_PRS_PER_PLAN
 from aria.pr_review.review_recheck import poll_review_thread_commits, recheck_pr_issues
 from aria.core.schedule import UTC, iso, parse_time
 from aria.core.store import Store
@@ -78,7 +79,7 @@ def handle_routed_message(
         if message_id
         else make_run_session_id(f"{AGENT_NAME}:{channel_id}")
     )
-    tags = [f"channel:{channel_id}"] + [f"pr:{n}" for n in route_prs[:8]]
+    tags = [f"channel:{channel_id}"] + [f"pr:{n}" for n in route_prs[:MAX_PRS_PER_PLAN]]
     meta = {
         "repository": config.github_repository,
         "channel_id": str(channel_id),
@@ -179,7 +180,7 @@ def handle_thread_followup(config: Config, store: Store, message: dict) -> None:
         if message_id
         else make_run_session_id(f"{AGENT_NAME}:{config.github_repository}#{primary}")
     )
-    tags = [f"channel:{channel_id}", "mode:followup"] + [f"pr:{n}" for n in numbers[:8]]
+    tags = [f"channel:{channel_id}", "mode:followup"] + [f"pr:{n}" for n in numbers[:MAX_PRS_PER_PLAN]]
     meta = {
         "repository": config.github_repository,
         "pr_numbers": numbers,

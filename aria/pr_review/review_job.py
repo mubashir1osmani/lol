@@ -27,15 +27,18 @@ from aria.core.api import (
     start_public_thread,
 )
 from aria.core.config import Config, is_discord_id
+from aria.engagement.poller import extract_pr_numbers_ordered
 from aria.pr_review.review_agent import history_text, run_review_session
 from aria.pr_review.review_llm import complete_litellm
 from aria.pr_review.review_planner import (
+    MAX_PRS_PER_PLAN,
     PRReviewOutcome,
     ReviewPlan,
     compose_consolidated_review,
     plan_review_request,
 )
 from aria.pr_review.reviews import (
+    MAX_PRS_PER_MESSAGE,
     asks_for_review,
     classify_review_request,
     cooldown_remaining,
@@ -53,7 +56,6 @@ from aria.core.store import Store
 _DISCORD_EPOCH_MS = 1420070400000
 _RECOVERY_LOOKBACK_HOURS = 24
 _RECOVERY_MAX_ATTEMPTS = 3
-_HASH_PR_RE = re.compile(r"(?<![A-Za-z0-9])#([1-9][0-9]{0,7})\b")
 
 _inflight: set[tuple[str, int]] = set()
 _inflight_guard = threading.Lock()
@@ -1050,7 +1052,12 @@ def _classify_complete(config: Config, system: str, text: str, *, session_id: st
 def message_decision(config: Config, message: dict, *, emit_agent_span: bool = True) -> tuple[bool, list[int]]:
     """Whether this message wants a review, and which LiteLLM PR numbers it names."""
     if not config.review_classify:
-        numbers = should_review_message(message, config.github_repository, require_ask=config.review_require_ask)
+        numbers = should_review_message(
+            message,
+            config.github_repository,
+            require_ask=config.review_require_ask,
+            allow_shorthand=True,
+        )
         return bool(numbers), numbers
     from contextlib import nullcontext
     from aria.core.tracing import (
@@ -1110,7 +1117,16 @@ def message_decision(config: Config, message: dict, *, emit_agent_span: bool = T
                 config.github_repository,
                 complete=lambda system, body: _classify_complete(config, system, body, session_id=session_id),
             )
-            numbers = should_review_message(message, config.github_repository, require_ask=False) if asked else []
+            numbers = (
+                should_review_message(
+                    message,
+                    config.github_repository,
+                    require_ask=False,
+                    allow_shorthand=True,
+                )
+                if asked
+                else []
+            )
             out = {"asked": asked, "numbers": numbers}
             span.set_output(out)
             if outer_span is not None:
@@ -1121,11 +1137,7 @@ def message_decision(config: Config, message: dict, *, emit_agent_span: bool = T
 def _mentioned_numbers_in_thread(text: str, repository: str, records: list[dict]) -> list[dict]:
     known = {int(rec["number"]): rec for rec in records}
     mentioned: list[int] = []
-    for num in should_review_message({"content": text, "author": {"bot": False}}, repository, require_ask=False):
-        if num in known and num not in mentioned:
-            mentioned.append(num)
-    for match in _HASH_PR_RE.finditer(text or ""):
-        num = int(match.group(1))
+    for num in extract_pr_numbers_ordered({"content": text}, repository, allow_hash=True, allow_shorthand=True):
         if num in known and num not in mentioned:
             mentioned.append(num)
     return [known[num] for num in mentioned]
@@ -1189,16 +1201,12 @@ def _bot_review_messages(messages: list[dict]) -> list[dict]:
 
 
 def _extract_pr_numbers_from_text(text: str, repository: str, *, allow_hash: bool = False) -> list[int]:
-    numbers: list[int] = []
-    for num in should_review_message({"content": text, "author": {"bot": False}}, repository, require_ask=False):
-        if num not in numbers:
-            numbers.append(num)
-    if allow_hash:
-        for match in _HASH_PR_RE.finditer(text or ""):
-            num = int(match.group(1))
-            if num not in numbers:
-                numbers.append(num)
-    return numbers
+    return extract_pr_numbers_ordered(
+        {"content": text},
+        repository,
+        allow_hash=allow_hash,
+        allow_shorthand=True,
+    )[:MAX_PRS_PER_MESSAGE]
 
 
 def _rehydrate_review_thread_rows(
@@ -1404,11 +1412,11 @@ def adopt_thread_for_review(
         )
     else:
         strong = [n for n, is_strong in find_pr_references(message_text(message), repo, allow_bare=False) if is_strong]
-        lookup = PRLookup(strong[:3], "message") if strong else PRLookup()
+        lookup = PRLookup(strong[:MAX_PRS_PER_MESSAGE], "message") if strong else PRLookup()
     message["_pr_lookup"] = lookup
     numbers = list(lookup.numbers)
     found_in = lookup.source or "none"
-    numbers = numbers[:3]
+    numbers = numbers[:MAX_PRS_PER_MESSAGE]
     if not numbers:
         return []
 
@@ -1785,7 +1793,7 @@ def execute_review_plan(
         if message_id
         else make_run_session_id(f"{AGENT_PR_REVIEW}:{channel_id or 'plan'}:{ordered_prs[0]}")
     )
-    plan_tags = [f"pr:{n}" for n in ordered_prs[:8]]
+    plan_tags = [f"pr:{n}" for n in ordered_prs[:MAX_PRS_PER_PLAN]]
     if channel_id:
         plan_tags.append(f"channel:{channel_id}")
     outer_cm = (
@@ -2256,7 +2264,7 @@ def handle_thread_message(config: Config, store: Store, message: dict) -> None:
         if message_id
         else make_run_session_id(f"{AGENT_PR_REVIEW}:{config.github_repository}#{primary}")
     )
-    thread_tags = [f"channel:{channel_id}", "mode:followup"] + [f"pr:{n}" for n in known_nums[:8]]
+    thread_tags = [f"channel:{channel_id}", "mode:followup"] + [f"pr:{n}" for n in known_nums[:MAX_PRS_PER_PLAN]]
     outer_cm = (
         agent_span(
             AGENT_PR_REVIEW,
@@ -3151,7 +3159,9 @@ def recover_pending_reviews(
                 text = message.get("content") or ""
                 if not explicit_review(text, repo):
                     continue
-                candidate_numbers = should_review_message(message, repo, require_ask=False)
+                candidate_numbers = should_review_message(
+                    message, repo, require_ask=False, allow_shorthand=True,
+                )
                 if not candidate_numbers:
                     continue
                 msg_titles[msg_id] = text

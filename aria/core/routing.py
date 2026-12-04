@@ -11,7 +11,7 @@ import os
 from dataclasses import dataclass
 
 from aria.pr_review.reviews import asks_for_review, wants_recheck
-from aria.engagement.poller import extract_pr_numbers
+from aria.engagement.poller import extract_pr_numbers_ordered
 
 JEV_URL = "https://api.typesafe.ai/v1/systemone"
 JEV_INPUT_USD_PER_TOKEN = 4.2e-8
@@ -105,7 +105,7 @@ def obvious_skip(text: str) -> bool:
 def explicit_review(text: str, repository: str) -> bool:
     if wants_recheck(text or ""):
         return True
-    numbers = extract_pr_numbers({"content": text or ""}, repository)
+    numbers = extract_pr_numbers_ordered({"content": text or ""}, repository, allow_shorthand=True)
     return bool(numbers) and (asks_for_review(text or "") or True)
 
 

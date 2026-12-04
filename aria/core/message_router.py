@@ -37,7 +37,7 @@ from collections import deque
 from dataclasses import dataclass
 
 from aria.core.config import Config, is_discord_id
-from aria.engagement.poller import extract_pr_numbers
+from aria.engagement.poller import extract_pr_numbers, extract_pr_numbers_ordered
 from aria.pr_review.review_agent import redact
 from aria.pr_review.reviews import (
     asks_for_review,
@@ -338,7 +338,11 @@ def _prefilter_message(
             return RouteDecision(ROUTE_NONE, thread_skip, source="prefilter")
 
     if obvious_skip(text) and not (
-        review_allowed and (wants_recheck(text) or extract_pr_numbers(message, config.github_repository))
+        review_allowed
+        and (
+            wants_recheck(text)
+            or extract_pr_numbers_ordered(message, config.github_repository, allow_shorthand=True)
+        )
     ):
         return RouteDecision(ROUTE_NONE, "obvious_chatter", source="prefilter")
 
@@ -362,7 +366,14 @@ def _build_router_input(
     else:
         context_messages = recent_channel_messages(channel_id, exclude_message_id=message_id)
 
-    pr_numbers = tuple(extract_pr_numbers(message, config.github_repository))
+    review_allowed = is_review_channel_allowed(config, channel_id)
+    pr_numbers = tuple(
+        extract_pr_numbers_ordered(
+            message,
+            config.github_repository,
+            allow_shorthand=review_allowed,
+        )
+    )
     return {
         "repository": config.github_repository,
         "channel_id": str(channel_id),
@@ -372,7 +383,7 @@ def _build_router_input(
         "reply_to_other_human": is_reply_to_other_human(message),
         "mentions_other_human": mentions_other_non_bot_user(config, message),
         "mentions_bot": mentions_bot_in_text(config, message),
-        "review_channel_allowed": is_review_channel_allowed(config, channel_id),
+        "review_channel_allowed": review_allowed,
         "support_channel_allowed": is_support_channel_allowed(config, channel_id, parent_id=parent_id),
         "pr_numbers": list(pr_numbers),
         "message_text": redact(discord_safe(text))[:1500],
@@ -416,14 +427,15 @@ def _classify_route_heuristic(
     """Conservative deterministic fallback used only when both Jev and Haiku fallback are unavailable."""
     text = str(message.get("content") or "")
     repo = config.github_repository
-    pr_numbers = tuple(extract_pr_numbers(message, repo))
+    url_pr_numbers = tuple(extract_pr_numbers(message, repo))
 
     if is_review_channel_allowed(config, channel_id):
-        if pr_numbers or explicit_review(text, repo):
+        review_pr_numbers = tuple(extract_pr_numbers_ordered(message, repo, allow_shorthand=True))
+        if review_pr_numbers or explicit_review(text, repo):
             return RouteDecision(
                 ROUTE_PR_REVIEW,
                 "explicit_pr_review",
-                pr_numbers=pr_numbers,
+                pr_numbers=review_pr_numbers,
                 asking_for_review=True,
                 should_reply=True,
                 intent="pr_review",
@@ -448,11 +460,11 @@ def _classify_route_heuristic(
                 router_input=router_input,
             )
 
-    if pr_numbers or asks_for_review(text) or wants_recheck(text):
+    if url_pr_numbers or asks_for_review(text) or wants_recheck(text):
         return RouteDecision(
             ROUTE_NONE,
             "pr_review_not_enabled_for_channel",
-            pr_numbers=pr_numbers,
+            pr_numbers=url_pr_numbers,
             intent="none",
             jev_route="none",
             source="fallback",
@@ -517,9 +529,14 @@ def _route_from_jev_decision(
     intent = _normalize_intent(jev.route)
     source = "jev" if jev.source == "jev" else "fallback"
     fallback_detail = None if source == "jev" else jev.source
-    pr_numbers = tuple(extract_pr_numbers(message, config.github_repository))
+    url_pr_numbers = tuple(extract_pr_numbers(message, config.github_repository))
     review_allowed = bool(router_input["review_channel_allowed"])
     support_allowed = bool(router_input["support_channel_allowed"])
+    pr_numbers = (
+        tuple(extract_pr_numbers_ordered(message, config.github_repository, allow_shorthand=True))
+        if review_allowed
+        else url_pr_numbers
+    )
     reason = redact(discord_safe(jev.reason or ""))[:200] or f"{source}_{intent}"
 
     common = dict(
@@ -584,11 +601,11 @@ def _route_from_jev_decision(
             asking_for_review=False,
             **common,
         )
-    if pr_numbers:
+    if url_pr_numbers:
         return RouteDecision(
             ROUTE_NONE,
             "pr_review_not_enabled_for_channel",
-            pr_numbers=pr_numbers,
+            pr_numbers=url_pr_numbers,
             asking_for_review=False,
             **common,
         )
