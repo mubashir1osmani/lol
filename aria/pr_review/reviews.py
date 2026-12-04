@@ -1269,24 +1269,79 @@ def _line_has_suppression(file_text: str, line: int | None, quote_text: str = ""
     return bool(_SUPPRESSION_TOKEN_RE.search(snippet))
 
 
+_RULE_PARAPHRASE_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+    "not", "but", "can", "use", "using", "used", "when", "where", "should", "must",
+    "only", "any", "all", "have", "has", "without", "into", "over", "under",
+})
+
+
 def _parse_lint_delta_value(raw_delta: object, code: str) -> int | None:
     """Return numeric head-base delta if parseable, else None."""
     if isinstance(raw_delta, dict):
-        if code in raw_delta and isinstance(raw_delta[code], dict):
+        for nested_key in ("counts", "increased"):
+            nested = raw_delta.get(nested_key)
+            if isinstance(nested, dict):
+                found = _parse_lint_delta_value(nested, code)
+                if found is not None:
+                    return found
+        if code in raw_delta:
             entry = raw_delta[code]
-            if isinstance(entry.get("delta"), int):
-                return entry["delta"]
-            if isinstance(entry.get("head"), int) and isinstance(entry.get("base"), int):
-                return entry["head"] - entry["base"]
-        if isinstance(raw_delta.get("delta"), int):
+            if isinstance(entry, int) and not isinstance(entry, bool):
+                return entry
+            if isinstance(entry, str):
+                parsed_entry = _parse_lint_delta_value(entry, code)
+                if parsed_entry is not None:
+                    return parsed_entry
+            if isinstance(entry, dict):
+                if isinstance(entry.get("delta"), int) and not isinstance(entry.get("delta"), bool):
+                    return entry["delta"]
+                if isinstance(entry.get("head"), int) and isinstance(entry.get("base"), int):
+                    return entry["head"] - entry["base"]
+        if isinstance(raw_delta.get("delta"), int) and not isinstance(raw_delta.get("delta"), bool):
             return raw_delta["delta"]
         if isinstance(raw_delta.get("head"), int) and isinstance(raw_delta.get("base"), int):
             return raw_delta["head"] - raw_delta["base"]
     if isinstance(raw_delta, str):
-        m = re.search(r"(\d+)\s*(?:->|to)\s*(\d+)", raw_delta)
+        code_re = re.escape(code) if code else ""
+        if code_re:
+            scoped = re.search(
+                rf"(?i)\b{code_re}\b[^0-9\n]{{0,30}}(?:base\s*[=:]?\s*)?(\d+)\s*(?:->|to|,?\s*head\s*[=:]?)\s*(?:head\s*[=:]?\s*)?(\d+)",
+                raw_delta,
+            )
+            if scoped:
+                return int(scoped.group(2)) - int(scoped.group(1))
+        m = re.search(
+            r"(?i)(?:base\s*[=:]?\s*)?(\d+)\s*(?:->|to|,?\s*head\s*[=:]?)\s*(?:head\s*[=:]?\s*)?(\d+)",
+            raw_delta,
+        )
         if m:
             return int(m.group(2)) - int(m.group(1))
     return None
+
+
+def _rule_text_matches_corpus(rule_text: str, rules_corpus: str) -> bool:
+    """True when ``rule_text`` matches or paraphrases a rule present in ``rules_corpus``."""
+    snippet = re.sub(r"^[A-Za-z0-9_./-]+:\d+(?:-\d+)?\s*[-:|]?\s*", "", rule_text).strip().strip('"\'`')
+    if len(snippet) < 12:
+        return True
+    norm_corpus = re.sub(r"\s+", " ", rules_corpus.lower())
+    norm_snippet = re.sub(r"\s+", " ", snippet.lower())
+    if norm_snippet in norm_corpus:
+        return True
+    for code in _RULE_CODE_RE.findall(rule_text):
+        if code.lower() in norm_corpus:
+            return True
+    tokens = [
+        tok
+        for tok in re.findall(r"[a-z0-9_]{3,}", norm_snippet)
+        if tok not in _RULE_PARAPHRASE_STOPWORDS
+    ]
+    if not tokens:
+        return False
+    unique_tokens = list(dict.fromkeys(tokens))
+    matched = sum(1 for tok in unique_tokens if tok in norm_corpus)
+    return matched >= 2 and (matched / len(unique_tokens)) >= 0.5
 
 
 def _truncate_words(text: str, max_words: int = FINDING_MAX_WORDS) -> str:
@@ -1501,21 +1556,10 @@ def verify_findings(
                 summary_items.append(cleaned_summary)
             continue
 
-        # 3. Rule claim check.
-        if rule_text:
-            if _SUPPRESSION_TOKEN_RE.search(rule_text) or "external" in rule_text.lower():
-                dropped.append({"index": idx, "path": path, "reason": "rule claim invalid: quoted rule contains suppression or external config"})
-                continue
-            if rules_corpus:
-                # Strip leading file:line citation if present and check substring match.
-                snippet = re.sub(r"^[A-Za-z0-9_./-]+:\d+(?:-\d+)?\s*[-:|]?\s*", "", rule_text).strip().strip('"\'')
-                if len(snippet) >= 12 and snippet.lower() not in rules_corpus.lower():
-                    dropped.append({"index": idx, "path": path, "reason": "rule claim unverified: quote not found in repo_rules corpus"})
-                    continue
-
-        # 4. Lint claim check.
+        # 3. Lint claim check (runs before rule-text check so verified lint_delta > 0 counts as evidence).
         cited_codes = sorted(set(_RULE_CODE_RE.findall(f"{combined_text} {rule_text} {lint_delta_ev or ''}")))
         lint_rejected = False
+        has_positive_lint_delta = False
         for code in cited_codes:
             if code == "PLC0415":
                 dropped.append({"index": idx, "path": path, "reason": "never-flag: PLC0415 is not run in litellm CI"})
@@ -1524,12 +1568,23 @@ def verify_findings(
             delta = _parse_lint_delta_value(lint_delta_ev, code)
             if delta is None and path in delta_map:
                 delta = _parse_lint_delta_value(delta_map[path].get("counts"), code)
-            if delta is not None and delta <= 0:
-                dropped.append({"index": idx, "path": path, "reason": f"lint_delta for {code} is {delta} (<= 0); rule count did not increase"})
-                lint_rejected = True
-                break
+            if delta is not None:
+                if delta <= 0:
+                    dropped.append({"index": idx, "path": path, "reason": f"lint_delta for {code} is {delta} (<= 0); rule count did not increase"})
+                    lint_rejected = True
+                    break
+                has_positive_lint_delta = True
         if lint_rejected:
             continue
+
+        # 4. Rule claim check.
+        # Rule definitions legitimately mention their suppression syntax (e.g. "# cast-ok: <reason>"),
+        # so suppression tokens in rule_text never invalidate a finding (code-line suppressions are
+        # handled in step 1). Verified positive lint_delta also backs the rule even if paraphrased.
+        if rule_text and rules_corpus and not has_positive_lint_delta:
+            if not _rule_text_matches_corpus(rule_text, rules_corpus):
+                dropped.append({"index": idx, "path": path, "reason": "rule claim unverified: quote not found in repo_rules corpus"})
+                continue
 
         # 5. Anchor + quote check (when evidence.quote is supplied and head file is available).
         if quote_text and file_text and line is not None:
@@ -1933,11 +1988,13 @@ def render_review(
     optional ``praise`` argument or a pure-praise line) follows the thank-you opening.
     When no actionable findings remain, renders the warm approval form.
     """
-    _ = normalize_verdict(verdict)
+    norm_verdict = normalize_verdict(verdict)
+    is_non_approved = norm_verdict in {VERDICT_NEEDS_WORK, VERDICT_BELOW_STANDARDS}
     md_paths: list[str] = []
     other_bullets: list[str] = []
     praise_note: str | None = extract_praise_sentence(praise) if praise else None
     seen: set[str] = set()
+    had_status_bullet = False
 
     for raw in bullets:
         bullet = _strip_severity_tag(clean_review_text(str(raw), limit=MAX_BULLET_CHARS))
@@ -1949,6 +2006,7 @@ def render_review(
                 md_paths.append(md_path)
             continue
         if _is_actions_approval_bullet(bullet) or _is_internal_status_bullet(bullet) or is_reviewer_note_text(bullet):
+            had_status_bullet = True
             continue
         is_non_actionable, maybe_praise = _classify_praise_or_summary(bullet)
         if is_non_actionable:
@@ -1962,9 +2020,19 @@ def render_review(
         if len(other_bullets) < max_bullets:
             other_bullets.append(bullet)
 
+    if is_non_approved and praise_note:
+        from aria.pr_review.citations import APPROVAL_PHRASES_RE
+
+        if APPROVAL_PHRASES_RE.search(praise_note):
+            praise_note = None
+
     praise_prefix = f" {praise_note}" if praise_note else ""
 
     if not md_paths and not other_bullets:
+        if is_non_approved:
+            if had_status_bullet:
+                return "Thank you for the PR! It's waiting on the remaining checks before a maintainer can take it."
+            return "Thank you for the PR! This still needs some updates before a maintainer can take it."
         if praise_note:
             if "looks good" in praise_note.lower():
                 return f"Thank you for the PR!{praise_prefix} Happy to pass this along to a maintainer."

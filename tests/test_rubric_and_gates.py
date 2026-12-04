@@ -1275,9 +1275,9 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         from aria.pr_review.reviews import render_review
 
         # Praise ("The root-cause fix looks right to me.") never goes into a "do better" list,
-        # and when no actionable findings remain (even with internal status lines), uses the warm approval form.
+        # and when no actionable findings remain on looks good, uses the warm approval form.
         rendered_praise_only = render_review(
-            VERDICT_NEEDS_WORK,
+            VERDICT_LOOKS_GOOD,
             [
                 "The root-cause fix looks right to me.",
                 "couldn't read review-thread resolution from github",
@@ -1289,7 +1289,8 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertNotIn("\n- ", rendered_praise_only)
         self.assertNotIn("already merged", rendered_praise_only.lower())
 
-        # With Actions approval and no actionable findings: warm approval, NO promise to approve CI workflows.
+        # On needs work with Actions approval only and no findings: NEVER render approval wording
+        # ("Everything looks good on my end") and NEVER promise to approve CI workflows.
         rendered_actions_only = render_review(
             VERDICT_NEEDS_WORK,
             [
@@ -1298,7 +1299,9 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
             ],
         )
         self.assertTrue(rendered_actions_only.startswith("Thank you for the PR!"))
-        self.assertIn("Everything looks good on my end", rendered_actions_only)
+        self.assertNotIn("everything looks good", rendered_actions_only.lower())
+        self.assertNotIn("looks good", rendered_actions_only.lower())
+        self.assertNotIn("didn't spot any code issues", rendered_actions_only.lower())
         self.assertNotIn("approve the ci workflows", rendered_actions_only.lower())
         self.assertNotIn("do better", rendered_actions_only.lower())
         self.assertNotIn("found no code defects", rendered_actions_only.lower())

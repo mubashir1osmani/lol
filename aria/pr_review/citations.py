@@ -33,7 +33,9 @@ _GATE_STATUS_RE = re.compile(
 
 APPROVAL_PHRASES_RE = re.compile(
     r"(?i)\b(?:looks\s+good|lgtm|everything\s+looks|good\s+to\s+(?:go|merge)|ready\s+(?:to\s+merge|for\s+(?:a\s+)?maintainer)|"
-    r"happy\s+to\s+pass\s+(?:this|it)\s+along|ship\s+it|approve[ds]?)\b"
+    r"happy\s+to\s+pass\s+(?:this|it)\s+along|ship\s+it|approve[ds]?|"
+    r"didn['’]t\s+spot\s+any\s+code\s+issues|no\s+code\s+issues|"
+    r"(?:the\s+)?code(?:\s+change)?\s+looks\s+(?:good|correct|clean|fine))\b"
 )
 
 REVIEW_LEAD_IN = "Here are some things that can be done differently:"
@@ -346,19 +348,20 @@ def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
 
     if incomplete:
         files = _code_list(reviewed_files)
-        if files:
-            text = f"Thank you for the PR! I focused on {files} and didn't spot any code issues there."
-        else:
-            text = "Thank you for the PR! I didn't spot any code issues in the changes I went through."
         waiting = _waiting_on(gate_reasons)
+        if files and waiting:
+            return f"Thank you for the PR! I focused on {files}. It's still waiting on {waiting} before a maintainer can take it."
+        if files:
+            return f"Thank you for the PR! I focused on {files}, and this still needs another look before a maintainer can take it."
         if waiting:
-            text += f" It's still waiting on {waiting} before a maintainer can take it."
-        return text
+            return f"Thank you for the PR! It's still waiting on {waiting} before a maintainer can take it."
+        return "Thank you for the PR! This still needs another look before a maintainer can take it."
 
     if other:
         # Non-code actionable items (e.g. stray .md files) keep the existing renderer,
-        # unless every item was filtered out and it would fall back to an approval.
-        rendered = render_review(verdict or "needs work", other + gate_actionable, praise=str(reply.get("praise") or ""))
+        # without approval praise on non-approved verdicts so a needs-work reply stays needs-work.
+        praise_for_render = str(reply.get("praise") or "") if verdict == VERDICT_LOOKS_GOOD else ""
+        rendered = render_review(verdict or "needs work", other + gate_actionable, praise=praise_for_render)
         if verdict == VERDICT_LOOKS_GOOD or not APPROVAL_PHRASES_RE.search(rendered):
             return rendered
 
@@ -367,25 +370,21 @@ def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
 
     if gate_actionable:
         bullets = "\n".join(f"- {b}" for b in gate_actionable[:4])
-        text = (
-            "Thank you for the PR! I didn't spot any code issues in what I read. "
-            "A couple of things before a maintainer can take it:\n\n" + bullets
-        )
+        text = "Thank you for the PR! A couple of things need attention before a maintainer can take it:\n\n" + bullets
         waiting = _waiting_on([r for r in gate_reasons if r not in gate_actionable])
         if waiting:
             text += f"\n\nIt's also waiting on {waiting}."
         return text
 
-    waiting = _waiting_on(gate_reasons) or "the remaining checks"
-    return (
-        "Thank you for the PR! I didn't spot any code issues in what I read. "
-        f"It's waiting on {waiting} before a maintainer can take it."
-    )
+    waiting = _waiting_on(gate_reasons)
+    if waiting:
+        return f"Thank you for the PR! It's waiting on {waiting} before a maintainer can take it."
+    return "Thank you for the PR! This still needs some updates before a maintainer can take it."
 
 
 def reply_matches_verdict(text: str, reply: dict) -> tuple[bool, str]:
     """Self-check for an edited reply: no approval tone unless approved, no dropped findings."""
-    from aria.pr_review.reviews import VERDICT_LOOKS_GOOD, normalize_verdict
+    from aria.pr_review.reviews import VERDICT_LOOKS_GOOD, _extract_md_path_from_bullet, normalize_verdict
 
     body = text or ""
     if mentions_review_limits(body):
@@ -393,8 +392,7 @@ def reply_matches_verdict(text: str, reply: dict) -> tuple[bool, str]:
     verdict = normalize_verdict(reply.get("verdict")) or ""
     approved = verdict == VERDICT_LOOKS_GOOD and not reply.get("review_incomplete") and not reply.get("findings")
     if not approved:
-        scrubbed = re.sub(r"(?i)didn['’]t\s+spot\s+any\s+code\s+issues", "", body)
-        if APPROVAL_PHRASES_RE.search(scrubbed):
+        if APPROVAL_PHRASES_RE.search(body):
             return False, "approval tone on a non-approved verdict"
     for item in reply.get("findings") or ():
         if not isinstance(item, dict):
@@ -404,4 +402,10 @@ def reply_matches_verdict(text: str, reply: dict) -> tuple[bool, str]:
             return False, f"dropped finding link for {item.get('path')}:{item.get('line')}"
         if not link and item.get("path") and str(item.get("path")) not in body:
             return False, f"dropped finding for {item.get('path')}"
+    for other_bullet in reply.get("other_bullets") or ():
+        md_path = _extract_md_path_from_bullet(str(other_bullet or ""))
+        if md_path and md_path != ".md":
+            filename = md_path.rsplit("/", 1)[-1]
+            if md_path not in body and filename not in body:
+                return False, f"dropped .md house-rule finding for {md_path}"
     return True, ""
