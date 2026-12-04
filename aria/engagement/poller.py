@@ -19,8 +19,45 @@ OPENING = "Thank you to this week's contributors!"
 CLOSING = "We appreciate everything you do to help build LiteLLM!"
 
 
+_URL_RE = re.compile(r"https?://[^\s<>`\"']+", re.IGNORECASE)
 _URL_TRAILING_PUNCT = ".,;!?:)]}'\"`*_~"
-_HASH_PR_RE = re.compile(r"(?<![A-Za-z0-9_])(?:pr\s*#?|#)([1-9][0-9]{0,7})\b", re.IGNORECASE)
+# Bare "pull/123" (optional /files, /commits, /checks) — never preceded by a path/host segment
+# (e.g. "other/repo/pull/123", "src/pull/123") and never followed by a file extension or subpath.
+_PULL_SHORTHAND_RE = re.compile(
+    r"(?<![<A-Za-z0-9_/.\\-])pull/([1-9][0-9]{0,7})(?:/(?:files|commits|checks))?(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_HASH_PR_RE = re.compile(
+    r"(?<![<A-Za-z0-9_/#])(?:#|\b(?:pr|pull(?:\s+request)?)\s*#?\s*)([1-9][0-9]{0,7})\b",
+    re.IGNORECASE,
+)
+
+
+def _repo_pull_shorthand_patterns(repository: str) -> tuple[re.Pattern[str], ...]:
+    owner, _, name = repository.partition("/")
+    if not owner or not name:
+        return ()
+    o, n = re.escape(owner), re.escape(name)
+    return (
+        re.compile(
+            rf"(?<![A-Za-z0-9_/.\\@-])(?:www\.)?github\.com/{o}/{n}/pull/([1-9][0-9]{{0,7}})"
+            r"(?:/(?:files|commits|checks))?(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            rf"(?<![A-Za-z0-9_/.\\-])(?:{o}/)?{n}/pull/([1-9][0-9]{{0,7}})"
+            r"(?:/(?:files|commits|checks))?(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    )
+
+
+def _repo_hash_shorthand_pattern(repository: str) -> re.Pattern[str] | None:
+    owner, _, name = repository.partition("/")
+    if not owner or not name:
+        return None
+    o, n = re.escape(owner), re.escape(name)
+    return re.compile(rf"(?<![A-Za-z0-9_/.\\-])(?:{o}/)?{n}#([1-9][0-9]{{0,7}})\b", re.IGNORECASE)
 
 
 def extract_pr_numbers_ordered(
@@ -28,37 +65,65 @@ def extract_pr_numbers_ordered(
     repository: str,
     *,
     allow_hash: bool = False,
+    allow_shorthand: bool = False,
 ) -> list[int]:
     """Return deduplicated PR numbers in order of appearance.
 
     Handles query strings like ``?overview=false``, subpaths like ``/files`` or
     ``/commits/...``, fragments, markdown links, angle brackets, and backticks.
+    When ``allow_shorthand`` is True, also matches repo-qualified pull shorthand
+    (``owner/repo/pull/N``, ``repo/pull/N``) and bare ``pull/N`` shorthand while
+    ignoring file paths and other repositories. When ``allow_hash`` is True, also
+    matches ``#N``, ``PR N``, ``pull N``, ``pull request N``, and ``repo#N``.
     """
-    text = message.get("content") or ""
+    parts = [str(message.get("content") or "")]
     for embed in message.get("embeds") or []:
-        text += " " + (embed.get("url") or "")
-    ordered: list[int] = []
-    seen: set[int] = set()
-    for candidate in re.findall(r"https?://[^\s<>`\"']+", text, re.IGNORECASE):
-        cleaned = candidate.rstrip(_URL_TRAILING_PUNCT)
+        if isinstance(embed, dict) and embed.get("url"):
+            parts.append(str(embed["url"]))
+    text = " ".join(parts)
+
+    hits: list[tuple[int, int]] = []
+    mask_chars = list(text)
+    for match in _URL_RE.finditer(text):
+        raw = match.group(0)
+        cleaned = raw.rstrip(_URL_TRAILING_PUNCT)
+        end = match.start() + len(cleaned)
+        # Mask all URL spans with spaces so shorthand/bare regexes never match inside
+        # other repositories' URLs, lookalike hosts, or URL fragments.
+        for idx in range(match.start(), end):
+            mask_chars[idx] = " "
         try:
             url = urlsplit(cleaned)
         except ValueError:
             continue
         if url.hostname not in {"github.com", "www.github.com"} or url.username or url.password:
             continue
-        match = re.fullmatch(r"/([^/]+/[^/]+)/pull/([1-9][0-9]*)(?:/.*)?", url.path)
-        if match and match[1].lower() == repository.lower():
-            num = int(match[2])
-            if num not in seen:
-                seen.add(num)
-                ordered.append(num)
-    if allow_hash:
-        for match in _HASH_PR_RE.finditer(text):
-            num = int(match.group(1))
-            if num not in seen:
-                seen.add(num)
-                ordered.append(num)
+        path_match = re.fullmatch(r"/([^/]+/[^/]+)/pull/([1-9][0-9]*)(?:/.*)?", url.path)
+        if path_match and path_match[1].lower() == repository.lower():
+            hits.append((match.start(), int(path_match[2])))
+
+    if allow_shorthand or allow_hash:
+        masked_text = "".join(mask_chars)
+        for pattern in _repo_pull_shorthand_patterns(repository):
+            for match in pattern.finditer(masked_text):
+                hits.append((match.start(), int(match.group(1))))
+        for match in _PULL_SHORTHAND_RE.finditer(masked_text):
+            hits.append((match.start(), int(match.group(1))))
+        if allow_hash:
+            repo_hash = _repo_hash_shorthand_pattern(repository)
+            if repo_hash is not None:
+                for match in repo_hash.finditer(masked_text):
+                    hits.append((match.start(), int(match.group(1))))
+            for match in _HASH_PR_RE.finditer(masked_text):
+                hits.append((match.start(), int(match.group(1))))
+
+    hits.sort(key=lambda item: item[0])
+    ordered: list[int] = []
+    seen: set[int] = set()
+    for _pos, num in hits:
+        if num not in seen:
+            seen.add(num)
+            ordered.append(num)
     return ordered
 
 

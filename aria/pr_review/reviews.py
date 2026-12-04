@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from aria.engagement.poller import extract_pr_numbers
+from aria.engagement.poller import extract_pr_numbers, extract_pr_numbers_ordered
 from aria.core.schedule import parse_time
 
 # Logins observed on recent BerriAI/litellm pull requests (for example #54722):
@@ -45,7 +45,7 @@ DISCORD_MESSAGE_LIMIT = 2000
 MAX_REVIEW_POSTS = 8
 MAX_REVIEW_BULLETS = 5
 MAX_BULLET_CHARS = 480
-MAX_PRS_PER_MESSAGE = 3
+MAX_PRS_PER_MESSAGE = 12
 MAX_FINDINGS_PER_BOT = 5
 _STALE_MARKER = "BUGBOT_REVIEW_STALE"
 _ACTIVE_REVIEW = {"COMMENTED", "APPROVED", "CHANGES_REQUESTED"}
@@ -2076,18 +2076,27 @@ def asks_for_review(text: str) -> bool:
     return _ASK.search(text or "") is not None
 
 
-def should_review_message(message: dict, repository: str, *, require_ask: bool) -> list[int]:
+def should_review_message(
+    message: dict,
+    repository: str,
+    *,
+    require_ask: bool,
+    allow_shorthand: bool = False,
+) -> list[int]:
     """Pull request numbers worth a thread, or an empty list.
 
     Bot and webhook messages are ignored so the bot cannot review its own posts.
-    ``require_ask`` still needs a BerriAI/litellm pull URL; the ask is extra.
+    ``require_ask`` still needs a BerriAI/litellm pull reference; the ask is extra.
     """
     author = message.get("author") or {}
     if author.get("bot") or message.get("webhook_id"):
         return []
     if message.get("type") not in (None, 0, 19):
         return []
-    numbers = extract_pr_numbers(message, repository)
+    if allow_shorthand:
+        numbers = extract_pr_numbers_ordered(message, repository, allow_hash=False, allow_shorthand=True)
+    else:
+        numbers = extract_pr_numbers(message, repository)
     if not numbers:
         return []
     if require_ask and not asks_for_review(message.get("content") or ""):
@@ -2143,7 +2152,9 @@ def recheck_number(event: str, payload: dict) -> int | None:
     return None
 
 
-_REVIEW_HINT = re.compile(r"(?i)(github\.com|\bpull request\b|\breviews?\b|\bptal\b|\bprs?\b)")
+_REVIEW_HINT = re.compile(
+    r"(?i)(github\.com|\bpull request\b|\breviews?\b|\bptal\b|\bprs?\b|(?<![<A-Za-z0-9_/.\\-])pull/[1-9])"
+)
 _RECHECK_HINT = re.compile(
     r"(?i)(?:"
     r"\b(?:check\s+again|recheck|re-check|re\s+check|fixed\s+it|pushed\s+(?:a\s+)?fix(?:es)?|updated\s+the\s+pr"
@@ -2813,7 +2824,9 @@ _THANKS_CLAUSE = (
 _THANKS_OR_ACK_RE = re.compile(
     rf"(?i)^{_THANKS_CLAUSE}(?:[\s,.;:!\-]+{_THANKS_CLAUSE}){{0,2}}$"
 )
-_PR_REF_IN_TEXT_RE = re.compile(r"(?i)(?:https?://github\.com/\S+/pull/\d+|(?<![A-Za-z0-9_])#\d+\b)")
+_PR_REF_IN_TEXT_RE = re.compile(
+    r"(?i)(?:https?://github\.com/\S+/pull/\d+|(?<![<A-Za-z0-9_/.\\-])pull/[1-9][0-9]{0,7}(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])|(?<![A-Za-z0-9_])#\d+\b)"
+)
 _FILE_LINE_PREFIX_RE = re.compile(r"^(?P<path>[A-Za-z0-9_./-]+\.[A-Za-z0-9_+-]+):(?P<line>\d+)\s*[-:]\s*(?P<summary>.+)$")
 
 
