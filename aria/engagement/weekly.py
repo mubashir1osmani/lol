@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -58,6 +59,7 @@ _weekly_post_lock = threading.Lock()
 _weekly_state_lock = threading.Lock()
 _weekly_retry_after: dict[tuple[str, str], float] = {}
 _weekly_last_skip_log: dict[tuple[str, str], str] = {}
+_weekly_repost_attempted: set[tuple[str, str]] = set()
 
 _MENTION_ID = re.compile(r"<@([1-9][0-9]{0,19})>")
 _SAFE_GITHUB_LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$")
@@ -1241,6 +1243,7 @@ def reset_weekly_scheduler_state() -> None:
     with _weekly_state_lock:
         _weekly_retry_after.clear()
         _weekly_last_skip_log.clear()
+        _weekly_repost_attempted.clear()
 
 
 def _weekday_name(weekday: int) -> str:
@@ -1427,6 +1430,21 @@ def log_weekly_boot_status(
             info.get("via") or "scheduler",
         )
     logging.info("Weekly contributor summary: %s", weekly_schedule_status(config, store, now))
+    target_week = (getattr(config, "weekly_repost_once", None) or "").strip().upper()
+    if target_week and store is not None:
+        marker = weekly_repost_marker_path(config, store, target_week)
+        if marker.exists():
+            logging.info(
+                "Weekly one-shot repost WEEKLY_REPOST_ONCE=%s already completed (marker: %s)",
+                target_week,
+                marker,
+            )
+        else:
+            logging.info(
+                "Weekly one-shot repost WEEKLY_REPOST_ONCE=%s is armed and pending (marker: %s)",
+                target_week,
+                marker,
+            )
     return info
 
 
@@ -1482,6 +1500,358 @@ def weekly_schedule_status(config, store, now: datetime | None = None) -> str:
     )
 
 
+def _weekly_repost_data_dir(config, store) -> Path:
+    raw_store_path = getattr(store, "path", None) if store is not None else None
+    if isinstance(raw_store_path, str) and raw_store_path.strip() and raw_store_path.strip() != ":memory:":
+        return Path(raw_store_path).parent
+    raw_cfg_path = getattr(config, "roles_db_path", None)
+    if isinstance(raw_cfg_path, str) and raw_cfg_path.strip() and raw_cfg_path.strip() != ":memory:":
+        return Path(raw_cfg_path).parent
+    return Path(".data")
+
+
+def weekly_repost_marker_path(config, store, target_week: str) -> Path:
+    """Return the persistent marker path under the SQLite data directory for ``target_week``."""
+    repo = getattr(config, "github_repository", "") or "repo"
+    safe_repo = re.sub(r"[^A-Za-z0-9._-]+", "_", repo.strip().lower()).strip("_") or "repo"
+    safe_week = re.sub(r"[^A-Za-z0-9-]+", "_", (target_week or "").strip().upper()).strip("_") or "week"
+    return _weekly_repost_data_dir(config, store) / f"weekly_repost_once_{safe_repo}_{safe_week}.done"
+
+
+def _write_repost_marker(marker_path: Path, payload: dict[str, object]) -> None:
+    marker_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=marker_path.parent,
+            prefix=f".{marker_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary_path = Path(handle.name)
+            json.dump(payload, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, marker_path)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def should_run_weekly_repost_once(config, store) -> bool:
+    """True when ``WEEKLY_REPOST_ONCE`` is set and its persistent disk marker does not exist."""
+    target_week = (getattr(config, "weekly_repost_once", None) or "").strip().upper()
+    if not target_week or store is None:
+        return False
+    return not weekly_repost_marker_path(config, store, target_week).exists()
+
+
+def _post_weekly_locked(
+    config,
+    store,
+    now: datetime | None = None,
+    *,
+    post=None,
+    guild=None,
+    loop=None,
+    channels_fetcher=None,
+    messages_fetcher=None,
+    force: bool = False,
+    via: str | None = None,
+    clock=time.monotonic,
+    week_key_override: str | None = None,
+    defer_on_incomplete: bool = False,
+    posted_state: dict[str, bool] | None = None,
+) -> str | None:
+    moment = now or datetime.now(UTC)
+    local = moment.astimezone(ZoneInfo(config.merged_timezone))
+    key = week_key_override or week_key(local)
+    day_scope = local.date().isoformat()
+    repo = config.github_repository
+    day_label = _weekday_name(config.merged_weekday)
+
+    if not force:
+        posted_info = _merged_week_info(store, repo, key)
+        if posted_info is not None:
+            posted_at = posted_info.get("posted_at") or "unknown time"
+            posted_via = posted_info.get("via") or "scheduler"
+            _log_weekly_skip(
+                repo,
+                key,
+                "already_posted",
+                "Weekly merge summary %s already posted at %s via %s; skipping",
+                key,
+                posted_at,
+                posted_via,
+            )
+            return None
+        if local.weekday() != config.merged_weekday:
+            _log_weekly_skip(
+                repo,
+                day_scope,
+                f"wrong_weekday:{local.weekday()}",
+                "Weekly merge summary skipped for %s: today is %s (scheduled for %s %s %s)",
+                key,
+                _weekday_name(local.weekday()),
+                day_label,
+                config.merged_time,
+                config.merged_timezone,
+            )
+            return None
+        hour, minute = (int(part) for part in config.merged_time.split(":", 1))
+        if (local.hour, local.minute) < (hour, minute):
+            _log_weekly_skip(
+                repo,
+                day_scope,
+                "before_time",
+                "Weekly merge summary waiting for %s: local time %s is before %s %s %s",
+                key,
+                local.strftime("%H:%M %Z"),
+                day_label,
+                config.merged_time,
+                config.merged_timezone,
+            )
+            return None
+        # Double-check with weekly_is_due as single source of truth.
+        if not weekly_is_due(
+            moment, config.merged_weekday, config.merged_time, config.merged_timezone, None,
+        ):
+            return None
+        # Before catching up, check #announcements channel history for an existing
+        # bot post from this ISO week (self-heals SQLite across ephemeral deploys).
+        should_scan_channel = (
+            messages_fetcher is not None
+            or post is None
+            or fetch_recent_messages is not _real_fetch_recent_messages
+        )
+        if should_scan_channel:
+            healed = reconcile_weekly_from_channel(
+                config,
+                store,
+                moment,
+                guild=guild,
+                channels_fetcher=channels_fetcher,
+                messages_fetcher=messages_fetcher,
+            )
+            if healed is not None:
+                _log_weekly_skip(
+                    repo,
+                    key,
+                    "already_posted",
+                    "Weekly merge summary %s already posted at %s via %s; skipping",
+                    key,
+                    healed.get("posted_at") or "unknown time",
+                    healed.get("via") or "channel_self_heal",
+                )
+                return None
+        retry_key = (repo.lower(), key)
+        with _weekly_state_lock:
+            retry_deadline = _weekly_retry_after.get(retry_key, 0.0)
+        if clock() < retry_deadline:
+            remaining = int(max(1.0, retry_deadline - clock()))
+            _log_weekly_skip(
+                repo,
+                key,
+                "zero_match_backoff",
+                "Weekly merge summary for %s deferred after 0-match run; retrying in ~%ds",
+                key,
+                remaining,
+            )
+            return None
+
+    channel = resolve_weekly_channel_id(config, guild=guild, channels_fetcher=channels_fetcher)
+    if not channel:
+        logging.warning(
+            "Weekly merge summary skipped for %s: no destination channel configured or #%s found",
+            key,
+            DEFAULT_WEEKLY_CHANNEL_NAME,
+        )
+        return None
+
+    _clear_weekly_skip(repo, day_scope)
+    _clear_weekly_skip(repo, key)
+    logging.info(
+        "Weekly merge summary %s for %s (local=%s, channel=%s); building report",
+        "forced" if force else "due",
+        key,
+        local.strftime("%Y-%m-%d %H:%M %Z"),
+        channel,
+    )
+    from contextlib import nullcontext
+    from aria.core.tracing import (
+        AGENT_ENGAGEMENT,
+        agent_span,
+        current_agent_name,
+        engagement_source_url,
+        make_run_session_id,
+    )
+
+    eng_cm = (
+        agent_span(
+            AGENT_ENGAGEMENT,
+            session_id=make_run_session_id(f"{AGENT_ENGAGEMENT}:weekly:{repo}:{key}"),
+            input_value={"task": "weekly_summary", "repository": repo, "week_key": key, "force": force},
+            attributes={"engagement.task": "weekly_summary", "engagement.repository": repo},
+            source_type="discord",
+            source_url=engagement_source_url(config, channel_id=channel),
+            source_title="Weekly contributor summary",
+            metadata={"task": "weekly_summary", "repository": repo, "week_key": key, "channel_id": str(channel or "")},
+            tags=["task:weekly_summary", f"repo:{repo}"] + ([f"channel:{channel}"] if channel else []),
+        )
+        if current_agent_name() is None
+        else nullcontext()
+    )
+    try:
+        with eng_cm as eng_span:
+            report = build_weekly_report(
+                config,
+                store,
+                moment,
+                guild=guild,
+                loop=loop,
+                pace=False,
+                deadline_seconds=None,
+            )
+            if eng_span is not None:
+                eng_span.set_output({
+                    "contributors": report.total_contributors,
+                    "matched_count": report.matched_count,
+                    "skipped": report.skipped_count,
+                    "rate_limited": report.rate_limited,
+                })
+    except WeeklyFetchError as error:
+        if error.rate_limited:
+            wait_note = (
+                f" (retry_after={error.retry_after:.0f}s)"
+                if isinstance(error.retry_after, (int, float))
+                else ""
+            )
+            logging.warning(
+                "Weekly merge summary for %s deferred due to GitHub rate limit%s; will retry automatically: %s",
+                key,
+                wait_note,
+                error,
+            )
+            return None
+        logging.exception("Weekly merge summary GitHub fetch failed for %s", key)
+        raise
+    except Exception:
+        logging.exception("Weekly merge summary report build failed for %s", key)
+        raise
+
+    if report.rate_limited and (not force or defer_on_incomplete):
+        logging.warning(
+            "Weekly merge summary for %s deferred due to GitHub rate limit during report build "
+            "(%d contributors seen so far; week left unmarked in SQLite; will retry automatically)",
+            key,
+            report.total_contributors,
+        )
+        return None
+
+    if report.total_contributors == 0:
+        diag = report.diagnostics.summary_line() if report.diagnostics is not None else ""
+        if not force:
+            with _weekly_state_lock:
+                _weekly_retry_after[(repo.lower(), key)] = clock() + WEEKLY_ZERO_MATCH_RETRY_SECONDS
+        logging.warning(
+            "Weekly merge summary skipped for %s: 0 community contributors %s "
+            "(week left unmarked in SQLite; will retry in %ds)",
+            key,
+            diag,
+            int(WEEKLY_ZERO_MATCH_RETRY_SECONDS),
+        )
+        return None
+
+    if (
+        (not force or defer_on_incomplete)
+        and report.matched_count == 0
+        and report.diagnostics is not None
+        and report.diagnostics.member_count == 0
+    ):
+        diag = report.diagnostics.summary_line()
+        if not force:
+            with _weekly_state_lock:
+                _weekly_retry_after[(repo.lower(), key)] = clock() + WEEKLY_ZERO_MATCH_RETRY_SECONDS
+        logging.warning(
+            "Weekly merge summary deferred for %s: Discord guild member list unavailable %s "
+            "(week left unmarked in SQLite; will retry in %ds)",
+            key,
+            diag,
+            int(WEEKLY_ZERO_MATCH_RETRY_SECONDS),
+        )
+        return None
+
+    with _weekly_state_lock:
+        _weekly_retry_after.pop((repo.lower(), key), None)
+
+    sender = post or post_message
+    mark_via = via or ("cli" if force else "scheduler")
+    recorded = False
+    try:
+        for chunk in report.chunks:
+            users = chunk_mention_user_ids(chunk)
+            sender(channel, config.discord_token, {
+                "content": chunk,
+                "flags": SUPPRESS_EMBEDS_FLAG,
+                "allowed_mentions": {"parse": [], "users": users},
+            })
+            if not recorded:
+                recorded = True
+                if posted_state is not None:
+                    posted_state["sent"] = True
+                if not store.mark_merged_week(repo, key, iso(moment), via=mark_via):
+                    logging.info("Weekly merge summary for %s was already recorded in SQLite", key)
+    except Exception:
+        logging.exception("Weekly merge summary failed while posting to channel %s for %s", channel, key)
+        raise
+    if store is not None and hasattr(store, "save_confirmed_match"):
+        for detail in report.match_details:
+            try:
+                existing_match = store.get_confirmed_match(detail.github_login) if hasattr(store, "get_confirmed_match") else None
+                if existing_match is None or (detail.github_user_id and not existing_match.get("github_user_id")):
+                    clean_method = detail.method.removeprefix("sqlite:") or "weekly_summary"
+                    store.save_confirmed_match(
+                        detail.github_login,
+                        detail.discord_id,
+                        method=clean_method,
+                        confidence=detail.confidence,
+                        matched_at=iso(moment),
+                        github_user_id=detail.github_user_id,
+                    )
+            except Exception as error:
+                logging.warning("Could not persist weekly match for %s: %s", detail.github_login, error)
+    logging.info(
+        "Posted weekly merge summary for %s to channel %s via %s (%d contributors, %d discord-matched, %d chunks)",
+        key,
+        channel,
+        mark_via,
+        report.total_contributors,
+        report.matched_count,
+        len(report.chunks),
+    )
+    repost_target = (getattr(config, "weekly_repost_once", None) or "").strip().upper()
+    if repost_target and repost_target == key and store is not None:
+        marker = weekly_repost_marker_path(config, store, repost_target)
+        if not marker.exists():
+            try:
+                _write_repost_marker(
+                    marker,
+                    {
+                        "repository": repo,
+                        "week_key": key,
+                        "posted_at": iso(moment),
+                        "via": mark_via,
+                    },
+                )
+            except OSError:
+                logging.exception("Could not write weekly repost marker %s after posting %s", marker, key)
+    return "\n\n".join(report.chunks)
+
+
 def post_weekly_if_due(
     config,
     store,
@@ -1513,269 +1883,163 @@ def post_weekly_if_due(
         logging.info("Weekly merge summary check skipped: another weekly post run is already in progress")
         return None
     try:
-        moment = now or datetime.now(UTC)
-        local = moment.astimezone(ZoneInfo(config.merged_timezone))
-        key = week_key(local)
-        day_scope = local.date().isoformat()
-        repo = config.github_repository
-        day_label = _weekday_name(config.merged_weekday)
-
-        if not force:
-            posted_info = _merged_week_info(store, repo, key)
-            if posted_info is not None:
-                posted_at = posted_info.get("posted_at") or "unknown time"
-                posted_via = posted_info.get("via") or "scheduler"
-                _log_weekly_skip(
-                    repo,
-                    key,
-                    "already_posted",
-                    "Weekly merge summary %s already posted at %s via %s; skipping",
-                    key,
-                    posted_at,
-                    posted_via,
-                )
-                return None
-            if local.weekday() != config.merged_weekday:
-                _log_weekly_skip(
-                    repo,
-                    day_scope,
-                    f"wrong_weekday:{local.weekday()}",
-                    "Weekly merge summary skipped for %s: today is %s (scheduled for %s %s %s)",
-                    key,
-                    _weekday_name(local.weekday()),
-                    day_label,
-                    config.merged_time,
-                    config.merged_timezone,
-                )
-                return None
-            hour, minute = (int(part) for part in config.merged_time.split(":", 1))
-            if (local.hour, local.minute) < (hour, minute):
-                _log_weekly_skip(
-                    repo,
-                    day_scope,
-                    "before_time",
-                    "Weekly merge summary waiting for %s: local time %s is before %s %s %s",
-                    key,
-                    local.strftime("%H:%M %Z"),
-                    day_label,
-                    config.merged_time,
-                    config.merged_timezone,
-                )
-                return None
-            # Double-check with weekly_is_due as single source of truth.
-            if not weekly_is_due(
-                moment, config.merged_weekday, config.merged_time, config.merged_timezone, None,
-            ):
-                return None
-            # Before catching up, check #announcements channel history for an existing
-            # bot post from this ISO week (self-heals SQLite across ephemeral deploys).
-            should_scan_channel = (
-                messages_fetcher is not None
-                or post is None
-                or fetch_recent_messages is not _real_fetch_recent_messages
-            )
-            if should_scan_channel:
-                healed = reconcile_weekly_from_channel(
-                    config,
-                    store,
-                    moment,
-                    guild=guild,
-                    channels_fetcher=channels_fetcher,
-                    messages_fetcher=messages_fetcher,
-                )
-                if healed is not None:
-                    _log_weekly_skip(
-                        repo,
-                        key,
-                        "already_posted",
-                        "Weekly merge summary %s already posted at %s via %s; skipping",
-                        key,
-                        healed.get("posted_at") or "unknown time",
-                        healed.get("via") or "channel_self_heal",
-                    )
-                    return None
-            retry_key = (repo.lower(), key)
-            with _weekly_state_lock:
-                retry_deadline = _weekly_retry_after.get(retry_key, 0.0)
-            if clock() < retry_deadline:
-                remaining = int(max(1.0, retry_deadline - clock()))
-                _log_weekly_skip(
-                    repo,
-                    key,
-                    "zero_match_backoff",
-                    "Weekly merge summary for %s deferred after 0-match run; retrying in ~%ds",
-                    key,
-                    remaining,
-                )
-                return None
-
-        channel = resolve_weekly_channel_id(config, guild=guild, channels_fetcher=channels_fetcher)
-        if not channel:
-            logging.warning(
-                "Weekly merge summary skipped for %s: no destination channel configured or #%s found",
-                key,
-                DEFAULT_WEEKLY_CHANNEL_NAME,
-            )
-            return None
-
-        _clear_weekly_skip(repo, day_scope)
-        _clear_weekly_skip(repo, key)
-        logging.info(
-            "Weekly merge summary %s for %s (local=%s, channel=%s); building report",
-            "forced" if force else "due",
-            key,
-            local.strftime("%Y-%m-%d %H:%M %Z"),
-            channel,
+        return _post_weekly_locked(
+            config,
+            store,
+            now,
+            post=post,
+            guild=guild,
+            loop=loop,
+            channels_fetcher=channels_fetcher,
+            messages_fetcher=messages_fetcher,
+            force=force,
+            via=via,
+            clock=clock,
         )
-        from contextlib import nullcontext
-        from aria.core.tracing import (
-            AGENT_ENGAGEMENT,
-            agent_span,
-            current_agent_name,
-            engagement_source_url,
-            make_run_session_id,
+    finally:
+        _weekly_post_lock.release()
+
+
+def run_weekly_repost_once(
+    config,
+    store,
+    now: datetime | None = None,
+    *,
+    post=None,
+    guild=None,
+    loop=None,
+    channels_fetcher=None,
+    clock=time.monotonic,
+    once_per_boot: bool = False,
+) -> str | None:
+    """Clear ``WEEKLY_REPOST_ONCE`` from ``merged_weeks`` and force-post once per persistent disk marker.
+
+    Holds ``_weekly_post_lock`` across the clear, build, post, and marker write so the normal
+    weekly scheduler cannot race in between. If the repost does not succeed before posting any
+    chunk, the prior ``merged_weeks`` row is restored and the marker is NOT written so a later
+    restart can retry without causing a duplicate.
+    """
+    target_week = (getattr(config, "weekly_repost_once", None) or "").strip().upper()
+    if not target_week or store is None:
+        return None
+    repo = config.github_repository
+    marker = weekly_repost_marker_path(config, store, target_week)
+    if marker.exists():
+        _log_weekly_skip(
+            repo,
+            f"repost_once:{target_week}",
+            "marker_exists",
+            "Weekly one-shot repost for %s already completed (marker exists at %s); skipping",
+            target_week,
+            marker,
         )
+        return None
 
-        eng_cm = (
-            agent_span(
-                AGENT_ENGAGEMENT,
-                session_id=make_run_session_id(f"{AGENT_ENGAGEMENT}:weekly:{repo}:{key}"),
-                input_value={"task": "weekly_summary", "repository": repo, "week_key": key, "force": force},
-                attributes={"engagement.task": "weekly_summary", "engagement.repository": repo},
-                source_type="discord",
-                source_url=engagement_source_url(config, channel_id=channel),
-                source_title="Weekly contributor summary",
-                metadata={"task": "weekly_summary", "repository": repo, "week_key": key, "channel_id": str(channel or "")},
-                tags=["task:weekly_summary", f"repo:{repo}"] + ([f"channel:{channel}"] if channel else []),
-            )
-            if current_agent_name() is None
-            else nullcontext()
-        )
-        try:
-            with eng_cm as eng_span:
-                report = build_weekly_report(
-                    config,
-                    store,
-                    moment,
-                    guild=guild,
-                    loop=loop,
-                    pace=False,
-                    deadline_seconds=None,
-                )
-                if eng_span is not None:
-                    eng_span.set_output({
-                        "contributors": report.total_contributors,
-                        "matched_count": report.matched_count,
-                        "skipped": report.skipped_count,
-                        "rate_limited": report.rate_limited,
-                    })
-        except WeeklyFetchError as error:
-            if error.rate_limited:
-                wait_note = (
-                    f" (retry_after={error.retry_after:.0f}s)"
-                    if isinstance(error.retry_after, (int, float))
-                    else ""
-                )
-                logging.warning(
-                    "Weekly merge summary for %s deferred due to GitHub rate limit%s; will retry automatically: %s",
-                    key,
-                    wait_note,
-                    error,
-                )
-                return None
-            logging.exception("Weekly merge summary GitHub fetch failed for %s", key)
-            raise
-        except Exception:
-            logging.exception("Weekly merge summary report build failed for %s", key)
-            raise
-
-        if report.rate_limited and not force:
-            logging.warning(
-                "Weekly merge summary for %s deferred due to GitHub rate limit during report build "
-                "(%d contributors seen so far; week left unmarked in SQLite; will retry automatically)",
-                key,
-                report.total_contributors,
-            )
-            return None
-
-        if report.total_contributors == 0:
-            diag = report.diagnostics.summary_line() if report.diagnostics is not None else ""
-            if not force:
-                with _weekly_state_lock:
-                    _weekly_retry_after[(repo.lower(), key)] = clock() + WEEKLY_ZERO_MATCH_RETRY_SECONDS
-            logging.warning(
-                "Weekly merge summary skipped for %s: 0 community contributors %s "
-                "(week left unmarked in SQLite; will retry in %ds)",
-                key,
-                diag,
-                int(WEEKLY_ZERO_MATCH_RETRY_SECONDS),
-            )
-            return None
-
-        if (
-            not force
-            and report.matched_count == 0
-            and report.diagnostics is not None
-            and report.diagnostics.member_count == 0
-        ):
-            diag = report.diagnostics.summary_line()
-            with _weekly_state_lock:
-                _weekly_retry_after[(repo.lower(), key)] = clock() + WEEKLY_ZERO_MATCH_RETRY_SECONDS
-            logging.warning(
-                "Weekly merge summary deferred for %s: Discord guild member list unavailable %s "
-                "(week left unmarked in SQLite; will retry in %ds)",
-                key,
-                diag,
-                int(WEEKLY_ZERO_MATCH_RETRY_SECONDS),
-            )
-            return None
-
+    attempt_key = (repo.lower(), target_week)
+    if once_per_boot:
         with _weekly_state_lock:
-            _weekly_retry_after.pop((repo.lower(), key), None)
+            if attempt_key in _weekly_repost_attempted:
+                return None
+            _weekly_repost_attempted.add(attempt_key)
 
-        sender = post or post_message
-        mark_via = via or ("cli" if force else "scheduler")
-        recorded = False
-        try:
-            for chunk in report.chunks:
-                users = chunk_mention_user_ids(chunk)
-                sender(channel, config.discord_token, {
-                    "content": chunk,
-                    "flags": SUPPRESS_EMBEDS_FLAG,
-                    "allowed_mentions": {"parse": [], "users": users},
-                })
-                if not recorded:
-                    recorded = True
-                    if not store.mark_merged_week(repo, key, iso(moment), via=mark_via):
-                        logging.info("Weekly merge summary for %s was already recorded in SQLite", key)
-        except Exception:
-            logging.exception("Weekly merge summary failed while posting to channel %s for %s", channel, key)
-            raise
-        if store is not None and hasattr(store, "save_confirmed_match"):
-            for detail in report.match_details:
-                try:
-                    existing_match = store.get_confirmed_match(detail.github_login) if hasattr(store, "get_confirmed_match") else None
-                    if existing_match is None or (detail.github_user_id and not existing_match.get("github_user_id")):
-                        clean_method = detail.method.removeprefix("sqlite:") or "weekly_summary"
-                        store.save_confirmed_match(
-                            detail.github_login,
-                            detail.discord_id,
-                            method=clean_method,
-                            confidence=detail.confidence,
-                            matched_at=iso(moment),
-                            github_user_id=detail.github_user_id,
-                        )
-                except Exception as error:
-                    logging.warning("Could not persist weekly match for %s: %s", detail.github_login, error)
+    if not _weekly_post_lock.acquire(blocking=False):
         logging.info(
-            "Posted weekly merge summary for %s to channel %s via %s (%d contributors, %d discord-matched, %d chunks)",
-            key,
-            channel,
-            mark_via,
-            report.total_contributors,
-            report.matched_count,
-            len(report.chunks),
+            "Weekly one-shot repost for %s skipped: another weekly post run is already in progress",
+            target_week,
         )
-        return "\n\n".join(report.chunks)
+        if once_per_boot:
+            with _weekly_state_lock:
+                _weekly_repost_attempted.discard(attempt_key)
+        return None
+
+    prior_row: dict | None = None
+    cleared = False
+    posted_state = {"sent": False}
+    try:
+        if marker.exists():
+            _log_weekly_skip(
+                repo,
+                f"repost_once:{target_week}",
+                "marker_exists",
+                "Weekly one-shot repost for %s already completed (marker exists at %s); skipping",
+                target_week,
+                marker,
+            )
+            return None
+
+        moment = now or datetime.now(UTC)
+        prior_row = _merged_week_info(store, repo, target_week)
+        cleared = bool(store.clear_merged_week(repo, target_week))
+        logging.info(
+            "Starting one-shot weekly repost for %s (WEEKLY_REPOST_ONCE=%s, cleared_merged_week=%s, marker=%s)",
+            target_week,
+            target_week,
+            cleared,
+            marker,
+        )
+
+        result = _post_weekly_locked(
+            config,
+            store,
+            moment,
+            post=post,
+            guild=guild,
+            loop=loop,
+            channels_fetcher=channels_fetcher,
+            force=True,
+            via="repost_once",
+            clock=clock,
+            week_key_override=target_week,
+            defer_on_incomplete=True,
+            posted_state=posted_state,
+        )
+        if result is None:
+            if cleared and prior_row is not None and not posted_state["sent"]:
+                store.mark_merged_week(
+                    repo,
+                    target_week,
+                    prior_row.get("posted_at") or iso(moment),
+                    via=prior_row.get("via") or "scheduler",
+                )
+            logging.warning(
+                "Weekly one-shot repost for %s did not post; marker %s not written so a later restart can retry",
+                target_week,
+                marker,
+            )
+            return None
+
+        if not marker.exists():
+            _write_repost_marker(
+                marker,
+                {
+                    "repository": repo,
+                    "week_key": target_week,
+                    "posted_at": iso(moment),
+                    "via": "repost_once",
+                },
+            )
+        logging.info(
+            "Weekly one-shot repost for %s succeeded; marker recorded at %s",
+            target_week,
+            marker,
+        )
+        return result
+    except Exception:
+        if cleared and prior_row is not None and not posted_state["sent"]:
+            try:
+                store.mark_merged_week(
+                    repo,
+                    target_week,
+                    prior_row.get("posted_at") or iso(now or datetime.now(UTC)),
+                    via=prior_row.get("via") or "scheduler",
+                )
+            except Exception:
+                logging.exception("Could not restore prior merged_weeks row for %s after repost failure", target_week)
+        logging.warning(
+            "Weekly one-shot repost for %s failed; marker %s not written so a later restart can retry",
+            target_week,
+            marker,
+        )
+        raise
     finally:
         _weekly_post_lock.release()

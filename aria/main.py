@@ -51,7 +51,14 @@ from aria.core.signatures import ed25519_public_key_ok
 from aria.core.state import save_state
 from aria.core.async_loop import shutdown_shared_loop
 from aria.core.tracing import configure_litellm_tracing, disable_openai_agents_tracing, shutdown_tracing
-from aria.engagement.weekly import log_weekly_boot_status, post_weekly_if_due, weekly_schedule_status
+from aria.engagement.weekly import (
+    log_weekly_boot_status,
+    post_weekly_if_due,
+    run_weekly_repost_once,
+    should_run_weekly_repost_once,
+    weekly_repost_marker_path,
+    weekly_schedule_status,
+)
 
 
 def moderator_channel(channel_id: str, token: str) -> dict:
@@ -195,6 +202,10 @@ def main(argv: list[str] | None = None) -> None:
     internal_api = start_internal_api_if_configured(config, store)
     if store is None and internal_api is not None:
         store = internal_api.store
+    owned_store = None
+    if store is None and config.weekly_repost_once:
+        owned_store = Store(config.roles_db_path)
+        store = owned_store
     gateway = start_gateway(config, store)
     if internal_api is not None and gateway is not None and hasattr(gateway, "resolve_channel_name"):
         internal_api.set_channel_resolver(gateway.resolve_channel_name)
@@ -214,6 +225,8 @@ def main(argv: list[str] | None = None) -> None:
             stop_internal_api_server(internal_api)
         if server is not None:
             stop_http_server(server)
+        if owned_store is not None:
+            owned_store.close()
         shutdown_shared_loop()
         shutdown_tracing()
 
@@ -362,6 +375,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
     e2e_active = bool(config.e2e_sandbox_active and store is not None)
     support_kb = store is not None
     weekly_watchdog = bool(config.merged_weekly_enabled and store is not None)
+    weekly_repost_pending = bool(config.weekly_repost_once and store is not None)
     roles_daily = bool(config.contributor_roles_enabled and store is not None)
     pr_board_sync = False
     if not config.pr_board_enabled:
@@ -405,7 +419,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
             "weekly posts run only via the Friday %s %s summary scheduler.",
             config.merged_time, config.merged_timezone,
         )
-    if not reviews and not support_kb and not weekly_watchdog and not pr_board_sync and not roles_daily:
+    if not reviews and not support_kb and not weekly_watchdog and not weekly_repost_pending and not pr_board_sync and not roles_daily:
         if not config.announcements_enabled:
             logging.info("Automatic announcements are paused (ANNOUNCEMENTS_ENABLED=false).")
         stop_event.wait()
@@ -427,6 +441,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
     next_kg_refresh = 0.0
     next_e2e_sweep = 0.0
     boot_backfill_started = False
+    boot_weekly_repost_started = False
     grants_rehydrated = False
     while not stop_event.is_set():
         gateway_live = gateway is not None and gateway.connected.is_set()
@@ -488,7 +503,24 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
         # cached guild member list; thereafter run a 60s watchdog regardless so
         # a dead gateway or stopped tasks.loop can never silence scheduled jobs.
         if not (first_tick and gateway is not None and not gateway_live):
-            if weekly_watchdog:
+            repost_launched = False
+            if weekly_repost_pending and not boot_weekly_repost_started:
+                boot_weekly_repost_started = True
+                if should_run_weekly_repost_once(config, store):
+                    repost_launched = True
+                    threading.Thread(
+                        target=_run_boot_weekly_repost,
+                        args=(config, store, guild, loop),
+                        name="weekly-repost-once",
+                        daemon=True,
+                    ).start()
+                else:
+                    logging.info(
+                        "Weekly one-shot repost for %s already completed (marker exists at %s); skipping",
+                        config.weekly_repost_once,
+                        weekly_repost_marker_path(config, store, config.weekly_repost_once),
+                    )
+            if weekly_watchdog and not repost_launched:
                 try:
                     post_weekly_if_due(config, store, guild=guild, loop=loop)
                 except Exception:
@@ -533,7 +565,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
         delay = float(config.poll_interval_seconds)
         if reviews:
             delay = min(delay, max(1.0, next_commit_poll - time.monotonic()))
-        if weekly_watchdog or roles_daily or e2e_active:
+        if weekly_watchdog or weekly_repost_pending or roles_daily or e2e_active:
             delay = min(delay, 60.0)
         if pr_board_sync:
             delay = min(delay, max(1.0, next_board_sync - time.monotonic()))
@@ -546,3 +578,16 @@ def _run_boot_backfill(config, store, guild=None, loop=None) -> None:
         run_roles_backfill(config, store, guild=guild, loop=loop)
     except Exception:
         logging.exception("Boot contributor roles backfill failed")
+
+
+def _run_boot_weekly_repost(config, store, guild=None, loop=None) -> None:
+    try:
+        run_weekly_repost_once(
+            config,
+            store,
+            guild=guild,
+            loop=loop,
+            once_per_boot=True,
+        )
+    except Exception:
+        logging.exception("Boot one-shot weekly repost failed")
