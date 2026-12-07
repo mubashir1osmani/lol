@@ -711,7 +711,7 @@ class PromptInjectionAcrossPathsTests(unittest.TestCase):
 
                 def fake_compose(_model, messages, **_kw):
                     compose_msgs.append(messages)
-                    return "Thank you for the PR! Everything looks good on my end."
+                    return "Thank you for the PR! A couple of updates before a maintainer can take it:\n- litellm/proxy/summarize_endpoints.py:41: route through llm_router."
 
                 plan = ReviewPlan(
                     intent="review",

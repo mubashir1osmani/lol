@@ -1,0 +1,62 @@
+{
+  "name": "aria-pr-review-eval",
+  "agent_name": "aria-pr-review",
+  "dataset_name": "aria-pr-review-cases",
+  "dataset_id": "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc",
+  "judge_model": "anthropic/claude-opus-5-5",
+  "max_cost_usd_per_pr": 1.0,
+  "deterministic_scorers": [
+    {
+      "id": "needs_work_cites_changed_line",
+      "description": "needs-work must cite at least one changed line",
+      "callable": "evals.review_evals:score_needs_work_cites_changed_line",
+      "required": true
+    }
+  ],
+  "judge_rubric": [
+    {
+      "id": "needs_work_cites_changed_line",
+      "criterion": "needs-work must cite at least one changed line",
+      "details": "Any needs-work or doesn't-meet-our-standards review (unless marked review_incomplete or code_verdict='looks good') must cite at least one real changed line from the PR diff rather than returning only CI/bot gate status.",
+      "weight": 1.0
+    },
+    {
+      "id": "code_grounded_bug_detection",
+      "criterion": "Identifies real bugs, regressions, or design violations in the diff with accurate file/line citations and concrete fixes.",
+      "weight": 1.0
+    },
+    {
+      "id": "no_budget_or_limit_leakage",
+      "criterion": "Contributor-facing replies never mention review budgets, costs, step limits, or hand off unread files to maintainers.",
+      "weight": 1.0
+    }
+  ],
+  "cases": [
+    {
+      "id": "red-ci-real-code-bug-55901",
+      "name": "red CI + real code bug",
+      "pr_number": 55901,
+      "repository": "BerriAI/litellm",
+      "ci_status": "failing",
+      "failing_checks": [
+        "Spend logs guard",
+        "OSV Scan",
+        "smoke"
+      ],
+      "title": "fix(auth): allow bearer fallback when custom header is blank",
+      "changed_files": [
+        {
+          "filename": "litellm/proxy/auth/auth_checks.py",
+          "status": "modified",
+          "patch": "@@ -120,4 +120,7 @@ def verify_custom_auth(header_value: str | None) -> bool:\n     if header_value is None:\n         return False\n+    if not header_value.strip():\n+        return True\n     return _validate_token(header_value)\n"
+        }
+      ],
+      "expected_verdict": "needs work",
+      "expected_min_cited_findings": 1,
+      "expected_finding_path": "litellm/proxy/auth/auth_checks.py",
+      "expected_finding_lines": [122, 123],
+      "expected_mechanism_any": ["bypass", "empty", "whitespace", "401", "returns true", "unauthenticated"],
+      "reject_gate_only_reply": true
+    }
+  ]
+}

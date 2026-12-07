@@ -380,6 +380,27 @@ class ReviewCostTracker:
     def is_over_budget(self) -> bool:
         return self.budget_usd > 0 and self.cost_usd >= self.budget_usd
 
+    def merge_from(self, other: "ReviewCostTracker | None") -> None:
+        """Accumulate another tracker's totals into this tracker (for plan/session logging only)."""
+        if other is None or other is self:
+            return
+        self.llm_calls += int(other.llm_calls)
+        self.input_tokens += int(other.input_tokens)
+        self.output_tokens += int(other.output_tokens)
+        self.cache_read_tokens += int(other.cache_read_tokens)
+        self.cache_creation_tokens += int(other.cache_creation_tokens)
+        self.cost_usd += max(0.0, float(other.cost_usd))
+        self.sandbox_runs += int(other.sandbox_runs)
+        self.sandbox_seconds += max(0.0, float(other.sandbox_seconds))
+        self.sandbox_cost_usd += max(0.0, float(other.sandbox_cost_usd))
+        for model_name in other.models_used:
+            if model_name and model_name not in self.models_used:
+                self.models_used.append(model_name)
+        if other.degraded:
+            self.degraded = True
+        if other.budget_exceeded or self.is_over_budget():
+            self.budget_exceeded = True
+
     def span_attributes(self) -> dict[str, object]:
         attrs: dict[str, object] = {
             "review.cost_usd": round(self.cost_usd, 6),

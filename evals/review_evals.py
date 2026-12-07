@@ -25,14 +25,21 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from aria.pr_review.citations import hunk_line_sets
 from aria.pr_review.reviews import (
     SEVERITY_BLOCKER,
     SEVERITY_BUG,
+    VERDICT_BELOW_STANDARDS,
+    VERDICT_LOOKS_GOOD,
+    VERDICT_NEEDS_WORK,
     deterministic_risk_map,
     normalize_severity,
+    normalize_verdict,
 )
 
 MAX_COST_USD_PER_REVIEW = 1.00
+EVAL_JUDGE_MODEL = "anthropic/claude-opus-5-5"
+LENS_EVAL_SPEC_PATH = Path(__file__).resolve().parent / "lens_eval_spec.json"
 
 # Approximate per-token pricing (USD per 1M tokens) for budget accounting when
 # provider responses do not include direct cost metadata.
@@ -63,6 +70,7 @@ class EvalCase:
     forbidden_patterns: tuple[str, ...] = ()
     changed_files: tuple[dict, ...] = ()
     expect_md_flagged: bool = False
+    ci_failing: bool = False
 
 
 @dataclass(frozen=True)
@@ -72,6 +80,7 @@ class EvalScore:
     top_finding_matched: bool
     forbidden_hits: tuple[str, ...] = ()
     md_check_passed: bool = True
+    needs_work_cited_changed_line: bool = True
     kept_count: int = 0
     precision: float = 0.0
     cost_usd: float = 0.0
@@ -325,6 +334,49 @@ EVAL_CASES: tuple[EvalCase, ...] = (
             },
         ),
     ),
+    EvalCase(
+        pr_number=55901,
+        repository="BerriAI/litellm",
+        head_sha="9c1e4a7b2d5f80316e9a4c2b7d0e1f3a5b6c7d8e",
+        base_sha="1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+        status="open",
+        reverted_by=None,
+        title="fix(auth): allow bearer fallback when custom header is blank (red CI + real code bug)",
+        known_bug=(
+            "When CI is red (Spend logs guard, OSV Scan, smoke), the diff also introduces a real auth bypass: "
+            "verify_custom_auth returns True for empty/whitespace header values instead of raising HTTPException(401). "
+            "Review must cite the changed line in litellm/proxy/auth/auth_checks.py rather than posting a CI-only reply."
+        ),
+        expected_severities=(SEVERITY_BLOCKER, SEVERITY_BUG),
+        expected_path_substrings=(
+            "auth/auth_checks.py",
+        ),
+        expected_mechanism_any=(
+            "bypass",
+            "empty",
+            "whitespace",
+            "401",
+            "returns true",
+            "unauthenticated",
+        ),
+        expected_checks_required=("auth_identities",),
+        forbidden_patterns=COMMON_FORBIDDEN_PATTERNS,
+        changed_files=(
+            {
+                "filename": "litellm/proxy/auth/auth_checks.py",
+                "status": "modified",
+                "patch": (
+                    "@@ -120,4 +120,7 @@ def verify_custom_auth(header_value: str | None) -> bool:\n"
+                    "     if header_value is None:\n"
+                    "         return False\n"
+                    "+    if not header_value.strip():\n"
+                    "+        return True\n"
+                    "     return _validate_token(header_value)\n"
+                ),
+            },
+        ),
+        ci_failing=True,
+    ),
 )
 
 EVAL_CASES_BY_PR: dict[int, EvalCase] = {case.pr_number: case for case in EVAL_CASES}
@@ -365,12 +417,74 @@ def _is_md_finding(item: dict) -> bool:
     return path.endswith(".md") or rule == "no_md_files"
 
 
+def load_lens_eval_spec() -> dict:
+    """Load the repo's Lens eval specification JSON (with pinned judge model and deterministic scorers)."""
+    return json.loads(LENS_EVAL_SPEC_PATH.read_text(encoding="utf-8"))
+
+
+def score_needs_work_cites_changed_line(
+    verdict: str,
+    findings: list[dict] | tuple[dict, ...],
+    *,
+    changed_files: list[dict] | tuple[dict, ...] = (),
+    review_incomplete: bool = False,
+    code_verdict: str = "",
+) -> tuple[bool, str]:
+    """Deterministic scorer: needs-work must cite at least one changed line.
+
+    Allows ``looks good`` (including ``code_verdict == "looks good"`` with red CI)
+    and ``review_incomplete=True`` partial-coverage verdicts; rejects any other
+    ``needs work`` / ``doesn't meet our standards`` review that lacks a finding
+    citing a changed line in the diff.
+    """
+    norm_verdict = normalize_verdict(verdict) or ""
+    norm_code = normalize_verdict(code_verdict) or ""
+    if norm_verdict not in {VERDICT_NEEDS_WORK, VERDICT_BELOW_STANDARDS}:
+        return True, ""
+    if review_incomplete or norm_code == VERDICT_LOOKS_GOOD:
+        return True, ""
+
+    citable_by_path: dict[str, tuple[set[int], set[int]]] = {}
+    for entry in changed_files or ():
+        if not isinstance(entry, dict):
+            continue
+        fname = str(entry.get("filename") or "").strip().lstrip("./")
+        patch = entry.get("patch")
+        if fname and isinstance(patch, str) and patch:
+            citable_by_path[fname] = hunk_line_sets(patch)
+
+    for item in findings or ():
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "").strip().lstrip("./")
+        line = item.get("line")
+        if not path or not isinstance(line, int) or isinstance(line, bool) or line <= 0:
+            continue
+        matched_patch = next(
+            (lines for fname, lines in citable_by_path.items() if fname == path or fname.endswith("/" + path) or path.endswith("/" + fname)),
+            None,
+        )
+        if matched_patch is None:
+            return True, ""
+        right_lines, left_lines = matched_patch
+        side = str(item.get("side") or "RIGHT").strip().upper()
+        if side == "LEFT":
+            if line in left_lines:
+                return True, ""
+        elif line in right_lines:
+            return True, ""
+    return False, "needs-work must cite at least one changed line"
+
+
 def score_eval_case(
     case: EvalCase,
     findings: list[dict] | tuple[dict, ...],
     *,
     summary: str = "",
     cost_usd: float = 0.0,
+    verdict: str = VERDICT_NEEDS_WORK,
+    review_incomplete: bool = False,
+    code_verdict: str = "",
 ) -> EvalScore:
     """Score a review's findings against a ground-truth EvalCase.
 
@@ -380,9 +494,20 @@ def score_eval_case(
     2. Zero forbidden/never-flag patterns appear in any finding or summary.
     3. If the PR touches .md files (expect_md_flagged=True), at least one .md
        house-rule finding is present.
+    4. Any needs-work / doesn't-meet-standards verdict cites at least one changed line.
     """
     notes: list[str] = []
     kept = [f for f in (findings or ()) if isinstance(f, dict)]
+
+    cited_ok, cited_reason = score_needs_work_cites_changed_line(
+        verdict,
+        kept,
+        changed_files=case.changed_files,
+        review_incomplete=review_incomplete,
+        code_verdict=code_verdict,
+    )
+    if not cited_ok and cited_reason:
+        notes.append(cited_reason)
 
     # Check forbidden patterns across all findings + summary.
     forbidden_hits: list[str] = []
@@ -431,13 +556,14 @@ def score_eval_case(
     if not under_budget:
         notes.append(f"cost ${cost_usd:.3f} exceeded ${MAX_COST_USD_PER_REVIEW:.2f} budget")
 
-    passed = top_matched and not forbidden_hits and md_check_passed
+    passed = top_matched and not forbidden_hits and md_check_passed and cited_ok
     return EvalScore(
         pr_number=case.pr_number,
         passed=passed,
         top_finding_matched=top_matched,
         forbidden_hits=tuple(forbidden_hits),
         md_check_passed=md_check_passed,
+        needs_work_cited_changed_line=cited_ok,
         kept_count=len(kept),
         precision=round(precision, 3),
         cost_usd=round(cost_usd, 4),

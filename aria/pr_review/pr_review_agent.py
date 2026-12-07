@@ -103,7 +103,8 @@ def handle_routed_message(
         metadata=meta,
         tags=tags,
     ) as span:
-        with cost_tracking_scope(getattr(config, "review_max_cost_usd", 1.0)) as cost_tracker:
+        # Session-level accumulator only (budget_usd=0.0): each PR gets its own per-PR budget cap.
+        with cost_tracking_scope(0.0, reuse_existing=False) as cost_tracker:
             if route_info is not None:
                 route_input = route_info.get("router_input") if isinstance(route_info.get("router_input"), dict) else {
                     "channel_id": str(channel_id),
@@ -210,7 +211,8 @@ def handle_thread_followup(config: Config, store: Store, message: dict) -> None:
         metadata=meta,
         tags=tags,
     ) as span:
-        with cost_tracking_scope(getattr(config, "review_max_cost_usd", 1.0)) as cost_tracker:
+        # Session-level accumulator only (budget_usd=0.0): each PR gets its own per-PR budget cap.
+        with cost_tracking_scope(0.0, reuse_existing=False) as cost_tracker:
             handle_thread_message(config, store, message)
             if cost_tracker.llm_calls > 0 or cost_tracker.sandbox_runs > 0:
                 span.set_attributes(cost_tracker.span_attributes())

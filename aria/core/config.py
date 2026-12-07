@@ -188,7 +188,7 @@ class Config:
     e2e_snapshot_time: str = "04:00"
     e2e_snapshot_ttl_seconds: int = 604800
     e2e_sweep_interval_seconds: int = 3600
-    e2e_judge_model: str = ""
+    e2e_judge_model: str = "anthropic/claude-opus-5-5"
     internal_api_token: str | None = field(default=None, repr=False)
     aria_eval_token: str | None = field(default=None, repr=False)
     internal_api_port: int = 10000
@@ -338,7 +338,7 @@ def get_config(env: dict[str, str] | None = None) -> Config:
     e2e_snapshot_time = _clock(values, "E2E_SNAPSHOT_TIME", "04:00")
     e2e_snapshot_ttl_seconds = _bounded_int(values, "E2E_SNAPSHOT_TTL_SECONDS", 604800, 3600, 2592000)
     e2e_sweep_interval_seconds = _bounded_int(values, "E2E_SWEEP_INTERVAL_SECONDS", 3600, 300, 86400)
-    e2e_judge_model = _optional_model(values, "E2E_JUDGE_MODEL")
+    e2e_judge_model = _optional_model(values, "E2E_JUDGE_MODEL") or "anthropic/claude-opus-5-5"
     raw_internal_token = values.get("INTERNAL_API_TOKEN", "").strip()
     internal_api_token = (
         _secret("INTERNAL_API_TOKEN", values, minimum=8) if raw_internal_token else None

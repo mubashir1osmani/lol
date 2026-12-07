@@ -414,10 +414,13 @@ def perform_review(
         if current_agent_name() is None
         else nullcontext()
     )
+    per_pr_budget = max(0.0, float(getattr(config, "review_max_cost_usd", 1.0)))
+    outer_tracker = active_cost_tracker()
+    needs_fresh_budget = outer_tracker is None or float(getattr(outer_tracker, "budget_usd", 0.0) or 0.0) <= 0.0
     cost_cm = (
-        cost_tracking_scope(getattr(config, "review_max_cost_usd", 1.0))
-        if active_cost_tracker() is None
-        else nullcontext(active_cost_tracker())
+        cost_tracking_scope(per_pr_budget, reuse_existing=False)
+        if needs_fresh_budget
+        else nullcontext(outer_tracker)
     )
     with outer_cm as outer_span:
         with cost_cm as cost_tracker:
@@ -468,6 +471,8 @@ def perform_review(
                     outer_span.set_output(outcome)
                 return outcome
             finally:
+                if needs_fresh_budget and outer_tracker is not None and cost_tracker is not outer_tracker:
+                    outer_tracker.merge_from(cost_tracker)
                 _unlock(repository, number)
 
 
@@ -649,13 +654,29 @@ def _perform_review(
     primary_msg_id = posted_ids[0] if posted_ids else ""
     findings = list(getattr(result, "findings", ()) or ())
     bullets = list(getattr(result, "bullets", ()) or ())
-    # A model/provider failure with no verdict is not a finished review: don't start the
-    # cooldown (the note says "try /recheck in a bit") or mark the request done.
+    reply_dict = getattr(result, "reply", None)
+    has_code_findings = bool(
+        findings or (isinstance(reply_dict, dict) and bool(reply_dict.get("findings")))
+    )
+    # A model/provider failure or incomplete empty needs-work review is not a finished review:
+    # don't start the cooldown or mark the request done so it can be re-run.
     model_failed = bool(result.exhausted == "error" and not result.verdict_posted)
+    incomplete_empty = bool(
+        not result.verdict_posted
+        and (
+            result.exhausted == "incomplete"
+            or (isinstance(reply_dict, dict) and bool(reply_dict.get("review_incomplete")) and not has_code_findings)
+        )
+    )
     if post_to_discord and model_failed:
         _record_request_outcome(
             store, repository, number, request_message_id,
             status="failed", error=str(result.text or "model call failed"), increment_attempts=True,
+        )
+    elif post_to_discord and incomplete_empty:
+        _record_request_outcome(
+            store, repository, number, request_message_id,
+            status="incomplete", error="review incomplete: no code-grounded findings", increment_attempts=True,
         )
     elif post_to_discord:
         verdict = str(getattr(result, "verdict", "") or "")
@@ -729,22 +750,26 @@ def _perform_review(
         )
     if model_failed:
         status_label = "error"
+    elif incomplete_empty:
+        status_label = "incomplete"
     else:
         status_label = "posted" if post_to_discord else ("reviewed" if result.verdict_posted else "error")
-    current_span().set_attributes({
+    span_attrs: dict[str, object] = {
         "pr.number": int(number),
         "discord.thread_id": str(thread_id),
         "review.status": status_label,
         "review.verdict": result.verdict or "",
         "review.verdict_posted": bool(result.verdict_posted),
         "review.findings_count": len(findings),
-        "review.findings": findings[:10],
-        **(
-            {"review.posted_message_id": primary_msg_id, "review.posted_message_ids": posted_ids}
-            if post_to_discord
-            else {"review.post_deferred_to_plan": True}
-        ),
-    })
+        "review.code_findings": has_code_findings,
+    }
+    if post_to_discord:
+        span_attrs["review.findings"] = findings[:10]
+        span_attrs["review.posted_message_id"] = primary_msg_id
+        span_attrs["review.posted_message_ids"] = posted_ids
+    else:
+        span_attrs["review.post_deferred_to_plan"] = True
+    current_span().set_attributes(span_attrs)
     return {
         "status": status_label,
         "pr_number": int(number),
@@ -1785,7 +1810,7 @@ def execute_review_plan(
             "posted_message_ids": [],
         }
 
-    from aria.pr_review.review_llm import active_cost_tracker, cost_tracking_scope
+    from aria.pr_review.review_llm import ReviewCostTracker, active_cost_tracker
     from aria.core.tracing import make_run_session_id
 
     plan_sid = (
@@ -1831,15 +1856,14 @@ def execute_review_plan(
         if current_agent_name() is None
         else nullcontext()
     )
-    cost_cm = (
-        cost_tracking_scope(getattr(config, "review_max_cost_usd", 1.0))
-        if active_cost_tracker() is None
-        else nullcontext(active_cost_tracker())
-    )
+    outer_tracker = active_cost_tracker()
+    # Plan-level total tracker is strictly for tracing/logging (budget_usd=0.0);
+    # each PR in the plan receives its own isolated per-PR budget scope.
+    plan_cost_tracker = ReviewCostTracker(budget_usd=0.0)
 
     try:
         with outer_cm as outer_span:
-            with cost_cm as cost_tracker:
+            try:
                 outcome = _execute_review_plan_body(
                     config,
                     store,
@@ -1851,17 +1875,28 @@ def execute_review_plan(
                     cooldown_map=cooldown_map,
                     thread_id=thread_id,
                     compose_complete_fn=compose_complete_fn,
+                    plan_cost_tracker=plan_cost_tracker,
                 )
-                if outer_span is not None:
-                    if cost_tracker is not None and cost_tracker.llm_calls > 0:
-                        outer_span.set_attributes(cost_tracker.span_attributes())
-                    outer_span.set_output({
-                        "status": outcome.get("status"),
-                        "thread_id": outcome.get("thread_id"),
-                        "pr_numbers": outcome.get("pr_numbers"),
-                        "posted_message_ids": outcome.get("posted_message_ids"),
-                    })
-                return outcome
+            finally:
+                if outer_tracker is not None:
+                    outer_tracker.merge_from(plan_cost_tracker)
+            if outer_span is not None:
+                plan_outcomes = outcome.get("outcomes") or ()
+                total_findings = sum(len(getattr(o, "findings", ()) or ()) for o in plan_outcomes)
+                plan_attrs: dict[str, object] = {
+                    "review.findings_count": total_findings,
+                    "review.code_findings": total_findings > 0,
+                }
+                if plan_cost_tracker.llm_calls > 0 or plan_cost_tracker.sandbox_runs > 0:
+                    plan_attrs.update(plan_cost_tracker.span_attributes())
+                outer_span.set_attributes(plan_attrs)
+                outer_span.set_output({
+                    "status": outcome.get("status"),
+                    "thread_id": outcome.get("thread_id"),
+                    "pr_numbers": outcome.get("pr_numbers"),
+                    "posted_message_ids": outcome.get("posted_message_ids"),
+                })
+            return outcome
     except Exception:
         _unclaim_plan_post_key(store, channel_id, message_id)
         raise
@@ -1879,8 +1914,10 @@ def _execute_review_plan_body(
     cooldown_map: dict[int, int] | None = None,
     thread_id: str | None = None,
     compose_complete_fn=None,
+    plan_cost_tracker=None,
 ) -> dict:
-    from aria.pr_review.reviews import tag_line
+    from aria.pr_review.review_llm import ReviewCostTracker, cost_tracking_scope
+    from aria.pr_review.reviews import VERDICT_NEEDS_WORK, tag_line
     from aria.core.tracing import (
         OPENINFERENCE_SPAN_KIND_CHAIN,
         child_span,
@@ -1889,6 +1926,8 @@ def _execute_review_plan_body(
     )
 
     repository = config.github_repository
+    per_pr_budget = max(0.0, float(getattr(config, "review_max_cost_usd", 1.0)))
+    plan_totals = plan_cost_tracker if plan_cost_tracker is not None else ReviewCostTracker(budget_usd=0.0)
     resolved_thread_id = str(thread_id or "").strip()
     if not resolved_thread_id:
         resolved_thread_id = _ensure_plan_thread(config, store, ordered_prs, channel_id, message_id)
@@ -1931,43 +1970,71 @@ def _execute_review_plan_body(
                 pr_span.set_output({"pr_number": number, "status": "cooldown", "cooldown_seconds": rem})
                 continue
 
-            try:
-                res = perform_review(
-                    config,
-                    store,
-                    number,
-                    channel_id=channel_id,
-                    message_id=message_id or None,
-                    source=pr_source,
-                    source_title=plan.raw_text or None,
-                    post_to_discord=False,
-                    specific_asks=plan.specific_asks,
-                    total_prs_in_plan=len(ordered_prs),
-                    thread_id_override=resolved_thread_id,
-                )
-            except Exception as error:
-                logging.exception("Review execution failed for #%s (continuing remaining PRs)", number)
-                _record_request_outcome(
-                    store, repository, number, message_id or None,
-                    status="failed", error=str(error), increment_attempts=True,
-                )
-                outcome = PRReviewOutcome(
-                    number=number,
-                    status="error",
-                    error_detail=str(error) or "reviewer hit an unexpected error",
-                    thread_id=resolved_thread_id,
-                )
-                outcomes.append(outcome)
-                pr_span.set_attributes({"review.status": "error", "review.error": outcome.error_detail[:300]})
-                pr_span.set_output({"pr_number": number, "status": "error", "error": outcome.error_detail[:300]})
-                continue
+            with cost_tracking_scope(per_pr_budget, reuse_existing=False) as pr_tracker:
+                try:
+                    res = perform_review(
+                        config,
+                        store,
+                        number,
+                        channel_id=channel_id,
+                        message_id=message_id or None,
+                        source=pr_source,
+                        source_title=plan.raw_text or None,
+                        post_to_discord=False,
+                        specific_asks=plan.specific_asks,
+                        total_prs_in_plan=len(ordered_prs),
+                        thread_id_override=resolved_thread_id,
+                    )
+                except Exception as error:
+                    logging.exception("Review execution failed for #%s (continuing remaining PRs)", number)
+                    _record_request_outcome(
+                        store, repository, number, message_id or None,
+                        status="failed", error=str(error), increment_attempts=True,
+                    )
+                    outcome = PRReviewOutcome(
+                        number=number,
+                        status="error",
+                        error_detail=str(error) or "reviewer hit an unexpected error",
+                        thread_id=resolved_thread_id,
+                    )
+                    outcomes.append(outcome)
+                    pr_span.set_attributes({"review.status": "error", "review.error": outcome.error_detail[:300]})
+                    pr_span.set_output({"pr_number": number, "status": "error", "error": outcome.error_detail[:300]})
+                    continue
+                finally:
+                    plan_totals.merge_from(pr_tracker)
 
             res = res if isinstance(res, dict) else {}
             res_status = str(res.get("status") or "")
             if res.get("author_id") and not author_id:
                 author_id = str(res["author_id"])
 
-            if res_status in {"reviewed", "posted"}:
+            if res_status == "incomplete":
+                incomplete_reply = res.get("reply") if isinstance(res.get("reply"), dict) else {
+                    "verdict": str(res.get("verdict") or VERDICT_NEEDS_WORK),
+                    "findings": [],
+                    "review_incomplete": True,
+                }
+                incomplete_reply = {**incomplete_reply, "review_incomplete": True}
+                outcome = PRReviewOutcome(
+                    number=number,
+                    status="reviewed",
+                    title=str(res.get("pr_title") or ""),
+                    verdict=str(res.get("verdict") or VERDICT_NEEDS_WORK),
+                    ready=False,
+                    bullets=tuple(res.get("bullets") or ()),
+                    findings=[],
+                    head_sha=str(res.get("head_sha") or ""),
+                    author_id=res.get("author_id"),
+                    model_used=str(res.get("model_used") or ""),
+                    fallback_used=bool(res.get("fallback_used", False)),
+                    escalated=bool(res.get("escalated", False)),
+                    thread_id=resolved_thread_id,
+                    snapshot=res.get("snapshot"),
+                    files=list(res.get("files") or ()),
+                    reply=incomplete_reply,
+                )
+            elif res_status in {"reviewed", "posted"}:
                 verdict_posted = res.get("verdict_posted")
                 if verdict_posted is False and res.get("exhausted"):
                     err_detail = str(res.get("detail") or f"review exhausted ({res.get('exhausted')})")
@@ -2031,10 +2098,15 @@ def _execute_review_plan_body(
                     thread_id=resolved_thread_id,
                 )
             outcomes.append(outcome)
+            pr_has_code_findings = bool(
+                outcome.findings
+                or (isinstance(outcome.reply, dict) and bool(outcome.reply.get("findings")))
+            )
             pr_span.set_attributes({
                 "review.status": outcome.status,
                 "review.verdict": outcome.verdict,
                 "review.findings_count": len(outcome.findings),
+                "review.code_findings": pr_has_code_findings,
                 "review.status_items_count": max(0, len(outcome.bullets) - len(outcome.findings)),
                 "review.model_used": outcome.model_used,
                 "review.fallback_used": outcome.fallback_used,
@@ -2045,15 +2117,20 @@ def _execute_review_plan_body(
                 "status": outcome.status,
                 "verdict": outcome.verdict,
                 "findings_count": len(outcome.findings),
+                "code_findings": pr_has_code_findings,
                 "error": outcome.error_detail[:200] if outcome.error_detail else "",
             })
 
-    composed = compose_consolidated_review(
-        config,
-        plan,
-        outcomes,
-        complete_fn=compose_complete_fn,
-    )
+    with cost_tracking_scope(per_pr_budget, reuse_existing=False) as compose_tracker:
+        try:
+            composed = compose_consolidated_review(
+                config,
+                plan,
+                outcomes,
+                complete_fn=compose_complete_fn,
+            )
+        finally:
+            plan_totals.merge_from(compose_tracker)
     any_ready = any(o.status == "reviewed" and o.ready for o in outcomes)
     role_id = config.review_maintainer_role_id if any_ready else None
     # Only append tag line if not already addressed at the top or when pinging maintainers for a ready PR.
@@ -2121,6 +2198,18 @@ def _execute_review_plan_body(
 
     now_iso = iso(datetime.now(UTC))
     for outcome in outcomes:
+        is_incomplete_empty = (
+            isinstance(outcome.reply, dict)
+            and bool(outcome.reply.get("review_incomplete"))
+            and not outcome.findings
+            and not outcome.reply.get("findings")
+        )
+        if outcome.status == "reviewed" and is_incomplete_empty:
+            _record_request_outcome(
+                store, repository, outcome.number, message_id or None,
+                status="incomplete", error="review incomplete: no code-grounded findings", increment_attempts=True,
+            )
+            continue
         if outcome.status == "reviewed":
             raised_issues = (
                 []
@@ -2197,11 +2286,13 @@ def _execute_review_plan_body(
                 "review.compose_fallback_used": composed.fallback_used,
             },
         )
+    total_plan_findings = sum(len(o.findings) for o in outcomes)
     current_span().set_attributes({
         "discord.thread_id": resolved_thread_id,
         "discord.posted_channel_id": posted_channel_id,
         "review.pr_numbers": ordered_prs,
-        "review.posted_message_ids": posted_ids,
+        "review.findings_count": total_plan_findings,
+        "review.code_findings": total_plan_findings > 0,
         "review.chunks_posted": len(posted_ids),
     })
     return {
