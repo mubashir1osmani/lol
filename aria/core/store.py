@@ -45,10 +45,30 @@ CREATE TABLE IF NOT EXISTS merged_pull_requests (
     files_json TEXT NOT NULL,
     shoutout_at TEXT,
     invite_commented_at TEXT,
+    is_coauthor INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (repository, number)
 );
 CREATE INDEX IF NOT EXISTS merged_pull_requests_author
     ON merged_pull_requests (repository, github_user_id);
+CREATE INDEX IF NOT EXISTS merged_pull_requests_login
+    ON merged_pull_requests (repository, lower(github_login));
+
+CREATE TABLE IF NOT EXISTS pull_request_coauthors (
+    repository TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    github_login_lower TEXT NOT NULL,
+    github_login TEXT NOT NULL,
+    github_user_id INTEGER NOT NULL DEFAULT 0,
+    merged_at TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    files_json TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (repository, number, github_login_lower)
+);
+CREATE INDEX IF NOT EXISTS pull_request_coauthors_login
+    ON pull_request_coauthors (repository, github_login_lower);
+CREATE INDEX IF NOT EXISTS pull_request_coauthors_user
+    ON pull_request_coauthors (repository, github_user_id);
 
 CREATE TABLE IF NOT EXISTS role_grants (
     discord_id TEXT NOT NULL,
@@ -72,6 +92,33 @@ CREATE TABLE IF NOT EXISTS backfill_windows (
     completed_at TEXT NOT NULL,
     PRIMARY KEY (repository, window_start, window_end)
 );
+
+CREATE TABLE IF NOT EXISTS backfill_window_progress (
+    repository TEXT NOT NULL,
+    window_start TEXT NOT NULL,
+    window_end TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (repository, window_start, window_end)
+);
+
+CREATE TABLE IF NOT EXISTS contributor_role_snapshots (
+    repository TEXT NOT NULL,
+    github_login_lower TEXT NOT NULL,
+    github_login TEXT NOT NULL,
+    github_user_id INTEGER NOT NULL DEFAULT 0,
+    authored_prs INTEGER NOT NULL DEFAULT 0,
+    coauthor_credits INTEGER NOT NULL DEFAULT 0,
+    total_prs INTEGER NOT NULL DEFAULT 0,
+    max_prs_in_month INTEGER NOT NULL DEFAULT 0,
+    roles_json TEXT NOT NULL DEFAULT '[]',
+    in_discord INTEGER NOT NULL DEFAULT 0,
+    discord_id TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (repository, github_login_lower)
+);
+CREATE INDEX IF NOT EXISTS contributor_role_snapshots_repo_total
+    ON contributor_role_snapshots (repository, total_prs DESC, authored_prs DESC);
 
 CREATE TABLE IF NOT EXISTS review_threads (
     repository TEXT NOT NULL,
@@ -461,6 +508,11 @@ class Store:
             gdm_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(github_discord_matches)")}
             if gdm_columns and "evidence" not in gdm_columns:
                 self._conn.execute("ALTER TABLE github_discord_matches ADD COLUMN evidence TEXT NOT NULL DEFAULT ''")
+            mpr_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(merged_pull_requests)")}
+            if mpr_columns and "is_coauthor" not in mpr_columns:
+                self._conn.execute(
+                    "ALTER TABLE merged_pull_requests ADD COLUMN is_coauthor INTEGER NOT NULL DEFAULT 0"
+                )
             # One-time migration for the bogus 2026-W48 mark created by an ephemeral /merged-this-week preview.
             # Guarded by schema_migrations so it runs at most once and never touches legitimate public posts.
             migration_name = "clear_bogus_2026_w48_preview_v1"
@@ -613,6 +665,7 @@ class Store:
         title: str,
         labels: list[str],
         files: list[str],
+        is_coauthor: bool = False,
     ) -> None:
         if not _LOGIN.fullmatch(github_login):
             raise ValueError("Invalid GitHub login")
@@ -622,15 +675,20 @@ class Store:
             self._conn.execute(
                 """
                 INSERT INTO merged_pull_requests (
-                    repository, number, github_user_id, github_login, merged_at, title, labels_json, files_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    repository, number, github_user_id, github_login, merged_at, title, labels_json, files_json, is_coauthor
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(repository, number) DO UPDATE SET
                     github_user_id = excluded.github_user_id,
                     github_login = excluded.github_login,
                     merged_at = excluded.merged_at,
                     title = excluded.title,
                     labels_json = excluded.labels_json,
-                    files_json = excluded.files_json
+                    files_json = CASE
+                        WHEN excluded.files_json = '[]' AND merged_pull_requests.files_json != '[]'
+                        THEN merged_pull_requests.files_json
+                        ELSE excluded.files_json
+                    END,
+                    is_coauthor = excluded.is_coauthor
                 """,
                 (
                     repository,
@@ -641,6 +699,68 @@ class Store:
                     title[:300],
                     json.dumps(labels),
                     json.dumps(files),
+                    1 if is_coauthor else 0,
+                ),
+            )
+            self._conn.commit()
+
+    def upsert_pull_coauthor(
+        self,
+        *,
+        repository: str,
+        number: int,
+        github_login: str,
+        merged_at: str,
+        github_user_id: int = 0,
+        title: str = "",
+        labels: list[str] | None = None,
+        files: list[str] | None = None,
+    ) -> None:
+        """Persist one co-author credit for a merged PR (idempotent on repository, number, lower(login))."""
+        if not _LOGIN.fullmatch(github_login):
+            raise ValueError("Invalid GitHub login")
+        label_list = _strings(list(labels or []))
+        file_list = _strings(list(files or []))
+        uid = int(github_user_id) if isinstance(github_user_id, int) and github_user_id > 0 else 0
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO pull_request_coauthors (
+                    repository, number, github_login_lower, github_login, github_user_id,
+                    merged_at, title, labels_json, files_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(repository, number, github_login_lower) DO UPDATE SET
+                    github_login = excluded.github_login,
+                    github_user_id = CASE
+                        WHEN excluded.github_user_id > 0 THEN excluded.github_user_id
+                        ELSE pull_request_coauthors.github_user_id
+                    END,
+                    merged_at = excluded.merged_at,
+                    title = CASE
+                        WHEN excluded.title != '' THEN excluded.title
+                        ELSE pull_request_coauthors.title
+                    END,
+                    labels_json = CASE
+                        WHEN excluded.labels_json = '[]' AND pull_request_coauthors.labels_json != '[]'
+                        THEN pull_request_coauthors.labels_json
+                        ELSE excluded.labels_json
+                    END,
+                    files_json = CASE
+                        WHEN excluded.files_json = '[]' AND pull_request_coauthors.files_json != '[]'
+                        THEN pull_request_coauthors.files_json
+                        ELSE excluded.files_json
+                    END
+                """,
+                (
+                    repository,
+                    number,
+                    github_login.strip().lower(),
+                    github_login.strip(),
+                    uid,
+                    merged_at,
+                    (title or "")[:300],
+                    json.dumps(label_list),
+                    json.dumps(file_list),
                 ),
             )
             self._conn.commit()
@@ -653,24 +773,105 @@ class Store:
             ).fetchone()
         return _pull_dict(row) if row else None
 
-    def pulls_for_author(self, repository: str, github_user_id: int) -> list[dict]:
+    @staticmethod
+    def _merge_author_pull_rows(primary_rows: list[sqlite3.Row], coauthor_rows: list[sqlite3.Row]) -> list[dict]:
+        by_number: dict[int, dict] = {}
+        for row in primary_rows:
+            item = _pull_dict(row)
+            by_number[int(item["number"])] = item
+        for row in coauthor_rows:
+            num = int(row["number"])
+            co_labels = json.loads(row["labels_json"])
+            co_files = json.loads(row["files_json"])
+            existing = by_number.get(num)
+            if existing is not None:
+                # Never double-count a PR that is already credited to this author; merge any missing metadata.
+                if co_labels:
+                    existing["labels"] = list(dict.fromkeys([*existing["labels"], *co_labels]))
+                if co_files:
+                    existing["files"] = list(dict.fromkeys([*existing["files"], *co_files]))
+                continue
+            by_number[num] = {
+                "repository": row["repository"],
+                "number": num,
+                "github_user_id": int(row["github_user_id"] or 0),
+                "github_login": row["github_login"],
+                "merged_at": row["merged_at"],
+                "title": row["title"],
+                "labels": co_labels,
+                "files": co_files,
+                "shoutout_at": None,
+                "invite_commented_at": None,
+                "is_coauthor": True,
+            }
+        return sorted(by_number.values(), key=lambda item: (str(item["merged_at"]), int(item["number"])))
+
+    def pulls_for_author(
+        self,
+        repository: str,
+        github_user_id: int,
+        *,
+        github_login: str | None = None,
+    ) -> list[dict]:
+        login_key = (github_login or "").strip().lower()
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT * FROM merged_pull_requests
-                WHERE repository = ? AND github_user_id = ?
-                ORDER BY merged_at, number
-                """,
-                (repository, github_user_id),
-            ).fetchall()
-        return [_pull_dict(row) for row in rows]
+            if login_key:
+                primary_rows = self._conn.execute(
+                    """
+                    SELECT * FROM merged_pull_requests
+                    WHERE repository = ? AND (github_user_id = ? OR lower(github_login) = ?)
+                    ORDER BY merged_at, number
+                    """,
+                    (repository, github_user_id, login_key),
+                ).fetchall()
+            else:
+                primary_rows = self._conn.execute(
+                    """
+                    SELECT * FROM merged_pull_requests
+                    WHERE repository = ? AND github_user_id = ?
+                    ORDER BY merged_at, number
+                    """,
+                    (repository, github_user_id),
+                ).fetchall()
+            if not login_key and primary_rows:
+                login_key = str(primary_rows[-1]["github_login"] or "").strip().lower()
+            if login_key and github_user_id > 0:
+                coauthor_rows = self._conn.execute(
+                    """
+                    SELECT * FROM pull_request_coauthors
+                    WHERE repository = ? AND (github_user_id = ? OR github_login_lower = ?)
+                    ORDER BY merged_at, number
+                    """,
+                    (repository, github_user_id, login_key),
+                ).fetchall()
+            elif github_user_id > 0:
+                coauthor_rows = self._conn.execute(
+                    """
+                    SELECT * FROM pull_request_coauthors
+                    WHERE repository = ? AND github_user_id = ?
+                    ORDER BY merged_at, number
+                    """,
+                    (repository, github_user_id),
+                ).fetchall()
+            elif login_key:
+                coauthor_rows = self._conn.execute(
+                    """
+                    SELECT * FROM pull_request_coauthors
+                    WHERE repository = ? AND github_login_lower = ?
+                    ORDER BY merged_at, number
+                    """,
+                    (repository, login_key),
+                ).fetchall()
+            else:
+                coauthor_rows = []
+        return self._merge_author_pull_rows(primary_rows, coauthor_rows)
 
     def pulls_for_author_login(self, repository: str, github_login: str) -> list[dict]:
         key = (github_login or "").strip().lower()
         if not key:
             return []
         with self._lock:
-            rows = self._conn.execute(
+            primary_rows = self._conn.execute(
                 """
                 SELECT * FROM merged_pull_requests
                 WHERE repository = ? AND lower(github_login) = ?
@@ -678,63 +879,132 @@ class Store:
                 """,
                 (repository, key),
             ).fetchall()
-        return [_pull_dict(row) for row in rows]
+            coauthor_rows = self._conn.execute(
+                """
+                SELECT * FROM pull_request_coauthors
+                WHERE repository = ? AND github_login_lower = ?
+                ORDER BY merged_at, number
+                """,
+                (repository, key),
+            ).fetchall()
+        return self._merge_author_pull_rows(primary_rows, coauthor_rows)
 
     def all_pull_authors(self, repository: str, *, merged_since: str | None = None) -> list[dict]:
-        """Return distinct PR authors stored for ``repository``, with latest login and PR count."""
+        """Return distinct PR authors and co-authors stored for ``repository``, deduplicated by PR number."""
         with self._lock:
             if merged_since:
-                rows = self._conn.execute(
+                primary_rows = self._conn.execute(
                     """
-                    SELECT
-                        github_user_id,
-                        (
-                            SELECT p2.github_login
-                            FROM merged_pull_requests p2
-                            WHERE p2.repository = p1.repository
-                              AND p2.github_user_id = p1.github_user_id
-                            ORDER BY p2.merged_at DESC, p2.number DESC
-                            LIMIT 1
-                        ) AS github_login,
-                        COUNT(*) AS pull_count,
-                        MAX(merged_at) AS last_merged_at
-                    FROM merged_pull_requests p1
+                    SELECT github_user_id, github_login, number, merged_at
+                    FROM merged_pull_requests
                     WHERE repository = ? AND merged_at >= ?
-                    GROUP BY github_user_id
-                    ORDER BY last_merged_at DESC, github_user_id DESC
+                    """,
+                    (repository, merged_since),
+                ).fetchall()
+                coauthor_rows = self._conn.execute(
+                    """
+                    SELECT github_user_id, github_login, number, merged_at
+                    FROM pull_request_coauthors
+                    WHERE repository = ? AND merged_at >= ?
                     """,
                     (repository, merged_since),
                 ).fetchall()
             else:
-                rows = self._conn.execute(
+                primary_rows = self._conn.execute(
                     """
-                    SELECT
-                        github_user_id,
-                        (
-                            SELECT p2.github_login
-                            FROM merged_pull_requests p2
-                            WHERE p2.repository = p1.repository
-                              AND p2.github_user_id = p1.github_user_id
-                            ORDER BY p2.merged_at DESC, p2.number DESC
-                            LIMIT 1
-                        ) AS github_login,
-                        COUNT(*) AS pull_count,
-                        MAX(merged_at) AS last_merged_at
-                    FROM merged_pull_requests p1
+                    SELECT github_user_id, github_login, number, merged_at
+                    FROM merged_pull_requests
                     WHERE repository = ?
-                    GROUP BY github_user_id
-                    ORDER BY last_merged_at DESC, github_user_id DESC
                     """,
                     (repository,),
                 ).fetchall()
+                coauthor_rows = self._conn.execute(
+                    """
+                    SELECT github_user_id, github_login, number, merged_at
+                    FROM pull_request_coauthors
+                    WHERE repository = ?
+                    """,
+                    (repository,),
+                ).fetchall()
+
+        by_uid: dict[int, dict] = {}
+        uid_by_login: dict[str, int] = {}
+        by_login_only: dict[str, dict] = {}
+
+        def _absorb(target: dict, uid: int, login: str, number: int, merged_at: str) -> None:
+            target["numbers"].add(number)
+            key = (merged_at, number)
+            if key >= target["latest_key"]:
+                target["latest_key"] = key
+                target["github_login"] = login
+                target["last_merged_at"] = merged_at
+            if uid > 0 and target["github_user_id"] <= 0:
+                target["github_user_id"] = uid
+
+        for row in (*primary_rows, *coauthor_rows):
+            uid = int(row["github_user_id"] or 0)
+            login = str(row["github_login"] or "").strip()
+            if not login:
+                continue
+            login_key = login.lower()
+            num = int(row["number"])
+            merged_at = str(row["merged_at"] or "")
+            if uid > 0:
+                entry = by_uid.get(uid)
+                if entry is None:
+                    entry = {
+                        "github_user_id": uid,
+                        "github_login": login,
+                        "numbers": set(),
+                        "last_merged_at": merged_at,
+                        "latest_key": (merged_at, num),
+                    }
+                    by_uid[uid] = entry
+                uid_by_login[login_key] = uid
+                _absorb(entry, uid, login, num, merged_at)
+            else:
+                existing_uid = uid_by_login.get(login_key)
+                if existing_uid is not None:
+                    _absorb(by_uid[existing_uid], existing_uid, login, num, merged_at)
+                else:
+                    entry = by_login_only.get(login_key)
+                    if entry is None:
+                        entry = {
+                            "github_user_id": 0,
+                            "github_login": login,
+                            "numbers": set(),
+                            "last_merged_at": merged_at,
+                            "latest_key": (merged_at, num),
+                        }
+                        by_login_only[login_key] = entry
+                    _absorb(entry, 0, login, num, merged_at)
+
+        # Merge any login-only entries whose login later resolved to a known github_user_id.
+        merged_entries: list[dict] = list(by_uid.values())
+        for login_key, entry in by_login_only.items():
+            resolved_uid = uid_by_login.get(login_key)
+            if resolved_uid is not None:
+                target = by_uid[resolved_uid]
+                target["numbers"].update(entry["numbers"])
+                if entry["latest_key"] > target["latest_key"]:
+                    target["latest_key"] = entry["latest_key"]
+                    target["github_login"] = entry["github_login"]
+                    target["last_merged_at"] = entry["last_merged_at"]
+            else:
+                merged_entries.append(entry)
+
+        merged_entries.sort(
+            key=lambda item: (str(item["last_merged_at"]), int(item["github_user_id"]), str(item["github_login"]).lower()),
+            reverse=True,
+        )
         return [
             {
-                "github_user_id": int(row["github_user_id"]),
-                "github_login": str(row["github_login"]),
-                "pull_count": int(row["pull_count"]),
-                "last_merged_at": str(row["last_merged_at"] or ""),
+                "github_user_id": int(entry["github_user_id"]),
+                "github_login": str(entry["github_login"]),
+                "pull_count": len(entry["numbers"]),
+                "last_merged_at": str(entry["last_merged_at"] or ""),
             }
-            for row in rows
+            for entry in merged_entries
         ]
 
     def pull_count(self, repository: str | None = None) -> int:
@@ -935,7 +1205,220 @@ class Store:
                 """,
                 (repository, window_start, window_end, completed_at),
             )
+            self._conn.execute(
+                """
+                DELETE FROM backfill_window_progress
+                WHERE repository = ? AND window_start = ? AND window_end = ?
+                """,
+                (repository, window_start, window_end),
+            )
             self._conn.commit()
+
+    def backfill_windows_done_count(self, repository: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM backfill_windows WHERE repository = ?",
+                (repository,),
+            ).fetchone()
+        return int(row["n"]) if row else 0
+
+    def get_backfill_window_progress(
+        self,
+        repository: str,
+        window_start: str,
+        window_end: str,
+    ) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT state_json, updated_at FROM backfill_window_progress
+                WHERE repository = ? AND window_start = ? AND window_end = ?
+                """,
+                (repository, window_start, window_end),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            state = json.loads(row["state_json"])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(state, dict):
+            return None
+        state["_updated_at"] = str(row["updated_at"] or "")
+        return state
+
+    def set_backfill_window_progress(
+        self,
+        repository: str,
+        window_start: str,
+        window_end: str,
+        state: dict,
+        updated_at: str,
+    ) -> None:
+        payload = {k: v for k, v in state.items() if not str(k).startswith("_")}
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO backfill_window_progress (
+                    repository, window_start, window_end, state_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(repository, window_start, window_end) DO UPDATE SET
+                    state_json = excluded.state_json,
+                    updated_at = excluded.updated_at
+                """,
+                (repository, window_start, window_end, json.dumps(payload), updated_at),
+            )
+            self._conn.commit()
+
+    def clear_backfill_window_progress(
+        self,
+        repository: str,
+        window_start: str,
+        window_end: str,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                DELETE FROM backfill_window_progress
+                WHERE repository = ? AND window_start = ? AND window_end = ?
+                """,
+                (repository, window_start, window_end),
+            )
+            self._conn.commit()
+
+    def save_contributor_role_snapshots(
+        self,
+        repository: str,
+        rows: list[dict],
+        updated_at: str,
+        *,
+        replace_all: bool = False,
+    ) -> None:
+        """Persist per-contributor qualifying roles and Discord match status."""
+        with self._lock:
+            if replace_all:
+                self._conn.execute(
+                    "DELETE FROM contributor_role_snapshots WHERE repository = ?",
+                    (repository,),
+                )
+            params = []
+            for item in rows:
+                login = str(item.get("github_login") or "").strip()
+                if not login:
+                    continue
+                roles = _strings(list(item.get("roles") or []))
+                uid = int(item.get("github_user_id") or 0)
+                authored = max(0, int(item.get("authored_prs") or 0))
+                coauthor = max(0, int(item.get("coauthor_credits") or 0))
+                total = max(authored + coauthor, int(item.get("total_prs") or 0))
+                max_month = max(0, int(item.get("max_prs_in_month") or 0))
+                discord_id = str(item.get("discord_id") or "").strip()
+                in_discord = 1 if (item.get("in_discord") and discord_id) else 0
+                params.append((
+                    repository,
+                    login.lower(),
+                    login,
+                    uid if uid > 0 else 0,
+                    authored,
+                    coauthor,
+                    total,
+                    max_month,
+                    json.dumps(roles),
+                    in_discord,
+                    discord_id if in_discord else "",
+                    updated_at,
+                ))
+            if params:
+                self._conn.executemany(
+                    """
+                    INSERT INTO contributor_role_snapshots (
+                        repository, github_login_lower, github_login, github_user_id,
+                        authored_prs, coauthor_credits, total_prs, max_prs_in_month,
+                        roles_json, in_discord, discord_id, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(repository, github_login_lower) DO UPDATE SET
+                        github_login = excluded.github_login,
+                        github_user_id = excluded.github_user_id,
+                        authored_prs = excluded.authored_prs,
+                        coauthor_credits = excluded.coauthor_credits,
+                        total_prs = excluded.total_prs,
+                        max_prs_in_month = excluded.max_prs_in_month,
+                        roles_json = excluded.roles_json,
+                        in_discord = excluded.in_discord,
+                        discord_id = excluded.discord_id,
+                        updated_at = excluded.updated_at
+                    """,
+                    params,
+                )
+            self._conn.commit()
+
+    def list_contributor_role_snapshots(
+        self,
+        repository: str,
+        *,
+        role_key: str | None = None,
+        in_discord: bool | None = None,
+    ) -> list[dict]:
+        """Return persisted contributor role snapshots ordered by total_prs descending."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT github_login, github_user_id, authored_prs, coauthor_credits,
+                       total_prs, max_prs_in_month, roles_json, in_discord, discord_id, updated_at
+                FROM contributor_role_snapshots
+                WHERE repository = ?
+                ORDER BY total_prs DESC, authored_prs DESC, github_login_lower ASC
+                """,
+                (repository,),
+            ).fetchall()
+        result: list[dict] = []
+        wanted_role = (role_key or "").strip().lower()
+        if wanted_role == "all":
+            wanted_role = ""
+        for row in rows:
+            roles = json.loads(row["roles_json"])
+            if wanted_role and wanted_role not in roles:
+                continue
+            matched = bool(row["in_discord"])
+            if in_discord is not None and matched != bool(in_discord):
+                continue
+            result.append({
+                "github_login": str(row["github_login"]),
+                "github_user_id": int(row["github_user_id"] or 0),
+                "authored_prs": int(row["authored_prs"] or 0),
+                "coauthor_credits": int(row["coauthor_credits"] or 0),
+                "total_prs": int(row["total_prs"] or 0),
+                "max_prs_in_month": int(row["max_prs_in_month"] or 0),
+                "roles": roles,
+                "in_discord": matched,
+                "discord_id": str(row["discord_id"] or ""),
+                "updated_at": str(row["updated_at"] or ""),
+            })
+        return result
+
+    def contributor_role_summary(self, repository: str) -> dict:
+        """Aggregate totals and Discord match counts across persisted contributor role snapshots."""
+        rows = self.list_contributor_role_snapshots(repository)
+        by_role: dict[str, dict[str, int]] = {}
+        total_in_discord = 0
+        latest_updated = ""
+        for row in rows:
+            matched = bool(row["in_discord"])
+            if matched:
+                total_in_discord += 1
+            if row["updated_at"] > latest_updated:
+                latest_updated = row["updated_at"]
+            for rkey in row["roles"]:
+                bucket = by_role.setdefault(str(rkey), {"total": 0, "in_discord": 0})
+                bucket["total"] += 1
+                if matched:
+                    bucket["in_discord"] += 1
+        return {
+            "total_eligible": len(rows),
+            "total_in_discord": total_in_discord,
+            "by_role": by_role,
+            "updated_at": latest_updated,
+        }
 
     def review_cursor(self, channel_id: str) -> str | None:
         if not is_discord_id(channel_id):
@@ -3443,6 +3926,7 @@ def normalize_claim_name(raw: object) -> str:
 
 
 def _pull_dict(row: sqlite3.Row) -> dict:
+    keys = row.keys()
     return {
         "repository": row["repository"],
         "number": row["number"],
@@ -3454,4 +3938,5 @@ def _pull_dict(row: sqlite3.Row) -> dict:
         "files": json.loads(row["files_json"]),
         "shoutout_at": row["shoutout_at"],
         "invite_commented_at": row["invite_commented_at"],
+        "is_coauthor": bool(row["is_coauthor"]) if "is_coauthor" in keys else False,
     }

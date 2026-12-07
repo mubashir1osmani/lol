@@ -9,6 +9,9 @@ assigns earned roles from ``roles.py``.
 
 from __future__ import annotations
 
+import csv
+import gc
+import io
 import json
 import logging
 import os
@@ -28,6 +31,7 @@ from aria.core.api import (
     fetch_merged_numbers,
     fetch_pull_files,
     fetch_pull_request,
+    github_graphql,
     post_message,
 )
 from aria.core.config import Config, is_discord_id
@@ -35,6 +39,7 @@ from aria.engagement.matcher import (
     LLM_CONFIDENCE_THRESHOLD,
     LLM_MIN_SIGNALS,
     MESSAGE_EVIDENCE_STRONG_THRESHOLD,
+    NEGATIVE_CACHE_TTL_DAYS,
     GitHubAuthorProfile,
     _MemberIndex,
     _cached_github_profile,
@@ -42,6 +47,7 @@ from aria.engagement.matcher import (
     _excluded_staff_discord_ids,
     _has_llm_credentials,
     _llm_selection_accepted,
+    _match_is_fresh,
     _pr_link_evidence_from_rows,
     _profile_has_enrichment_data,
     _select_with_llm,
@@ -61,6 +67,8 @@ from aria.engagement.roles import (
     DEFAULT_ROLE_NAMES,
     ROLE_KEYS,
     _agent_label,
+    earned_role_keys,
+    max_prs_in_single_month,
     qualifies_agent_builder,
     qualifies_provider_wizard,
 )
@@ -79,7 +87,16 @@ from aria.core.tracing import (
     log_decision,
     make_run_session_id,
 )
-from aria.engagement.coauthors import fetch_pr_coauthors
+from aria.engagement.coauthors import (
+    _graphql_errors_rate_limited,
+    _is_rate_limit_error,
+    _rate_limit_backoff_delay,
+    _valid_login as _valid_coauthor_login,
+    fetch_pr_coauthors,
+    is_automation_email,
+    login_from_noreply_email,
+    parse_co_authored_by,
+)
 from aria.engagement.weekly import (
     EXCLUDED_AUTHOR_ASSOCIATIONS,
     WeeklyFetchError,
@@ -88,6 +105,7 @@ from aria.engagement.weekly import (
     _search_merged_pages,
     fetch_org_public_members,
 )
+from aria.pr_review.reviews import discord_safe, redact_secrets
 
 DAILY_LOOKBACK_DAYS = 7
 POLL_INITIAL_LOOKBACK_HOURS = 24
@@ -102,8 +120,17 @@ ROLES_DAILY_RETRY_SECONDS = 300.0
 AUTHOR_COUNT_CACHE_TTL_DAYS = 30
 
 BACKFILL_WINDOW = timedelta(days=28)
+BACKFILL_SUBWINDOW = timedelta(days=7)
 BACKFILL_DEADLINE_SECONDS = 300.0
 BACKFILL_MATCH_RESERVE_SECONDS = 45.0
+BACKFILL_GRAPHQL_PAGE_SIZE = 50
+BACKFILL_FILES_BATCH_SIZE = 25
+BACKFILL_GRAPHQL_SEARCH_SPLIT_THRESHOLD = 950
+BACKFILL_GRAPHQL_MIN_RATE_LIMIT_REMAINING = 100
+BACKFILL_MATCH_BATCH_SIZE = 100
+BACKFILL_SLICE_PAUSE_SECONDS = 5.0
+BACKFILL_RATE_LIMIT_PAUSE_SECONDS = 60.0
+BACKFILL_MAX_SLICES_PER_BACKGROUND_RUN = 120
 
 _roles_poll_lock = threading.Lock()
 _roles_daily_lock = threading.Lock()
@@ -212,6 +239,9 @@ class BackfillResult:
     total_windows: int = 0
     windows_done_total: int = 0
     enrichment_deferred: int = 0
+    prs_scanned: int = 0
+    champions_total: int = 0
+    champions_in_discord: int = 0
 
 
 def _checkpoint_key(repository: str) -> str:
@@ -325,7 +355,7 @@ def _needs_pull_files(
 ) -> bool:
     """True only when changed file paths could still unlock Agent Builder or Provider Wizard."""
     granted: set[str] = set()
-    link = store.link_for_github_user(user_id)
+    link = store.link_for_github_user(user_id) if isinstance(user_id, int) and user_id > 0 else None
     if link and link.get("discord_id"):
         granted = store.grant_keys(str(link["discord_id"]))
     else:
@@ -336,7 +366,12 @@ def _needs_pull_files(
     if "agent_builder" in granted and "provider_wizard" in granted:
         return False
 
-    existing_models = _models(store.pulls_for_author(repository, user_id))
+    existing_rows = (
+        store.pulls_for_author(repository, user_id, github_login=login)
+        if isinstance(user_id, int) and user_id > 0
+        else store.pulls_for_author_login(repository, login)
+    )
+    existing_models = _models(existing_rows)
     has_agent = (
         ("agent_builder" in granted)
         or _agent_label(tuple(labels))
@@ -359,10 +394,11 @@ def _ingest_community_pull(
     pull_fetcher=None,
     files_fetcher=None,
 ) -> tuple[dict[str, Any] | None, bool]:
-    """Fetch and store one merged PR if authored by an external human contributor.
+    """Fetch and store one merged PR if authored or co-authored by an external human contributor.
 
     Fetches changed file paths only when needed for Agent Builder or Provider
-    Wizard, and incrementally updates any cached lifetime merged PR count.
+    Wizard, records all eligible co-authors in ``pull_request_coauthors`` without
+    double-counting, and incrementally updates cached lifetime merged PR counts.
     """
     get_pr = pull_fetcher or fetch_pull_request
     get_files = files_fetcher or fetch_pull_files
@@ -371,24 +407,27 @@ def _ingest_community_pull(
     user = pull.get("user") if isinstance(pull.get("user"), dict) else {}
     if not pull.get("merged"):
         return None, True
-    login = user.get("login")
-    user_id = user.get("id")
+    raw_login = user.get("login")
+    raw_user_id = user.get("id")
     user_type = str(user.get("type") or "")
     association = str(pull.get("author_association") or "")
     merged_raw = pull.get("merged_at")
-    if not isinstance(login, str) or not isinstance(user_id, int) or user_id <= 0 or not isinstance(merged_raw, str):
+    if not isinstance(raw_login, str) or not isinstance(raw_user_id, int) or raw_user_id <= 0 or not isinstance(merged_raw, str):
         return None, True
-    if _is_excluded_author(
-        login,
+
+    primary_excluded = _is_excluded_author(
+        raw_login,
         user_type,
         association,
         config.maintainer_logins,
         org_members=org_members,
         org=org,
-    ):
-        # Store can only attach one author per PR number. When the PR author is
-        # staff, credit the first eligible human co-author instead.
-        credited = None
+    )
+
+    eligible_coauthors: list[dict[str, Any]] = []
+    if primary_excluded or (
+        isinstance(pull.get("body"), str) and "co-authored-by:" in pull["body"].lower()
+    ) or bool(pull.get("merge_commit_sha")):
         try:
             people = fetch_pr_coauthors(
                 config.github_repository,
@@ -398,13 +437,15 @@ def _ingest_community_pull(
                 list_pr_commits=False,
             )
         except Exception as error:
-            logging.info("Could not load co-authors for excluded PR #%s: %s", number, error)
+            logging.info("Could not load co-authors for PR #%s: %s", number, error)
             people = []
+        primary_key = raw_login.strip().lower()
+        seen_coauthor_keys: set[str] = set()
         for person in people:
-            cand_login = person.get("login") or ""
-            cand_type = person.get("type") or "User"
-            cand_id = person.get("user_id")
-            if not isinstance(cand_id, int) or cand_id <= 0:
+            cand_login = str(person.get("login") or "").strip()
+            cand_type = str(person.get("type") or "User")
+            cand_key = cand_login.lower()
+            if not cand_login or cand_key == primary_key or cand_key in seen_coauthor_keys:
                 continue
             if _is_excluded_author(
                 cand_login,
@@ -415,39 +456,81 @@ def _ingest_community_pull(
                 org=org,
             ):
                 continue
-            credited = person
-            break
-        if credited is None:
-            return None, True
-        login = credited["login"]
-        user_id = credited["user_id"]
-        user_type = str(credited.get("type") or "User")
+            seen_coauthor_keys.add(cand_key)
+            cand_uid = person.get("user_id")
+            eligible_coauthors.append({
+                "login": cand_login,
+                "user_id": int(cand_uid) if isinstance(cand_uid, int) and cand_uid > 0 else 0,
+                "type": cand_type,
+            })
+
+    if primary_excluded and not eligible_coauthors:
+        return None, True
+
+    primary_for_table: dict[str, Any] | None = None
+    primary_is_coauthor = False
+    if not primary_excluded:
+        primary_for_table = {"login": raw_login, "user_id": raw_user_id}
+    else:
+        for person in eligible_coauthors:
+            if person["user_id"] > 0:
+                primary_for_table = person
+                primary_is_coauthor = True
+                break
+
     labels = _label_names(pull)
-    need_files = _needs_pull_files(store, config.github_repository, user_id, login, labels)
+    credits_to_check: list[tuple[int, str]] = []
+    if primary_for_table is not None:
+        credits_to_check.append((primary_for_table["user_id"], primary_for_table["login"]))
+    for person in eligible_coauthors:
+        credits_to_check.append((person["user_id"], person["login"]))
+
+    need_files = any(
+        _needs_pull_files(store, config.github_repository, uid, lg, labels)
+        for uid, lg in credits_to_check
+    )
     files = get_files(config.github_repository, number, token) if need_files else []
     merged_iso = iso(parse_time(merged_raw))
     title = pull.get("title") if isinstance(pull.get("title"), str) else ""
     already_existed = store.get_pull(config.github_repository, number) is not None
-    store.upsert_pull(
-        repository=config.github_repository,
-        number=number,
-        github_user_id=user_id,
-        github_login=login,
-        merged_at=merged_iso,
-        title=title,
-        labels=labels,
-        files=files,
-    )
-    if not already_existed:
-        cached = store.get_author_merged_count(config.github_repository, login)
-        if cached is not None and merged_iso > str(cached.get("fetched_at") or ""):
-            store.increment_author_merged_count(config.github_repository, login, delta=1)
+
+    if primary_for_table is not None:
+        store.upsert_pull(
+            repository=config.github_repository,
+            number=number,
+            github_user_id=primary_for_table["user_id"],
+            github_login=primary_for_table["login"],
+            merged_at=merged_iso,
+            title=title,
+            labels=labels,
+            files=files,
+            is_coauthor=primary_is_coauthor,
+        )
+        if not already_existed:
+            cached = store.get_author_merged_count(config.github_repository, primary_for_table["login"])
+            if cached is not None and merged_iso > str(cached.get("fetched_at") or ""):
+                store.increment_author_merged_count(config.github_repository, primary_for_table["login"], delta=1)
+
+    for person in eligible_coauthors:
+        store.upsert_pull_coauthor(
+            repository=config.github_repository,
+            number=number,
+            github_login=person["login"],
+            github_user_id=person["user_id"],
+            merged_at=merged_iso,
+            title=title,
+            labels=labels,
+            files=files,
+        )
+
+    lead = primary_for_table or eligible_coauthors[0]
     return {
-        "user_id": user_id,
-        "login": login,
+        "user_id": lead["user_id"],
+        "login": lead["login"],
         "number": number,
         "merged_at": merged_iso,
         "files_fetched": need_files,
+        "coauthors": [p["login"] for p in eligible_coauthors],
     }, False
 
 
@@ -1877,6 +1960,976 @@ def run_daily_roles_if_due(
         _roles_daily_lock.release()
 
 
+_BACKFILL_SEARCH_QUERY = (
+    "query BackfillMergedPulls($q: String!, $cursor: String) { "
+    "rateLimit { remaining resetAt cost } "
+    "search(query: $q, type: ISSUE, first: 50, after: $cursor) { "
+    "issueCount "
+    "pageInfo { hasNextPage endCursor } "
+    "nodes { ... on PullRequest { "
+    "number title mergedAt authorAssociation "
+    "author { __typename login ... on User { databaseId } } "
+    "labels(first: 20) { nodes { name } } "
+    "body "
+    "mergeCommit { message authors(first: 10) { nodes { email user { login databaseId } } } } "
+    "commits(first: 10) { nodes { commit { message author { email user { login databaseId } } } } } "
+    "} } } }"
+)
+
+
+def _gh_utc(dt: datetime) -> str:
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _extract_graphql_pr_coauthors(
+    node: dict[str, Any],
+    *,
+    primary_login: str,
+    config: Config,
+    org: str,
+    org_members: frozenset[str],
+) -> list[dict[str, Any]]:
+    """Extract unique, eligible human co-authors from a GraphQL PR search node without extra API calls."""
+    trailers: list[tuple[str, str]] = []
+    seen_emails: set[str] = set()
+    email_users: dict[str, dict[str, Any]] = {}
+
+    def _collect_text(text: object) -> None:
+        if not isinstance(text, str) or not text or "co-authored-by:" not in text.lower():
+            return
+        for name, email in parse_co_authored_by(text):
+            key = email.casefold()
+            if key in seen_emails:
+                continue
+            seen_emails.add(key)
+            trailers.append((name, email))
+
+    def _collect_actor(actor: object) -> None:
+        if not isinstance(actor, dict):
+            return
+        email = actor.get("email") if isinstance(actor.get("email"), str) else ""
+        user = actor.get("user") if isinstance(actor.get("user"), dict) else {}
+        login = _valid_coauthor_login(user.get("login") if isinstance(user.get("login"), str) else "")
+        if not email or not login:
+            return
+        raw_id = user.get("databaseId")
+        uid = raw_id if isinstance(raw_id, int) and raw_id > 0 else 0
+        email_users[email.casefold()] = {"login": login, "user_id": uid, "type": "User"}
+
+    _collect_text(node.get("body"))
+    merge_commit = node.get("mergeCommit")
+    if isinstance(merge_commit, dict):
+        _collect_text(merge_commit.get("message"))
+        authors_conn = merge_commit.get("authors")
+        if isinstance(authors_conn, dict) and isinstance(authors_conn.get("nodes"), list):
+            for actor in authors_conn["nodes"]:
+                _collect_actor(actor)
+    commits_conn = node.get("commits")
+    if isinstance(commits_conn, dict) and isinstance(commits_conn.get("nodes"), list):
+        for entry in commits_conn["nodes"]:
+            commit = entry.get("commit") if isinstance(entry, dict) else None
+            if not isinstance(commit, dict):
+                continue
+            _collect_text(commit.get("message"))
+            _collect_actor(commit.get("author"))
+
+    if not trailers:
+        return []
+
+    primary_key = (primary_login or "").strip().lower()
+    seen_logins: set[str] = set()
+    eligible: list[dict[str, Any]] = []
+    for _name, email in trailers:
+        if is_automation_email(email):
+            continue
+        login, uid = login_from_noreply_email(email)
+        if not login:
+            mapped = email_users.get(email.casefold())
+            if mapped:
+                login = mapped["login"]
+                uid = mapped.get("user_id") or 0
+        login = _valid_coauthor_login(login)
+        if not login:
+            continue
+        login_key = login.lower()
+        if login_key == primary_key or login_key in seen_logins:
+            continue
+        if _is_excluded_author(
+            login,
+            "User",
+            "",
+            config.maintainer_logins,
+            org_members=org_members,
+            org=org,
+        ):
+            continue
+        seen_logins.add(login_key)
+        eligible.append({
+            "login": login,
+            "user_id": int(uid) if isinstance(uid, int) and uid > 0 else 0,
+            "type": "User",
+        })
+    return eligible
+
+
+def _call_graphql_with_retry(
+    caller,
+    token: str | None,
+    query: str,
+    variables: dict[str, Any],
+    *,
+    deadline: float | None = None,
+    timeout: float = 20.0,
+    sleep_fn=time.sleep,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Execute one read-only GitHub GraphQL query with bounded rate-limit retry.
+
+    Returns ``(payload, rate_limited)``.
+    """
+    for attempt in range(4):
+        if deadline is not None and time.monotonic() >= deadline:
+            return None, False
+        req_timeout = (
+            min(timeout, max(3.0, deadline - time.monotonic()))
+            if deadline is not None
+            else timeout
+        )
+        try:
+            if caller is github_graphql:
+                payload = caller(
+                    token,
+                    query,
+                    variables,
+                    timeout=req_timeout,
+                    attempts=1,
+                    max_retry_delay=0.0,
+                )
+            else:
+                payload = caller(token, query, variables)
+        except Exception as error:
+            if _is_rate_limit_error(error):
+                delay = _rate_limit_backoff_delay(error, attempt, deadline=deadline)
+                if delay is not None:
+                    logging.warning(
+                        "Backfill GraphQL rate-limited (attempt %d/4); waiting %.1fs: %s",
+                        attempt + 1,
+                        delay,
+                        error,
+                    )
+                    sleep_fn(delay)
+                    continue
+                logging.warning("Backfill GraphQL stopped on rate limit: %s", error)
+                return None, True
+            logging.warning("Backfill GraphQL query failed: %s", error)
+            return None, False
+
+        if not isinstance(payload, dict):
+            return None, False
+        gql_rl, err_msgs = _graphql_errors_rate_limited(payload.get("errors"))
+        if gql_rl:
+            rl_err = TransientAPIError("; ".join(err_msgs) or "GraphQL RATE_LIMITED")
+            delay = _rate_limit_backoff_delay(rl_err, attempt, deadline=deadline)
+            if delay is not None:
+                logging.warning(
+                    "Backfill GraphQL hit RATE_LIMITED (attempt %d/4); waiting %.1fs",
+                    attempt + 1,
+                    delay,
+                )
+                sleep_fn(delay)
+                continue
+            logging.warning("Backfill GraphQL stopped on GraphQL RATE_LIMITED")
+            return None, True
+        return payload, False
+    return None, True
+
+
+def _fetch_pr_files_batch_graphql(
+    repository: str,
+    pr_numbers: list[int],
+    token: str | None,
+    *,
+    graphql_caller,
+    files_fetcher=None,
+    deadline: float | None = None,
+    sleep_fn=time.sleep,
+) -> tuple[dict[int, list[str]], bool]:
+    """Batch-fetch changed file paths for community PRs via read-only GraphQL aliases."""
+    if not pr_numbers:
+        return {}, False
+    if files_fetcher is not None:
+        files_map: dict[int, list[str]] = {}
+        for num in pr_numbers:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            try:
+                files_map[num] = list(files_fetcher(repository, num, token) or [])
+            except TransientAPIError:
+                return files_map, True
+            except RuntimeError as error:
+                logging.warning("Backfill files fetch failed for PR #%d: %s", num, error)
+                files_map[num] = []
+        return files_map, False
+
+    if "/" not in repository:
+        return {}, False
+    owner, repo_name = repository.split("/", 1)
+    files_map = {}
+    rate_limited = False
+    pending: list[list[int]] = [
+        pr_numbers[offset : offset + BACKFILL_FILES_BATCH_SIZE]
+        for offset in range(0, len(pr_numbers), BACKFILL_FILES_BATCH_SIZE)
+    ]
+    while pending:
+        batch = pending.pop(0)
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        selections = " ".join(
+            f"p{idx}: pullRequest(number: {int(num)}) "
+            "{ files(first: 100) { pageInfo { hasNextPage } nodes { path } } }"
+            for idx, num in enumerate(batch)
+        )
+        query = (
+            f"query BatchPrFiles($owner: String!, $name: String!) {{ "
+            f"repository(owner: $owner, name: $name) {{ {selections} }} }}"
+        )
+        payload, gql_rl = _call_graphql_with_retry(
+            graphql_caller,
+            token,
+            query,
+            {"owner": owner, "name": repo_name},
+            deadline=deadline,
+            sleep_fn=sleep_fn,
+        )
+        if gql_rl:
+            rate_limited = True
+            break
+        repo_data = (
+            payload.get("data", {}).get("repository")
+            if isinstance(payload, dict) and isinstance(payload.get("data"), dict)
+            else None
+        )
+        if not isinstance(repo_data, dict):
+            if len(batch) > 1:
+                mid = len(batch) // 2
+                pending.insert(0, batch[mid:])
+                pending.insert(0, batch[:mid])
+            else:
+                num = batch[0]
+                try:
+                    files_map[num] = fetch_pull_files(repository, num, token)
+                except TransientAPIError:
+                    rate_limited = True
+                    break
+                except RuntimeError:
+                    files_map[num] = []
+            continue
+        for idx, num in enumerate(batch):
+            node = repo_data.get(f"p{idx}")
+            files_conn = node.get("files") if isinstance(node, dict) else None
+            paths: list[str] = []
+            has_next = False
+            if isinstance(files_conn, dict):
+                page_info = files_conn.get("pageInfo")
+                if isinstance(page_info, dict):
+                    has_next = bool(page_info.get("hasNextPage"))
+                for item in files_conn.get("nodes") or ():
+                    if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"]:
+                        paths.append(item["path"])
+            if has_next and (deadline is None or time.monotonic() < deadline):
+                has_provider_hit = any(p.startswith("litellm/llms/") for p in paths)
+                has_agent_hit = any(
+                    tok in p.lower() for p in paths for tok in ("mcp", "agent", "a2a")
+                )
+                if not (has_provider_hit and has_agent_hit):
+                    try:
+                        paths = fetch_pull_files(repository, num, token)
+                    except TransientAPIError:
+                        rate_limited = True
+                        files_map[num] = paths
+                        break
+                    except RuntimeError:
+                        pass
+            files_map[num] = paths
+        if rate_limited:
+            break
+    return files_map, rate_limited
+
+
+def _initial_graphql_window_state(start: datetime, end: datetime) -> dict[str, Any]:
+    sub_windows: list[list[str]] = []
+    cursor = start
+    while cursor < end:
+        sub_end = min(end, cursor + BACKFILL_SUBWINDOW)
+        sub_windows.append([iso(cursor), iso(sub_end)])
+        cursor = sub_end
+    sub_windows.reverse()
+    current_sub = sub_windows.pop(0) if sub_windows else None
+    return {
+        "mode": "graphql",
+        "sub_windows": sub_windows,
+        "current_sub": current_sub,
+        "cursor": None,
+        "prs_scanned": 0,
+        "community_stored": 0,
+        "excluded_skipped": 0,
+    }
+
+
+def _scan_backfill_window_graphql(
+    config: Config,
+    store: Store,
+    start: datetime,
+    end: datetime,
+    *,
+    org: str,
+    org_members: frozenset[str],
+    graphql_caller,
+    files_fetcher=None,
+    ingest_deadline: float | None = None,
+    lease_key: str = "",
+    lease_owner: str = "",
+    lease_ttl: float = ROLES_JOB_LEASE_TTL_SECONDS,
+    now: datetime | None = None,
+    sleep_fn=time.sleep,
+) -> tuple[bool, int, int, bool, bool]:
+    """Stream-scan one 28-day window via GraphQL with durable per-page cursor persistence.
+
+    Returns ``(window_done, pulls_stored, prs_scanned, rate_limited, timed_out)``.
+    """
+    repo = config.github_repository
+    token = config.effective_github_token
+    start_iso, end_iso = iso(start), iso(end)
+
+    saved = store.get_backfill_window_progress(repo, start_iso, end_iso)
+    if (
+        isinstance(saved, dict)
+        and saved.get("mode") == "graphql"
+        and "current_sub" in saved
+        and isinstance(saved.get("sub_windows"), list)
+    ):
+        state = {
+            "mode": "graphql",
+            "sub_windows": list(saved["sub_windows"]),
+            "current_sub": saved["current_sub"],
+            "cursor": saved.get("cursor"),
+            "prs_scanned": int(saved.get("prs_scanned") or 0),
+            "community_stored": int(saved.get("community_stored") or 0),
+            "excluded_skipped": int(saved.get("excluded_skipped") or 0),
+        }
+    else:
+        state = _initial_graphql_window_state(start, end)
+
+    stored_this_call = 0
+    scanned_this_call = 0
+    rate_limited = False
+    timed_out = False
+    pages_processed = 0
+
+    while state["current_sub"] is not None:
+        if ingest_deadline is not None and time.monotonic() >= ingest_deadline:
+            timed_out = True
+            store.set_backfill_window_progress(repo, start_iso, end_iso, state, iso(datetime.now(UTC)))
+            break
+
+        if lease_key and pages_processed % 5 == 0:
+            _try_renew_lease(store, lease_key, lease_owner, lease_ttl, now=now or datetime.now(UTC))
+
+        sub_start = parse_time(state["current_sub"][0])
+        sub_end = parse_time(state["current_sub"][1])
+        query_str = f"repo:{repo} is:pr is:merged merged:{_gh_utc(sub_start)}..{_gh_utc(sub_end)}"
+        payload, gql_rl = _call_graphql_with_retry(
+            graphql_caller,
+            token,
+            _BACKFILL_SEARCH_QUERY,
+            {"q": query_str, "cursor": state["cursor"]},
+            deadline=ingest_deadline,
+            sleep_fn=sleep_fn,
+        )
+        if gql_rl:
+            rate_limited = True
+            store.set_backfill_window_progress(repo, start_iso, end_iso, state, iso(datetime.now(UTC)))
+            break
+        if payload is None:
+            if ingest_deadline is not None and time.monotonic() >= ingest_deadline:
+                timed_out = True
+            else:
+                rate_limited = True
+            store.set_backfill_window_progress(repo, start_iso, end_iso, state, iso(datetime.now(UTC)))
+            break
+
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        search = data.get("search") if isinstance(data.get("search"), dict) else None
+        rate_info = data.get("rateLimit") if isinstance(data.get("rateLimit"), dict) else {}
+        if search is None:
+            rate_limited = True
+            store.set_backfill_window_progress(repo, start_iso, end_iso, state, iso(datetime.now(UTC)))
+            break
+
+        issue_count = search.get("issueCount")
+        if (
+            state["cursor"] is None
+            and isinstance(issue_count, int)
+            and issue_count >= BACKFILL_GRAPHQL_SEARCH_SPLIT_THRESHOLD
+            and (sub_end - sub_start).total_seconds() >= 60.0
+        ):
+            mid = sub_start + (sub_end - sub_start) / 2
+            state["sub_windows"].insert(0, [iso(sub_start), iso(mid)])
+            state["current_sub"] = [iso(mid), iso(sub_end)]
+            state["cursor"] = None
+            store.set_backfill_window_progress(repo, start_iso, end_iso, state, iso(datetime.now(UTC)))
+            logging.info(
+                "Backfill GraphQL sub-window %s..%s has %d PRs (>= %d); bisecting at %s",
+                iso(sub_start),
+                iso(sub_end),
+                issue_count,
+                BACKFILL_GRAPHQL_SEARCH_SPLIT_THRESHOLD,
+                iso(mid),
+            )
+            continue
+
+        raw_nodes = search.get("nodes") if isinstance(search.get("nodes"), list) else []
+        page_info = search.get("pageInfo") if isinstance(search.get("pageInfo"), dict) else {}
+        has_next = bool(page_info.get("hasNextPage"))
+        end_cursor = page_info.get("endCursor") if isinstance(page_info.get("endCursor"), str) else None
+
+        page_candidates: list[dict[str, Any]] = []
+        for node in raw_nodes:
+            if not isinstance(node, dict):
+                continue
+            number = node.get("number")
+            merged_raw = node.get("mergedAt")
+            if not isinstance(number, int) or number <= 0 or not isinstance(merged_raw, str) or not merged_raw:
+                continue
+            scanned_this_call += 1
+            state["prs_scanned"] += 1
+
+            author_obj = node.get("author") if isinstance(node.get("author"), dict) else {}
+            author_login = str(author_obj.get("login") or "").strip()
+            author_typename = str(author_obj.get("__typename") or "")
+            author_type = "Bot" if author_typename == "Bot" else "User"
+            raw_uid = author_obj.get("databaseId")
+            author_uid = int(raw_uid) if isinstance(raw_uid, int) and raw_uid > 0 else 0
+            association = str(node.get("authorAssociation") or "")
+
+            primary_excluded = (
+                not author_login
+                or author_uid <= 0
+                or _is_excluded_author(
+                    author_login,
+                    author_type,
+                    association,
+                    config.maintainer_logins,
+                    org_members=org_members,
+                    org=org,
+                )
+            )
+            eligible_coauthors = _extract_graphql_pr_coauthors(
+                node,
+                primary_login=author_login,
+                config=config,
+                org=org,
+                org_members=org_members,
+            )
+            if primary_excluded and not eligible_coauthors:
+                state["excluded_skipped"] += 1
+                continue
+
+            labels_conn = node.get("labels")
+            labels: list[str] = []
+            if isinstance(labels_conn, dict) and isinstance(labels_conn.get("nodes"), list):
+                for lbl in labels_conn["nodes"]:
+                    if isinstance(lbl, dict) and isinstance(lbl.get("name"), str) and lbl["name"]:
+                        labels.append(lbl["name"])
+
+            merged_iso = iso(parse_time(merged_raw))
+            title = node.get("title") if isinstance(node.get("title"), str) else ""
+            primary_for_table: dict[str, Any] | None = None
+            primary_is_coauthor = False
+            if not primary_excluded:
+                primary_for_table = {"login": author_login, "user_id": author_uid}
+            else:
+                for person in eligible_coauthors:
+                    if person["user_id"] > 0:
+                        primary_for_table = person
+                        primary_is_coauthor = True
+                        break
+
+            page_candidates.append({
+                "number": number,
+                "merged_at": merged_iso,
+                "title": title,
+                "labels": labels,
+                "primary": primary_for_table,
+                "primary_is_coauthor": primary_is_coauthor,
+                "coauthors": eligible_coauthors,
+            })
+
+        # Release raw GraphQL page immediately before fetching files or writing SQLite.
+        raw_nodes = []
+        payload = None
+        data = {}
+        search = None
+
+        numbers_needing_files: list[int] = []
+        existing_files_by_num: dict[int, list[str]] = {}
+        for cand in page_candidates:
+            num = cand["number"]
+            existing = store.get_pull(repo, num)
+            if existing is not None and existing.get("files"):
+                existing_files_by_num[num] = list(existing["files"])
+                continue
+            checks: list[tuple[int, str]] = []
+            if cand["primary"] is not None:
+                checks.append((cand["primary"]["user_id"], cand["primary"]["login"]))
+            for person in cand["coauthors"]:
+                checks.append((person["user_id"], person["login"]))
+            if any(_needs_pull_files(store, repo, uid, lg, cand["labels"]) for uid, lg in checks):
+                numbers_needing_files.append(num)
+
+        fetched_files: dict[int, list[str]] = {}
+        if numbers_needing_files:
+            fetched_files, files_rl = _fetch_pr_files_batch_graphql(
+                repo,
+                numbers_needing_files,
+                token,
+                graphql_caller=graphql_caller,
+                files_fetcher=files_fetcher,
+                deadline=ingest_deadline,
+                sleep_fn=sleep_fn,
+            )
+            if files_rl:
+                rate_limited = True
+                store.set_backfill_window_progress(repo, start_iso, end_iso, state, iso(datetime.now(UTC)))
+                break
+            if ingest_deadline is not None and time.monotonic() >= ingest_deadline and len(fetched_files) < len(numbers_needing_files):
+                timed_out = True
+                store.set_backfill_window_progress(repo, start_iso, end_iso, state, iso(datetime.now(UTC)))
+                break
+
+        for cand in page_candidates:
+            num = cand["number"]
+            files = existing_files_by_num.get(num) or fetched_files.get(num) or []
+            existing = store.get_pull(repo, num)
+            if cand["primary"] is not None:
+                try:
+                    store.upsert_pull(
+                        repository=repo,
+                        number=num,
+                        github_user_id=cand["primary"]["user_id"],
+                        github_login=cand["primary"]["login"],
+                        merged_at=cand["merged_at"],
+                        title=cand["title"],
+                        labels=cand["labels"],
+                        files=files,
+                        is_coauthor=cand["primary_is_coauthor"],
+                    )
+                    if existing is None:
+                        stored_this_call += 1
+                        state["community_stored"] += 1
+                except ValueError as error:
+                    logging.warning("Backfill skipped PR #%d primary author %r: %s", num, cand["primary"]["login"], error)
+            elif cand["coauthors"] and existing is None:
+                stored_this_call += 1
+                state["community_stored"] += 1
+
+            for person in cand["coauthors"]:
+                try:
+                    store.upsert_pull_coauthor(
+                        repository=repo,
+                        number=num,
+                        github_login=person["login"],
+                        github_user_id=person["user_id"],
+                        merged_at=cand["merged_at"],
+                        title=cand["title"],
+                        labels=cand["labels"],
+                        files=files,
+                    )
+                except ValueError as error:
+                    logging.warning("Backfill skipped PR #%d co-author %r: %s", num, person["login"], error)
+
+        if has_next and end_cursor:
+            state["cursor"] = end_cursor
+        else:
+            state["cursor"] = None
+            state["current_sub"] = state["sub_windows"].pop(0) if state["sub_windows"] else None
+
+        store.set_backfill_window_progress(repo, start_iso, end_iso, state, iso(datetime.now(UTC)))
+        pages_processed += 1
+        if pages_processed % 10 == 0:
+            gc.collect()
+
+        remaining_pts = rate_info.get("remaining")
+        if isinstance(remaining_pts, int) and remaining_pts < BACKFILL_GRAPHQL_MIN_RATE_LIMIT_REMAINING:
+            logging.warning(
+                "Backfill GraphQL stopping cleanly with %d points remaining (cursor persisted for resume)",
+                remaining_pts,
+            )
+            rate_limited = True
+            break
+
+    window_done = state["current_sub"] is None and not rate_limited and not timed_out
+    return window_done, stored_this_call, scanned_this_call, rate_limited, timed_out
+
+
+def _match_authors_chunked(
+    authors: list[dict[str, Any]],
+    config: Config,
+    store: Store,
+    *,
+    guild=None,
+    loop=None,
+    now: datetime,
+    members=None,
+    github_getter=None,
+    graphql_caller=None,
+    jev_transport=None,
+    haiku_complete=None,
+    rest_fetcher=None,
+    rest_searcher=None,
+    message_searcher=None,
+    allow_live_message_search: bool | None = None,
+    deadline: float | None = None,
+    org_members: frozenset[str] = frozenset(),
+    sleep_fn=time.sleep,
+) -> tuple[dict[str, tuple[str, int, str]], int, int]:
+    """Memory-bounded author matcher keyed by ``login_lower`` (supports ``user_id == 0`` co-authors).
+
+    Processes unchecked authors in bounded chunks of ``BACKFILL_MATCH_BATCH_SIZE`` so peak
+    memory stays low on 512 MiB workers even when thousands of contributors are stored.
+    Returns ``(resolved_by_login, matched_count, enrichment_deferred)`` where each value is
+    ``(discord_id, github_user_id, canonical_login)``.
+    """
+    if not authors:
+        return {}, 0, 0
+
+    conflicting_discords, conflicting_logins, _d2l, _l2d = _detect_mapping_conflicts(config, store)
+
+    resolved: dict[str, tuple[str, int, str]] = {}
+    reused_count = 0
+    unchecked: list[dict[str, Any]] = []
+    cached_negative_skipped = 0
+
+    for author in authors:
+        uid = int(author.get("user_id") or 0)
+        login = str(author.get("login") or "").strip()
+        login_key = login.lower()
+        if not login_key:
+            continue
+        if login_key in conflicting_logins:
+            logging.warning(
+                "Skipping contributor role matching for github_login=%s due to existing 1-to-1 conflict; granting nothing",
+                login_key,
+            )
+            continue
+        stored_discord = _resolve_stored_discord_id(
+            config,
+            store,
+            login,
+            uid if uid > 0 else None,
+            conflicting_discords=conflicting_discords,
+            conflicting_logins=conflicting_logins,
+        )
+        if stored_discord:
+            resolved[login_key] = (stored_discord, uid, login)
+            reused_count += 1
+            continue
+
+        # Skip authors already checked with a fresh cached no_match attempt and cached profile
+        # so multi-slice backfills don't re-score the same unmatched authors on every slice.
+        attempt = store.get_match_attempt(login) if hasattr(store, "get_match_attempt") else None
+        cached_prof = store.get_cached_github_user(login) if hasattr(store, "get_cached_github_user") else None
+        if (
+            attempt
+            and attempt.get("outcome") == "no_match"
+            and cached_prof is not None
+            and _match_is_fresh(attempt.get("attempted_at"), now, ttl_days=NEGATIVE_CACHE_TTL_DAYS)
+        ):
+            cached_negative_skipped += 1
+            continue
+        unchecked.append(author)
+
+    enrichment_deferred = 0
+    member_count = len(members) if members is not None else 0
+    members_source = "stored"
+    llm_source = "none"
+
+    for offset in range(0, len(unchecked), BACKFILL_MATCH_BATCH_SIZE):
+        batch = unchecked[offset : offset + BACKFILL_MATCH_BATCH_SIZE]
+        if deadline is not None and time.monotonic() >= deadline:
+            enrichment_deferred += len(unchecked) - offset
+            break
+        matched_groups, _skipped, _details, diagnostics = match_community_contributors_with_diagnostics(
+            batch,
+            config,
+            store,
+            guild=guild,
+            loop=loop,
+            now=now,
+            members=members,
+            github_getter=github_getter,
+            graphql_caller=graphql_caller,
+            jev_transport=jev_transport,
+            haiku_complete=haiku_complete,
+            rest_fetcher=rest_fetcher,
+            rest_searcher=rest_searcher,
+            message_searcher=message_searcher,
+            allow_live_message_search=allow_live_message_search,
+            deadline=deadline,
+            org_members=org_members,
+            sleep_fn=sleep_fn,
+        )
+        member_count = diagnostics.member_count
+        members_source = diagnostics.members_source
+        llm_source = diagnostics.llm_source
+        for group in matched_groups:
+            login = str(group.get("login") or "").strip()
+            login_key = login.lower()
+            discord_id = group.get("discord_id")
+            uid = int(group.get("user_id") or 0)
+            if login_key and isinstance(discord_id, str) and is_discord_id(discord_id):
+                resolved[login_key] = (discord_id, uid, login)
+        if diagnostics.enrichment_deferred > 0:
+            enrichment_deferred += diagnostics.enrichment_deferred + max(
+                0, len(unchecked) - (offset + len(batch))
+            )
+            gc.collect()
+            break
+        if len(unchecked) > BACKFILL_MATCH_BATCH_SIZE:
+            gc.collect()
+
+    # Final strict 1-to-1 guard across all resolved authors.
+    by_discord: dict[str, list[str]] = {}
+    for login_key, (discord_id, _uid, _login) in resolved.items():
+        by_discord.setdefault(discord_id, []).append(login_key)
+    for discord_id, login_keys in by_discord.items():
+        if len(login_keys) > 1 or discord_id in conflicting_discords:
+            logging.warning(
+                "1-to-1 role conflict for discord_id=%s across github_logins=%s; granting nothing",
+                discord_id,
+                sorted(login_keys),
+            )
+            for lk in login_keys:
+                resolved.pop(lk, None)
+
+    logging.info(
+        "Contributor role backfill auto-match: matched %d/%d community authors "
+        "(reused_stored=%d, cached_negative=%d, checked=%d, members=%d, source=%s, llm=%s, enrichment_deferred=%d)",
+        len(resolved),
+        len(authors),
+        reused_count,
+        cached_negative_skipped,
+        len(unchecked),
+        member_count,
+        members_source,
+        llm_source,
+        enrichment_deferred,
+    )
+    return resolved, len(resolved), enrichment_deferred
+
+
+def refresh_contributor_role_snapshots(
+    config: Config,
+    store: Store,
+    *,
+    org: str,
+    org_members: frozenset[str],
+    now: datetime,
+    present_member_ids: frozenset[str] | set[str] | None = None,
+) -> dict[str, Any]:
+    """Stream-compute and persist qualifying roles and Discord match status per eligible login."""
+    repo = config.github_repository
+    moment_iso = iso(now)
+    conflicting_discords, conflicting_logins, _d2l, _l2d = _detect_mapping_conflicts(config, store)
+    stored_authors = store.all_pull_authors(repo)
+
+    snapshot_rows: list[dict[str, Any]] = []
+    for row in stored_authors:
+        login = str(row.get("github_login") or "").strip()
+        uid = int(row.get("github_user_id") or 0)
+        if not login:
+            continue
+        if _is_excluded_author(
+            login,
+            "User",
+            "",
+            config.maintainer_logins,
+            org_members=org_members,
+            org=org,
+        ):
+            continue
+        pulls = (
+            store.pulls_for_author(repo, uid, github_login=login)
+            if uid > 0
+            else store.pulls_for_author_login(repo, login)
+        )
+        if not pulls:
+            continue
+        authored_prs = sum(1 for item in pulls if not item.get("is_coauthor"))
+        coauthor_credits = sum(1 for item in pulls if item.get("is_coauthor"))
+        total_prs = len(pulls)
+        models = _models(pulls)
+        max_month = max_prs_in_single_month(models)
+        roles = earned_role_keys(models)
+        discord_id = _resolve_stored_discord_id(
+            config,
+            store,
+            login,
+            uid if uid > 0 else None,
+            conflicting_discords=conflicting_discords,
+            conflicting_logins=conflicting_logins,
+        ) or ""
+        if discord_id and present_member_ids:
+            in_discord = discord_id in present_member_ids
+        else:
+            in_discord = bool(discord_id)
+        snapshot_rows.append({
+            "github_login": login,
+            "github_user_id": uid,
+            "authored_prs": authored_prs,
+            "coauthor_credits": coauthor_credits,
+            "total_prs": total_prs,
+            "max_prs_in_month": max_month,
+            "roles": roles,
+            "in_discord": in_discord,
+            "discord_id": discord_id if in_discord else "",
+        })
+
+    store.save_contributor_role_snapshots(repo, snapshot_rows, moment_iso, replace_all=True)
+    summary = store.contributor_role_summary(repo)
+    champ = summary["by_role"].get("oss_champion", {"total": 0, "in_discord": 0})
+    agent = summary["by_role"].get("agent_builder", {"total": 0, "in_discord": 0})
+    provider = summary["by_role"].get("provider_wizard", {"total": 0, "in_discord": 0})
+    logging.info(
+        "Contributor roles snapshot for %s: eligible=%d matched_in_discord=%d "
+        "champions=%d in_discord=%d agent_builders=%d provider_wizards=%d",
+        repo,
+        summary["total_eligible"],
+        summary["total_in_discord"],
+        champ["total"],
+        champ["in_discord"],
+        agent["total"],
+        provider["total"],
+    )
+    return summary
+
+
+VALID_EXPORT_ROLE_FILTERS = frozenset({"all", *ROLE_KEYS})
+
+
+def _csv_safe_cell(value: object) -> str:
+    text = redact_secrets(str(value if value is not None else ""))
+    text = text.replace("\r", " ").replace("\n", " ").strip()
+    if text and text[0] in ("=", "+", "-", "@"):
+        return "'" + text
+    return text
+
+
+def export_contributor_roles_csv(
+    store: Store,
+    repository: str,
+    *,
+    role_key: str = "oss_champion",
+) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+    """Render persisted contributor role snapshots as CSV alongside summary stats."""
+    normalized_role = (role_key or "oss_champion").strip().lower()
+    if normalized_role not in VALID_EXPORT_ROLE_FILTERS:
+        normalized_role = "oss_champion"
+    rows = store.list_contributor_role_snapshots(
+        repository,
+        role_key=None if normalized_role == "all" else normalized_role,
+    )
+    summary = store.contributor_role_summary(repository)
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow([
+        "github_login",
+        "merged_prs",
+        "coauthor_credits",
+        "total_prs",
+        "roles",
+        "in_discord",
+        "discord_id",
+        "max_prs_in_month",
+    ])
+    for row in rows:
+        writer.writerow([
+            _csv_safe_cell(row["github_login"]),
+            int(row["authored_prs"]),
+            int(row["coauthor_credits"]),
+            int(row["total_prs"]),
+            "|".join(_csv_safe_cell(r) for r in row["roles"]),
+            "true" if row["in_discord"] else "false",
+            _csv_safe_cell(row["discord_id"]) if row["in_discord"] else "",
+            int(row["max_prs_in_month"]),
+        ])
+    return buf.getvalue(), summary, rows
+
+
+def format_roles_export_reply(
+    config: Config,
+    store: Store,
+    *,
+    role_key: str = "oss_champion",
+    now: datetime | None = None,
+) -> tuple[str, bytes, str]:
+    """Build ephemeral mod summary + CSV bytes + filename for ``/roles-export``."""
+    repo = config.github_repository
+    moment = now or datetime.now(UTC)
+    normalized_role = (role_key or "oss_champion").strip().lower()
+    if normalized_role not in VALID_EXPORT_ROLE_FILTERS:
+        normalized_role = "oss_champion"
+
+    # Refresh snapshots from stored PRs if none have been materialized yet.
+    existing_summary = store.contributor_role_summary(repo)
+    if existing_summary["total_eligible"] == 0 and store.pull_count(repo) > 0:
+        org = repo.split("/", 1)[0] if "/" in repo else ""
+        refresh_contributor_role_snapshots(
+            config,
+            store,
+            org=org,
+            org_members=frozenset(),
+            now=moment,
+        )
+
+    csv_text, summary, rows = export_contributor_roles_csv(store, repo, role_key=normalized_role)
+    champ = summary["by_role"].get("oss_champion", {"total": 0, "in_discord": 0})
+    agent = summary["by_role"].get("agent_builder", {"total": 0, "in_discord": 0})
+    provider = summary["by_role"].get("provider_wizard", {"total": 0, "in_discord": 0})
+    done_windows = store.backfill_windows_done_count(repo)
+    pending = has_pending_backfill(config, store)
+    matched_in_filter = sum(1 for r in rows if r["in_discord"])
+
+    logging.info(
+        "Exported contributor roles for %s (filter=%s, rows=%d): champions=%d in_discord=%d eligible=%d matched=%d",
+        repo,
+        normalized_role,
+        len(rows),
+        champ["total"],
+        champ["in_discord"],
+        summary["total_eligible"],
+        summary["total_in_discord"],
+    )
+
+    lines = [
+        f"**Contributor roles export (`{discord_safe(repo)}`, filter: `{normalized_role}`)**",
+        f"- OSS Champions: **champions={champ['total']} in_discord={champ['in_discord']}** (not in Discord: **{champ['total'] - champ['in_discord']}**)",
+        f"- All eligible contributors: **{summary['total_eligible']}** (in Discord: **{summary['total_in_discord']}**)",
+        f"- Agent Builders: **{agent['total']}** (in Discord: **{agent['in_discord']}**) | Provider Wizards: **{provider['total']}** (in Discord: **{provider['in_discord']}**)",
+        f"- Exported rows: **{len(rows)}** (in Discord: **{matched_in_filter}**, unmatched: **{len(rows) - matched_in_filter}**)",
+        f"- Backfill status: **{done_windows} windows done** ({'in progress' if pending else 'idle/complete'})",
+    ]
+    if rows:
+        preview = ", ".join(
+            f"`{discord_safe(redact_secrets(r['github_login']))}` ({r['total_prs']} PRs{', in Discord' if r['in_discord'] else ''})"
+            for r in rows[:10]
+        )
+        lines.append(f"- Top entries: {preview}")
+    date_tag = moment.date().isoformat()
+    prefix = "oss-champions" if normalized_role == "oss_champion" else f"contributor-roles-{normalized_role}"
+    filename = f"{prefix}-{date_tag}.csv"
+    return discord_safe(redact_secrets("\n".join(lines))), csv_text.encode("utf-8"), filename
+
+
 def _backfill_summary_line(contributors_granted: int, roles_granted: int) -> str:
     person_word = "contributor" if contributors_granted == 1 else "contributors"
     role_word = "role" if roles_granted == 1 else "roles"
@@ -1902,6 +2955,7 @@ def run_roles_backfill(
     members=None,
     github_getter=None,
     graphql_caller=None,
+    backfill_graphql_caller=None,
     jev_transport=None,
     haiku_complete=None,
     rest_fetcher=None,
@@ -1910,10 +2964,15 @@ def run_roles_backfill(
     announce_summary: bool = True,
     sleep_fn=time.sleep,
 ) -> BackfillResult | None:
-    """Rate-limit-aware, time-bounded historical backfill with auto-matching.
+    """Rate-limit-aware, time-bounded historical backfill with durable cursor resumption.
 
-    Posts at most ONE summary line to ``ROLE_ANNOUNCEMENTS_CHANNEL_ID`` (never
-    one message per contributor).
+    Uses bulk GraphQL scanning (50 PRs/page, 7-day sub-windows with automatic bisection,
+    per-page cursor persistence in ``backfill_window_progress``) by default so staff/bot
+    PRs are never refetched across runs or restarts, and falls back to mid-window
+    resumable REST scanning when ``search_merged_fn`` / ``pull_fetcher`` is supplied.
+
+    Posts at most ONE summary line to ``ROLE_ANNOUNCEMENTS_CHANNEL_ID`` when
+    ``ROLES_ANNOUNCE_ENABLED=true`` (never DMs users, never posts per-contributor spam).
     """
     if not config.contributor_roles_enabled or store is None:
         return None
@@ -1941,6 +3000,12 @@ def run_roles_backfill(
     org = repo.split("/", 1)[0] if "/" in repo else ""
     token = config.effective_github_token
     search_fn = search_merged_fn or fetch_merged_numbers
+    use_graphql_ingest = (
+        search_merged_fn is None
+        and pull_fetcher is None
+        and (backfill_graphql_caller is not None or graphql_caller is not None or bool(token))
+    )
+    ingest_gql = backfill_graphql_caller or graphql_caller or github_graphql
 
     backfill_session_id = make_run_session_id(f"{AGENT_ENGAGEMENT}:roles_backfill:{repo}:{moment.date().isoformat()}")
     backfill_input = {"task": "roles_backfill", "repository": repo, "announce_summary": bool(announce_summary)}
@@ -2002,13 +3067,15 @@ def run_roles_backfill(
         ]
         done_before = total_windows - len(pending_windows)
         pulls_stored = 0
+        prs_scanned = 0
         rate_limited = False
         timed_out = False
 
         logging.info(
-            "Starting contributor roles backfill for %s (newest-first): "
+            "Starting contributor roles backfill for %s (newest-first, mode=%s): "
             "%d/%d windows already done, %d pending (since %s)",
             repo,
+            "graphql" if use_graphql_ingest else "rest",
             done_before,
             total_windows,
             len(pending_windows),
@@ -2021,6 +3088,52 @@ def run_roles_backfill(
                 break
             _try_renew_lease(store, lease_key, lease_owner, lease_ttl, now=now or datetime.now(UTC))
             start_iso, end_iso = iso(start), iso(end)
+
+            if use_graphql_ingest:
+                win_done, win_stored, win_scanned, win_rl, win_to = _scan_backfill_window_graphql(
+                    config,
+                    store,
+                    start,
+                    end,
+                    org=org,
+                    org_members=org_members,
+                    graphql_caller=ingest_gql,
+                    files_fetcher=files_fetcher,
+                    ingest_deadline=ingest_deadline,
+                    lease_key=lease_key,
+                    lease_owner=lease_owner,
+                    lease_ttl=lease_ttl,
+                    now=now,
+                    sleep_fn=sleep_fn,
+                )
+                pulls_stored += win_stored
+                prs_scanned += win_scanned
+                if win_rl:
+                    rate_limited = True
+                if win_to:
+                    timed_out = True
+                if not win_done:
+                    break
+                store.mark_backfill_done(repo, start_iso, end_iso, iso(datetime.now(UTC)))
+                windows_completed += 1
+                logging.info(
+                    "Backfill window %s..%s complete via GraphQL (scanned=%d new_community=%d; %d/%d windows done)",
+                    start_iso,
+                    end_iso,
+                    win_scanned,
+                    win_stored,
+                    done_before + windows_completed,
+                    total_windows,
+                )
+                continue
+
+            # REST fallback path (with mid-window cursor persistence so excluded PRs are never refetched).
+            saved_rest = store.get_backfill_window_progress(repo, start_iso, end_iso)
+            cursor_number: int | None = None
+            if isinstance(saved_rest, dict) and saved_rest.get("mode") == "rest":
+                raw_cursor = saved_rest.get("cursor_number")
+                if isinstance(raw_cursor, int) and raw_cursor > 0:
+                    cursor_number = raw_cursor
             try:
                 numbers = search_fn(repo, start, end, token)
             except TransientAPIError as error:
@@ -2036,7 +3149,10 @@ def run_roles_backfill(
             window_stored = 0
             window_incomplete = False
             for number in sorted(numbers, reverse=True):
+                if cursor_number is not None and number >= cursor_number:
+                    continue
                 if store.get_pull(repo, number) is not None:
+                    cursor_number = number
                     continue
                 if ingest_deadline is not None and time.monotonic() >= ingest_deadline:
                     timed_out = True
@@ -2063,7 +3179,17 @@ def run_roles_backfill(
                     break
                 except RuntimeError as error:
                     logging.warning("Backfill skipped PR #%d due to error: %s", number, error)
+                    cursor_number = number
                     continue
+                prs_scanned += 1
+                cursor_number = number
+                store.set_backfill_window_progress(
+                    repo,
+                    start_iso,
+                    end_iso,
+                    {"mode": "rest", "cursor_number": cursor_number},
+                    iso(datetime.now(UTC)),
+                )
                 if not excluded and info is not None:
                     window_stored += 1
                     pulls_stored += 1
@@ -2075,6 +3201,14 @@ def run_roles_backfill(
                             end_iso,
                         )
             if window_incomplete:
+                if cursor_number is not None:
+                    store.set_backfill_window_progress(
+                        repo,
+                        start_iso,
+                        end_iso,
+                        {"mode": "rest", "cursor_number": cursor_number},
+                        iso(datetime.now(UTC)),
+                    )
                 break
             store.mark_backfill_done(repo, start_iso, end_iso, iso(datetime.now(UTC)))
             windows_completed += 1
@@ -2090,7 +3224,7 @@ def run_roles_backfill(
         windows_done_total = done_before + windows_completed
         windows_remaining = max(0, total_windows - windows_done_total)
 
-        # Evaluate all community PR authors currently recorded in SQLite (newest merged_at first).
+        # Evaluate all community PR authors & co-authors currently recorded in SQLite (newest first).
         stored_authors = store.all_pull_authors(repo)
         eligible_authors = [
             {
@@ -2122,7 +3256,7 @@ def run_roles_backfill(
             bf_members, bf_present_ids = [], frozenset()
             bf_member_roles = {}
 
-        resolved_map, matched_count, enrichment_deferred = _match_authors(
+        resolved_by_login, matched_count, enrichment_deferred = _match_authors_chunked(
             eligible_authors,
             config,
             store,
@@ -2145,21 +3279,26 @@ def run_roles_backfill(
         if enrichment_deferred > 0:
             timed_out = True
 
-        login_by_uid = {a["user_id"]: a["login"] for a in eligible_authors}
         contributors_granted = 0
         roles_granted = 0
-        for uid, discord_id in resolved_map.items():
+        for _login_key, (discord_id, uid, canonical_login) in resolved_by_login.items():
             if deadline is not None and time.monotonic() >= deadline:
                 timed_out = True
                 break
-            lifetime_count = ensure_author_merged_count(
-                config,
-                store,
-                login_by_uid[uid],
-                uid,
-                now=moment,
-                count_fetcher=count_fetcher,
-            )
+            lifetime_count: int | None = None
+            if count_fetcher is not None:
+                lifetime_count = ensure_author_merged_count(
+                    config,
+                    store,
+                    canonical_login,
+                    uid,
+                    now=moment,
+                    count_fetcher=count_fetcher,
+                )
+            elif windows_remaining > 0:
+                cached_cnt = store.get_author_merged_count(repo, canonical_login)
+                if cached_cnt is not None and _count_is_fresh(cached_cnt.get("fetched_at"), moment):
+                    lifetime_count = int(cached_cnt["total_count"])
             try:
                 newly = apply_roles(
                     config,
@@ -2169,7 +3308,7 @@ def run_roles_backfill(
                     shoutout=False,
                     announce=False,
                     lifetime_merged_count=lifetime_count,
-                    github_login=login_by_uid[uid],
+                    github_login=canonical_login,
                     present_member_ids=bf_present_ids,
                     member_role_ids=bf_member_roles.get(discord_id),
                 )
@@ -2180,6 +3319,18 @@ def run_roles_backfill(
             if newly:
                 contributors_granted += 1
                 roles_granted += len(newly)
+
+        snapshot_summary = refresh_contributor_role_snapshots(
+            config,
+            store,
+            org=org,
+            org_members=org_members,
+            now=moment,
+            present_member_ids=bf_present_ids if bf_members else None,
+        )
+        champ_stats = snapshot_summary["by_role"].get("oss_champion", {"total": 0, "in_discord": 0})
+        champions_total = int(champ_stats["total"])
+        champions_in_discord = int(champ_stats["in_discord"])
 
         completed = (
             windows_remaining == 0
@@ -2219,16 +3370,19 @@ def run_roles_backfill(
                 store.set_roles_meta(_checkpoint_key(repo), moment_iso, moment_iso)
 
         logging.info(
-            "Contributor roles backfill finished for %s: windows=%d/%d (this_run=%d) pulls_stored=%d "
-            "matched=%d/%d granted=%d contributors (%d roles) enrichment_deferred=%d "
-            "completed=%s rate_limited=%s timed_out=%s in %.2fs",
+            "Contributor roles backfill finished for %s: windows=%d/%d (this_run=%d) prs_scanned=%d "
+            "pulls_stored=%d matched=%d/%d champions=%d in_discord=%d granted=%d contributors (%d roles) "
+            "enrichment_deferred=%d completed=%s rate_limited=%s timed_out=%s in %.2fs",
             repo,
             windows_done_total,
             total_windows,
             windows_completed,
+            prs_scanned,
             pulls_stored,
             matched_count,
             len(eligible_authors),
+            champions_total,
+            champions_in_discord,
             contributors_granted,
             roles_granted,
             enrichment_deferred,
@@ -2252,14 +3406,20 @@ def run_roles_backfill(
             total_windows=total_windows,
             windows_done_total=windows_done_total,
             enrichment_deferred=enrichment_deferred,
+            prs_scanned=prs_scanned,
+            champions_total=champions_total,
+            champions_in_discord=champions_in_discord,
         )
         if outer_backfill_span is not None:
             phase = "completed" if completed else "incomplete"
             outer_backfill_span.set_attributes({
                 "engagement.phase": phase,
+                "engagement.prs_scanned": prs_scanned,
                 "engagement.prs_stored": pulls_stored,
                 "engagement.authors_evaluated": len(eligible_authors),
                 "engagement.authors_matched": matched_count,
+                "engagement.champions_total": champions_total,
+                "engagement.champions_in_discord": champions_in_discord,
                 "engagement.roles_granted": roles_granted,
                 "engagement.rate_limited": bool(rate_limited),
                 "engagement.timed_out": bool(timed_out),
@@ -2268,9 +3428,12 @@ def run_roles_backfill(
                 "phase": phase,
                 "windows_completed": windows_completed,
                 "windows_remaining": windows_remaining,
+                "prs_scanned": prs_scanned,
                 "pulls_stored": pulls_stored,
                 "authors_evaluated": len(eligible_authors),
                 "authors_matched": matched_count,
+                "champions_total": champions_total,
+                "champions_in_discord": champions_in_discord,
                 "roles_granted": roles_granted,
                 "completed": completed,
                 "rate_limited": rate_limited,
@@ -2281,6 +3444,91 @@ def run_roles_backfill(
         span_stack.close()
         _try_release_lease(store, lease_key, lease_owner)
         _roles_backfill_lock.release()
+
+
+def run_roles_backfill_background(
+    config: Config,
+    store: Store,
+    *,
+    guild=None,
+    loop=None,
+    stop_event: threading.Event | None = None,
+    max_slices: int = BACKFILL_MAX_SLICES_PER_BACKGROUND_RUN,
+    slice_pause_seconds: float = BACKFILL_SLICE_PAUSE_SECONDS,
+    rate_limit_pause_seconds: float = BACKFILL_RATE_LIMIT_PAUSE_SECONDS,
+    sleep_fn=time.sleep,
+    **backfill_kwargs,
+) -> BackfillResult | None:
+    """Drive ``run_roles_backfill`` across bounded slices until complete or stopped.
+
+    Safe to run in a background daemon thread: frees memory between slices, respects
+    rate-limit backoffs, honors ``stop_event``, and survives restarts via SQLite cursors.
+    """
+    last_result: BackfillResult | None = None
+    consecutive_no_progress = 0
+    prev_deferred: int | None = None
+    prev_matched: int = 0
+    for slice_idx in range(1, max(1, int(max_slices)) + 1):
+        if stop_event is not None and stop_event.is_set():
+            break
+        result = run_roles_backfill(
+            config,
+            store,
+            guild=guild,
+            loop=loop,
+            sleep_fn=sleep_fn,
+            **backfill_kwargs,
+        )
+        if result is None:
+            return last_result
+        last_result = result
+        if result.completed:
+            return result
+        deferred_decreased = (
+            prev_deferred is not None and result.enrichment_deferred < prev_deferred
+        )
+        made_progress = (
+            result.windows_completed > 0
+            or result.pulls_stored > 0
+            or result.prs_scanned > 0
+            or result.roles_granted > 0
+            or result.authors_matched > prev_matched
+            or deferred_decreased
+        )
+        prev_deferred = result.enrichment_deferred
+        prev_matched = max(prev_matched, result.authors_matched)
+        if made_progress:
+            consecutive_no_progress = 0
+        else:
+            consecutive_no_progress += 1
+            if consecutive_no_progress >= 5:
+                logging.warning(
+                    "Background contributor roles backfill stopping after %d consecutive zero-progress slices "
+                    "(windows=%d/%d, rate_limited=%s, timed_out=%s)",
+                    consecutive_no_progress,
+                    result.windows_done_total,
+                    result.total_windows,
+                    result.rate_limited,
+                    result.timed_out,
+                )
+                break
+        gc.collect()
+        pause = rate_limit_pause_seconds if result.rate_limited else slice_pause_seconds
+        if pause > 0:
+            logging.info(
+                "Background contributor roles backfill slice %d finished (%d/%d windows done); "
+                "pausing %.1fs before next slice",
+                slice_idx,
+                result.windows_done_total,
+                result.total_windows,
+                pause,
+            )
+            if stop_event is not None:
+                if stop_event.wait(pause):
+                    break
+            else:
+                sleep_fn(pause)
+    return last_result
 
 
 def format_backfill_result(result: BackfillResult | None) -> str:
@@ -2302,8 +3550,9 @@ def format_backfill_result(result: BackfillResult | None) -> str:
     lines = [
         f"**Contributor roles backfill: {status}**{suffix}",
         f"- Progress: **{done}/{total} windows done** (+{result.windows_completed} this run, {result.windows_remaining} remaining; newest-first)",
-        f"- New community PRs stored: **{result.pulls_stored}**",
+        f"- PRs scanned this run: **{result.prs_scanned}** | New community PRs stored: **{result.pulls_stored}**",
         f"- Community authors matched in Discord: **{result.authors_matched}/{result.authors_evaluated}**",
+        f"- OSS Champions: **champions={result.champions_total} in_discord={result.champions_in_discord}**",
         f"- New role grants: **{result.roles_granted}** across **{result.contributors_granted}** contributors",
     ]
     if result.enrichment_deferred:

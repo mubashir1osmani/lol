@@ -949,16 +949,60 @@ def register_guild_commands(application_id: str, guild_id: str, token: str, comm
         raise RuntimeError("Discord did not accept the slash command list")
 
 
-def edit_original_interaction(application_id: str, interaction_token: str, message: dict[str, Any]) -> dict[str, Any]:
+def _encode_multipart(
+    message: dict[str, Any],
+    files: list[tuple[str, bytes, str]],
+) -> tuple[bytes, str]:
+    """Encode a Discord webhook payload + attachments as multipart/form-data (stdlib only)."""
+    boundary = f"aria-{hashlib.sha256(f'{time.time_ns()}'.encode()).hexdigest()[:24]}"
+    attachments = []
+    file_parts: list[bytes] = []
+    for idx, (raw_name, content, content_type) in enumerate(files):
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", (raw_name or f"file_{idx}.txt")).strip("._") or f"file_{idx}.txt"
+        safe_type = re.sub(r"[\r\n\"']+", "", content_type or "application/octet-stream").strip() or "application/octet-stream"
+        attachments.append({"id": idx, "filename": safe_name})
+        file_parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="files[{idx}]"; filename="{safe_name}"\r\n'
+            f"Content-Type: {safe_type}\r\n\r\n".encode("utf-8")
+            + bytes(content)
+            + b"\r\n"
+        )
+    payload_obj = {**message, "attachments": attachments}
+    body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="payload_json"\r\n'
+        "Content-Type: application/json\r\n\r\n".encode("utf-8")
+        + json.dumps(payload_obj).encode("utf-8")
+        + b"\r\n"
+        + b"".join(file_parts)
+        + f"--{boundary}--\r\n".encode("utf-8")
+    )
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
+def edit_original_interaction(
+    application_id: str,
+    interaction_token: str,
+    message: dict[str, Any],
+    *,
+    files: list[tuple[str, bytes, str]] | None = None,
+) -> dict[str, Any]:
     """Finish a deferred slash command. Uses the interaction token, not the bot token."""
     payload = _interaction_message(application_id, interaction_token, message)
-    return _retry_interaction_404(lambda: _edit_original(application_id, interaction_token, payload))
+    return _retry_interaction_404(lambda: _edit_original(application_id, interaction_token, payload, files=files))
 
 
-def post_interaction_followup(application_id: str, interaction_token: str, message: dict[str, Any]) -> dict[str, Any]:
+def post_interaction_followup(
+    application_id: str,
+    interaction_token: str,
+    message: dict[str, Any],
+    *,
+    files: list[tuple[str, bytes, str]] | None = None,
+) -> dict[str, Any]:
     """Send an additional chunk for a deferred slash command."""
     payload = _interaction_message(application_id, interaction_token, message)
-    return _retry_interaction_404(lambda: _post_followup(application_id, interaction_token, payload))
+    return _retry_interaction_404(lambda: _post_followup(application_id, interaction_token, payload, files=files))
 
 
 def _interaction_message(application_id: str, interaction_token: str, message: dict[str, Any]) -> dict[str, Any]:
@@ -983,24 +1027,46 @@ def _retry_interaction_404(action):
     return action()
 
 
-def _edit_original(application_id: str, interaction_token: str, message: dict[str, Any]) -> dict[str, Any]:
+def _edit_original(
+    application_id: str,
+    interaction_token: str,
+    message: dict[str, Any],
+    *,
+    files: list[tuple[str, bytes, str]] | None = None,
+) -> dict[str, Any]:
+    if files:
+        data, content_type = _encode_multipart(message, files)
+    else:
+        data = json.dumps(message).encode("utf-8")
+        content_type = "application/json"
     response = _request_json(Request(
         f"{DISCORD_API}/webhooks/{application_id}/{interaction_token}/messages/@original",
-        data=json.dumps(message).encode("utf-8"),
+        data=data,
         method="PATCH",
-        headers={"Content-Type": "application/json", "User-Agent": "litellm-contributor-discord-bot"},
+        headers={"Content-Type": content_type, "User-Agent": "litellm-contributor-discord-bot"},
     ))
     if not isinstance(response, dict) or not is_discord_id(response.get("id")):
         raise RuntimeError("Discord did not return an interaction follow-up")
     return response
 
 
-def _post_followup(application_id: str, interaction_token: str, message: dict[str, Any]) -> dict[str, Any]:
+def _post_followup(
+    application_id: str,
+    interaction_token: str,
+    message: dict[str, Any],
+    *,
+    files: list[tuple[str, bytes, str]] | None = None,
+) -> dict[str, Any]:
+    if files:
+        data, content_type = _encode_multipart(message, files)
+    else:
+        data = json.dumps(message).encode("utf-8")
+        content_type = "application/json"
     response = _request_json(Request(
         f"{DISCORD_API}/webhooks/{application_id}/{interaction_token}",
-        data=json.dumps(message).encode("utf-8"),
+        data=data,
         method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "litellm-contributor-discord-bot"},
+        headers={"Content-Type": content_type, "User-Agent": "litellm-contributor-discord-bot"},
     ))
     if not isinstance(response, dict) or not is_discord_id(response.get("id")):
         raise RuntimeError("Discord did not return an interaction follow-up")

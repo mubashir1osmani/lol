@@ -64,7 +64,35 @@ class MergedPull:
 
 
 def _human(pulls: list[MergedPull]) -> list[MergedPull]:
-    return [pull for pull in pulls if not pull.is_bot]
+    by_number: dict[int, MergedPull] = {}
+    order: list[int] = []
+    for pull in pulls:
+        if pull.is_bot:
+            continue
+        existing = by_number.get(pull.number)
+        if existing is None:
+            by_number[pull.number] = pull
+            order.append(pull.number)
+        else:
+            merged_labels = tuple(dict.fromkeys((*existing.labels, *pull.labels)))
+            merged_files = tuple(dict.fromkeys((*existing.files, *pull.files)))
+            by_number[pull.number] = MergedPull(
+                number=existing.number,
+                merged_at=existing.merged_at,
+                labels=merged_labels,
+                files=merged_files,
+                is_bot=False,
+            )
+    return [by_number[num] for num in order]
+
+
+def max_prs_in_single_month(pulls: list[MergedPull]) -> int:
+    """Maximum number of distinct human merged PRs in any single UTC calendar month."""
+    months: dict[tuple[int, int], int] = {}
+    for pull in _human(pulls):
+        month = (pull.merged_at.year, pull.merged_at.month)
+        months[month] = months.get(month, 0) + 1
+    return max(months.values(), default=0)
 
 
 def _under(path: str, prefix: str) -> bool:

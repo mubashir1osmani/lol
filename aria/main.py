@@ -38,11 +38,11 @@ from aria.pr_review.review_outcomes import (
     poll_review_outcomes,
 )
 from aria.engagement.roles_sync import (
+    has_pending_backfill,
     log_roles_daily_boot_status,
     rehydrate_grants_from_discord,
     run_daily_roles_if_due,
-    run_roles_backfill,
-    should_run_boot_backfill,
+    run_roles_backfill_background,
 )
 from aria.core.internal_api import start_internal_api_if_configured, stop_internal_api_server
 from aria.core.store import Store
@@ -540,9 +540,13 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
                             grants_rehydrated = True
                     except Exception:
                         logging.exception("Boot contributor role grant rehydration failed")
-                if not boot_backfill_started and should_run_boot_backfill(config, store):
+                if not boot_backfill_started and has_pending_backfill(config, store):
                     boot_backfill_started = True
-                    logging.info("Starting one-time contributor roles backfill on boot (ROLES_BACKFILL_ON_BOOT=true)")
+                    logging.info(
+                        "Starting resumable background contributor roles backfill "
+                        "(ROLES_BACKFILL_ON_BOOT=%s)",
+                        config.roles_backfill_on_boot,
+                    )
                     threading.Thread(
                         target=_run_boot_backfill,
                         args=(config, store, guild, loop),
@@ -581,9 +585,15 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
         stop_event.wait(delay)
 
 
-def _run_boot_backfill(config, store, guild=None, loop=None) -> None:
+def _run_boot_backfill(config, store, guild=None, loop=None, stop_event: threading.Event | None = None) -> None:
     try:
-        run_roles_backfill(config, store, guild=guild, loop=loop)
+        run_roles_backfill_background(
+            config,
+            store,
+            guild=guild,
+            loop=loop,
+            stop_event=stop_event,
+        )
     except Exception:
         logging.exception("Boot contributor roles backfill failed")
 

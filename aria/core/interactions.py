@@ -63,10 +63,32 @@ _MOD_PERMISSION_MASK = (
 ROLES_BACKFILL_SLASH_COMMANDS = [
     {
         "name": "roles-backfill",
-        "description": "Run the time-bounded historical contributor roles backfill",
+        "description": "Run the resumable historical contributor roles backfill",
         "type": 1,
         "dm_permission": False,
         "default_member_permissions": str(_PERM_MANAGE_MESSAGES),
+    },
+    {
+        "name": "roles-export",
+        "description": "Export eligible contributors, qualifying roles, and Discord match status as CSV",
+        "type": 1,
+        "dm_permission": False,
+        "default_member_permissions": str(_PERM_MANAGE_MESSAGES),
+        "options": [
+            {
+                "type": 3,
+                "name": "role",
+                "description": "Role filter (defaults to oss_champion)",
+                "required": False,
+                "choices": [
+                    {"name": "OSS Champion", "value": "oss_champion"},
+                    {"name": "All eligible contributors", "value": "all"},
+                    {"name": "Contributor", "value": "contributor"},
+                    {"name": "Agent Builder", "value": "agent_builder"},
+                    {"name": "Provider Wizard", "value": "provider_wizard"},
+                ],
+            },
+        ],
     },
 ]
 
@@ -205,6 +227,22 @@ def handle_interaction(config: Config, store: Store, payload: dict) -> dict:
             app_id,
             guild=payload.get("_guild"),
             loop=payload.get("_loop"),
+        )
+    if name == "roles-export":
+        if not is_server_moderator(payload):
+            return _ephemeral("only mods can run this")
+        if not config.contributor_roles_enabled:
+            return _ephemeral("contributor roles are off on this bot.")
+        role_filter = "oss_champion"
+        for opt in (payload.get("data") or {}).get("options") or ():
+            if isinstance(opt, dict) and opt.get("name") == "role" and isinstance(opt.get("value"), str):
+                role_filter = opt["value"].strip().lower() or "oss_champion"
+        return _roles_export(
+            config,
+            store,
+            payload.get("token"),
+            app_id,
+            role_key=role_filter,
         )
     if name == "links-backfill":
         if not is_server_moderator(payload):
@@ -369,11 +407,18 @@ def _finish_roles_backfill(
     guild=None,
     loop=None,
 ) -> None:
-    from aria.engagement.roles_sync import format_backfill_result, run_roles_backfill
+    from aria.engagement.roles_sync import (
+        format_backfill_result,
+        run_roles_backfill,
+        run_roles_backfill_background,
+    )
 
+    result = None
     try:
         result = run_roles_backfill(config, store, guild=guild, loop=loop)
         content = format_backfill_result(result)
+        if result is not None and not result.completed:
+            content += "\n- Continuing automatically in the background until complete (progress persists across restarts)."
     except Exception:
         logging.exception("/roles-backfill failed")
         content = "contributor roles backfill hit an unexpected error. check logs and try again."
@@ -385,6 +430,61 @@ def _finish_roles_backfill(
         })
     except Exception:
         logging.exception("Could not send the /roles-backfill follow-up")
+    if result is not None and not result.completed:
+        try:
+            run_roles_backfill_background(config, store, guild=guild, loop=loop)
+        except Exception:
+            logging.exception("Background continuation after /roles-backfill failed")
+
+
+def _roles_export(
+    config: Config,
+    store: Store,
+    interaction_token: object,
+    application_id: str,
+    *,
+    role_key: str = "oss_champion",
+) -> dict:
+    if not isinstance(interaction_token, str) or not interaction_token:
+        return _ephemeral("couldn't open that reply. try /roles-export again.")
+    threading.Thread(
+        target=_finish_roles_export,
+        args=(config, store, interaction_token, application_id, role_key),
+        name="roles-export",
+        daemon=True,
+    ).start()
+    return {"type": 5, "data": {"flags": _EPHEMERAL}}
+
+
+def _finish_roles_export(
+    config: Config,
+    store: Store,
+    interaction_token: str,
+    application_id: str,
+    role_key: str = "oss_champion",
+) -> None:
+    from aria.engagement.roles_sync import format_roles_export_reply
+
+    files: list[tuple[str, bytes, str]] | None = None
+    try:
+        content, csv_bytes, filename = format_roles_export_reply(config, store, role_key=role_key)
+        files = [(filename, csv_bytes, "text/csv; charset=utf-8")]
+    except Exception:
+        logging.exception("/roles-export failed")
+        content = "couldn't export contributor roles right now. check logs and try again."
+    try:
+        edit_original_interaction(
+            application_id,
+            interaction_token,
+            {
+                "content": content,
+                "flags": _EPHEMERAL,
+                "allowed_mentions": {"parse": []},
+            },
+            files=files,
+        )
+    except Exception:
+        logging.exception("Could not send the /roles-export follow-up")
 
 
 def _links_backfill(
