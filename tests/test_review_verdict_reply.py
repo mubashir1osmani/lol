@@ -141,15 +141,33 @@ class VerdictAwareRenderingTests(unittest.TestCase):
         self.assertNotIn("didn't spot any code issues", cut.lower())
         self.assertEqual(cut, "Thank you for the PR! I focused on `a.py`, and this still needs another look before a maintainer can take it.")
 
-    def test_gate_only_needs_work_gets_holding_message(self) -> None:
-        text = render_verdict_reply({"verdict": VERDICT_NEEDS_WORK, "gate_reasons": list(GATE_51974)})
+    def test_gate_only_needs_work_is_rejected_and_clean_code_notes_ci(self) -> None:
+        # Gate-only needs-work without code findings or code_verdict="looks good" is rejected.
+        empty_reply = {"verdict": VERDICT_NEEDS_WORK, "gate_reasons": list(GATE_51974)}
+        text = render_verdict_reply(empty_reply)
         self.assertEqual(
             text,
-            "Thank you for the PR! It's waiting on CI approval and bot reviews from greptile and veria before a maintainer can take it.",
+            "Thank you for the PR! This still needs another look before a maintainer can take it.",
         )
         self.assertNotIn("didn't spot any code issues", text.lower())
         self.assertNotIn("looks good", text.lower())
-        self.assertTrue(reply_matches_verdict(text, {"verdict": VERDICT_NEEDS_WORK})[0])
+        ok, reason = reply_matches_verdict(text, empty_reply)
+        self.assertFalse(ok)
+        self.assertIn("no code-grounded findings", reason)
+
+        # When code itself was reviewed and looks good, CI/bot gate status is shown as secondary note.
+        clean_code_reply = {
+            "verdict": VERDICT_NEEDS_WORK,
+            "code_verdict": VERDICT_LOOKS_GOOD,
+            "gate_reasons": list(GATE_51974),
+        }
+        clean_text = render_verdict_reply(clean_code_reply)
+        self.assertIn("code looks fine", clean_text.lower())
+        self.assertIn("waiting on CI approval and bot reviews from greptile and veria", clean_text)
+        self.assertTrue(reply_matches_verdict(clean_text, clean_code_reply)[0])
+        self.assertFalse(
+            reply_matches_verdict("Thank you for the PR! Everything looks good, ready for maintainer.", clean_code_reply)[0]
+        )
 
     def test_partial_review_names_focus_files_without_limit_talk(self) -> None:
         reply = {
@@ -162,8 +180,8 @@ class VerdictAwareRenderingTests(unittest.TestCase):
         self.assertEqual(
             text,
             "Thank you for the PR! I focused on `litellm/router_rust/invoke/streaming.py` and "
-            "`litellm/router_utils/cooldown_handlers.py`. "
-            "It's still waiting on CI approval and bot reviews from greptile and veria before a maintainer can take it.",
+            "`litellm/router_utils/cooldown_handlers.py`, and this still needs another look "
+            "before a maintainer can take it (also waiting on CI approval and bot reviews from greptile and veria).",
         )
         self.assertFalse(mentions_review_limits(text))
         self.assertNotIn("looks good", text.lower())
@@ -365,8 +383,8 @@ class SubmitVerdictCitationTests(unittest.TestCase):
         self.assertEqual(
             body,
             "Thank you for the PR! I focused on `litellm/router_rust/invoke/streaming.py` and "
-            "`litellm/router_utils/cooldown_handlers.py`. "
-            "It's still waiting on CI approval and bot reviews from greptile and veria before a maintainer can take it.",
+            "`litellm/router_utils/cooldown_handlers.py`, and this still needs another look "
+            "before a maintainer can take it (also waiting on CI approval and bot reviews from greptile and veria).",
         )
         self.assertFalse(mentions_review_limits(body))
         self.assertNotIn("didn't spot any code issues", body.lower())
@@ -406,8 +424,19 @@ class FindingsCountTests(unittest.TestCase):
             yield _Span()
 
         def fake_perform(_cfg, _store, number, **_kw):
-            return {"status": "reviewed", "verdict": VERDICT_NEEDS_WORK, "verdict_posted": True, "ready": False,
-                    "bullets": list(GATE_51974), "findings": [], "reply": {"verdict": VERDICT_NEEDS_WORK, "gate_reasons": list(GATE_51974)}}
+            return {
+                "status": "reviewed",
+                "verdict": VERDICT_NEEDS_WORK,
+                "verdict_posted": True,
+                "ready": False,
+                "bullets": list(GATE_51974),
+                "findings": [],
+                "reply": {
+                    "verdict": VERDICT_NEEDS_WORK,
+                    "gate_reasons": list(GATE_51974),
+                    "review_incomplete": True,
+                },
+            }
 
         plan = ReviewPlan(intent="review", pr_numbers=(51974,), specific_asks=(), should_act=True, reason="t",
                           model_id="t", source="t", raw_text="", user_id="")
@@ -423,10 +452,12 @@ class FindingsCountTests(unittest.TestCase):
                                                     compose_complete_fn=lambda *_a, **_k: "Thank you for the PR! Looks good!")
         pr_attrs = [a for a in recorded if "review.findings_count" in a]
         self.assertEqual(pr_attrs[0]["review.findings_count"], 0)
+        self.assertIs(pr_attrs[0]["review.code_findings"], False)
         self.assertEqual(pr_attrs[0]["review.status_items_count"], 3)
         posted = post.call_args_list[0].args[2]["content"]
         self.assertNotIn("looks good", posted.lower())
         self.assertNotIn("didn't spot any code issues", posted.lower())
+        self.assertIn("needs another look", posted)
         self.assertIn("waiting on CI approval", posted)
         self.assertEqual(result["status"], "posted")
 
@@ -643,6 +674,253 @@ class ProductionFailureTraceRegressions(unittest.TestCase):
         # Self-check rejects a rewrite that drops README.md from other_bullets.
         ok_dropped, _ = reply_matches_verdict("Thank you for the PR! Please update this PR before merging.", reply)
         self.assertFalse(ok_dropped)
+
+
+class EmptyReviewPreventionAndPerPRBudgetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(os.path.join(self.tmp.name, "t.db"))
+        self.config = _config(os.path.join(self.tmp.name, "t.db"))
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _ctx(self, number: int = 55901, *, post_to_discord: bool = True) -> ReviewContext:
+        ctx = ReviewContext(
+            config=self.config,
+            store=self.store,
+            number=number,
+            thread_id="900",
+            post_to_discord=post_to_discord,
+        )
+        ctx.snapshot = _snapshot(number)
+        ctx.files = [{"filename": "litellm/proxy/config_loader.py", "patch": ENV_PATCH}]
+        return ctx
+
+    def test_zero_finding_needs_work_with_red_ci_is_pushed_back_and_never_posted_as_ci_only(self) -> None:
+        ctx = self._ctx(55901, post_to_discord=True)
+        red_ci_gate = _gate([
+            "ci failing: Spend logs guard, OSV Scan, smoke",
+            "waiting on bot reviews",
+        ])
+        with (
+            mock.patch.object(review_agent, "assess_gate", return_value=red_ci_gate),
+            mock.patch.object(review_agent, "post_message", side_effect=AssertionError("must never post CI-only reply")) as post,
+        ):
+            first = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_NEEDS_WORK, "findings": []}))
+            self.assertTrue(first["resubmit_required"])
+            self.assertIn("CI/bot gate status is secondary", first["note"])
+            self.assertFalse(ctx.verdict_posted)
+            post.assert_not_called()
+
+            # Second attempt still has zero findings: must NOT post a gate-only reply, mark incomplete instead.
+            second = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_NEEDS_WORK, "findings": []}))
+            self.assertTrue(second["review_incomplete"])
+            self.assertFalse(second["ready"])
+            self.assertEqual(second["posted_message_ids"], [])
+            self.assertFalse(ctx.verdict_posted)
+            self.assertTrue(ctx.verdict_incomplete)
+            self.assertTrue(ctx.verdict_reply["review_incomplete"])
+            post.assert_not_called()
+
+    def test_zero_finding_needs_work_recovers_from_noted_findings_on_resubmit(self) -> None:
+        ctx = self._ctx(55902, post_to_discord=True)
+        ctx.noted_findings = [{
+            "path": "litellm/proxy/config_loader.py",
+            "line": 21,
+            "severity": "bug",
+            "text": "Reading LITELLM_EXTRA_A unconditionally overrides existing config keys; drop this env lookup.",
+            "suggestion": "Remove the LITELLM_EXTRA_A env lookup.",
+        }]
+        posted: list[str] = []
+        red_ci_gate = _gate(["ci failing: smoke"])
+        with (
+            mock.patch.object(review_agent, "assess_gate", return_value=red_ci_gate),
+            mock.patch.object(
+                review_agent,
+                "post_message",
+                side_effect=lambda _c, _t, payload, **_k: (posted.append(payload["content"]) or {"id": "msg-1"}),
+            ),
+        ):
+            first = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_NEEDS_WORK, "findings": []}))
+            self.assertTrue(first["resubmit_required"])
+            second = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_NEEDS_WORK, "findings": []}))
+        self.assertEqual(second["verdict"], VERDICT_NEEDS_WORK)
+        self.assertTrue(ctx.verdict_posted)
+        self.assertEqual(len(ctx.verdict_findings), 1)
+        self.assertEqual(len(posted), 1)
+        self.assertIn("LITELLM_EXTRA_A", posted[0])
+
+    def test_incomplete_empty_review_is_not_marked_done_in_store(self) -> None:
+        incomplete_result = review_agent.AgentResult(
+            text="CI is failing on smoke.",
+            verdict=VERDICT_NEEDS_WORK,
+            verdict_posted=False,
+            ready=False,
+            findings=[],
+            bullets=["ci failing: smoke"],
+            reply={
+                "verdict": VERDICT_NEEDS_WORK,
+                "findings": [],
+                "gate_reasons": ["ci failing: smoke"],
+                "review_incomplete": True,
+            },
+            exhausted="incomplete",
+        )
+        with (
+            mock.patch.dict(os.environ, NO_KEYS),
+            mock.patch.object(review_job, "run_review_session", return_value=incomplete_result),
+            mock.patch.object(review_job, "start_public_thread", return_value={"id": "900"}),
+            mock.patch.object(review_job, "fetch_recent_messages", return_value=[]),
+        ):
+            out = review_job.perform_review(
+                self.config,
+                self.store,
+                55903,
+                channel_id="321",
+                message_id="654",
+                source="new",
+            )
+        self.assertEqual(out["status"], "incomplete")
+        row = self.store.review_thread(REPO, 55903)
+        self.assertTrue(row is None or not row.get("last_reviewed_at"))
+
+    def test_compose_self_check_retries_once_and_accepts_fixed_rewrite(self) -> None:
+        link = pr_diff_link(REPO, 50839, "litellm/proxy/config_loader.py", 21)
+        reply = {
+            "verdict": VERDICT_NEEDS_WORK,
+            "findings": [{
+                "path": "litellm/proxy/config_loader.py",
+                "line": 21,
+                "text": "Drops existing config key when LITELLM_EXTRA_A is unset.",
+                "link": link,
+            }],
+        }
+        outcome = PRReviewOutcome(
+            number=50839,
+            status="reviewed",
+            verdict=VERDICT_NEEDS_WORK,
+            ready=False,
+            bullets=("config_loader.py:21",),
+            findings=list(reply["findings"]),
+            reply=reply,
+        )
+        plan = ReviewPlan(
+            intent="review",
+            pr_numbers=(50839,),
+            specific_asks=(),
+            should_act=True,
+            reason="t",
+            model_id="t",
+            source="t",
+            raw_text="review 50839",
+            user_id="",
+        )
+        calls: list[list[dict]] = []
+
+        def flaky_compose(_model, messages, **_kw):
+            calls.append(list(messages))
+            if len(calls) == 1:
+                return "Thank you for the PR! Everything looks good on my end."
+            return f"Thank you for the PR! A quick fix before a maintainer can take it:\n\n- {link} — Drops existing config key when LITELLM_EXTRA_A is unset."
+
+        with mock.patch.dict(os.environ, NO_KEYS):
+            composed = compose_consolidated_review(SimpleNamespace(), plan, [outcome], complete_fn=flaky_compose)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(composed.self_check_passed)
+        self.assertTrue(composed.rewritten)
+        self.assertIn(link, composed.text)
+
+    def test_multi_pr_plan_sixth_pr_gets_own_full_budget_and_compact_plan_span(self) -> None:
+        from contextlib import contextmanager
+        from aria.pr_review import review_llm
+
+        review_job.reset_plan_dedupe_for_tests()
+        pr_numbers = (60001, 60002, 60003, 60004, 60005, 60006)
+        per_pr_start_state: dict[int, tuple[float, float, bool, bool]] = {}
+        root_attrs: dict[str, object] = {}
+
+        class _RootSpan:
+            active = True
+
+            def set_attributes(self, attrs):
+                root_attrs.update(attrs)
+
+            def set_output(self, _o):
+                pass
+
+        @contextmanager
+        def fake_agent_span(*_a, **_k):
+            yield _RootSpan()
+
+        def fake_perform(_cfg, _store, number, **_kw):
+            tracker = review_llm.active_cost_tracker()
+            assert tracker is not None
+            per_pr_start_state[number] = (
+                tracker.cost_usd,
+                tracker.budget_usd,
+                tracker.should_degrade(),
+                tracker.is_over_budget(),
+            )
+            # Each PR spends $0.90 (5 PRs = $4.50, well above $1.00 per-PR cap).
+            tracker.record_call("anthropic/claude-opus-5-5", input_tokens=5000, output_tokens=500, cost_usd=0.90)
+            link = pr_diff_link(REPO, number, "litellm/router.py", 12)
+            finding = {"path": "litellm/router.py", "line": 12, "text": f"Fix bug on #{number}.", "link": link}
+            return {
+                "status": "reviewed",
+                "verdict": VERDICT_NEEDS_WORK,
+                "verdict_posted": True,
+                "ready": False,
+                "bullets": [f"litellm/router.py:12: Fix bug on #{number}."],
+                "findings": [finding],
+                "reply": {"verdict": VERDICT_NEEDS_WORK, "findings": [finding]},
+            }
+
+        plan = ReviewPlan(
+            intent="review",
+            pr_numbers=pr_numbers,
+            specific_asks=(),
+            should_act=True,
+            reason="multi",
+            model_id="t",
+            source="t",
+            raw_text=" ".join(f"#{n}" for n in pr_numbers),
+            user_id="",
+        )
+        with (
+            mock.patch.dict(os.environ, NO_KEYS),
+            mock.patch.object(review_job, "MAX_PRS_PER_PLAN", 6),
+            mock.patch("aria.core.tracing.agent_span", fake_agent_span),
+            mock.patch("aria.core.tracing.current_agent_name", return_value=None),
+            mock.patch.object(review_job, "start_public_thread", return_value={"id": "1577065169773928458"}),
+            mock.patch.object(review_job, "perform_review", side_effect=fake_perform),
+            mock.patch.object(review_job, "post_message", side_effect=lambda ch, _t, p, **_k: {"id": "1577065402721374260", "channel_id": ch}),
+        ):
+            result = review_job.execute_review_plan(
+                self.config,
+                self.store,
+                plan,
+                channel_id="1391835163780186154",
+                message_id="1577065169773928499",
+            )
+
+        self.assertEqual(result["status"], "posted")
+        self.assertEqual(set(per_pr_start_state.keys()), set(pr_numbers))
+        # Every PR — specifically the 6th PR after $4.50 spent on PRs 1..5 — starts at $0.00 with full $1.00 budget.
+        for num in pr_numbers:
+            cost_at_start, budget, degraded, over = per_pr_start_state[num]
+            self.assertEqual(cost_at_start, 0.0, f"PR #{num} leaked prior cost")
+            self.assertEqual(budget, 1.0, f"PR #{num} did not get $1.00 per-PR cap")
+            self.assertFalse(degraded, f"PR #{num} degraded before starting")
+            self.assertFalse(over, f"PR #{num} over budget before starting")
+
+        # Plan root span tracks total cost for logging/tracing + compact finding summary, without large lists.
+        self.assertAlmostEqual(float(root_attrs.get("review.cost_usd") or 0.0), 5.40, places=2)
+        self.assertEqual(root_attrs.get("review.findings_count"), 6)
+        self.assertIs(root_attrs.get("review.code_findings"), True)
+        self.assertNotIn("review.findings", root_attrs)
+        self.assertNotIn("review.bullets", root_attrs)
 
 
 if __name__ == "__main__":

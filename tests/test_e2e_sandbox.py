@@ -589,7 +589,7 @@ class E2ESandboxExecutionAndCleanupTests(unittest.TestCase):
 
     def test_snapshot_restore_run_and_cost_tracing_and_single_comment_edit(self) -> None:
         # Seed a valid warm base snapshot in SQLite.
-        now = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+        now = datetime.now(UTC)
         snap_meta = {
             "snapshot_id": "snp-warm-main",
             "sandbox_group_id": "sbg-default",

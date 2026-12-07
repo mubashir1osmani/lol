@@ -144,7 +144,9 @@ _COMPOSE_SYSTEM_PROMPT = (
     "'no code issues', or 'the code change looks correct'. If review_incomplete is true, give the findings on what "
     "was reviewed, or name the reviewed_files you focused on without claiming no code issues were spotted. Never mention a "
     "review budget, cost, step or time limits, never say the review was cut short, and never ask a maintainer to read files "
-    "by hand. If the only blockers are CI/bot status, state plainly that it is waiting on CI approval/bot reviews.\n"
+    "by hand. Never turn a needs-work review into a CI-only or bot-status-only reply: keep every cited code finding and "
+    "diff link intact, and treat CI/bot status as secondary context. Only say the code looks fine alongside CI/bot status "
+    "when the verified verdict explicitly has code_verdict='looks good'.\n"
     "- Keep every finding bullet's GitHub diff link (https://github.com/.../changes#diff-...) exactly as written, at the start of its bullet.\n"
     "- End with a warm closing like 'Happy to take another look once these are in!' (or a warm short approval if clean).\n"
     "- Output ONLY the final message text."
@@ -729,22 +731,28 @@ def _compose_review_facts(outcome: PRReviewOutcome) -> dict:
         "reviewer_notes": list(reply.get("reviewer_notes") or ()),
         "review_incomplete": bool(reply.get("review_incomplete")),
         "reviewed_files": list(reply.get("reviewed_files") or ()),
+        "code_verdict": str(reply.get("code_verdict") or ""),
         "waiting_on_gate": bool(reply.get("gate_reasons")),
     }
 
 
 def _verify_reply_matches_verdicts(text: str, outcomes: list[PRReviewOutcome]) -> tuple[bool, str]:
-    from aria.pr_review.citations import reply_matches_verdict
+    from aria.pr_review.citations import is_gate_status, reply_matches_verdict
 
     numbers = [o.number for o in outcomes]
     for outcome in outcomes:
         if outcome.status != "reviewed":
             continue
         section = _pr_section(text, outcome.number, numbers) if len(numbers) > 1 else text
-        reply = outcome.reply if isinstance(outcome.reply, dict) else {
-            "verdict": outcome.verdict,
-            "findings": [f for f in outcome.findings if isinstance(f, dict)],
-        }
+        if isinstance(outcome.reply, dict):
+            reply = outcome.reply
+        else:
+            code_bullets = [str(b) for b in outcome.bullets or () if str(b).strip() and not is_gate_status(str(b))]
+            reply = {
+                "verdict": outcome.verdict,
+                "findings": [f for f in outcome.findings if isinstance(f, dict)],
+                "other_bullets": code_bullets,
+            }
         ok, problem = reply_matches_verdict(section, reply)
         if not ok:
             return False, f"#{outcome.number}: {problem}"
@@ -975,12 +983,58 @@ def compose_consolidated_review(
                 verdict_ok, verdict_problem = _verify_reply_matches_verdicts(scrubbed, outcomes)
                 if not verdict_ok:
                     logging.warning(
-                        "Compose self-check rejected rewrite for %s (%s); using verified draft",
+                        "Compose self-check rejected rewrite for %s (%s); retrying once",
                         list(ordered_nums), verdict_problem,
                     )
-                    final_text = scrub_ai_tells(draft)
-                    rewritten = False
-                    self_check_passed = False
+                    retry_messages = [
+                        *messages,
+                        {"role": "assistant", "content": edited_raw},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Self-check rejected that draft ({verdict_problem}). "
+                                "Rewrite it so every PR matches its verified verdict, keep all code findings and diff links, "
+                                "never output approval tone on needs-work or a CI-only needs-work reply without code findings, "
+                                "and output ONLY the final message text."
+                            ),
+                        },
+                    ]
+                    retry_raw, retry_model, retry_fb = complete_with_fallback(
+                        config,
+                        route,
+                        retry_messages,
+                        metadata=build_trace_metadata(
+                            current_agent_name() or AGENT_PR_REVIEW,
+                            extra={"step": "pr_review_compose_retry", "pr_count": len(ordered_nums)},
+                        ),
+                        temperature=0.1,
+                        max_tokens=min(4000, max(1800, 600 * max(1, len(ordered_nums)))),
+                        complete_fn=complete_fn,
+                    )
+                    model_used = normalize_model_name(retry_model)
+                    fallback_used = fallback_used or retry_fb
+                    scrubbed = scrub_ai_tells(retry_raw)
+                    verdict_ok, verdict_problem = _verify_reply_matches_verdicts(scrubbed, outcomes)
+                    if not verdict_ok:
+                        logging.warning(
+                            "Compose self-check rejected retry for %s (%s); using verified draft",
+                            list(ordered_nums), verdict_problem,
+                        )
+                        final_text = scrub_ai_tells(draft)
+                        rewritten = False
+                        self_check_passed = False
+                    elif _verify_all_prs_covered(scrubbed, ordered_nums, multi_pr=multi_pr, failed_prs=failed_prs):
+                        final_text = scrubbed
+                        rewritten = True
+                        self_check_passed = True
+                    else:
+                        logging.warning(
+                            "Compose self-check detected missing/reordered PRs in retry for %s; using verified draft",
+                            list(ordered_nums),
+                        )
+                        final_text = scrub_ai_tells(draft)
+                        rewritten = False
+                        self_check_passed = False
                 elif _verify_all_prs_covered(scrubbed, ordered_nums, multi_pr=multi_pr, failed_prs=failed_prs):
                     final_text = scrubbed
                     rewritten = True

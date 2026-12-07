@@ -114,8 +114,8 @@ _BASE_SYSTEM_PROMPT_BODY = (
     "   - Speculation without a concrete trigger and concrete bad outcome.\n"
     "5. Ranking, verdict, and maintainer voice (strict):\n"
     "   - Internal JSON fields only: severity (blocker > bug > suggestion > nit) and verdict "
-    f"(any blocker -> \"{VERDICT_BELOW_STANDARDS}\"; any bug or red/pending/action_required gate -> \"{VERDICT_NEEDS_WORK}\"; "
-    f"\"{VERDICT_LOOKS_GOOD}\" requires zero blocker/bug findings plus a green gate with empty findings). "
+    f"(any blocker -> \"{VERDICT_BELOW_STANDARDS}\"; any bug or code defect -> \"{VERDICT_NEEDS_WORK}\"; "
+    f"\"{VERDICT_LOOKS_GOOD}\" when you have reviewed the diff and found zero code defects — CI/bot gate status is checked automatically by submit_verdict and noted separately). "
     "Max 5 inline findings, max 1 nit; if 2+ blockers exist, drop nits and suggestions.\n"
     "   - Every item in findings MUST be ONE concrete PR defect with a real file path, line number, and concrete fix (1-2 concise sentences, roughly 15-35 words, never cut off mid-sentence), written like a friendly, constructive LiteLLM maintainer ('I'd...', direct, concrete fix, ask a question when unsure; contributor-facing output always opens with a warm thank-you like 'Thank you for the PR!'). NEVER start a defect bullet with praise (like 'The X change looks fine: ...') or pack multiple topics into one bullet.\n"
     "   - NEVER put verdict labels ('doesn't meet standards', 'doesn't meet our standards', 'needs work', 'rejected'), severity tags ([blocker]/[bug]), rubric jargon, bot-speak, harsh wording, all-caps, no headings, no emojis, and no em-dashes, internal GitHub/CI/Actions status lines, or tool-failure caveats into findings, summary, or follow-up replies.\n"
@@ -123,7 +123,7 @@ _BASE_SYSTEM_PROMPT_BODY = (
     "5b. Code citations (required): raise the concrete issues you actually read in the diff (unnecessary or out-of-scope changes such as edits under deploy/ or unrelated files, new env variables or config the change doesn't need, missing or weak tests for new behavior, and real bugs). "
     "Every finding MUST cite path plus a line inside a changed hunk: use a RIGHT-side (new file) line from the citable_lines.right ranges that read_file_diff/pr_hunks return, or side='LEFT' with a citable_lines.left line for a deleted line. "
     "Keep the explanation short and specific. For a judgment call (scope, folder placement, design preference) set maintainer_call=true; it may cite a folder or file without a line. "
-    "Do not submit needs work with zero cited findings unless the only blockers are CI/bot gate status.\n"
+    "NEVER submit needs work (or doesn't meet our standards) with zero cited changed-line findings — even when CI is failing or bot reviews are pending. Always read the diff and review the actual code first; CI/bot gate status is secondary, not a substitute for reviewing the code. Cite changed lines for concrete issues, or submit looks good only if you reviewed the diff and the code itself is clean.\n"
     "6. Call submit_verdict once with verdict, findings (concrete PR defects only), optional summary (at most ONE short positive sentence for after 'Thank you for the PR!', or empty), and optional reviewer_notes (maintainer-only caveats such as tool errors or incomplete checks). "
     "   - For a new third-party provider, note plainly that we do not have credentials to test it and ask for e2e proof.\n"
     "   - For a follow-up question in the thread, answer concisely with post_message. Call submit_verdict on a follow-up only when explicitly asked to recheck (never re-review on pure thanks like 'thanks.' or maintainer instructions to the contributor like 'hey can you fix these comments ^').\n"
@@ -794,6 +794,7 @@ class ReviewContext:
     strict_rubric_verifier: bool = False
     pinged: bool = False
     verdict_posted: bool = False
+    verdict_incomplete: bool = False
     steps: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -2175,10 +2176,16 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
     )
     have_patches = any(isinstance(f, dict) and isinstance(f.get("patch"), str) and f.get("patch") for f in files_for_checks or ())
     code_findings = sorted(cited.cited + cited.uncited, key=lambda f: int(f.get("index", 0)))
+    deterministic = analyze_pr_files(files_for_checks)["deterministic_findings"] if files_for_checks else []
+    md_deterministic = [
+        d for d in deterministic
+        if isinstance(d, dict)
+        and (str(d.get("rule") or "").lower() == "no_md_files" or str(d.get("path") or "").lower().endswith(".md"))
+    ]
     unjustified_needs_work = (
         normalize_verdict(requested_verdict) in {VERDICT_NEEDS_WORK, VERDICT_BELOW_STANDARDS}
         and not code_findings
-        and bool(gate.ready)
+        and not md_deterministic
         and not verified["summary_items"]
     )
     if (
@@ -2199,15 +2206,46 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
                 "Each finding must cite path + a changed line from citable_lines (RIGHT side, or side='LEFT' for a deleted line) "
                 "with a short explanation; judgment calls may set maintainer_call=true. "
                 + (
-                    "You asked for needs work but gave no cited findings: raise the concrete issues you read in the diff "
+                    "You asked for needs work but gave no cited findings: CI/bot gate status is secondary — "
+                    "review the diff and raise the concrete issues you read in the diff "
                     "(unnecessary or out-of-scope changes, env var additions, missing tests, bugs) with line citations, "
-                    "or submit looks good. "
+                    "or submit looks good if the code itself is clean. "
                     if unjustified_needs_work
                     else ""
                 )
                 + "Resubmit submit_verdict once; findings that still fail are dropped."
             ),
         })
+
+    # If the model still submitted needs work / doesn't meet our standards with zero cited code findings
+    # after pushback (or on a forced final turn), try recovering from noted_findings first; if still none,
+    # never post a gate-only reply — mark the review incomplete so it can be re-run.
+    if have_patches and unjustified_needs_work and ctx.noted_findings:
+        recovered_verified = verify_findings(
+            list(ctx.noted_findings),
+            diff_files=files_for_checks,
+            head_files=head_files,
+            rules_corpus=ctx.rules_corpus,
+            lint_deltas=ctx.lint_deltas,
+            pr_template_kept_lines=tuple(getattr(pull, "pr_template_kept_lines", ()) or ()),
+            strict_word_count=False,
+            enforce_truncate=True,
+        )
+        recovered_kept = list(recovered_verified["kept"])
+        recovered_cited = cite_findings(
+            recovered_kept,
+            repository=ctx.config.github_repository,
+            number=int(ctx.number),
+            diff_files=files_for_checks,
+            strict=True,
+        )
+        recovered_code = sorted(recovered_cited.cited + recovered_cited.uncited, key=lambda f: int(f.get("index", 0)))
+        if recovered_code:
+            kept_findings = recovered_kept
+            cited = recovered_cited
+            code_findings = recovered_code
+            unjustified_needs_work = False
+
     if cited.problems:
         logging.warning("Review #%s dropped/downgraded %s uncitable finding(s): %s", ctx.number, len(cited.problems), cited.problems[:5])
     surviving = {int(f.get("index", -1)) for f in code_findings}
@@ -2232,7 +2270,52 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         else:
             praise_line = extract_praise_sentence(raw_summary) or ""
 
-    deterministic = analyze_pr_files(files_for_checks)["deterministic_findings"] if files_for_checks else []
+    if have_patches and unjustified_needs_work and not reviewer_notes:
+        from aria.pr_review.citations import reviewed_files_from
+
+        incomplete_notes = ["review incomplete: needs-work verdict had no code-grounded findings"]
+        incomplete_verdict = normalize_verdict(requested_verdict) or VERDICT_NEEDS_WORK
+        incomplete_reply = {
+            "repository": ctx.config.github_repository,
+            "number": int(ctx.number),
+            "verdict": incomplete_verdict,
+            "code_verdict": incomplete_verdict,
+            "findings": [],
+            "gate_reasons": list(gate.reasons),
+            "other_bullets": [],
+            "reviewer_notes": incomplete_notes,
+            "review_incomplete": True,
+            "reviewed_files": reviewed_files_from(files_for_checks, read_paths=ctx.read_diff_paths),
+            "praise": "",
+        }
+        ctx.verdict_reply = incomplete_reply
+        ctx.verdict_incomplete = True
+        ctx.verdict_posted = False
+        ctx.verdict_ready = False
+        ctx.verdict = incomplete_verdict
+        ctx.verdict_findings = []
+        ctx.verdict_bullets = list(gate.reasons)
+        ctx.verdict_summary = raw_summary
+        ctx.verdict_praise = ""
+        ctx.verdict_reviewer_notes = incomplete_notes
+        ctx.author_id = pull.author_id
+        ctx.pr_title = str(getattr(pull, "title", "") or "")
+        ctx.pinged = False
+        logging.warning(
+            "Review #%s refused gate-only %s verdict with zero code findings; marked incomplete (not posted)",
+            ctx.number, incomplete_verdict,
+        )
+        return _json({
+            "verdict": incomplete_verdict,
+            "ready": False,
+            "review_incomplete": True,
+            "reasons": list(gate.reasons),
+            "reviewer_notes": incomplete_notes,
+            "dropped": verified["dropped"],
+            "posted_message_ids": [],
+            "note": "Review marked incomplete because no code-grounded findings were cited; no gate-only reply was posted.",
+        })
+
     # If the model only submitted maintainer-only reviewer_notes (zero concrete PR defects),
     # do not let those caveats turn a clean PR into needs_work.
     effective_requested = requested_verdict
@@ -2254,6 +2337,7 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
     reply = _build_verdict_reply(
         ctx,
         verdict=verdict,
+        code_verdict=normalize_verdict(effective_requested) or "",
         code_findings=code_findings if have_patches else [],
         kept_findings=kept_findings,
         bullets=bullets,
@@ -2325,6 +2409,7 @@ def _build_verdict_reply(
     ctx: ReviewContext,
     *,
     verdict: str,
+    code_verdict: str = "",
     code_findings: list,
     kept_findings: list,
     bullets,
@@ -2365,6 +2450,7 @@ def _build_verdict_reply(
         "repository": ctx.config.github_repository,
         "number": int(ctx.number),
         "verdict": verdict,
+        "code_verdict": code_verdict,
         "findings": [
             {k: f.get(k) for k in ("path", "line", "side", "text", "maintainer_call", "link") if f.get(k) not in (None, "")}
             for f in code_findings
@@ -3876,7 +3962,10 @@ def run_review_session(
                         result.author_id = ctx.snapshot.author_id
                     if not result.pr_title and isinstance(getattr(ctx.snapshot, "title", ""), str):
                         result.pr_title = ctx.snapshot.title
-                if not ctx.verdict_posted and not ctx.posted_ids:
+                if ctx.verdict_incomplete and not ctx.verdict_posted:
+                    result.exhausted = result.exhausted or "incomplete"
+                    result.ready = False
+                elif not ctx.verdict_posted and not ctx.posted_ids:
                     note = result.text or "i didn't finish a verdict. try /recheck."
                     lowered = note.lower()
                     if mode == "review" and not result.exhausted and ("ready for maintainer" in lowered or lowered.startswith("looks good")):
@@ -3890,14 +3979,16 @@ def run_review_session(
                         except Exception:
                             logging.exception("Could not post the agent note for #%s", number)
                 primary_msg_id = result.posted_message_ids[0] if result.posted_message_ids else ""
+                has_code_findings = bool(
+                    result.findings
+                    or (isinstance(result.reply, dict) and bool(result.reply.get("findings")))
+                )
                 result_attrs = {
                     "pr.number": int(number),
                     "review.verdict": result.verdict or ("followup" if mode == "followup" else "none"),
                     "review.verdict_posted": bool(result.verdict_posted),
                     "review.findings_count": len(result.findings),
-                    "review.findings": result.findings[:10],
-                    "review.bullets": result.bullets[:10],
-                    "review.posted_message_ids": result.posted_message_ids,
+                    "review.code_findings": has_code_findings,
                     "review.posted_message_id": primary_msg_id,
                     "review.steps": int(result.steps),
                     "review.cost_usd": round(float(result.cost_usd), 6),
@@ -3919,6 +4010,7 @@ def run_review_session(
                     "verdict": result.verdict,
                     "ready": result.ready,
                     "findings_count": len(result.findings),
+                    "code_findings": has_code_findings,
                     "findings": result.findings[:10],
                     "bullets": result.bullets[:10],
                     "posted_message_ids": result.posted_message_ids,
@@ -3935,12 +4027,23 @@ def run_review_session(
                 from aria.core.tracing import current_agent_span
                 target_agent = outer_span if outer_span is not None else current_agent_span()
                 if target_agent is not None and target_agent.active:
-                    agent_attrs = dict(result_attrs)
-                    if cost_tracker is not None and cost_tracker.llm_calls > 0:
-                        agent_attrs.update(cost_tracker.span_attributes())
-                    target_agent.set_attributes(agent_attrs)
                     if outer_span is not None:
+                        # Standalone single-PR session owns the root agent span.
+                        agent_attrs = dict(result_attrs)
+                        if cost_tracker is not None and cost_tracker.llm_calls > 0:
+                            agent_attrs.update(cost_tracker.span_attributes())
+                        target_agent.set_attributes(agent_attrs)
                         outer_span.set_output(output_payload)
+                    else:
+                        # Nested inside a parent/plan agent span: keep parent attributes compact
+                        # (no large lists like review.findings/review.bullets) to stay under OTel's 128-attr cap.
+                        compact_attrs: dict[str, object] = {
+                            "review.findings_count": len(result.findings),
+                            "review.code_findings": has_code_findings,
+                        }
+                        if cost_tracker is not None and cost_tracker.llm_calls > 0:
+                            compact_attrs.update(cost_tracker.span_attributes())
+                        target_agent.set_attributes(compact_attrs)
                 return result
 
 

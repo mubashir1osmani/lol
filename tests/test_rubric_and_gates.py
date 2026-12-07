@@ -744,15 +744,53 @@ class RiskPlannerAndEvalsTests(unittest.TestCase):
         self.assertIn("shared_helper", rm["checks_required"])
         self.assertIn("round_trip", rm["checks_required"])
 
-    def test_all_six_eval_cases_have_risk_map_coverage_and_scoring(self) -> None:
-        self.assertEqual(len(EVAL_CASES), 6)
+    def test_all_seven_eval_cases_have_risk_map_coverage_and_scoring(self) -> None:
+        from evals.review_evals import (
+            EVAL_JUDGE_MODEL,
+            load_lens_eval_spec,
+            score_needs_work_cites_changed_line,
+        )
+
+        self.assertEqual(len(EVAL_CASES), 7)
         self.assertEqual(
             set(EVAL_CASES_BY_PR.keys()),
-            {50744, 54805, 35492, 36837, 38113, 48213},
+            {50744, 54805, 35492, 36837, 38113, 48213, 55901},
         )
+        self.assertEqual(EVAL_JUDGE_MODEL, "anthropic/claude-opus-5-5")
+        spec = load_lens_eval_spec()
+        self.assertEqual(spec["judge_model"], "anthropic/claude-opus-5-5")
+        self.assertTrue(any(s["id"] == "needs_work_cites_changed_line" for s in spec["deterministic_scorers"]))
+        self.assertTrue(any(c["pr_number"] == 55901 and c["ci_status"] == "failing" for c in spec["cases"]))
         for case in EVAL_CASES:
             ok, details = check_risk_map_coverage(case)
             self.assertTrue(ok, f"PR #{case.pr_number} missing risk checks: {details['missing']}")
+
+        # Red CI + real code bug case: gate-only / zero findings must fail deterministic scorer.
+        case_red_ci = EVAL_CASES_BY_PR[55901]
+        self.assertTrue(case_red_ci.ci_failing)
+        empty_score = score_eval_case(case_red_ci, [], verdict=VERDICT_NEEDS_WORK, cost_usd=0.20)
+        self.assertFalse(empty_score.passed)
+        self.assertFalse(empty_score.needs_work_cited_changed_line)
+        self.assertIn("needs-work must cite at least one changed line", empty_score.notes)
+        # Citing a non-changed line also fails.
+        bad_line_ok, _ = score_needs_work_cites_changed_line(
+            VERDICT_NEEDS_WORK,
+            [{"path": "litellm/proxy/auth/auth_checks.py", "line": 999, "text": "wrong line"}],
+            changed_files=case_red_ci.changed_files,
+        )
+        self.assertFalse(bad_line_ok)
+        # Citing the actual changed line with the auth bypass bug passes.
+        good_red_ci = [
+            {
+                "severity": "blocker",
+                "path": "litellm/proxy/auth/auth_checks.py",
+                "line": 123,
+                "text": "Returning True on empty/whitespace header_value creates an unauthenticated auth bypass; raise HTTPException(401) instead.",
+            }
+        ]
+        good_red_score = score_eval_case(case_red_ci, good_red_ci, verdict=VERDICT_NEEDS_WORK, cost_usd=0.25)
+        self.assertTrue(good_red_score.passed)
+        self.assertTrue(good_red_score.needs_work_cited_changed_line)
 
         case_50744 = EVAL_CASES_BY_PR[50744]
         good_50744 = [
@@ -784,7 +822,7 @@ class RiskPlannerAndEvalsTests(unittest.TestCase):
             {
                 "severity": "blocker",
                 "path": "litellm/llms/gnani/batches/jobs.py",
-                "line": 44,
+                "line": 2,
                 "text": "send closure captures a stale pooled httpx client and leaks raw httpx errors instead of BaseLLMException.",
             }
         ]
