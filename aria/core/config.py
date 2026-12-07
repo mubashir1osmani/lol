@@ -171,6 +171,13 @@ class Config:
     support_agent_exclude_channel_ids: tuple[str, ...] = ()
     support_agent_model: str = ""
     support_kb_refresh_hours: int = 12
+    support_repro_enabled: bool = True
+    support_repro_backend: str = "auto"
+    support_repro_sandbox_plan: str = "1c-2g"
+    support_repro_timeout_seconds: int = 90
+    support_repro_max_runs: int = 2
+    support_repro_memory_mb: int = 256
+    support_max_cost_usd: float = 0.25
     review_lifecycle_poll_seconds: int = 600
     review_commit_poll_seconds: int = 180
     litellm_mirror_path: str = ""
@@ -316,8 +323,20 @@ def get_config(env: dict[str, str] | None = None) -> Config:
     support_exclude_channels = _optional_channel_ids(values, "SUPPORT_AGENT_EXCLUDE_CHANNEL_IDS")
     support_model = values.get("SUPPORT_AGENT_MODEL", "").strip()
     if support_model and not re.fullmatch(r"[A-Za-z0-9_./:+-]{1,200}", support_model):
-        raise ValueError("SUPPORT_AGENT_MODEL must be a LiteLLM model name, like anthropic/claude-haiku-4-5")
+        raise ValueError("SUPPORT_AGENT_MODEL must be a LiteLLM model name, like anthropic/claude-sonnet-5-5")
+    support_model = replace_retired_model(support_model, "SUPPORT_AGENT_MODEL")
     support_kb_refresh_hours = _bounded_int(values, "SUPPORT_KB_REFRESH_HOURS", 12, 1, 168)
+    support_repro_enabled = _flag(values, "SUPPORT_REPRO_ENABLED", True)
+    support_repro_backend = (values.get("SUPPORT_REPRO_BACKEND", "").strip() or "auto").lower()
+    if support_repro_backend not in {"auto", "render", "subprocess"}:
+        raise ValueError("SUPPORT_REPRO_BACKEND must be one of: auto, render, subprocess")
+    support_repro_sandbox_plan = values.get("SUPPORT_REPRO_SANDBOX_PLAN", "").strip() or "1c-2g"
+    if support_repro_sandbox_plan not in {"1c-2g", "2c-4g", "4c-8g"}:
+        raise ValueError("SUPPORT_REPRO_SANDBOX_PLAN must be one of: 1c-2g, 2c-4g, 4c-8g")
+    support_repro_timeout_seconds = _bounded_int(values, "SUPPORT_REPRO_TIMEOUT_SECONDS", 90, 15, 120)
+    support_repro_max_runs = _bounded_int(values, "SUPPORT_REPRO_MAX_RUNS", 2, 1, 3)
+    support_repro_memory_mb = _bounded_int(values, "SUPPORT_REPRO_MEMORY_MB", 256, 128, 1024)
+    support_max_cost_usd = _optional_cost_usd(values, "SUPPORT_MAX_COST_USD", 0.25)
     review_lifecycle_poll_seconds = _bounded_int(values, "REVIEW_LIFECYCLE_POLL_SECONDS", 600, 60, 86400)
     review_commit_poll_seconds = _bounded_int(values, "REVIEW_COMMIT_POLL_SECONDS", 180, 60, 86400)
     e2e_sandbox_enabled = _flag(values, "E2E_SANDBOX_ENABLED", False)
@@ -457,6 +476,13 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         support_agent_exclude_channel_ids=support_exclude_channels,
         support_agent_model=support_model,
         support_kb_refresh_hours=support_kb_refresh_hours,
+        support_repro_enabled=support_repro_enabled,
+        support_repro_backend=support_repro_backend,
+        support_repro_sandbox_plan=support_repro_sandbox_plan,
+        support_repro_timeout_seconds=support_repro_timeout_seconds,
+        support_repro_max_runs=support_repro_max_runs,
+        support_repro_memory_mb=support_repro_memory_mb,
+        support_max_cost_usd=support_max_cost_usd,
         review_lifecycle_poll_seconds=review_lifecycle_poll_seconds,
         review_commit_poll_seconds=review_commit_poll_seconds,
         litellm_mirror_path=values.get("LITELLM_MIRROR_PATH", "").strip(),
