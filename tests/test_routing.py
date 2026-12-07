@@ -142,8 +142,10 @@ class TriggerTests(unittest.TestCase):
 
 class WeeklyTests(unittest.TestCase):
     def tearDown(self):
+        from aria.engagement.matcher import reset_guild_members_cache
         from aria.engagement.weekly import reset_org_members_cache
         reset_org_members_cache()
+        reset_guild_members_cache()
 
     def test_groups_filter_org_members_staff_associations_and_bots(self):
         from aria.engagement.weekly import fetch_org_public_members, reset_org_members_cache
@@ -178,7 +180,8 @@ class WeeklyTests(unittest.TestCase):
             "<https://github.com/BerriAI/litellm/issues>"
         ))
         self.assertNotIn("octocat", text)
-        self.assertIn("[newbie](<https://github.com/newbie>) 🎉 - first pr (<https://github.com/BerriAI/litellm/pull/18>)", text)
+        self.assertNotIn("newbie", text)
+        self.assertNotIn("https://github.com/newbie", text)
         for excluded in ("public-org-member", "core-member", "repo-owner", "collab", "yuneng-berri", "ishaan", "cursor[bot]"):
             self.assertNotIn(excluded, text)
 
@@ -279,6 +282,7 @@ class WeeklyTests(unittest.TestCase):
             return {}
 
         guild_members = [
+            SimpleNamespace(id=100000000000000001, name="linked_dev", global_name="Linked Dev", nick=None, bot=False),
             SimpleNamespace(id=200000000000000002, name="pavel_n", global_name="Pavel N", nick=None, bot=False),
             SimpleNamespace(id=200000000000000003, name="real_bio_handle", global_name="Bio Person", nick=None, bot=False),
             SimpleNamespace(id=200000000000000004, name="someone_else", global_name="CoolTwitter", nick=None, bot=False),
@@ -374,9 +378,11 @@ class WeeklyTests(unittest.TestCase):
         for uid in ("100000000000000001", "200000000000000002", "200000000000000003", "200000000000000004", "200000000000000005", "200000000000000006"):
             self.assertIn(f"<@{uid}>", body)
         self.assertNotIn("200000000000000007", body)
-        self.assertIn("[gh-fuzzy-low](<https://github.com/gh-fuzzy-low>)", body)
-        self.assertIn("[totally-unknown](<https://github.com/totally-unknown>)", body)
-        self.assertTrue(any("8 contributors credited (6 matched in Discord, 2 credited by GitHub login)" in entry for entry in logs.output))
+        self.assertNotIn("gh-fuzzy-low", body)
+        self.assertNotIn("totally-unknown", body)
+        self.assertNotIn("https://github.com/gh-fuzzy-low", body)
+        self.assertNotIn("https://github.com/totally-unknown", body)
+        self.assertTrue(any("6 contributors matched in Discord, 2 unmatched skipped" in entry for entry in logs.output))
 
         # Second run reuses SQLite persisted matches for the 5 auto-matched users AND negative cache for skipped:
         # 0 GitHub profile calls AND 0 LLM calls on rerun!
@@ -732,13 +738,14 @@ class WeeklyTests(unittest.TestCase):
         self.assertIn("(<https://github.com/BerriAI/litellm/pull/", combined)
         self.assertNotIn("contrib-", combined)
         for i in range(3):
-            self.assertIn(f"[unmatched-{i:02d}](<https://github.com/unmatched-{i:02d}>)", combined)
+            self.assertNotIn(f"unmatched-{i:02d}", combined)
+            self.assertNotIn(f"https://github.com/unmatched-{i:02d}", combined)
         self.assertNotIn("staff-org", combined)
         self.assertNotIn("core-dev", combined)
         contributor_lines = [line for line in combined.splitlines() if line.startswith("<@")]
         self.assertEqual(len(contributor_lines), 22)
         unmatched_lines = [line for line in combined.splitlines() if line.startswith("[unmatched-")]
-        self.assertEqual(len(unmatched_lines), 3)
+        self.assertEqual(len(unmatched_lines), 0)
         # Half of the 22 contributors are FIRST_TIME_CONTRIBUTOR and get the 🎉 badge.
         self.assertEqual(sum(1 for line in contributor_lines if " 🎉 - " in line), 11)
         self.assertIn(
@@ -882,6 +889,7 @@ class WeeklyTests(unittest.TestCase):
             raise TransientAPIError("rate limited")
 
         with mock.patch("aria.engagement.weekly.github_get_json", side_effect=page2_rate_limit), \
+                mock.patch("aria.engagement.matcher.fetch_guild_members", return_value=[{"user": {"id": "777777777777777777", "username": "octocat", "bot": False}}]), \
                 mock.patch("aria.core.interactions.edit_original_interaction", side_effect=lambda *a: edits.append(a)), \
                 mock.patch("aria.core.interactions.post_interaction_followup", side_effect=lambda *a: followups.append(a)):
             _finish_merged_preview(cfg, store, "tokentokentoken", "444")
@@ -1172,8 +1180,10 @@ class WeeklyTests(unittest.TestCase):
 
         self.assertEqual(len(edits), 1)
         zero_text = edits[0][2]["content"]
-        self.assertIn("[alice-dev](<https://github.com/alice-dev>) 🎉 - add gemini cache (<https://github.com/BerriAI/litellm/pull/501>)", zero_text)
-        self.assertIn("[bob-dev](<https://github.com/bob-dev>) - handle timeout (<https://github.com/BerriAI/litellm/pull/502>)", zero_text)
+        self.assertIn("no discord-matched community pull requests merged since", zero_text)
+        self.assertNotIn("alice-dev", zero_text)
+        self.assertNotIn("bob-dev", zero_text)
+        self.assertNotIn("https://github.com/alice-dev", zero_text)
         self.assertIn("checked 2 contributors against 0 members", zero_text)
         self.assertIn("no_guild_members=2", zero_text)
 

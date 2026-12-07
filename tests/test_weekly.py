@@ -95,6 +95,7 @@ class WeeklyTests(unittest.TestCase):
         self.notes.return_value = numbers
 
     def test_union_dedupes_and_credits_author_not_person_sharing(self):
+        self.config = replace(self.config, github_discord_map={'octocat': '789'})
         self.add_release([1, 2])
         self.messages.return_value = [message(10, '111', (1,)), message(11, '222', (1,))]
         self.github.side_effect = lambda _r, n, _t: pull(n, merged_at=RECENT if n == 1 else '2026-11-02T01:00:00Z')
@@ -102,16 +103,25 @@ class WeeklyTests(unittest.TestCase):
         payload = self.post.call_args.args[2]
         self.assertTrue(payload['content'].startswith(poller.OPENING + '\n\n'))
         self.assertTrue(payload['content'].endswith(poller.CLOSING))
-        self.assertEqual(payload['content'].count('- [octocat]'), 1)
+        self.assertEqual(payload['content'].count('- <@789>'), 1)
         self.assertIn(' - merged [#1]', payload['content'])
         self.assertIn('[#2]', payload['content'])
         self.assertNotIn('<@111>', payload['content'])
-        self.assertEqual(payload['allowed_mentions'], {'parse': [], 'users': []})
+        self.assertNotIn('https://github.com/octocat', payload['content'])
+        self.assertEqual(payload['allowed_mentions'], {'parse': [], 'users': ['789']})
         state = load_state(self.config)
         self.assertEqual(len(state['roundups'][0]['contributors'][0]['candidates']), 2)
         self.assertTrue(state['pull_requests']['2']['announced'])
 
+    def test_unmapped_non_members_are_omitted_without_github_links(self):
+        self.add_release([1, 2])
+        self.messages.return_value = [message(10, '111', (1,))]
+        self.github.side_effect = lambda _r, n, _t: pull(n, login=f'outsider-{n}', user_id=n)
+        self.poll()
+        self.post.assert_not_called()
+
     def test_friday_only_restart_dedup_and_same_author_next_week(self):
+        self.config = replace(self.config, github_discord_map={'octocat': '789'})
         self.messages.return_value = [message(10)]
         self.poll(THURSDAY)
         self.post.assert_not_called()
@@ -154,6 +164,7 @@ class WeeklyTests(unittest.TestCase):
         self.assertNotIn('<@111>', payload['content'])
 
     def test_verification_failure_keeps_progress_and_prevents_partial_post(self):
+        self.config = replace(self.config, github_discord_map={'octocat': '789'})
         self.add_release([1, 2])
         self.github.side_effect = [pull(1), api.TransientAPIError('rate limit')]
         with self.assertRaises(api.TransientAPIError):
@@ -176,6 +187,10 @@ class WeeklyTests(unittest.TestCase):
         self.post.assert_not_called()
 
     def test_partial_delivery_resumes_saved_outbox_without_repeating_success(self):
+        self.config = replace(
+            self.config,
+            github_discord_map={f'contributor-{n}': str(100000000000000000 + n) for n in range(1, 31)},
+        )
         self.messages.return_value = [message(n, numbers=(n,)) for n in range(1, 31)]
         self.search.return_value = set(range(1, 31))
         self.github.side_effect = lambda _r, n, _t: pull(n, login=f'contributor-{n}', user_id=n)
@@ -206,6 +221,7 @@ class WeeklyTests(unittest.TestCase):
         self.post.assert_not_called()
 
     def test_check_budget_resumes_next_poll(self):
+        self.config = replace(self.config, github_discord_map={'octocat': '789'})
         self.add_release([1, 2])
         with mock.patch.object(poller, 'MAX_CHECKS_PER_POLL', 1):
             self.poll()

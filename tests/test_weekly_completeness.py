@@ -198,8 +198,8 @@ class WeeklyCompletenessTests(unittest.TestCase):
         self.assertGreater(fake_clock[0] - 1000.0, 300.0)
         self.assertEqual(coauthor_prs_checked, {60001, 60002, 60003, 60004})
         self.assertIn("jorge-gbs", llm_logins_called)
-        self.assertEqual(first_time_checked, {"alice-dev", "jorge-gbs", "unmatched-dev"})
-        self.assertEqual(set(summarizer_called), {60001, 60002, 60003, 60004})
+        self.assertEqual(first_time_checked, {"alice-dev", "jorge-gbs"})
+        self.assertEqual(set(summarizer_called), {60001, 60002, 60004})
         self.assertEqual(report.matched_count, 3)
         self.assertEqual(report.skipped_count, 2)
         self.assertEqual(report.total_contributors, 5)
@@ -209,8 +209,10 @@ class WeeklyCompletenessTests(unittest.TestCase):
         self.assertIn("<@100000000000000001> - clean summary for pr 60001", body)
         self.assertIn("<@100000000000000002> - clean summary for pr 60002", body)
         self.assertIn("<@100000000000000003> - clean summary for pr 60004", body)
-        self.assertIn("[unmatched-dev](<https://github.com/unmatched-dev>) 🎉 - clean summary for pr 60003", body)
-        self.assertIn("[solo-coauthor](<https://github.com/solo-coauthor>) - clean summary for pr 60004", body)
+        self.assertNotIn("unmatched-dev", body)
+        self.assertNotIn("solo-coauthor", body)
+        self.assertNotIn("https://github.com/unmatched-dev", body)
+        self.assertNotIn("https://github.com/solo-coauthor", body)
         self.assertNotIn("mateo-berri", body)
 
     def test_all_20_contributors_and_coauthors_credited_including_cached_negative_and_no_signal_match(self) -> None:
@@ -395,10 +397,11 @@ class WeeklyCompletenessTests(unittest.TestCase):
         self.assertEqual(all_allowed_users, matched_ids)
 
         # All 16 unmatched contributors (including cached_negative, no_signal_match, llm no_match, co-author)
-        # are credited by GitHub profile link, never @mentioned!
+        # are omitted completely — never listed or given GitHub profile links.
         unmatched_expected = cached_neg_logins + llm_loss_logins + no_signal_logins + ["unmatched-co"]
         for login in unmatched_expected:
-            self.assertIn(f"[{login}](<https://github.com/{login}>)", combined)
+            self.assertNotIn(login, combined)
+            self.assertNotIn(f"https://github.com/{login}", combined)
         self.assertNotIn("staff-berri", combined)
 
         # Only real Discord matches are saved to confirmed_matches (never invented!).
@@ -407,7 +410,7 @@ class WeeklyCompletenessTests(unittest.TestCase):
         for login in unmatched_expected:
             self.assertNotIn(login.lower(), confirmed)
 
-    def test_unmatched_only_week_posts_with_healthy_guild_and_defers_when_members_unavailable(self) -> None:
+    def test_unmatched_only_week_skips_public_post_and_emits_no_github_profile_links(self) -> None:
         fri = datetime(2026, 12, 4, 20, 30, tzinfo=timezone.utc)
         healthy_guild = SimpleNamespace(
             id=333444555666777888,
@@ -454,8 +457,21 @@ class WeeklyCompletenessTests(unittest.TestCase):
         self.assertEqual(posted_unavailable, [])
         self.assertFalse(self.store.merged_week_posted("BerriAI/litellm", "2026-W49"))
 
-        # Case B: guild member list healthy, 0 Discord matches, 2 community contributors -> posts & credits both!
+        # Case B: guild member list healthy, 0 Discord matches, 2 non-member community contributors ->
+        # report has a clean sensible fallback with no GitHub links, and scheduler skips public posting!
         reset_weekly_scheduler_state()
+        with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_gh), \
+                mock.patch("aria.engagement.matcher.search_guild_messages", return_value={"messages": []}):
+            report = build_weekly_report(self.config, self.store, fri, guild=healthy_guild)
+        self.assertEqual(report.matched_count, 0)
+        self.assertEqual(report.skipped_count, 2)
+        self.assertEqual(len(report.chunks), 1)
+        self.assertIn("no discord-matched community pull requests merged since", report.chunks[0])
+        self.assertNotIn("ext-alpha", report.chunks[0])
+        self.assertNotIn("ext-beta", report.chunks[0])
+        self.assertNotIn("https://github.com/ext-alpha", report.chunks[0])
+        self.assertEqual(chunk_mention_user_ids(report.chunks[0]), [])
+
         posted_ok: list[tuple[str, dict]] = []
         with mock.patch("aria.engagement.weekly.github_get_json", side_effect=fake_gh), \
                 mock.patch("aria.engagement.matcher.search_guild_messages", return_value={"messages": []}):
@@ -467,13 +483,9 @@ class WeeklyCompletenessTests(unittest.TestCase):
                 guild=healthy_guild,
                 messages_fetcher=lambda *_a, **_k: [],
             )
-        self.assertIsNotNone(res_ok)
-        self.assertEqual(len(posted_ok), 1)
-        payload = posted_ok[0][1]
-        self.assertEqual(payload["allowed_mentions"], {"parse": [], "users": []})
-        self.assertIn("[ext-alpha](<https://github.com/ext-alpha>) 🎉", payload["content"])
-        self.assertIn("[ext-beta](<https://github.com/ext-beta>)", payload["content"])
-        self.assertTrue(self.store.merged_week_posted("BerriAI/litellm", "2026-W49"))
+        self.assertIsNone(res_ok)
+        self.assertEqual(posted_ok, [])
+        self.assertFalse(self.store.merged_week_posted("BerriAI/litellm", "2026-W49"))
 
     def test_coauthor_graphql_batching_covers_all_prs_and_passes_allowlist(self) -> None:
         # 1) Query passes api._validate_request allowlist for a full 25-PR batch.
@@ -694,15 +706,29 @@ class WeeklyCompletenessTests(unittest.TestCase):
                         "url": "https://github.com/BerriAI/litellm/pull/999",
                     }
                 ],
-            }
+            },
+            {
+                "login": "safe-member",
+                "discord_id": "123456789012345678",
+                "first_time": False,
+                "pulls": [
+                    {
+                        "number": 1000,
+                        "title": "fix @everyone <@&888888888888888888> @here bug",
+                        "url": "https://github.com/BerriAI/litellm/pull/1000",
+                    }
+                ],
+            },
         ]
         chunks = weekly_chunks(groups, since=datetime(2026, 11, 27, tzinfo=timezone.utc))
         self.assertEqual(len(chunks), 1)
         body = chunks[0]
+        self.assertIn("<@123456789012345678>", body)
+        self.assertNotIn("evil", body)
         self.assertNotIn("@everyone", body)
         self.assertNotIn("@here", body)
         self.assertNotIn("<@&", body)
-        self.assertEqual(chunk_mention_user_ids(body), [])
+        self.assertEqual(chunk_mention_user_ids(body), ["123456789012345678"])
 
 
 if __name__ == "__main__":
