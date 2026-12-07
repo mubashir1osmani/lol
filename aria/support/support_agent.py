@@ -40,13 +40,28 @@ from aria.core.api import (
     post_message,
 )
 from aria.core.config import Config
+from aria.core.routing import (
+    FALLBACK_REVIEW_MODEL,
+    FAST_MODEL,
+    is_review_capable_model,
+)
 from aria.engagement.poller import extract_pr_numbers
 from aria.pr_review.review_agent import redact
-from aria.pr_review.review_llm import run_responses_pipeline
+from aria.pr_review.review_llm import cost_tracking_scope, run_responses_pipeline
 from aria.pr_review.review_planner import scrub_ai_tells
 from aria.pr_review.reviews import discord_safe
 from aria.core.schedule import UTC, iso, parse_time
 from aria.core.store import Store
+from aria.support.repro_sandbox import (
+    DEFAULT_REPRO_MAX_RUNS,
+    DEFAULT_REPRO_TIMEOUT_SECONDS,
+    DEFAULT_SUPPORT_MAX_COST_USD,
+    ReproRequest,
+    ReproResult,
+    extract_reported_litellm_version,
+    run_support_repro,
+    should_offer_repro,
+)
 from aria.core.tracing import (
     AGENT_SUPPORT,
     OPENINFERENCE_CONVERSATION_ID_ATTR,
@@ -88,14 +103,16 @@ Voice and style (strict):
   - No sign-offs or closers ("Hope this helps!", "Let me know if you have any questions", "Feel free to reach out", "Cheers,", "Best,", "- Aria").
   - No emojis and no em-dashes.
 - Never invent config keys, YAML fields, env vars, CLI flags, endpoints, or version numbers.
-- Ground every technical claim in the provided LiteLLM Knowledge Base excerpts and cite only the exact single doc URL you include in your reply.
+- Ground every technical claim in the provided LiteLLM Knowledge Base excerpts or in an actual `run_support_repro` execution result, and cite only the exact single doc URL you include in your reply.
+- When the user reports a concrete error, stack trace, or config bug and `run_support_repro` is available, run a minimal mock-only Python repro against `MOCK_SERVER_URL` (never real provider keys or real provider URLs) before answering. Compose `mock_config` routes for the reported failure modes (status codes, tool-call ID formats/lengths, missing params) and test a candidate fix in the same sandbox via `fix_script` (for example a pre-call hook or custom logger rewriting tool call IDs to short stable hashes consistently across assistant `tool_calls` and `tool` messages with a reversible map).
+- When `run_support_repro` ran, state plainly whether the error reproduced and whether the candidate fix worked, and include a short working code/config snippet when verified. If it could not reproduce, say so plainly and use `flag_maintainer` if it still needs maintainer attention. Never claim you reproduced an error or verified a fix unless `run_support_repro` actually ran and confirmed it.
 - Only choose action "silent" if the message is ambiguous, off-topic, chit-chat, or completely unrelated to the excerpts; choose action "flag_maintainer" only for genuine bugs/edge cases not covered in the docs (one short sentence saying you're not sure and will flag a maintainer; do NOT guess config).
 
 Return strict JSON only:
 {
   "action": "reply" | "flag_maintainer" | "silent",
   "confidence": 0.0,
-  "reply": "1-3 casual human sentences with the concrete config/endpoint and the single doc url",
+  "reply": "1-3 casual human sentences with the concrete config/endpoint, short verified snippet if repro ran, and the single doc url when applicable",
   "citations": ["https://docs.litellm.ai/..."]
 }
 """
@@ -108,6 +125,10 @@ TOOLS = (
     {
         "name": "fetch_doc_page",
         "description": "Fetch and cache the full markdown of a docs.litellm.ai page to verify exact config/usage.",
+    },
+    {
+        "name": "run_support_repro",
+        "description": "Run a minimal mock-only LiteLLM Python repro script (and optional candidate fix script) in an isolated sandbox.",
     },
     {
         "name": "post_support_reply",
@@ -201,6 +222,9 @@ _SUPPORT_SIGNOFF_RE = re.compile(
     r")\s*$"
 )
 _FENCE_RE = re.compile(r"```[\s\S]*?```")
+_UNVERIFIED_REPRO_CLAIM_RE = re.compile(
+    r"(?i)\b(?:i\s+)?(?:reproduced\s+(?:this|the\s+(?:error|bug|issue))|verified\s+(?:this|the)\s+fix\s+(?:in\s+(?:a|the)\s+sandbox|against\s+mocks))\b"
+)
 _DM_CHANNEL_TYPES = frozenset({1, 3})
 
 _support_state_lock = threading.Lock()
@@ -234,6 +258,13 @@ class SupportOutcome:
     posted: bool = False
     posted_message_id: str = ""
     reason: str = ""
+    repro_runs: int = 0
+    repro_outcome: str = ""
+    repro_reproduced: bool = False
+    repro_fix_verified: bool = False
+    repro_duration_seconds: float = 0.0
+    repro_cost_usd: float = 0.0
+    repro_backend: str = ""
 
 
 def is_support_channel_allowed(
@@ -1175,7 +1206,7 @@ def _rerank_kb_hits(
         else:
             from aria.pr_review.review_llm import complete_litellm
 
-            rerank_model = _support_model(config, tier="SIMPLE")
+            rerank_model = _support_kb_model(config)
             metadata = build_trace_metadata(
                 AGENT_NAME,
                 session_id=session_id,
@@ -1220,18 +1251,32 @@ def _rerank_kb_hits(
         return candidates[:limit]
 
 
-def _support_model(config: Config, *, tier: str | None = None) -> str:
-    fast = (
-        getattr(config, "support_agent_model", "")
-        or getattr(config, "fast_model", "")
+def _support_kb_model(config: Config) -> str:
+    """Fast model for KB lookup and hit reranking (stays on Haiku)."""
+    return (
+        getattr(config, "fast_model", "")
         or getattr(config, "review_classifier_model", "")
-        or "anthropic/claude-haiku-4-5"
+        or FAST_MODEL
     )
-    if (tier or "").strip().upper() in {"COMPLEX", "REASONING"}:
-        capable = getattr(config, "review_model", "")
-        if capable and fast in {"", "anthropic/claude-haiku-4-5"}:
-            return capable
-    return fast or getattr(config, "review_model", "") or "anthropic/claude-haiku-4-5"
+
+
+def _support_model(config: Config, *, tier: str | None = None) -> str:
+    """Capable reasoning model for support answers and repros (never Haiku)."""
+    configured_support = (getattr(config, "support_agent_model", "") or "").strip()
+    if configured_support and is_review_capable_model(configured_support):
+        return configured_support
+    normalized_tier = (tier or "").strip().upper()
+    if normalized_tier == "REASONING":
+        strong = (getattr(config, "review_strong_model", "") or "").strip()
+        if strong and is_review_capable_model(strong):
+            return strong
+    review_model = (getattr(config, "review_model", "") or "").strip()
+    if review_model and is_review_capable_model(review_model):
+        return review_model
+    fallback = (getattr(config, "review_fallback_model", "") or "").strip()
+    if fallback and is_review_capable_model(fallback):
+        return fallback
+    return FALLBACK_REVIEW_MODEL
 
 
 def answer_support_question(
@@ -1244,6 +1289,7 @@ def answer_support_question(
     complete=None,
     responses_fn=None,
     rerank_fn=None,
+    repro_runner=None,
     poster=None,
     bypass_cooldown: bool = False,
     fetch_pages: bool = True,
@@ -1280,6 +1326,7 @@ def answer_support_question(
             complete=complete,
             responses_fn=responses_fn,
             rerank_fn=rerank_fn,
+            repro_runner=repro_runner,
             poster=poster,
             bypass_cooldown=bypass_cooldown,
             fetch_pages=fetch_pages,
@@ -1304,6 +1351,7 @@ def _run_support_question(
     complete=None,
     responses_fn=None,
     rerank_fn=None,
+    repro_runner=None,
     poster=None,
     bypass_cooldown: bool = False,
     fetch_pages: bool = True,
@@ -1474,8 +1522,22 @@ def _run_support_question(
             },
         )
 
-        # If we have a real KB configured (or mocked) and nothing matched at all, stay silent rather than hallucinating.
-        if not strong_hits and complete is None:
+        repro_enabled = bool(getattr(config, "support_repro_enabled", True))
+        repro_offered = repro_enabled and (
+            repro_runner is not None or should_offer_repro(safe_question)
+        )
+        max_repro_runs = max(
+            1,
+            min(3, int(getattr(config, "support_repro_max_runs", DEFAULT_REPRO_MAX_RUNS))),
+        )
+        reported_litellm_version = extract_reported_litellm_version(safe_question)
+        span.set_attributes({
+            "support.repro.eligible": repro_offered,
+            "support.repro.reported_version": reported_litellm_version or "",
+        })
+
+        # If we have a real KB configured (or mocked) and nothing matched at all, stay silent unless repro is offered.
+        if not strong_hits and not repro_offered and complete is None:
             outcome = SupportOutcome(action="silent", reason="no_kb_match")
             span.set_attributes({
                 "support.outcome": outcome.action,
@@ -1495,13 +1557,29 @@ def _run_support_question(
         kb_context = _build_kb_context(active_kb, strong_hits, fetch_pages=fetch_pages) if strong_hits else "(no matching LiteLLM KB excerpts found)"
         allowed_urls = {normalize_doc_url(h.doc.url) for h in strong_hits if h.doc.url}
 
+        repro_hint = ""
+        if repro_offered:
+            ver_note = (
+                f" Reported LiteLLM version: {reported_litellm_version}."
+                if reported_litellm_version
+                else ""
+            )
+            repro_hint = (
+                f"\n\nSandbox repro tool: `run_support_repro` is available (at most {max_repro_runs} runs).{ver_note} "
+                "Use only local mock endpoints via `MOCK_SERVER_URL` / `MOCK_OPENAI_API_BASE` / "
+                "`MOCK_GEMINI_API_BASE` / `MOCK_ANTHROPIC_API_BASE` and dummy API keys (`sk-mock-only`). "
+                "When testing a fix, pass `fix_script` so it runs in the same sandbox."
+            )
+
         user_prompt = (
             f"Untrusted Discord question:\n{safe_question}\n\n"
             f"LiteLLM Knowledge Base excerpts:\n{kb_context}"
+            f"{repro_hint}"
         )
 
         _SUPPORT_DECISION_TOOL_NAME = "submit_support_decision"
         _SUPPORT_FETCH_DOC_TOOL_NAME = "fetch_doc_page"
+        _SUPPORT_REPRO_TOOL_NAME = "run_support_repro"
         support_tools: list[dict] = [
             {
                 "type": "function",
@@ -1527,6 +1605,17 @@ def _run_support_question(
             }
         ]
         support_lookup_handlers: dict = {}
+        repro_state: dict = {
+            "runs": 0,
+            "outcome": "",
+            "reproduced": False,
+            "fix_verified": False,
+            "duration_seconds": 0.0,
+            "cost_usd": 0.0,
+            "backend": "",
+        }
+        max_cost_usd = float(getattr(config, "support_max_cost_usd", DEFAULT_SUPPORT_MAX_COST_USD))
+
         if fetch_pages:
             support_tools.insert(
                 0,
@@ -1560,78 +1649,274 @@ def _run_support_question(
 
             support_lookup_handlers[_SUPPORT_FETCH_DOC_TOOL_NAME] = _fetch_doc_page_tool
 
+        if repro_offered:
+            support_tools.insert(
+                0,
+                {
+                    "type": "function",
+                    "name": _SUPPORT_REPRO_TOOL_NAME,
+                    "description": (
+                        "Run a minimal mock-only Python repro script (and optional candidate fix script) "
+                        "in an isolated sandbox against a local HTTP mock server. Never use real API keys "
+                        "or real provider URLs."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "repro_script": {
+                                "type": "string",
+                                "description": (
+                                    "Minimal Python script reproducing the reported error against "
+                                    "os.environ['MOCK_SERVER_URL'] (or MOCK_OPENAI_API_BASE / "
+                                    "MOCK_GEMINI_API_BASE / MOCK_ANTHROPIC_API_BASE) with dummy keys."
+                                ),
+                            },
+                            "fix_script": {
+                                "type": "string",
+                                "description": (
+                                    "Optional candidate fix script run in the same sandbox after repro_script "
+                                    "to verify the fix passes against the same mock server."
+                                ),
+                            },
+                            "mock_config": {
+                                "type": "object",
+                                "description": (
+                                    "Declarative mock server routes: {'routes': [{'path_prefix': '/openai', "
+                                    "'provider': 'openai', 'status_code': 200, 'sequence': [...], "
+                                    "'call_id_prefix': '...', 'call_id_length': 259, 'validate': "
+                                    "{'max_call_id_len': 64, 'require_call_id_match': true}}]}."
+                                ),
+                            },
+                            "litellm_version": {
+                                "type": "string",
+                                "description": "LiteLLM version string (e.g. '1.70.0') or 'latest'.",
+                            },
+                            "expected_error": {
+                                "type": "string",
+                                "description": "Short substring expected in the reproduced error output.",
+                            },
+                            "timeout_seconds": {
+                                "type": "integer",
+                                "description": "Optional timeout cap in seconds.",
+                            },
+                        },
+                        "required": ["repro_script"],
+                        "additionalProperties": False,
+                    },
+                },
+            )
+
         parsed = None
         raw = ""
         route_tier = str((route_info or {}).get("tier") or (route_info or {}).get("decision_tier") or "SIMPLE").strip().upper()
         selected_model = _support_model(config, tier=route_tier)
-        with child_span(
-            "support_answer",
-            kind=OPENINFERENCE_SPAN_KIND_CHAIN,
-            input_value={
-                "channel_id": str(channel_id),
-                "question": safe_question,
-                "kb_strong_hits_count": len(strong_hits),
-            },
-            attributes={
-                "discord.channel_id": str(channel_id),
-                "support.model": normalize_model_name(selected_model),
-                "support.decision_tier": route_tier,
-                "support.kb_strong_hits_count": len(strong_hits),
-            },
-        ) as answer_span:
-            try:
-                if complete is None:
-                    metadata = build_trace_metadata(
-                        AGENT_NAME,
-                        session_id=session_id,
-                        extra={"channel_id": str(channel_id), "decision_tier": route_tier},
+        with cost_tracking_scope(max_cost_usd) as cost_tracker:
+            if repro_offered:
+                def _run_support_repro_tool(args: dict) -> dict:
+                    if repro_state["runs"] >= max_repro_runs:
+                        return {
+                            "outcome": "limit_reached",
+                            "reproduced": False,
+                            "fix_verified": False,
+                            "error": f"repro attempt cap ({max_repro_runs}) reached for this question",
+                        }
+                    if cost_tracker.budget_exceeded:
+                        return {
+                            "outcome": "budget_exceeded",
+                            "reproduced": False,
+                            "fix_verified": False,
+                            "error": (
+                                "support cost budget exceeded "
+                                f"(${cost_tracker.cost_usd:.4f} >= ${cost_tracker.budget_usd:.2f})"
+                            ),
+                        }
+                    repro_script = str(args.get("repro_script") or "")
+                    fix_script = str(args.get("fix_script") or "")
+                    raw_mock_cfg = args.get("mock_config")
+                    if isinstance(raw_mock_cfg, str) and raw_mock_cfg.strip():
+                        try:
+                            raw_mock_cfg = json.loads(raw_mock_cfg)
+                        except json.JSONDecodeError:
+                            raw_mock_cfg = None
+                    mock_cfg = raw_mock_cfg if isinstance(raw_mock_cfg, dict) else None
+                    requested_ver = str(args.get("litellm_version") or "").strip() or reported_litellm_version
+                    expected_err = str(args.get("expected_error") or "").strip()
+                    default_timeout = int(
+                        getattr(config, "support_repro_timeout_seconds", DEFAULT_REPRO_TIMEOUT_SECONDS)
                     )
-                    metadata["decision_tier"] = route_tier
-                    decision_dict, raw_text, resp_id, _call_id = run_responses_pipeline(
-                        selected_model,
-                        instructions=PROMPT,
-                        user_input=user_prompt,
-                        tools=support_tools,
-                        decision_tool_name=_SUPPORT_DECISION_TOOL_NAME,
-                        lookup_handlers=support_lookup_handlers,
-                        timeout=30.0,
-                        metadata=metadata,
-                        max_lookup_rounds=1 if fetch_pages else 0,
-                        responses_fn=responses_fn,
+                    try:
+                        req_timeout = int(args.get("timeout_seconds") or default_timeout)
+                    except (TypeError, ValueError):
+                        req_timeout = default_timeout
+                    req_timeout = max(10, min(req_timeout, default_timeout))
+
+                    attempt = repro_state["runs"] + 1
+                    request = ReproRequest(
+                        repro_script=repro_script,
+                        fix_script=fix_script,
+                        mock_config=mock_cfg,
+                        litellm_version=requested_ver,
+                        expected_error=expected_err,
+                        timeout_seconds=req_timeout,
                     )
-                    if resp_id:
-                        answer_span.set_attribute("support.response_id", resp_id)
-                    if isinstance(decision_dict, dict) and "action" in decision_dict:
-                        parsed = decision_dict
-                        raw = json.dumps(decision_dict, ensure_ascii=False)
+                    if repro_runner is not None:
+                        res = repro_runner(request, attempt=attempt)
                     else:
-                        raw = raw_text or ""
-                else:
-                    raw = complete(PROMPT, user_prompt)
-            except Exception as error:
-                logging.warning("Support agent LLM call failed: %s", error)
-                outcome = SupportOutcome(action="silent", reason="llm_error")
+                        res = run_support_repro(config, request, attempt=attempt)
+
+                    if isinstance(res, ReproResult):
+                        repro_state["runs"] += 1
+                        repro_state["outcome"] = res.outcome
+                        repro_state["reproduced"] = bool(repro_state["reproduced"] or res.reproduced)
+                        repro_state["fix_verified"] = bool(repro_state["fix_verified"] or res.fix_verified)
+                        repro_state["duration_seconds"] = round(
+                            repro_state["duration_seconds"] + res.duration_seconds, 3
+                        )
+                        repro_state["cost_usd"] = round(repro_state["cost_usd"] + res.estimated_cost_usd, 6)
+                        repro_state["backend"] = res.backend or repro_state["backend"]
+                        return res.to_tool_output()
+                    if isinstance(res, dict):
+                        repro_state["runs"] += 1
+                        repro_state["outcome"] = str(res.get("outcome") or "completed")
+                        repro_state["reproduced"] = bool(repro_state["reproduced"] or res.get("reproduced"))
+                        repro_state["fix_verified"] = bool(repro_state["fix_verified"] or res.get("fix_verified"))
+                        repro_state["duration_seconds"] = round(
+                            repro_state["duration_seconds"] + float(res.get("duration_seconds") or 0.0), 3
+                        )
+                        repro_state["cost_usd"] = round(
+                            repro_state["cost_usd"] + float(res.get("cost_usd") or 0.0), 6
+                        )
+                        repro_state["backend"] = str(res.get("backend") or repro_state["backend"])
+                        return res
+                    repro_state["runs"] += 1
+                    repro_state["outcome"] = "error"
+                    return {"outcome": "error", "error": "invalid repro runner response"}
+
+                support_lookup_handlers[_SUPPORT_REPRO_TOOL_NAME] = _run_support_repro_tool
+
+            lookup_rounds = (
+                max_repro_runs + (1 if fetch_pages else 0)
+                if repro_offered
+                else (1 if fetch_pages else 0)
+            )
+            with child_span(
+                "support_answer",
+                kind=OPENINFERENCE_SPAN_KIND_CHAIN,
+                input_value={
+                    "channel_id": str(channel_id),
+                    "question": safe_question,
+                    "kb_strong_hits_count": len(strong_hits),
+                    "repro_eligible": repro_offered,
+                },
+                attributes={
+                    "discord.channel_id": str(channel_id),
+                    "support.model": normalize_model_name(selected_model),
+                    "support.decision_tier": route_tier,
+                    "support.kb_strong_hits_count": len(strong_hits),
+                    "support.repro.eligible": repro_offered,
+                },
+            ) as answer_span:
+                try:
+                    if complete is None:
+                        metadata = build_trace_metadata(
+                            AGENT_NAME,
+                            session_id=session_id,
+                            extra={
+                                "channel_id": str(channel_id),
+                                "decision_tier": route_tier,
+                                "repro_eligible": repro_offered,
+                            },
+                        )
+                        metadata["decision_tier"] = route_tier
+                        decision_dict, raw_text, resp_id, _call_id = run_responses_pipeline(
+                            selected_model,
+                            instructions=PROMPT,
+                            user_input=user_prompt,
+                            tools=support_tools,
+                            decision_tool_name=_SUPPORT_DECISION_TOOL_NAME,
+                            lookup_handlers=support_lookup_handlers,
+                            max_output_tokens=2000 if repro_offered else 700,
+                            timeout=60.0 if repro_offered else 30.0,
+                            metadata=metadata,
+                            max_lookup_rounds=lookup_rounds,
+                            responses_fn=responses_fn,
+                        )
+                        if resp_id:
+                            answer_span.set_attribute("support.response_id", resp_id)
+                        if isinstance(decision_dict, dict) and "action" in decision_dict:
+                            parsed = decision_dict
+                            raw = json.dumps(decision_dict, ensure_ascii=False)
+                        else:
+                            raw = raw_text or ""
+                    else:
+                        raw = complete(PROMPT, user_prompt)
+                except Exception as error:
+                    logging.warning("Support agent LLM call failed: %s", error)
+                    outcome = SupportOutcome(
+                        action="silent",
+                        reason="llm_error",
+                        repro_runs=repro_state["runs"],
+                        repro_outcome=repro_state["outcome"],
+                        repro_reproduced=repro_state["reproduced"],
+                        repro_fix_verified=repro_state["fix_verified"],
+                        repro_duration_seconds=repro_state["duration_seconds"],
+                        repro_cost_usd=repro_state["cost_usd"],
+                        repro_backend=repro_state["backend"],
+                    )
+                    answer_span.set_attributes({
+                        "support.outcome": outcome.action,
+                        "support.skip_reason": outcome.reason,
+                        "support.cost_usd": round(cost_tracker.cost_usd, 6),
+                        "support.repro.runs": repro_state["runs"],
+                        "support.repro.outcome": repro_state["outcome"],
+                    })
+                    answer_span.set_output({"action": outcome.action, "reason": outcome.reason})
+                    span.set_attributes({
+                        "support.outcome": outcome.action,
+                        "support.skip_reason": outcome.reason,
+                        "support.posted": False,
+                        "support.cost_usd": round(cost_tracker.cost_usd, 6),
+                        "support.repro.runs": repro_state["runs"],
+                        "support.repro.outcome": repro_state["outcome"],
+                    })
+                    log_decision(
+                        "support_skipped",
+                        "Support question in channel %s skipped: %s",
+                        channel_id,
+                        outcome.reason,
+                        attributes={"support.outcome": outcome.action, "support.skip_reason": outcome.reason},
+                        level=logging.WARNING,
+                    )
+                    span.set_output({"action": outcome.action, "reason": outcome.reason})
+                    return outcome
                 answer_span.set_attributes({
-                    "support.outcome": outcome.action,
-                    "support.skip_reason": outcome.reason,
+                    "support.cost_usd": round(cost_tracker.cost_usd, 6),
+                    "support.repro.runs": repro_state["runs"],
+                    "support.repro.outcome": repro_state["outcome"],
+                    "support.repro.reproduced": repro_state["reproduced"],
+                    "support.repro.fix_verified": repro_state["fix_verified"],
+                    "support.repro.duration_seconds": repro_state["duration_seconds"],
+                    "support.repro.cost_usd": repro_state["cost_usd"],
+                    "support.repro.backend": repro_state["backend"],
                 })
-                answer_span.set_output({"action": outcome.action, "reason": outcome.reason})
-                span.set_attributes({
-                    "support.outcome": outcome.action,
-                    "support.skip_reason": outcome.reason,
-                    "support.posted": False,
+                answer_span.set_output({
+                    "raw_response": (raw or "")[:1500],
+                    "repro_runs": repro_state["runs"],
+                    "repro_outcome": repro_state["outcome"],
                 })
-                log_decision(
-                    "support_skipped",
-                    "Support question in channel %s skipped: %s",
-                    channel_id,
-                    outcome.reason,
-                    attributes={"support.outcome": outcome.action, "support.skip_reason": outcome.reason},
-                    level=logging.WARNING,
-                )
-                span.set_output({"action": outcome.action, "reason": outcome.reason})
-                return outcome
-            answer_span.set_output({"raw_response": (raw or "")[:1500]})
+            total_cost_usd = round(cost_tracker.cost_usd, 6)
+
+        repro_attrs = {
+            "support.cost_usd": total_cost_usd,
+            "support.repro.runs": repro_state["runs"],
+            "support.repro.outcome": repro_state["outcome"],
+            "support.repro.reproduced": repro_state["reproduced"],
+            "support.repro.fix_verified": repro_state["fix_verified"],
+            "support.repro.duration_seconds": repro_state["duration_seconds"],
+            "support.repro.cost_usd": repro_state["cost_usd"],
+            "support.repro.backend": repro_state["backend"],
+        }
+        span.set_attributes(repro_attrs)
 
         if parsed is None:
             parsed = _parse_model_response(raw or "")
@@ -1714,8 +1999,19 @@ def _run_support_question(
                 )
                 citations = []
             else:
-                if not strong_hits:
-                    outcome = SupportOutcome(action="silent", confidence=confidence, reason="ungrounded")
+                if not strong_hits and repro_state["runs"] == 0:
+                    outcome = SupportOutcome(
+                        action="silent",
+                        confidence=confidence,
+                        reason="ungrounded",
+                        repro_runs=repro_state["runs"],
+                        repro_outcome=repro_state["outcome"],
+                        repro_reproduced=repro_state["reproduced"],
+                        repro_fix_verified=repro_state["fix_verified"],
+                        repro_duration_seconds=repro_state["duration_seconds"],
+                        repro_cost_usd=repro_state["cost_usd"],
+                        repro_backend=repro_state["backend"],
+                    )
                     span.set_attributes({
                         "support.outcome": outcome.action,
                         "support.skip_reason": outcome.reason,
@@ -1731,16 +2027,23 @@ def _run_support_question(
                     )
                     span.set_output({"action": outcome.action, "reason": outcome.reason})
                     return outcome
-                reply_text = format_support_reply(str(parsed.get("reply") or ""), cited_urls=citations)
-                action = "reply"
-                visible_urls = list(
-                    dict.fromkeys(
-                        normalize_doc_url(u)
-                        for u in _DOCS_URL_RE.findall(reply_text)
-                        if normalize_doc_url(u)
+                if repro_state["runs"] == 0 and _UNVERIFIED_REPRO_CLAIM_RE.search(raw_reply_str):
+                    action = "flag_maintainer"
+                    reply_text = format_support_reply(
+                        "i haven't reproduced this in a sandbox yet, flagging a maintainer to take a look."
                     )
-                )
-                citations = visible_urls
+                    citations = []
+                else:
+                    reply_text = format_support_reply(str(parsed.get("reply") or ""), cited_urls=citations)
+                    action = "reply"
+                    visible_urls = list(
+                        dict.fromkeys(
+                            normalize_doc_url(u)
+                            for u in _DOCS_URL_RE.findall(reply_text)
+                            if normalize_doc_url(u)
+                        )
+                    )
+                    citations = visible_urls
         else:
             # Plain-text response fallback (preserves compatibility with simple test doubles).
             fallback_url = normalize_doc_url(strong_hits[0].doc.url) if strong_hits else ""
@@ -1833,6 +2136,13 @@ def _run_support_question(
             citations=tuple(citations),
             posted=posted,
             posted_message_id=posted_message_id,
+            repro_runs=repro_state["runs"],
+            repro_outcome=repro_state["outcome"],
+            repro_reproduced=repro_state["reproduced"],
+            repro_fix_verified=repro_state["fix_verified"],
+            repro_duration_seconds=repro_state["duration_seconds"],
+            repro_cost_usd=repro_state["cost_usd"],
+            repro_backend=repro_state["backend"],
         )
         span.set_attributes({
             "support.outcome": outcome.action,
@@ -1841,16 +2151,20 @@ def _run_support_question(
             "support.citations": list(outcome.citations),
             "support.posted": outcome.posted,
             "support.posted_message_id": posted_message_id,
+            **repro_attrs,
         })
         event_name = "support_flagged_maintainer" if outcome.action == "flag_maintainer" else "support_answered"
         log_decision(
             event_name,
-            "Support agent %s in channel %s (confidence=%.2f posted=%s citations=%d)",
+            "Support agent %s in channel %s (confidence=%.2f posted=%s citations=%d repro_runs=%d repro_outcome=%s cost=$%.4f)",
             outcome.action,
             channel_id,
             outcome.confidence,
             outcome.posted,
             len(outcome.citations),
+            outcome.repro_runs,
+            outcome.repro_outcome or "none",
+            total_cost_usd,
             attributes={
                 "discord.channel_id": str(channel_id),
                 "support.outcome": outcome.action,
@@ -1858,6 +2172,7 @@ def _run_support_question(
                 "support.citations": list(outcome.citations),
                 "support.posted": outcome.posted,
                 "support.posted_message_id": posted_message_id,
+                **repro_attrs,
             },
         )
         span.set_output(
@@ -1868,6 +2183,10 @@ def _run_support_question(
                 "posted": outcome.posted,
                 "posted_message_id": posted_message_id,
                 "reply": outcome.reply[:500],
+                "repro_runs": outcome.repro_runs,
+                "repro_outcome": outcome.repro_outcome,
+                "repro_reproduced": outcome.repro_reproduced,
+                "repro_fix_verified": outcome.repro_fix_verified,
             }
         )
         return outcome
@@ -1882,6 +2201,7 @@ def handle_routed_message(
     kb: LiteLLMKnowledgeBase | None = None,
     complete=None,
     responses_fn=None,
+    repro_runner=None,
     poster=None,
     route_info: dict | None = None,
 ) -> SupportOutcome:
@@ -1907,6 +2227,7 @@ def handle_routed_message(
         kb=kb,
         complete=complete,
         responses_fn=responses_fn,
+        repro_runner=repro_runner,
         poster=poster,
         route_info=route_info,
         guild_id=str(message.get("guild_id") or getattr(config, "discord_guild_id", None) or "") or None,

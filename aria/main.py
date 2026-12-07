@@ -339,22 +339,30 @@ def start_contributor_roles(config):
                 config.e2e_snapshot_time,
                 config.e2e_sweep_interval_seconds,
             )
+    repro_mode = (
+        f"repro={config.support_repro_backend} (render_key={'set' if config.render_api_key else 'unset'}, max_runs={config.support_repro_max_runs})"
+        if config.support_repro_enabled
+        else "repro=disabled"
+    )
     if config.support_agent_channel_ids:
         logging.info(
-            "Support agent is on for allowlisted channels %s (KB refresh every %dh).",
+            "Support agent is on for allowlisted channels %s (KB refresh every %dh, %s).",
             ", ".join(config.support_agent_channel_ids),
             config.support_kb_refresh_hours,
+            repro_mode,
         )
     elif config.support_agent_exclude_channel_ids:
         logging.info(
-            "Support agent is on for all readable guild channels/threads except %s (KB refresh every %dh).",
+            "Support agent is on for all readable guild channels/threads except %s (KB refresh every %dh, %s).",
             ", ".join(config.support_agent_exclude_channel_ids),
             config.support_kb_refresh_hours,
+            repro_mode,
         )
     else:
         logging.info(
-            "Support agent is on for all readable guild channels/threads (KB refresh every %dh).",
+            "Support agent is on for all readable guild channels/threads (KB refresh every %dh, %s).",
             config.support_kb_refresh_hours,
+            repro_mode,
         )
     if config.contributor_roles_enabled:
         if not config.roles_announce_enabled:
