@@ -44,20 +44,27 @@ DEFAULT_HTTP_TIMEOUT_SECONDS = 8.0
 DEFAULT_MAX_EXAMPLES = 3
 DEFAULT_TOKEN_BUDGET = 1500
 
-# Cases Aria writes itself from the real outcomes of PRs it reviewed (merged clean, reverted,
-# hotfixed). Header: ``[source: outcome-auto <date> label=<label> outcome=<outcome>]``.
+# Cases Aria writes itself from PR comment/review outcomes and review-quality defects.
+# Header: ``[source: outcome-auto <date> label=<label> outcome=<outcome>]``.
+# Legacy outcome slugs (merged_clean, reverted, fixed_after_review, closed_unmerged) stay
+# matched for backward compatibility with existing dataset cases.
 OUTCOME_SOURCE_PREFIX = "outcome-auto"
 OUTCOME_CASE_ID_RE = re.compile(
-    r"^oc-([1-9][0-9]*)-(merged_clean|reverted|fixed_after_review|closed_unmerged)$"
+    r"^oc-([1-9][0-9]*)-("
+    r"merged_clean|reverted|fixed_after_review|closed_unmerged|"
+    r"human_missed_issue|human_confirmed|human_disputed|empty_review"
+    r")$"
 )
 LABEL_CORRECT_APPROVAL = "correct_approval"
 LABEL_CORRECT_CATCH = "correct_catch"
 LABEL_FALSE_POSITIVE = "false_positive"
 LABEL_MISSED_ISSUE = "missed_issue"
+LABEL_EMPTY_REVIEW = "empty_review"
 LABEL_WEAK_SIGNAL = "weak_signal"
 # Retrieval multiplier: lessons from mistakes teach more than confirmations.
 OUTCOME_LABEL_WEIGHTS: dict[str, float] = {
     LABEL_MISSED_ISSUE: 1.35,
+    LABEL_EMPTY_REVIEW: 1.30,
     LABEL_FALSE_POSITIVE: 1.25,
     LABEL_CORRECT_CATCH: 1.10,
     LABEL_CORRECT_APPROVAL: 1.0,

@@ -1,24 +1,23 @@
-"""Outcome-based self-improvement: label Aria's past reviews with what really happened.
+"""Outcome-based self-improvement: label Aria's past reviews from human PR comments and follow-up.
 
-For every PR Aria reviewed, this watches the real outcome on GitHub (read-only):
+Merge/close state is intentionally NOT a labeling signal (OSS PRs may remain unmerged for long
+stretches regardless of review quality). Instead, for every PR Aria reviewed, this watches
+read-only GitHub PR activity:
 
-* merged and not reverted or hot-fixed for ``OUTCOME_LEARNING_MIN_AGE_DAYS`` -> ``merged_clean``
-* a later merged ``Revert "..."`` PR that references it                       -> ``reverted``
-* a later merged follow-up fix PR that references it                          -> ``fixed_after_review``
-* closed without merging                                                      -> ``closed_unmerged`` (weak)
+* Aria posted ``needs work`` / ``doesn't meet our standards`` with no code-grounded findings
+  -> ``empty_review`` (defect label ``empty_review`` regardless of comments)
+* A human reviewer raises an issue Aria missed -> ``human_missed_issue`` (``missed_issue``)
+* A human agrees with or repeats Aria's finding (including inline threads on the same file/lines),
+  or the contributor fixes the flagged lines (via comment or follow-up commits) -> ``human_confirmed``
+  (``correct_catch`` when Aria flagged issues, ``correct_approval`` when Aria approved and a human
+  confirmed)
+* A maintainer or contributor disputes Aria's finding with no fix -> ``human_disputed`` (``false_positive``)
+* No human comments or contributor follow-up yet -> ``pending`` (not labelled)
 
-and compares that with Aria's verdict and findings to produce one labelled case per PR and
-outcome in the Lens dataset ``aria-pr-review-cases``:
-
-* ``correct_approval`` - looks good, and the PR stayed clean
-* ``correct_catch``    - needs work, and the author fixed the cited lines or it was reverted/hot-fixed
-* ``false_positive``   - needs work, but it merged clean without touching the cited lines
-* ``missed_issue``     - looks good (or nothing concrete raised), but it was reverted/hot-fixed
-
-Cases carry ``[source: outcome-auto ...]`` and are retrieved by ``review_examples`` like any other
-reference example (lessons from mistakes are weighted higher). Nobody has to confirm anything: no
-maintainer gating, no Discord reaction, no slash command. Delivery reuses the durable SQLite
-``feedback_queue`` + ``flush_feedback_queue`` path, so Lens outages never lose a case.
+Bot comments (including Aria's own and other review/CI bots) are ignored. Cases carry
+``[source: outcome-auto ...]`` and reuse ``oc-<pr>-<outcome>`` IDs in the Lens dataset
+``aria-pr-review-cases``. Delivery reuses the durable SQLite ``feedback_queue`` +
+``flush_feedback_queue`` path, so Lens outages never lose a case.
 """
 
 from __future__ import annotations
@@ -28,17 +27,26 @@ import logging
 import os
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from aria.core.api import GITHUB_API, fetch_commit_compare, fetch_pull_files_detail, fetch_pull_request, github_get_json
+from aria.core.api import (
+    GITHUB_API,
+    fetch_commit_compare,
+    fetch_pull_files_detail,
+    fetch_pull_request,
+    fetch_pull_reviews,
+    github_get_json,
+)
 from aria.core.config import Config
 from aria.core.schedule import UTC, iso, parse_time
 from aria.core.store import Store
+from aria.pr_review.citations import is_gate_status
 from aria.pr_review.review_examples import (
     KIND_PR_REVIEW,
     LABEL_CORRECT_APPROVAL,
     LABEL_CORRECT_CATCH,
+    LABEL_EMPTY_REVIEW,
     LABEL_FALSE_POSITIVE,
     LABEL_MISSED_ISSUE,
     LABEL_WEAK_SIGNAL,
@@ -60,31 +68,125 @@ from aria.pr_review.reviews import (
 
 log = logging.getLogger(__name__)
 
-OUTCOME_MERGED_CLEAN = "merged_clean"
-OUTCOME_REVERTED = "reverted"
-OUTCOME_FIXED_AFTER_REVIEW = "fixed_after_review"
-OUTCOME_CLOSED_UNMERGED = "closed_unmerged"
+OUTCOME_HUMAN_MISSED_ISSUE = "human_missed_issue"
+OUTCOME_HUMAN_CONFIRMED = "human_confirmed"
+OUTCOME_HUMAN_DISPUTED = "human_disputed"
+OUTCOME_EMPTY_REVIEW = "empty_review"
 
 DEFAULT_POLL_SECONDS = 3600
-DEFAULT_MIN_AGE_DAYS = 7
 DEFAULT_WATCH_DAYS = 30
 DEFAULT_MAX_PRS_PER_POLL = 8
 PENDING_RECHECK_HOURS = 6
 WATCH_RECHECK_HOURS = 24
 ERROR_RECHECK_HOURS = 1
 HUNK_LINE_SLACK = 3
+INLINE_LINE_SLACK = 6
 MAX_EXPECTED_CHARS = 1400
 MAX_INPUT_HUNK_CHARS = 3500
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
-_REVERT_TITLE_RE = re.compile(r"^\s*revert\b", re.IGNORECASE)
-_FIX_WORDS_RE = re.compile(
-    r"\b(?:fix(?:es|ed)?|hotfix|regression|follow[- ]?up|restore[sd]?|repair(?:s|ed)?|patch)\b", re.IGNORECASE
-)
-_RELATION_WORDS = (
-    r"(?:follow[- ]?up|regress\w*|introduced|caused|broke|broken|hotfix|fix(?:es|ed)?|restor\w*|repair\w*)"
-)
+_FILE_PATH_RE = re.compile(r"\b[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9_+-]{1,12}\b")
 _RATE_LIMIT_MARKERS = ("HTTP 403", "HTTP 429")
+
+_KNOWN_BOT_LOGINS = frozenset({
+    "aria",
+    "aria-bot",
+    "litellm-bot",
+    "litellm-aria",
+    "litellm-contributor-bot",
+    "greptile",
+    "greptile-apps",
+    "veria",
+    "coderabbitai",
+    "copilot",
+    "copilot-pull-request-reviewer",
+    "cursor",
+    "bugbot",
+    "ellipsis",
+    "ellipsis-dev",
+    "sourcery-ai",
+    "codecov",
+    "github-actions",
+    "dependabot",
+    "renovate",
+    "vercel",
+    "netlify",
+    "claude",
+    "devin-ai-integration",
+    "linear",
+    "mergify",
+    "pre-commit-ci",
+})
+
+_DISPUTE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"false\s+positive"
+    r"|not\s+(?:a\s+)?(?:bug|issue|problem|defect)"
+    r"|disagree(?:\s+with)?"
+    r"|incorrect(?:ly)?(?:\s+flagged)?"
+    r"|wrong\s+about"
+    r"|misread(?:s|ing)?"
+    r"|intentional(?:ly)?|intended\s+behavio(?:u)?r|working\s+as\s+intended|by\s+design"
+    r"|already\s+(?:handled|guarded|covered|checked|tested)"
+    r"|no\s+need\s+to\s+change|not\s+needed|doesn'?t\s+apply|not\s+applicable"
+    r"|won'?t\s+change|keeping\s+(?:this|it)\s+as\s+is|actually\s+safe"
+    r"|aria\s+(?:is\s+wrong|got\s+this\s+wrong|misunderstood)"
+    r"|that'?s\s+fine\s+as\s+is|this\s+is\s+fine\s+as\s+is"
+    r")\b"
+)
+
+_AGREE_RE = re.compile(
+    r"(?i)(?:"
+    r"\bgood\s+catch\b|\bgreat\s+catch\b|\bnice\s+catch\b"
+    r"|\bagree(?:d|ing)?\b|\bsecond(?:ing)?\s+(?:this|aria)\b|\becho(?:ing)?\b"
+    r"|\bsame\s+(?:issue|concern|bug|finding)\b"
+    r"|\baria\s+(?:is\s+right|caught|flagged|nailed)\b"
+    r"|\bvalid\s+point\b|\bspot\s+on\b|\balso\s+noticed\b"
+    r"|\bconfirm(?:ed|ing)?\s+(?:this|the)\b"
+    r"|(?:^|\s)\+1(?:\s|$|[.!])"
+    r")"
+)
+
+_FIX_ACK_RE = re.compile(
+    r"(?i)\b(?:"
+    r"fixed(?:\s+(?:in|this|it|both|all|the))?"
+    r"|addressed(?:\s+(?:in|this|it|all|the))?"
+    r"|resolved(?:\s+(?:in|this|it))?"
+    r"|pushed\s+(?:a\s+)?fix"
+    r"|updated\s+(?:to\s+fix|per\s+review|the\s+code|it|this)"
+    r"|good\s+catch"
+    r"|thanks[,!]?\s+(?:fixed|updated|addressed|done)"
+    r"|done[,!.]?\s*(?:pushed|updated|fixed)?"
+    r")\b"
+)
+
+_APPROVE_COMMENT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"lgtm|looks\s+good(?:\s+to\s+me)?|ship\s+it|approved|clean\s+pr|no\s+issues\s+found"
+    r")\b"
+)
+
+_ISSUE_RAISING_RE = re.compile(
+    r"(?i)\b(?:"
+    r"bug|broken|breaks|crash(?:es|ing)?|leak(?:s|ing)?|security|vulnerab\w+|race\s+condition"
+    r"|missing\s+tests?|needs?\s+(?:work|a\s+fix|fixing|to\s+be\s+fixed)"
+    r"|please\s+(?:fix|remove|change|update|handle|guard|add\s+a?\s*test)"
+    r"|should\s+(?:not|never|raise|return|handle|check|validate)"
+    r"|doesn'?t\s+(?:handle|work|check|validate)|will\s+(?:fail|break|crash|overwrite|drop)"
+    r"|regression|injection|unsafe|unhandled|deadlock|memory\s+leak|blocking|blocker"
+    r"|wrong\s+(?:type|key|path|status|value|behavior|behaviour)"
+    r"|bypass(?:es|ing)?|unauthenticated|overwrit(?:es|ing)"
+    r")\b"
+)
+
+_STOP_TOKENS = frozenset({
+    "the", "and", "for", "with", "this", "that", "from", "into", "your", "have", "has",
+    "are", "was", "were", "will", "would", "should", "could", "not", "but", "can", "you",
+    "they", "them", "their", "our", "its", "all", "any", "when", "where", "what", "which",
+    "also", "just", "only", "more", "some", "than", "then", "there", "here", "does", "did",
+    "done", "make", "made", "been", "being", "about", "after", "before", "between", "line",
+    "file", "code", "change", "changes", "issue", "please", "thanks", "thank", "review",
+})
 
 
 def outcome_learning_enabled() -> bool:
@@ -129,25 +231,26 @@ class ReviewRecord:
 
 
 @dataclass(frozen=True)
-class RelatedPR:
-    number: int
-    title: str
-    url: str
-    merged_at: str
+class CommentEvidence:
+    """One sanitized human comment/review excerpt that drove an outcome decision."""
+
+    author: str
+    source: str  # "review" | "inline_comment" | "issue_comment" | "contributor_commit"
+    body: str
+    path: str = ""
+    line: int | None = None
+    state: str = ""
 
 
 @dataclass(frozen=True)
 class OutcomeDecision:
-    """The real-world outcome of a reviewed PR; ``outcome == ""`` means still undecided."""
+    """The comment- or defect-derived outcome of a reviewed PR; ``outcome == ""`` means pending."""
 
     outcome: str = ""
-    related: RelatedPR | None = None
-    merged_at: str = ""
     final: bool = False
     next_check: datetime | None = None
-    age_days: float = 0.0
     detail: str = ""
-    landed_via: RelatedPR | None = None  # closed unmerged, but the change landed through this merged PR
+    evidence: tuple[CommentEvidence, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -164,210 +267,94 @@ class OutcomeFetchers:
     """Read-only GitHub accessors, injectable for offline tests and dry runs."""
 
     pull: Callable[[str, int], dict]
-    timeline: Callable[[str, int], list[dict]]
     files: Callable[[str, int], list[dict]]
     compare: Callable[[str, str, str], dict]
+    reviews: Callable[[str, int], list[dict]] = lambda _r, _n: []
+    review_comments: Callable[[str, int], list[dict]] = lambda _r, _n: []
+    issue_comments: Callable[[str, int], list[dict]] = lambda _r, _n: []
+
+
+def fetch_pull_review_comments(
+    repository: str, number: int, token: str | None, *, max_pages: int = 5
+) -> list[dict]:
+    """Inline review thread comments on a PR (read-only)."""
+    comments: list[dict] = []
+    for page in range(1, max_pages + 1):
+        payload = github_get_json(
+            f"{GITHUB_API}/repos/{repository}/pulls/{number}/comments?per_page=100&page={page}",
+            token,
+            pace=True,
+        )
+        if not isinstance(payload, list):
+            raise RuntimeError("GitHub returned an unexpected pull review comments response")
+        comments.extend(item for item in payload if isinstance(item, dict))
+        if len(payload) < 100:
+            break
+    return comments
+
+
+def fetch_issue_comments(
+    repository: str, number: int, token: str | None, *, max_pages: int = 5
+) -> list[dict]:
+    """Conversation comments on a PR (read-only)."""
+    comments: list[dict] = []
+    for page in range(1, max_pages + 1):
+        payload = github_get_json(
+            f"{GITHUB_API}/repos/{repository}/issues/{number}/comments?per_page=100&page={page}",
+            token,
+            pace=True,
+        )
+        if not isinstance(payload, list):
+            raise RuntimeError("GitHub returned an unexpected issue comments response")
+        comments.extend(item for item in payload if isinstance(item, dict))
+        if len(payload) < 100:
+            break
+    return comments
 
 
 def default_fetchers(token: str | None) -> OutcomeFetchers:
     return OutcomeFetchers(
         pull=lambda repo, number: fetch_pull_request(repo, number, token),
-        timeline=lambda repo, number: fetch_issue_timeline(repo, number, token),
         files=lambda repo, number: fetch_pull_files_detail(repo, number, token),
         compare=lambda repo, base, head: fetch_commit_compare(repo, base, head, token),
+        reviews=lambda repo, number: fetch_pull_reviews(repo, number, token),
+        review_comments=lambda repo, number: fetch_pull_review_comments(repo, number, token),
+        issue_comments=lambda repo, number: fetch_issue_comments(repo, number, token),
     )
 
 
-def fetch_issue_timeline(repository: str, number: int, token: str | None, *, max_pages: int = 5) -> list[dict]:
-    """Timeline events for a PR (cross-references from other PRs show reverts and fixes)."""
-    events: list[dict] = []
-    for page in range(1, max_pages + 1):
-        payload = github_get_json(
-            f"{GITHUB_API}/repos/{repository}/issues/{number}/timeline?per_page=100&page={page}",
-            token,
-            pace=True,
-        )
-        if not isinstance(payload, list):
-            raise RuntimeError("GitHub returned an unexpected timeline response")
-        events.extend(item for item in payload if isinstance(item, dict))
-        if len(payload) < 100:
-            break
-    return events
+# --- bot filtering & code-grounding checks -------------------------------------------------------
 
 
-# --- outcome detection ----------------------------------------------------------------------------
-
-
-def _mentions_pr(text: str, number: int) -> bool:
-    return re.search(rf"(?<![\w#])(?:[\w.-]+/[\w.-]+)?#{number}(?!\d)", text or "") is not None
-
-
-def _related_merged_prs(timeline: Sequence[dict], repository: str, number: int) -> list[tuple[RelatedPR, str, str]]:
-    """Merged PRs in ``repository`` that cross-reference ``number``: ``(pr, title, body)``."""
-    found: dict[int, tuple[RelatedPR, str, str]] = {}
-    repo_suffix = f"/repos/{repository}".lower()
-    for event in timeline:
-        if event.get("event") != "cross-referenced":
-            continue
-        source = event.get("source")
-        issue = source.get("issue") if isinstance(source, dict) else None
-        if not isinstance(issue, dict) or not isinstance(issue.get("pull_request"), dict):
-            continue
-        related_number = issue.get("number")
-        if not isinstance(related_number, int) or isinstance(related_number, bool) or related_number == number:
-            continue
-        if not str(issue.get("repository_url") or "").lower().endswith(repo_suffix):
-            continue
-        merged_at = str(issue["pull_request"].get("merged_at") or "")
-        if not merged_at:
-            continue
-        pr = RelatedPR(
-            number=related_number,
-            title=str(issue.get("title") or ""),
-            url=str(issue.get("html_url") or f"https://github.com/{repository}/pull/{related_number}"),
-            merged_at=merged_at,
-        )
-        found[related_number] = (pr, pr.title, str(issue.get("body") or ""))
-    return sorted(found.values(), key=lambda item: item[0].merged_at)
-
-
-def is_revert_of(title: str, body: str, number: int, merge_sha: str = "") -> bool:
-    """True when a merged PR is a revert of PR ``number`` (GitHub's revert button or by hand)."""
-    if not _REVERT_TITLE_RE.match(title or ""):
-        return False
-    if _mentions_pr(title, number):
+def is_bot_user(user: object) -> bool:
+    """True when a GitHub user object belongs to a bot (including Aria and review/CI bots)."""
+    if not isinstance(user, dict):
         return True
-    if re.search(rf"(?i)\breverts?\b[^\n]{{0,120}}(?<![\w#])(?:[\w.-]+/[\w.-]+)?#{number}(?!\d)", body or ""):
+    user_type = str(user.get("type") or "").strip().lower()
+    if user_type == "bot":
         return True
-    short = (merge_sha or "")[:7]
-    return bool(short) and re.search(rf"(?i)reverts? commit {re.escape(short)}", body or "") is not None
+    login = str(user.get("login") or "").strip().lower()
+    if not login:
+        return True
+    if login.endswith("[bot]") or login.endswith("-bot") or login.endswith("_bot"):
+        return True
+    if login in _KNOWN_BOT_LOGINS:
+        return True
+    return False
 
 
-def is_followup_fix_of(title: str, body: str, number: int) -> bool:
-    """True when a merged PR reads as a follow-up fix/hotfix for PR ``number``."""
-    if _REVERT_TITLE_RE.match(title or ""):
-        return False
-    if not _FIX_WORDS_RE.search(title or ""):
-        return False
-    pattern = rf"(?i){_RELATION_WORDS}[^\n]{{0,80}}(?<![\w#])(?:[\w.-]+/[\w.-]+)?#{number}(?!\d)"
-    return re.search(pattern, f"{title}\n{body}") is not None
-
-
-_LANDING_WORDS = (
-    r"(?:supersed\w*|replac\w*|re-?land\w*|re-?open\w*|re-?submit\w*|cherry[- ]?pick\w*|builds? on|built on|"
-    r"based on|carr(?:y|ies|ied) over|tak(?:es|ing|en) over|continu\w+|credited? (?:to|in)|co-?authored)"
-)
-
-
-def is_landing_of(title: str, body: str, number: int) -> bool:
-    """True when a merged PR re-lands (supersedes, builds on, cherry-picks) closed PR ``number``."""
-    if _REVERT_TITLE_RE.match(title or ""):
-        return False
-    pattern = rf"(?i){_LANDING_WORDS}[^\n]{{0,80}}(?<![\w#])(?:[\w.-]+/[\w.-]+)?#{number}(?!\d)"
-    return re.search(pattern, f"{title}\n{body}") is not None
-
-
-def assess_outcome(
-    pull: dict,
-    timeline: Sequence[dict],
-    *,
-    repository: str,
-    now: datetime,
-    min_age_days: int = DEFAULT_MIN_AGE_DAYS,
-    watch_days: int = DEFAULT_WATCH_DAYS,
-) -> OutcomeDecision:
-    """Decide the outcome of a PR from its GitHub state and cross-references (pure, no network)."""
-    number = int(pull.get("number") or 0)
-    if not pull.get("merged"):
-        if str(pull.get("state") or "") == "closed":
-            landed = next(
-                (pr for pr, title, body in _related_merged_prs(timeline, repository, number) if is_landing_of(title, body, number)),
-                None,
-            )
-            return OutcomeDecision(
-                outcome=OUTCOME_CLOSED_UNMERGED,
-                final=landed is None,
-                landed_via=landed,
-                detail=f"closed without merging at {pull.get('closed_at') or 'unknown time'}"
-                + (f"; the change landed via #{landed.number}" if landed else ""),
-            )
-        return OutcomeDecision(next_check=now + timedelta(hours=PENDING_RECHECK_HOURS), detail="still open")
-
-    merged_at_raw = str(pull.get("merged_at") or "")
-    merged_at = parse_time(merged_at_raw) if merged_at_raw else now
-    age_days = max(0.0, (now - merged_at).total_seconds() / 86400.0)
-    merge_sha = str(pull.get("merge_commit_sha") or "")
-    related = _related_merged_prs(timeline, repository, number)
-    window_end = merged_at + timedelta(days=watch_days)
-
-    for pr, title, body in related:
-        if parse_time(pr.merged_at) >= merged_at and is_revert_of(title, body, number, merge_sha):
-            return OutcomeDecision(
-                outcome=OUTCOME_REVERTED,
-                related=pr,
-                merged_at=merged_at_raw,
-                final=True,
-                age_days=age_days,
-                detail=f"reverted by #{pr.number}",
-            )
-    for pr, title, body in related:
-        when = parse_time(pr.merged_at)
-        if merged_at <= when <= window_end and is_followup_fix_of(title, body, number):
-            return OutcomeDecision(
-                outcome=OUTCOME_FIXED_AFTER_REVIEW,
-                related=pr,
-                merged_at=merged_at_raw,
-                final=True,
-                age_days=age_days,
-                detail=f"follow-up fix #{pr.number}",
-            )
-
-    if age_days >= min_age_days:
-        final = age_days >= watch_days
-        return OutcomeDecision(
-            outcome=OUTCOME_MERGED_CLEAN,
-            merged_at=merged_at_raw,
-            final=final,
-            next_check=None if final else now + timedelta(hours=WATCH_RECHECK_HOURS),
-            age_days=age_days,
-            detail=f"merged {age_days:.0f}d ago, no revert or follow-up fix found",
-        )
-    wake = min(merged_at + timedelta(days=min_age_days, minutes=1), now + timedelta(hours=PENDING_RECHECK_HOURS))
-    return OutcomeDecision(
-        merged_at=merged_at_raw,
-        next_check=max(wake, now + timedelta(minutes=5)),
-        age_days=age_days,
-        detail=f"merged {age_days:.1f}d ago; waiting for {min_age_days}d",
-    )
-
-
-def resolve_decision(
-    pull: dict,
-    fetchers: OutcomeFetchers,
-    *,
-    repository: str,
-    now: datetime,
-    min_age_days: int = DEFAULT_MIN_AGE_DAYS,
-    watch_days: int = DEFAULT_WATCH_DAYS,
-) -> OutcomeDecision:
-    """``assess_outcome`` plus the lookups it needs; follows a closed PR to the PR that re-landed it.
-
-    Maintainers often close a contributor PR and merge a staff PR that supersedes it. The outcome
-    of the PR that actually shipped (reverted, hot-fixed, clean) is then the outcome of the change.
-    """
-    number = int(pull.get("number") or 0)
-    timeline = fetchers.timeline(repository, number) if (pull.get("merged") or pull.get("state") == "closed") else []
-    kwargs = {"repository": repository, "now": now, "min_age_days": min_age_days, "watch_days": watch_days}
-    decision = assess_outcome(pull, timeline, **kwargs)
-    if decision.outcome != OUTCOME_CLOSED_UNMERGED or decision.landed_via is None:
-        return decision
-    landed = decision.landed_via
-    landing_pull = fetchers.pull(repository, landed.number)
-    effective = assess_outcome(landing_pull, fetchers.timeline(repository, landed.number), **kwargs)
-    return replace(effective, landed_via=landed, detail=f"landed via #{landed.number}; {effective.detail}")
-
-
-# --- did the author address Aria's findings? -------------------------------------------------------
+def is_bot_comment(item: object) -> bool:
+    """True when a GitHub review or comment should be ignored as bot-authored."""
+    if not isinstance(item, dict):
+        return True
+    if is_bot_user(item.get("user")):
+        return True
+    app = item.get("performed_via_github_app")
+    if isinstance(app, dict) and app.get("slug"):
+        slug = str(app.get("slug") or "").strip().lower()
+        if any(bot in slug for bot in ("bot", "aria", "greptile", "coderabbit", "copilot", "veria", "cursor")):
+            return True
+    return False
 
 
 def _norm_path(path: object) -> str:
@@ -379,12 +366,27 @@ def _paths_match(a: str, b: str) -> bool:
     return bool(a and b) and (a == b or a.endswith("/" + b) or b.endswith("/" + a))
 
 
-def issues_addressed(issues: Sequence[dict], compare_files: Sequence[dict]) -> tuple[bool, ...]:
-    """Per issue: did commits after the review change the cited path (and the cited lines)?
+def has_code_grounded_findings(issues: Sequence[dict]) -> bool:
+    """True when ``issues`` contains at least one concrete code/file finding (not gate status only)."""
+    for issue in issues or ():
+        if not isinstance(issue, dict):
+            continue
+        path = _norm_path(issue.get("path"))
+        summary = str(issue.get("summary") or issue.get("text") or "").strip()
+        if summary and is_gate_status(summary) and not path:
+            continue
+        if path and not is_gate_status(path):
+            return True
+        if summary and not is_gate_status(summary) and _FILE_PATH_RE.search(summary):
+            return True
+    return False
 
-    ``compare_files`` come from ``compare/<reviewed>...<merged head>``, so the old side of every
-    hunk uses the line numbers of the version Aria reviewed.
-    """
+
+# --- did the author address Aria's findings? -------------------------------------------------------
+
+
+def issues_addressed(issues: Sequence[dict], compare_files: Sequence[dict]) -> tuple[bool, ...]:
+    """Per issue: did commits after the review change the cited path (and the cited lines)?"""
     result: list[bool] = []
     for issue in issues:
         path = _norm_path(issue.get("path"))
@@ -408,38 +410,429 @@ def issues_addressed(issues: Sequence[dict], compare_files: Sequence[dict]) -> t
     return tuple(result)
 
 
+# --- comment signal classification ---------------------------------------------------------------
+
+
+def _parse_optional_time(raw: object) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return parse_time(text)
+    except ValueError:
+        return None
+
+
+def _tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9_]{3,}", (text or "").lower())
+        if tok not in _STOP_TOKENS
+    }
+
+
+def _comment_line(item: dict) -> int | None:
+    for key in ("line", "original_line", "position"):
+        val = item.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return None
+
+
+def _comment_overlaps_issues(
+    *,
+    body: str,
+    issues: Sequence[dict],
+    path: str = "",
+    line: int | None = None,
+) -> bool:
+    """True when an inline or general comment targets the same file/lines or topic Aria flagged."""
+    if not issues:
+        return False
+    norm_comment_path = _norm_path(path)
+    if norm_comment_path:
+        for issue in issues:
+            issue_path = _norm_path(issue.get("path"))
+            if not _paths_match(norm_comment_path, issue_path):
+                continue
+            issue_line = issue.get("line") if isinstance(issue.get("line"), int) else None
+            if line is None or issue_line is None:
+                return True
+            if abs(line - issue_line) <= INLINE_LINE_SLACK:
+                return True
+        return False
+
+    lowered = (body or "").lower()
+    body_tokens = _tokens(lowered)
+    for issue in issues:
+        issue_path = _norm_path(issue.get("path"))
+        basename = issue_path.rsplit("/", 1)[-1].lower() if issue_path else ""
+        if issue_path and issue_path.lower() in lowered:
+            return True
+        if basename and len(basename) >= 5 and basename in lowered:
+            return True
+        summary = str(issue.get("summary") or issue.get("text") or "")
+        issue_tokens = _tokens(summary)
+        if len(issue_tokens & body_tokens) >= 3:
+            return True
+    return False
+
+
+def _is_dispute_comment(body: str) -> bool:
+    return bool(_DISPUTE_RE.search(body or ""))
+
+
+def _is_agreement_comment(body: str) -> bool:
+    return bool(_AGREE_RE.search(body or ""))
+
+
+def _is_fix_comment(body: str) -> bool:
+    return bool(_FIX_ACK_RE.search(body or ""))
+
+
+def _is_issue_raising_text(body: str) -> bool:
+    return bool(_ISSUE_RAISING_RE.search(body or ""))
+
+
+def _is_approve_text(body: str) -> bool:
+    return bool(_APPROVE_COMMENT_RE.search(body or "")) and not _is_issue_raising_text(body)
+
+
+def assess_outcome(
+    record: ReviewRecord,
+    *,
+    pull: dict,
+    reviews: Sequence[dict] = (),
+    review_comments: Sequence[dict] = (),
+    issue_comments: Sequence[dict] = (),
+    addressed: Sequence[bool] | None = None,
+    now: datetime,
+    watch_days: int = DEFAULT_WATCH_DAYS,
+) -> OutcomeDecision:
+    """Decide the outcome of Aria's review from PR comments, follow-up commits, and review defects.
+
+    Never uses PR merged or closed state as a labeling condition.
+    """
+    vclass = record.verdict_class
+    if not vclass:
+        return OutcomeDecision(
+            next_check=now + timedelta(hours=PENDING_RECHECK_HOURS),
+            detail=f"unrecognised verdict {record.verdict!r}",
+        )
+
+    # Defect check: a reject verdict with zero code-grounded findings is always a defect,
+    # regardless of whether any human has commented yet.
+    if vclass == "reject" and not has_code_grounded_findings(record.issues):
+        return OutcomeDecision(
+            outcome=OUTCOME_EMPTY_REVIEW,
+            final=True,
+            detail="needs-work review had no code-grounded findings",
+        )
+
+    reviewed_dt = _parse_optional_time(record.reviewed_at)
+    review_age_days = max(0.0, (now - reviewed_dt).total_seconds() / 86400.0) if reviewed_dt else 0.0
+    final_if_labelled = review_age_days >= watch_days
+    watch_next = None if final_if_labelled else now + timedelta(hours=WATCH_RECHECK_HOURS)
+
+    pr_author = str((pull.get("user") or {}).get("login") or "").strip().lower()
+
+    human_agreements: list[CommentEvidence] = []
+    human_disputes: list[CommentEvidence] = []
+    human_missed: list[CommentEvidence] = []
+    human_approvals: list[CommentEvidence] = []
+    contributor_fixes: list[CommentEvidence] = []
+    contributor_disputes: list[CommentEvidence] = []
+    saw_human_activity = False
+
+    def _after_review(ts_raw: object) -> bool:
+        if reviewed_dt is None:
+            return True
+        ts = _parse_optional_time(ts_raw)
+        return ts is None or ts >= reviewed_dt
+
+    # 1. PR reviews (/pulls/{n}/reviews)
+    for rev in reviews or ():
+        if is_bot_comment(rev):
+            continue
+        user = rev.get("user") if isinstance(rev.get("user"), dict) else {}
+        login = str(user.get("login") or "").strip()
+        state = str(rev.get("state") or "").strip().upper()
+        body = str(rev.get("body") or "").strip()
+        if state == "PENDING" or (not body and state not in {"APPROVED", "CHANGES_REQUESTED"}):
+            continue
+        is_author = login.lower() == pr_author and bool(pr_author)
+        if is_author:
+            if not _after_review(rev.get("submitted_at")):
+                continue
+            saw_human_activity = True
+            ev = CommentEvidence(author=login, source="review", body=body, state=state)
+            if _is_dispute_comment(body):
+                contributor_disputes.append(ev)
+            elif _is_fix_comment(body):
+                contributor_fixes.append(ev)
+            continue
+
+        saw_human_activity = True
+        ev = CommentEvidence(author=login, source="review", body=body or state, state=state)
+        overlaps = _comment_overlaps_issues(body=body, issues=record.issues)
+        if _is_dispute_comment(body):
+            human_disputes.append(ev)
+        elif state == "CHANGES_REQUESTED":
+            if vclass == "reject" and (overlaps or _is_agreement_comment(body)):
+                human_agreements.append(ev)
+            else:
+                human_missed.append(ev)
+        elif state == "APPROVED":
+            human_approvals.append(ev)
+        elif body:
+            if vclass == "reject" and (_is_agreement_comment(body) or (overlaps and _is_issue_raising_text(body))):
+                human_agreements.append(ev)
+            elif _is_issue_raising_text(body):
+                human_missed.append(ev)
+            elif _is_approve_text(body):
+                human_approvals.append(ev)
+
+    # 2. Inline review thread comments (/pulls/{n}/comments)
+    for comment in review_comments or ():
+        if is_bot_comment(comment):
+            continue
+        user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+        login = str(user.get("login") or "").strip()
+        body = str(comment.get("body") or "").strip()
+        if not body:
+            continue
+        path = _norm_path(comment.get("path"))
+        line = _comment_line(comment)
+        overlaps = _comment_overlaps_issues(body=body, issues=record.issues, path=path, line=line)
+        is_author = login.lower() == pr_author and bool(pr_author)
+        ev = CommentEvidence(author=login, source="inline_comment", body=body, path=path, line=line)
+
+        if is_author:
+            if not _after_review(comment.get("created_at")):
+                continue
+            saw_human_activity = True
+            if _is_dispute_comment(body):
+                contributor_disputes.append(ev)
+            elif _is_fix_comment(body):
+                contributor_fixes.append(ev)
+            continue
+
+        saw_human_activity = True
+        if _is_dispute_comment(body):
+            human_disputes.append(ev)
+        elif vclass == "reject" and (overlaps or _is_agreement_comment(body)):
+            # Inline human review comment on the same file/lines Aria flagged (and not a dispute)
+            # or explicitly agreeing with Aria confirms the finding.
+            human_agreements.append(ev)
+        elif _is_issue_raising_text(body) or (path and not _is_approve_text(body)):
+            # Non-bot inline review thread pointing at code Aria did not flag.
+            human_missed.append(ev)
+
+    # 3. PR conversation comments (/issues/{n}/comments)
+    for comment in issue_comments or ():
+        if is_bot_comment(comment):
+            continue
+        user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+        login = str(user.get("login") or "").strip()
+        body = str(comment.get("body") or "").strip()
+        if not body:
+            continue
+        is_author = login.lower() == pr_author and bool(pr_author)
+        ev = CommentEvidence(author=login, source="issue_comment", body=body)
+
+        if is_author:
+            if not _after_review(comment.get("created_at")):
+                continue
+            saw_human_activity = True
+            if _is_dispute_comment(body):
+                contributor_disputes.append(ev)
+            elif _is_fix_comment(body):
+                contributor_fixes.append(ev)
+            continue
+
+        saw_human_activity = True
+        overlaps = _comment_overlaps_issues(body=body, issues=record.issues)
+        if _is_dispute_comment(body):
+            human_disputes.append(ev)
+        elif vclass == "reject" and (_is_agreement_comment(body) or (overlaps and _is_issue_raising_text(body))):
+            human_agreements.append(ev)
+        elif _is_issue_raising_text(body):
+            human_missed.append(ev)
+        elif _is_approve_text(body):
+            human_approvals.append(ev)
+
+    commits_touched_flagged = bool(addressed and any(addressed))
+
+    if vclass == "approve":
+        if human_missed:
+            return OutcomeDecision(
+                outcome=OUTCOME_HUMAN_MISSED_ISSUE,
+                final=final_if_labelled,
+                next_check=watch_next,
+                detail=f"human reviewer raised {len(human_missed)} issue(s) after Aria approved",
+                evidence=tuple(human_missed[:4]),
+            )
+        if human_approvals:
+            return OutcomeDecision(
+                outcome=OUTCOME_HUMAN_CONFIRMED,
+                final=final_if_labelled,
+                next_check=watch_next,
+                detail=f"human reviewer confirmed approval ({human_approvals[0].author})",
+                evidence=tuple(human_approvals[:3]),
+            )
+        return OutcomeDecision(
+            next_check=now + timedelta(hours=PENDING_RECHECK_HOURS),
+            detail="no actionable human review comments yet" if saw_human_activity else "no human comments yet",
+        )
+
+    # vclass == "reject" with code-grounded findings
+    if human_agreements or commits_touched_flagged or contributor_fixes:
+        evidence_list: list[CommentEvidence] = list(human_agreements[:3]) + list(contributor_fixes[:2])
+        reasons: list[str] = []
+        if human_agreements:
+            reasons.append(f"human agreed/repeated finding ({human_agreements[0].author})")
+        if commits_touched_flagged:
+            reasons.append("contributor pushed commits touching flagged lines")
+            evidence_list.append(
+                CommentEvidence(
+                    author=pr_author or "contributor",
+                    source="contributor_commit",
+                    body="follow-up commits modified the lines Aria flagged",
+                )
+            )
+        if contributor_fixes:
+            reasons.append(f"contributor confirmed fix ({contributor_fixes[0].author})")
+        return OutcomeDecision(
+            outcome=OUTCOME_HUMAN_CONFIRMED,
+            final=final_if_labelled,
+            next_check=watch_next,
+            detail="; ".join(reasons),
+            evidence=tuple(evidence_list[:4]),
+        )
+
+    if human_disputes or contributor_disputes or human_approvals:
+        evidence_list = list(human_disputes[:3]) + list(contributor_disputes[:2]) + list(human_approvals[:2])
+        if human_disputes:
+            detail = f"human reviewer disputed Aria's finding ({human_disputes[0].author}) with no fix"
+        elif contributor_disputes:
+            detail = f"contributor disputed Aria's finding ({contributor_disputes[0].author}) with no fix"
+        else:
+            detail = f"human reviewer approved ({human_approvals[0].author}) without any fix to Aria's flagged lines"
+        return OutcomeDecision(
+            outcome=OUTCOME_HUMAN_DISPUTED,
+            final=final_if_labelled,
+            next_check=watch_next,
+            detail=detail,
+            evidence=tuple(evidence_list[:4]),
+        )
+
+    if human_missed:
+        return OutcomeDecision(
+            outcome=OUTCOME_HUMAN_MISSED_ISSUE,
+            final=final_if_labelled,
+            next_check=watch_next,
+            detail=f"human reviewer raised {len(human_missed)} unflagged issue(s) ({human_missed[0].author})",
+            evidence=tuple(human_missed[:4]),
+        )
+
+    return OutcomeDecision(
+        next_check=now + timedelta(hours=PENDING_RECHECK_HOURS),
+        detail="no actionable human review comments yet" if saw_human_activity else "no human comments yet",
+    )
+
+
+def _compute_addressed(
+    repository: str,
+    number: int,
+    record: ReviewRecord,
+    pull: dict,
+    fetchers: OutcomeFetchers,
+) -> tuple[bool, ...] | None:
+    """Check whether follow-up commits on the PR touched Aria's flagged lines (works on open PRs)."""
+    if record.verdict_class != "reject" or not record.issues:
+        return None
+    head_sha = str((pull.get("head") or {}).get("sha") or "")
+    reviewed = record.head_sha
+    if len(reviewed) != 40 or len(head_sha) != 40:
+        return None
+    if reviewed == head_sha:
+        return tuple(False for _ in record.issues)
+    try:
+        compared = fetchers.compare(repository, reviewed, head_sha)
+        return issues_addressed(record.issues, list(compared.get("files") or []))
+    except Exception as err:
+        log.info("Outcome learning: compare failed for #%s (%s)", number, err)
+        return None
+
+
+def resolve_decision(
+    pull: dict,
+    record: ReviewRecord,
+    fetchers: OutcomeFetchers,
+    *,
+    repository: str,
+    now: datetime,
+    watch_days: int = DEFAULT_WATCH_DAYS,
+) -> tuple[OutcomeDecision, tuple[bool, ...] | None]:
+    """Fetch PR comments/reviews and follow-up commit diffs (read-only) and classify the outcome."""
+    # Fast path: an empty/non-code-grounded reject review is immediately flagged as a defect
+    # without needing comments or merge status.
+    if record.verdict_class == "reject" and not has_code_grounded_findings(record.issues):
+        return (
+            OutcomeDecision(
+                outcome=OUTCOME_EMPTY_REVIEW,
+                final=True,
+                detail="needs-work review had no code-grounded findings",
+            ),
+            None,
+        )
+
+    number = int(pull.get("number") or 0)
+    reviews = fetchers.reviews(repository, number)
+    review_comments = fetchers.review_comments(repository, number)
+    issue_comments = fetchers.issue_comments(repository, number)
+    addressed = _compute_addressed(repository, number, record, pull, fetchers)
+    decision = assess_outcome(
+        record,
+        pull=pull,
+        reviews=reviews,
+        review_comments=review_comments,
+        issue_comments=issue_comments,
+        addressed=addressed,
+        now=now,
+        watch_days=watch_days,
+    )
+    return decision, addressed
+
+
 # --- labelling ---------------------------------------------------------------------------------------
 
 
 def assign_label(
     record: ReviewRecord,
     outcome: str,
-    addressed: Sequence[bool] | None,
+    addressed: Sequence[bool] | None = None,
 ) -> tuple[str, str]:
-    """Map ``(Aria's verdict, real outcome)`` to ``(label, "")`` or ``("", why it was skipped)``."""
+    """Map ``(Aria's verdict, comment/defect outcome)`` to ``(label, "")`` or ``("", skip_reason)``."""
     vclass = record.verdict_class
-    has_issues = bool(record.issues)
     if not vclass:
         return "", f"unrecognised verdict {record.verdict!r}"
-    bad = outcome in (OUTCOME_REVERTED, OUTCOME_FIXED_AFTER_REVIEW)
-    if bad:
-        if vclass == "approve" or not has_issues:
-            return LABEL_MISSED_ISSUE, ""
-        return LABEL_CORRECT_CATCH, ""
-    if outcome == OUTCOME_MERGED_CLEAN:
+    if outcome == OUTCOME_EMPTY_REVIEW:
+        return LABEL_EMPTY_REVIEW, ""
+    if outcome == OUTCOME_HUMAN_MISSED_ISSUE:
+        return LABEL_MISSED_ISSUE, ""
+    if outcome == OUTCOME_HUMAN_CONFIRMED:
         if vclass == "approve":
             return LABEL_CORRECT_APPROVAL, ""
-        if not has_issues:
-            return "", "needs-work gate with no concrete findings; nothing to learn from a clean merge"
-        if record.legacy:
-            return "", "legacy review record (first verdict and reviewed sha not recorded)"
-        if addressed is None:
-            return "", "could not compare the reviewed commit with the merged head"
-        return (LABEL_CORRECT_CATCH, "") if any(addressed) else (LABEL_FALSE_POSITIVE, "")
-    if outcome == OUTCOME_CLOSED_UNMERGED:
-        if vclass == "reject" and has_issues:
-            return LABEL_WEAK_SIGNAL, ""
-        return "", "closed without merging after an approval or gate-only review: no signal"
+        if has_code_grounded_findings(record.issues):
+            return LABEL_CORRECT_CATCH, ""
+        return LABEL_EMPTY_REVIEW, ""
+    if outcome == OUTCOME_HUMAN_DISPUTED:
+        if vclass == "reject" and has_code_grounded_findings(record.issues):
+            if addressed and any(addressed):
+                return LABEL_CORRECT_CATCH, ""
+            return LABEL_FALSE_POSITIVE, ""
+        return "", "dispute signal without concrete findings to refute"
     return "", f"unhandled outcome {outcome!r}"
 
 
@@ -493,17 +886,13 @@ def _issue_bullets(issues: Sequence[dict], *, limit: int = 4) -> str:
     return "\n".join(lines)
 
 
-def _fix_excerpt(files: Sequence[dict], *, limit_files: int = 3, limit_chars: int = 420) -> str:
-    parts: list[str] = []
-    for entry in list(files)[:limit_files]:
-        name = _norm_path(entry.get("filename"))
-        if not name:
-            continue
-        adds, dels = int(entry.get("additions") or 0), int(entry.get("deletions") or 0)
-        patch = str(entry.get("patch") or "")
-        body = _clip("\n".join(ln for ln in patch.splitlines() if ln[:1] in "+-" and ln[:3] not in ("+++", "---")), 140)
-        parts.append(f"{name} (+{adds}/-{dels})" + (f": {body}" if body else ""))
-    return _clip("; ".join(parts), limit_chars)
+def _evidence_bullets(evidence: Sequence[CommentEvidence], *, limit: int = 3) -> str:
+    lines: list[str] = []
+    for ev in list(evidence)[:limit]:
+        loc = f"{ev.path}:{ev.line}" if ev.path and ev.line else ev.path
+        prefix = f"{ev.author}" + (f" ({loc})" if loc else "")
+        lines.append(f"- {prefix}: {_clip(ev.body, 220)}")
+    return "\n".join(lines)
 
 
 def build_lesson(
@@ -515,60 +904,57 @@ def build_lesson(
     outcome: str,
     record: ReviewRecord,
     decision: OutcomeDecision,
-    addressed: Sequence[bool] | None,
-    fix_excerpt: str = "",
+    addressed: Sequence[bool] | None = None,
     focus_paths: Sequence[str] = (),
 ) -> str:
     """The "expected review" text shown to future reviews: the outcome first, then what to do about it."""
     pr_url = f"https://github.com/{repository}/pull/{number}"
     verdict = record.verdict.strip().lower()
     head = f"PR #{number} ({_clip(title, 100)}) {pr_url}."
-    related = decision.related
-    rel = ""
-    if related is not None:
-        verb = "reverted by" if outcome == OUTCOME_REVERTED else "followed by a fix in"
-        rel = f"{verb} #{related.number} ({_clip(related.title, 100)}) {related.url}"
     bullets = _issue_bullets(record.issues)
-    age = f"{decision.age_days:.0f} days"
-    if decision.landed_via is not None:
-        head += f" The PR was closed and re-landed as #{decision.landed_via.number} ({decision.landed_via.url})."
-    if label == LABEL_CORRECT_APPROVAL:
+    ev_text = _evidence_bullets(decision.evidence)
+
+    if label == LABEL_EMPTY_REVIEW:
         text = (
-            f"Correct approval. Aria said '{verdict}' on {head} It merged and was not reverted or hot-fixed "
-            f"in the {age} since. Approve small, well-tested changes like this without inventing nits."
+            f"Empty review defect. Aria said '{verdict}' on {head} with no code-grounded findings "
+            f"(only gate status or empty bullets). Always read the diff and cite concrete changed lines "
+            f"for any needs-work review, or submit looks good when the code itself is clean."
         )
-    elif label == LABEL_CORRECT_CATCH and rel:
+    elif label == LABEL_CORRECT_APPROVAL:
         text = (
-            f"Correct catch. Aria said '{verdict}' on {head} The PR was later {rel}. Issues Aria raised:\n"
-            f"{bullets or '- (no line-level findings recorded)'}\n"
-            "Raise concerns like these before merge and keep this severity."
+            f"Correct approval. Aria said '{verdict}' on {head} A human reviewer confirmed the approval "
+            f"({decision.detail}). Approve small, clean changes like this without inventing nits."
         )
     elif label == LABEL_CORRECT_CATCH:
         fixed = [i for i, ok in zip(record.issues, addressed or (), strict=False) if ok]
+        fixed_note = (
+            f" Follow-up commits touched: {_clip(_issue_bullets(fixed, limit=3).replace(chr(10), ' '), 220)}."
+            if fixed
+            else ""
+        )
         text = (
-            f"Correct catch. Aria said '{verdict}' on {head} The author changed the cited code before merge "
-            f"({_clip(_issue_bullets(fixed, limit=3).replace(chr(10), ' '), 260)}) and it stayed clean. "
-            f"Issues Aria raised:\n{bullets}\nKeep flagging this kind of problem."
+            f"Correct catch. Aria said '{verdict}' on {head} Confirmed via PR activity ({decision.detail})."
+            f"{fixed_note}\nIssues Aria raised:\n{bullets or '- (no line-level findings recorded)'}"
+            + (f"\nPR comments:\n{ev_text}" if ev_text else "")
+            + "\nKeep flagging this kind of problem."
         )
     elif label == LABEL_FALSE_POSITIVE:
         text = (
             f"False positive. Aria said '{verdict}' on {head} It cited:\n{bullets}\n"
-            f"but the author merged without touching those lines and the PR was not reverted or hot-fixed in "
-            f"{age}. Do not block on findings like these; approve unless you can show concrete breakage."
+            f"but human/contributor feedback disputed the finding with no fix ({decision.detail})."
+            + (f"\nPR comments:\n{ev_text}" if ev_text else "")
+            + "\nDo not block on findings like these unless you can show concrete breakage."
         )
     elif label == LABEL_MISSED_ISSUE:
         said = f"Aria said '{verdict}'" + ("" if record.issues else " without a concrete finding")
         focus = ", ".join(_norm_path(p) for p in list(focus_paths)[:3] if _norm_path(p))
         text = (
-            f"Missed issue. {said} on {head} It was later {rel or 'reverted or hot-fixed'}."
-            + (f" The follow-up changed: {fix_excerpt}." if fix_excerpt else "")
-            + (f" A good review would have said needs work and looked hard at {focus}." if focus else "")
+            f"Missed issue. {said} on {head} A human reviewer raised an issue Aria missed ({decision.detail})."
+            + (f"\nHuman review comments:\n{ev_text}" if ev_text else "")
+            + (f"\nA good review would have said needs work and looked hard at {focus}." if focus else "")
         )
     else:
-        text = (
-            f"Weak signal only. Aria said '{verdict}' on {head} The PR was closed without merging "
-            f"({decision.detail}); do not treat this as proof the findings were right."
-        )
+        text = f"Outcome note for {head} ({decision.detail})."
     return text if len(text) <= MAX_EXPECTED_CHARS else text[: MAX_EXPECTED_CHARS - 1].rstrip() + "…"
 
 
@@ -587,14 +973,15 @@ def build_outcome_case(
     decision: OutcomeDecision,
     addressed: Sequence[bool] | None,
     pr_files: Sequence[dict],
-    fix_excerpt: str = "",
     date_str: str,
 ) -> dict:
     """A Lens-native dataset case (same shape as the seed cases) for one reviewed PR outcome."""
+    evidence_paths = [_norm_path(ev.path) for ev in decision.evidence if ev.path]
     flagged = [_norm_path(i.get("path")) for i in record.issues if i.get("path")]
+    priority_paths = evidence_paths + flagged
     ordered = sorted(
         (f for f in pr_files if isinstance(f, dict) and f.get("filename")),
-        key=lambda f: (0 if any(_paths_match(str(f["filename"]), p) for p in flagged) else 1),
+        key=lambda f: (0 if any(_paths_match(str(f["filename"]), p) for p in priority_paths) else 1),
     )
     hunks = "\n".join(f"{_norm_path(f['filename'])}\n{f.get('patch') or ''}" for f in ordered[:6])[:MAX_INPUT_HUNK_CHARS]
     input_text = build_case_input(
@@ -605,9 +992,7 @@ def build_outcome_case(
         file_paths=[str(f["filename"]) for f in ordered[:16]],
         diff_hunks=hunks,
     )
-    focus = flagged or [str(f["filename"]) for f in ordered[:3]]
-    if outcome == OUTCOME_FIXED_AFTER_REVIEW and fix_excerpt:
-        focus = [part.split(" (+", 1)[0] for part in fix_excerpt.split("; ")][:3] or focus
+    focus = evidence_paths or flagged or [str(f["filename"]) for f in ordered[:3]]
     lesson = build_lesson(
         repository=repository,
         number=number,
@@ -617,7 +1002,6 @@ def build_outcome_case(
         record=record,
         decision=decision,
         addressed=addressed,
-        fix_excerpt=fix_excerpt,
         focus_paths=focus,
     )
     header = f"[source: {OUTCOME_SOURCE_PREFIX} {date_str} label={label} outcome={outcome}]"
@@ -644,51 +1028,25 @@ def evaluate_review(
     fetchers: OutcomeFetchers,
     *,
     now: datetime,
-    min_age_days: int = DEFAULT_MIN_AGE_DAYS,
     watch_days: int = DEFAULT_WATCH_DAYS,
     decision: OutcomeDecision | None = None,
+    addressed: tuple[bool, ...] | None = None,
     pull: dict | None = None,
 ) -> Evaluation:
-    """Fetch the outcome (read-only), label Aria's verdict against it, and build the case if any."""
+    """Fetch comments/reviews (read-only), label Aria's verdict against them, and build the case if any."""
     pull = pull or fetchers.pull(repository, number)
     if decision is None:
-        decision = resolve_decision(
-            pull, fetchers, repository=repository, now=now, min_age_days=min_age_days, watch_days=watch_days
+        decision, addressed = resolve_decision(
+            pull, record, fetchers, repository=repository, now=now, watch_days=watch_days
         )
     if not decision.outcome:
-        return Evaluation(decision=decision, skip_reason=decision.detail)
-
-    addressed: tuple[bool, ...] | None = None
-    if (
-        decision.outcome == OUTCOME_MERGED_CLEAN
-        and record.verdict_class == "reject"
-        and record.issues
-        and not record.legacy
-        and decision.landed_via is None  # the merged code is another PR's: cited lines are not comparable
-    ):
-        merged_head = str((pull.get("head") or {}).get("sha") or "")
-        reviewed = record.head_sha
-        if len(reviewed) == 40 and len(merged_head) == 40:
-            if reviewed == merged_head:
-                addressed = tuple(False for _ in record.issues)
-            else:
-                try:
-                    compared = fetchers.compare(repository, reviewed, merged_head)
-                    addressed = issues_addressed(record.issues, list(compared.get("files") or []))
-                except Exception as err:  # force-pushed away, or GitHub error: unverifiable, not guessable
-                    log.info("Outcome learning: compare failed for #%s (%s)", number, err)
+        return Evaluation(decision=decision, skip_reason=decision.detail, addressed=addressed)
 
     label, reason = assign_label(record, decision.outcome, addressed)
     if not label:
         return Evaluation(decision=decision, skip_reason=reason, addressed=addressed)
 
     pr_files = fetchers.files(repository, number)
-    fix_excerpt = ""
-    if decision.outcome == OUTCOME_FIXED_AFTER_REVIEW and decision.related is not None:
-        try:
-            fix_excerpt = _fix_excerpt(fetchers.files(repository, decision.related.number))
-        except Exception as err:
-            log.info("Outcome learning: could not read follow-up fix #%s (%s)", decision.related.number, err)
     case = build_outcome_case(
         repository=repository,
         number=number,
@@ -699,7 +1057,6 @@ def evaluate_review(
         decision=decision,
         addressed=addressed,
         pr_files=pr_files,
-        fix_excerpt=fix_excerpt,
         date_str=now.strftime("%Y-%m-%d"),
     )
     return Evaluation(decision=decision, label=label, case=case, addressed=addressed)
@@ -720,13 +1077,12 @@ def poll_review_outcomes(
     fetchers: OutcomeFetchers | None = None,
     flush: bool = True,
     max_prs: int | None = None,
-    min_age_days: int | None = None,
     watch_days: int | None = None,
 ) -> dict:
-    """Check PRs Aria reviewed, queue a labelled case per real outcome, and flush them to Lens.
+    """Check PRs Aria reviewed, queue a labelled case per comment/defect outcome, and flush them to Lens.
 
-    Read-only toward GitHub, idempotent (one case per PR and outcome), bounded per call, and it
-    stops early when GitHub rate limits. No maintainer involvement anywhere.
+    Read-only toward GitHub, ignores merge/close state, ignores bot comments, idempotent (one case
+    per PR and outcome), bounded per call, and stops early when GitHub rate limits.
     """
     summary: dict = {"checked": 0, "labelled": 0, "skipped": 0, "pending": 0, "errors": 0, "cases": []}
     if not outcome_learning_enabled() or not config.pr_review_enabled:
@@ -736,8 +1092,7 @@ def poll_review_outcomes(
     moment = now or datetime.now(UTC)
     repository = config.github_repository
     limit = max_prs if max_prs is not None else _env_int("OUTCOME_LEARNING_MAX_PRS_PER_POLL", DEFAULT_MAX_PRS_PER_POLL, 1, 50)
-    min_age = min_age_days if min_age_days is not None else _env_int("OUTCOME_LEARNING_MIN_AGE_DAYS", DEFAULT_MIN_AGE_DAYS, 1, 90)
-    watch = watch_days if watch_days is not None else _env_int("OUTCOME_LEARNING_WATCH_DAYS", DEFAULT_WATCH_DAYS, min_age, 180)
+    watch = watch_days if watch_days is not None else _env_int("OUTCOME_LEARNING_WATCH_DAYS", DEFAULT_WATCH_DAYS, 1, 180)
     gh = fetchers or default_fetchers(config.effective_github_token)
 
     tracked = store.review_outcomes_map(repository)
@@ -760,23 +1115,31 @@ def poll_review_outcomes(
         summary["checked"] += 1
         try:
             pull = gh.pull(repository, number)
-            decision = resolve_decision(
-                pull, gh, repository=repository, now=moment, min_age_days=min_age, watch_days=watch
+            decision, addressed = resolve_decision(
+                pull, record, gh, repository=repository, now=moment, watch_days=watch
             )
             same_outcome = bool(row and decision.outcome and row.get("outcome") == decision.outcome)
             evaluation = (
-                Evaluation(decision=decision, skip_reason=decision.detail)
+                Evaluation(decision=decision, skip_reason=decision.detail, addressed=addressed)
                 if same_outcome
                 else evaluate_review(
-                    repository, number, record, gh, now=moment, min_age_days=min_age, watch_days=watch,
-                    decision=decision, pull=pull,
+                    repository,
+                    number,
+                    record,
+                    gh,
+                    now=moment,
+                    watch_days=watch,
+                    decision=decision,
+                    addressed=addressed,
+                    pull=pull,
                 )
             )
         except Exception as err:
             summary["errors"] += 1
             log.warning("Outcome learning: could not evaluate PR #%s (%s)", number, err)
             store.save_review_outcome(
-                repository, number,
+                repository,
+                number,
                 outcome=str((row or {}).get("outcome") or ""),
                 state="watching",
                 next_check_at=iso(moment + timedelta(hours=ERROR_RECHECK_HOURS)),
@@ -793,8 +1156,12 @@ def poll_review_outcomes(
         if not decision.outcome:
             summary["pending"] += 1
             store.save_review_outcome(
-                repository, number, state="watching", next_check_at=next_check,
-                checked_at=iso(moment), detail=decision.detail,
+                repository,
+                number,
+                state="watching",
+                next_check_at=next_check,
+                checked_at=iso(moment),
+                detail=decision.detail,
             )
             continue
         state = "final" if decision.final else "watching"
@@ -809,26 +1176,45 @@ def poll_review_outcomes(
                 created_at=iso(moment),
             )
             store.save_review_outcome(
-                repository, number, outcome=decision.outcome, label=evaluation.label, case_id=case["id"],
-                state=state, next_check_at=next_check, checked_at=iso(moment), labelled_at=iso(moment),
+                repository,
+                number,
+                outcome=decision.outcome,
+                label=evaluation.label,
+                case_id=case["id"],
+                state=state,
+                next_check_at=next_check,
+                checked_at=iso(moment),
+                labelled_at=iso(moment),
                 detail=decision.detail,
             )
             summary["labelled"] += 1
             summary["cases"].append({"pr": number, "outcome": decision.outcome, "label": evaluation.label})
             log.info(
                 "Outcome learning: PR #%d outcome=%s label=%s verdict=%r issues=%d -> queued case %s for Lens",
-                number, decision.outcome, evaluation.label, record.verdict, len(record.issues), case["id"],
+                number,
+                decision.outcome,
+                evaluation.label,
+                record.verdict,
+                len(record.issues),
+                case["id"],
             )
         else:
             summary["skipped"] += 1
             store.save_review_outcome(
-                repository, number, outcome=decision.outcome, state=state, next_check_at=next_check,
-                checked_at=iso(moment), detail=evaluation.skip_reason or decision.detail,
+                repository,
+                number,
+                outcome=decision.outcome,
+                state=state,
+                next_check_at=next_check,
+                checked_at=iso(moment),
+                detail=evaluation.skip_reason or decision.detail,
             )
             if not same_outcome:
                 log.info(
                     "Outcome learning: PR #%d outcome=%s not labelled (%s)",
-                    number, decision.outcome, evaluation.skip_reason,
+                    number,
+                    decision.outcome,
+                    evaluation.skip_reason,
                 )
 
     if flush and is_lens_feedback_configured():
@@ -838,7 +1224,12 @@ def poll_review_outcomes(
     if summary["checked"] or summary.get("flush", {}).get("flushed"):
         log.info(
             "Outcome learning poll: checked=%d labelled=%d skipped=%d pending=%d errors=%d totals=%s flush=%s",
-            summary["checked"], summary["labelled"], summary["skipped"], summary["pending"], summary["errors"],
-            summary["counts"], summary.get("flush"),
+            summary["checked"],
+            summary["labelled"],
+            summary["skipped"],
+            summary["pending"],
+            summary["errors"],
+            summary["counts"],
+            summary.get("flush"),
         )
     return summary

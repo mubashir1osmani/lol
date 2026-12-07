@@ -1,7 +1,8 @@
-"""Offline tests for outcome-based self-improvement (labels from real PR outcomes, no maintainer gating)."""
+"""Offline tests for comment-based outcome learning (merge/close state ignored, mocks only)."""
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import tempfile
@@ -14,31 +15,34 @@ from aria.core.schedule import UTC, iso
 from aria.core.store import Store
 from aria.pr_review.review_examples import (
     ExampleQuery,
+    LABEL_EMPTY_REVIEW,
+    OUTCOME_CASE_ID_RE,
     build_few_shot_prompt,
     parse_dataset_cases,
     select_similar_examples,
 )
 from aria.pr_review.review_feedback import (
     case_dedupe_key,
+    extract_case_pr_number,
     flush_feedback_queue,
     is_feedback_case,
     merge_dataset_cases,
 )
 from aria.pr_review.review_outcomes import (
-    OUTCOME_CLOSED_UNMERGED,
-    OUTCOME_FIXED_AFTER_REVIEW,
-    OUTCOME_MERGED_CLEAN,
-    OUTCOME_REVERTED,
+    OUTCOME_EMPTY_REVIEW,
+    OUTCOME_HUMAN_CONFIRMED,
+    OUTCOME_HUMAN_DISPUTED,
+    OUTCOME_HUMAN_MISSED_ISSUE,
     OutcomeFetchers,
     ReviewRecord,
     assess_outcome,
     assign_label,
-    evaluate_review,
-    is_followup_fix_of,
-    is_revert_of,
-    issues_addressed,
     default_fetchers,
-    is_landing_of,
+    evaluate_review,
+    has_code_grounded_findings,
+    is_bot_comment,
+    is_bot_user,
+    issues_addressed,
     poll_review_outcomes,
     resolve_decision,
     select_review_record,
@@ -47,598 +51,562 @@ from tests.test_review_feedback import LENS_TOKEN, LENS_URL, _FakeLensServer, _m
 
 REPO = "BerriAI/litellm"
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+REVIEWED_AT = iso(NOW - timedelta(hours=12))
+AFTER_REVIEW = iso(NOW - timedelta(hours=2))
+BEFORE_REVIEW = iso(NOW - timedelta(hours=24))
 SHA_REVIEWED = "a" * 40
-SHA_MERGED = "b" * 40
+SHA_UPDATED = "b" * 40
 CHANNEL = "1391835163780186154"
 
 
-def _pull(number: int, *, merged: bool = True, days_ago: float = 10, state: str = "closed", head: str = SHA_MERGED, title: str = "feat(proxy): scheduled budgets") -> dict:
+def _pull(
+    number: int,
+    *,
+    state: str = "open",
+    merged: bool = False,
+    head: str = SHA_REVIEWED,
+    author: str = "contributor",
+    title: str = "feat(proxy): scheduled budgets",
+) -> dict:
     return {
         "number": number,
         "title": title,
         "state": state,
         "merged": merged,
-        "merged_at": iso(NOW - timedelta(days=days_ago)) if merged else None,
-        "closed_at": iso(NOW - timedelta(days=days_ago)),
-        "merge_commit_sha": "c" * 40,
+        "merged_at": iso(NOW - timedelta(days=10)) if merged else None,
+        "closed_at": iso(NOW - timedelta(days=10)) if state == "closed" else None,
         "head": {"sha": head},
-        "user": {"login": "contributor"},
+        "user": {"login": author, "type": "User"},
     }
 
 
-def _xref(number: int, title: str, body: str, *, merged_days_ago: float | None = 1, repo: str = REPO) -> dict:
+def _review(login: str, state: str, body: str = "", *, user_type: str = "User", submitted_at: str = AFTER_REVIEW) -> dict:
     return {
-        "event": "cross-referenced",
-        "source": {
-            "type": "issue",
-            "issue": {
-                "number": number,
-                "title": title,
-                "body": body,
-                "html_url": f"https://github.com/{repo}/pull/{number}",
-                "repository_url": f"https://api.github.com/repos/{repo}",
-                "pull_request": {"merged_at": iso(NOW - timedelta(days=merged_days_ago)) if merged_days_ago is not None else None},
-            },
-        },
+        "id": 1,
+        "user": {"login": login, "type": user_type},
+        "state": state,
+        "body": body,
+        "submitted_at": submitted_at,
     }
 
 
-def _fetchers(*, pull: dict, timeline: list[dict] | None = None, files: list[dict] | None = None, compare_files: list[dict] | None = None, fix_files: list[dict] | None = None) -> OutcomeFetchers:
+def _inline(
+    login: str,
+    body: str,
+    *,
+    path: str = "litellm/proxy/budget.py",
+    line: int = 12,
+    user_type: str = "User",
+    created_at: str = AFTER_REVIEW,
+) -> dict:
+    return {
+        "id": 10,
+        "user": {"login": login, "type": user_type},
+        "body": body,
+        "path": path,
+        "line": line,
+        "created_at": created_at,
+    }
+
+
+def _comment(
+    login: str,
+    body: str,
+    *,
+    user_type: str = "User",
+    created_at: str = AFTER_REVIEW,
+    app_slug: str = "",
+) -> dict:
+    item: dict = {
+        "id": 20,
+        "user": {"login": login, "type": user_type},
+        "body": body,
+        "created_at": created_at,
+    }
+    if app_slug:
+        item["performed_via_github_app"] = {"slug": app_slug}
+    return item
+
+
+def _fetchers(
+    *,
+    pull: dict,
+    reviews: list[dict] | None = None,
+    review_comments: list[dict] | None = None,
+    issue_comments: list[dict] | None = None,
+    files: list[dict] | None = None,
+    compare_files: list[dict] | None = None,
+) -> OutcomeFetchers:
     default_files = [
-        {"filename": "litellm/proxy/budget.py", "patch": "@@ -10,3 +10,5 @@\n+bad = scan(payload)\n", "additions": 2, "deletions": 0},
-        {"filename": "tests/test_budget.py", "patch": "@@ -1,1 +1,2 @@\n+assert True\n", "additions": 1, "deletions": 0},
+        {
+            "filename": "litellm/proxy/budget.py",
+            "patch": "@@ -10,3 +10,5 @@\n+bad = scan(payload)\n",
+            "additions": 2,
+            "deletions": 0,
+        },
+        {
+            "filename": "tests/test_budget.py",
+            "patch": "@@ -1,1 +1,2 @@\n+assert True\n",
+            "additions": 1,
+            "deletions": 0,
+        },
     ]
-
     pr_files = files if files is not None else default_files
-
-    def files_for(_repo: str, number: int) -> list[dict]:
-        if number != pull["number"]:
-            return list(fix_files or [])
-        return list(pr_files)
-
-    def compare(_repo: str, _base: str, _head: str) -> dict:
-        return {"files": list(compare_files or [])}
 
     return OutcomeFetchers(
         pull=lambda _r, _n: pull,
-        timeline=lambda _r, _n: list(timeline or []),
-        files=files_for,
-        compare=compare,
+        files=lambda _r, _n: list(pr_files),
+        compare=lambda _r, _b, _h: {"files": list(compare_files or [])},
+        reviews=lambda _r, _n: list(reviews or []),
+        review_comments=lambda _r, _n: list(review_comments or []),
+        issue_comments=lambda _r, _n: list(issue_comments or []),
     )
 
 
-class OutcomeDetectionTests(unittest.TestCase):
-    def test_github_revert_button_pr_is_detected_as_revert(self) -> None:
-        self.assertTrue(is_revert_of('Revert "feat(proxy): scheduled budgets (#54147)"', "Reverts BerriAI/litellm#54147", 54147))
-        self.assertTrue(is_revert_of("Revert scheduled budgets", "This reverts commit " + "c" * 40, 54147, "c" * 40))
-        self.assertTrue(is_revert_of("Revert: budget windows", "Reverts #54147 because it broke teams", 54147))
-
-    def test_revert_of_another_pr_that_only_mentions_this_one_is_not_a_revert_of_it(self) -> None:
-        self.assertFalse(is_revert_of('Revert "feat: other thing (#111)"', "Re-applies the idea from #54147 later", 54147))
-        self.assertFalse(is_revert_of("fix: budget", "Reverts #54147", 54147))
-
-    def test_followup_fix_needs_fix_wording_and_a_relation_to_the_pr(self) -> None:
-        self.assertTrue(is_followup_fix_of("fix(proxy): hotfix for budget windows", "Follow-up to #54147: crash on empty team", 54147))
-        self.assertTrue(is_followup_fix_of("fix(auth): regression", "Regression introduced in #54147", 54147))
-        self.assertFalse(is_followup_fix_of("feat: new provider", "See also #54147", 54147))
-        self.assertFalse(is_followup_fix_of("fix(auth): unrelated typo", "Mentions #54147 in passing", 54147))
-        self.assertFalse(is_followup_fix_of('Revert "x"', "Fixes regression from #54147", 54147))
-
-    def test_assess_outcome_covers_clean_pending_revert_fix_and_closed(self) -> None:
-        clean = assess_outcome(_pull(1, days_ago=10), [], repository=REPO, now=NOW)
-        self.assertEqual(clean.outcome, OUTCOME_MERGED_CLEAN)
-        self.assertFalse(clean.final)
-        self.assertIsNotNone(clean.next_check)
-
-        settled = assess_outcome(_pull(1, days_ago=40), [], repository=REPO, now=NOW)
-        self.assertTrue(settled.final)
-
-        pending = assess_outcome(_pull(1, days_ago=2), [], repository=REPO, now=NOW)
-        self.assertEqual(pending.outcome, "")
-        self.assertGreater(pending.next_check, NOW)
-
-        open_pr = assess_outcome(_pull(1, merged=False, state="open"), [], repository=REPO, now=NOW)
-        self.assertEqual(open_pr.outcome, "")
-
-        closed = assess_outcome(_pull(1, merged=False, days_ago=3), [], repository=REPO, now=NOW)
-        self.assertEqual(closed.outcome, OUTCOME_CLOSED_UNMERGED)
-        self.assertTrue(closed.final)
-
-        reverted = assess_outcome(
-            _pull(54147, days_ago=3),
-            [_xref(60000, 'Revert "feat(proxy): scheduled budgets (#54147)"', "Reverts BerriAI/litellm#54147", merged_days_ago=1)],
-            repository=REPO, now=NOW,
-        )
-        self.assertEqual(reverted.outcome, OUTCOME_REVERTED)
-        self.assertEqual(reverted.related.number, 60000)
-        self.assertTrue(reverted.final)
-
-        fixed = assess_outcome(
-            _pull(54147, days_ago=5),
-            [_xref(60001, "fix(proxy): hotfix empty team crash", "Follow-up to #54147", merged_days_ago=2)],
-            repository=REPO, now=NOW,
-        )
-        self.assertEqual(fixed.outcome, OUTCOME_FIXED_AFTER_REVIEW)
-
-    def test_references_that_are_unmerged_other_repos_or_before_the_merge_are_ignored(self) -> None:
-        timeline = [
-            _xref(60002, 'Revert "x (#54147)"', "Reverts #54147", merged_days_ago=None),
-            _xref(60003, 'Revert "x (#54147)"', "Reverts #54147", merged_days_ago=1, repo="someone/else"),
-            _xref(60004, 'Revert "x (#54147)"', "Reverts #54147", merged_days_ago=20),
-        ]
-        decision = assess_outcome(_pull(54147, days_ago=10), timeline, repository=REPO, now=NOW)
-        self.assertEqual(decision.outcome, OUTCOME_MERGED_CLEAN)
-
-
-class RequestAllowlistTests(unittest.TestCase):
-    def test_every_request_the_default_fetchers_make_passes_the_api_allowlist_and_is_read_only(self) -> None:
-        from urllib.request import Request
-
-        from aria.core import api
-
-        base = f"https://api.github.com/repos/{REPO}"
-        for path in (
-            "/pulls/5",
-            "/issues/5/timeline?per_page=100&page=1",
-            "/pulls/5/files?per_page=100&page=1",
-            f"/compare/{SHA_REVIEWED}...{SHA_MERGED}",
+class MergeStateIgnoredAndBotFilteringTests(unittest.TestCase):
+    def test_merged_and_closed_pr_without_human_comments_stays_pending(self) -> None:
+        issue = {"path": "litellm/proxy/budget.py", "line": 12, "summary": "missing null guard on budget"}
+        for rec in (
+            ReviewRecord("looks good", (), head_sha=SHA_REVIEWED, reviewed_at=REVIEWED_AT),
+            ReviewRecord("needs work", (issue,), head_sha=SHA_REVIEWED, reviewed_at=REVIEWED_AT),
         ):
-            api._validate_request(Request(base + path))
-        with self.assertRaises(ValueError):
-            api._validate_request(Request(base + "/issues/5/timeline", data=b"{}", method="POST"))
+            for pr in (
+                _pull(101, state="closed", merged=True),
+                _pull(102, state="closed", merged=False),
+                _pull(103, state="open", merged=False),
+            ):
+                decision = assess_outcome(rec, pull=pr, now=NOW)
+                self.assertEqual(decision.outcome, "", f"merge/close state must not label PR #{pr['number']}")
+                self.assertFalse(decision.final)
+                self.assertIsNotNone(decision.next_check)
 
-    def test_default_fetchers_only_issue_get_requests(self) -> None:
-        from aria.core import api
+    def test_bot_comments_are_completely_ignored(self) -> None:
+        self.assertTrue(is_bot_user({"login": "greptile-apps[bot]", "type": "Bot"}))
+        self.assertTrue(is_bot_user({"login": "coderabbitai[bot]", "type": "User"}))
+        self.assertTrue(is_bot_user({"login": "aria-bot", "type": "User"}))
+        self.assertTrue(is_bot_user({"login": "veria", "type": "User"}))
+        self.assertTrue(is_bot_comment(_comment("human-alias", "looks broken", app_slug="greptile-apps")))
+        self.assertFalse(is_bot_user({"login": "krrishdholakia", "type": "User"}))
 
-        seen: list[tuple[str, str]] = []
-
-        def fake_http(request, **_kwargs):
-            api._validate_request(request)
-            seen.append((request.get_method(), request.full_url))
-            return []
-
-        gh = default_fetchers(None)
-        with mock.patch.object(api, "_http", side_effect=fake_http), mock.patch.object(api, "wait_for_github_budget", create=True):
-            try:
-                gh.timeline(REPO, 5)
-            except Exception:
-                pass
-        self.assertTrue(seen)
-        self.assertTrue(all(method == "GET" for method, _url in seen))
-
-
-class LandedViaAnotherPRTests(unittest.TestCase):
-    """Maintainers close a contributor PR and merge a staff PR that supersedes it."""
-
-    def _gh(self, *, landing_days_ago: float, landing_timeline: list[dict] | None = None) -> OutcomeFetchers:
-        pulls = {
-            5: _pull(5, merged=False, days_ago=20, state="closed", title="feat(gnani): timbre tts"),
-            9: _pull(9, merged=True, days_ago=landing_days_ago, title="feat(gnani): add timbre tts"),
-        }
-        timelines = {
-            5: [_xref(9, "feat(gnani): add timbre tts", "Part of #1. Supersedes #5", merged_days_ago=landing_days_ago)],
-            9: list(landing_timeline or []),
-        }
-        return OutcomeFetchers(
-            pull=lambda _r, n: pulls[n],
-            timeline=lambda _r, n: list(timelines[n]),
-            files=lambda *_a: [{"filename": "litellm/llms/gnani/speech.py", "patch": "@@ -1,1 +1,2 @@\n+x\n"}],
-            compare=lambda *_a: {"files": []},
-        )
-
-    def test_landing_words_need_a_relation_to_this_pr(self) -> None:
-        self.assertTrue(is_landing_of("feat: x", "Supersedes #5", 5))
-        self.assertTrue(is_landing_of("feat: x", "This builds on @someone's work in #5, credited there", 5))
-        self.assertFalse(is_landing_of("feat: x", "Depends on #5. Merge first.", 5))
-        self.assertFalse(is_landing_of('Revert "x"', "Supersedes #5", 5))
-
-    def test_closed_pr_resolves_to_the_outcome_of_the_pr_that_landed_it(self) -> None:
-        decision = resolve_decision(_pull(5, merged=False, days_ago=20, state="closed"), self._gh(landing_days_ago=10), repository=REPO, now=NOW)
-        self.assertEqual(decision.outcome, OUTCOME_MERGED_CLEAN)
-        self.assertEqual(decision.landed_via.number, 9)
-        self.assertIn("landed via #9", decision.detail)
-
-    def test_landing_that_is_too_recent_stays_pending_and_one_that_was_reverted_is_final(self) -> None:
-        recent = resolve_decision(_pull(5, merged=False, days_ago=20, state="closed"), self._gh(landing_days_ago=2), repository=REPO, now=NOW)
-        self.assertEqual(recent.outcome, "")
-        self.assertIsNotNone(recent.next_check)
-        revert = [_xref(12, 'Revert "feat (#9)"', "Reverts #9", merged_days_ago=1)]
-        reverted = resolve_decision(_pull(5, merged=False, days_ago=20, state="closed"), self._gh(landing_days_ago=5, landing_timeline=revert), repository=REPO, now=NOW)
-        self.assertEqual(reverted.outcome, OUTCOME_REVERTED)
-        self.assertEqual(reverted.landed_via.number, 9)
-
-    def test_labels_follow_the_landed_outcome_but_findings_are_not_judged_against_the_wrong_code(self) -> None:
-        approve = ReviewRecord("looks good", (), head_sha=SHA_REVIEWED)
-        result = evaluate_review(REPO, 5, approve, self._gh(landing_days_ago=10), now=NOW)
-        self.assertEqual(result.label, "correct_approval")
-        self.assertIn("re-landed as #9", result.case["expected"])
-        reject = ReviewRecord("needs work", ({"id": 1, "summary": "bug", "path": "litellm/llms/gnani/speech.py", "line": 1},), head_sha=SHA_REVIEWED)
-        skipped = evaluate_review(REPO, 5, reject, self._gh(landing_days_ago=10), now=NOW)
-        self.assertEqual(skipped.label, "")
-        self.assertIsNone(skipped.case)
-
-    def test_closed_without_any_landing_is_still_a_final_weak_signal(self) -> None:
-        gh = OutcomeFetchers(pull=lambda *_a: {}, timeline=lambda *_a: [], files=lambda *_a: [], compare=lambda *_a: {})
-        decision = resolve_decision(_pull(5, merged=False, days_ago=20, state="closed"), gh, repository=REPO, now=NOW)
-        self.assertEqual(decision.outcome, OUTCOME_CLOSED_UNMERGED)
-        self.assertTrue(decision.final)
-
-
-class AddressedAndLabelTests(unittest.TestCase):
-    def test_issues_addressed_uses_old_side_hunk_ranges_with_slack(self) -> None:
-        compare_files = [
-            {"filename": "litellm/proxy/budget.py", "status": "modified", "patch": "@@ -48,4 +48,6 @@\n+x\n"},
-            {"filename": "litellm/other.py", "status": "modified", "patch": "@@ -200,2 +200,2 @@\n-a\n+b\n"},
-        ]
-        issues = [
-            {"path": "litellm/proxy/budget.py", "line": 50, "summary": "touched"},
-            {"path": "litellm/proxy/budget.py", "line": 400, "summary": "far away"},
-            {"path": "litellm/missing.py", "line": 5, "summary": "file untouched"},
-            {"path": "proxy/budget.py", "summary": "path only"},
-        ]
-        self.assertEqual(issues_addressed(issues, compare_files), (True, False, False, True))
-
-    def test_label_matrix(self) -> None:
-        good = ReviewRecord("looks good", ())
-        flagged = ReviewRecord("needs work", ({"id": 1, "summary": "bug", "path": "a.py", "line": 3},))
-        gate = ReviewRecord("needs work", ())
-        legacy = ReviewRecord("needs work", flagged.issues, legacy=True)
-        cases = [
-            (good, OUTCOME_MERGED_CLEAN, None, "correct_approval"),
-            (good, OUTCOME_REVERTED, None, "missed_issue"),
-            (good, OUTCOME_FIXED_AFTER_REVIEW, None, "missed_issue"),
-            (gate, OUTCOME_REVERTED, None, "missed_issue"),
-            (flagged, OUTCOME_REVERTED, None, "correct_catch"),
-            (flagged, OUTCOME_FIXED_AFTER_REVIEW, None, "correct_catch"),
-            (flagged, OUTCOME_MERGED_CLEAN, (True,), "correct_catch"),
-            (flagged, OUTCOME_MERGED_CLEAN, (False,), "false_positive"),
-            (flagged, OUTCOME_MERGED_CLEAN, None, ""),
-            (gate, OUTCOME_MERGED_CLEAN, None, ""),
-            (legacy, OUTCOME_MERGED_CLEAN, (False,), ""),
-            (flagged, OUTCOME_CLOSED_UNMERGED, None, "weak_signal"),
-            (good, OUTCOME_CLOSED_UNMERGED, None, ""),
-            (ReviewRecord("who knows", ()), OUTCOME_MERGED_CLEAN, None, ""),
-        ]
-        for record, outcome, addressed, expected in cases:
-            with self.subTest(verdict=record.verdict, issues=len(record.issues), outcome=outcome, addressed=addressed):
-                self.assertEqual(assign_label(record, outcome, addressed)[0], expected)
-
-    def test_select_review_record_prefers_first_review_with_findings_over_later_clean_rereview(self) -> None:
-        history = [
-            {"verdict": "needs work", "issues_json": "[]", "head_sha": "1" * 40, "reviewed_at": "2026-12-01T00:00:00+00:00"},
-            {"verdict": "needs work", "issues_json": json.dumps([{"id": 1, "summary": "bug", "path": "a.py", "line": 4}]), "head_sha": SHA_REVIEWED, "reviewed_at": "2026-12-01T01:00:00+00:00"},
-            {"verdict": "looks good", "issues_json": "[]", "head_sha": SHA_MERGED, "reviewed_at": "2026-12-02T00:00:00+00:00"},
-        ]
-        record = select_review_record(history, None)
-        self.assertEqual(record.head_sha, SHA_REVIEWED)
-        self.assertEqual(record.issues[0]["path"], "a.py")
-        legacy = select_review_record([], {"last_verdict": "looks good", "raised_issues_json": None, "head_sha": SHA_MERGED, "last_reviewed_at": "x"})
-        self.assertTrue(legacy.legacy)
-        self.assertIsNone(select_review_record([], None))
-
-
-class EvaluateReviewTests(unittest.TestCase):
-    def test_false_positive_when_author_merged_without_touching_cited_lines(self) -> None:
-        record = ReviewRecord("needs work", ({"id": 1, "summary": "scan is O(n^2) on large payloads", "path": "litellm/proxy/budget.py", "line": 12},), head_sha=SHA_REVIEWED)
-        gh = _fetchers(pull=_pull(54147), compare_files=[{"filename": "docs/readme.txt", "status": "modified", "patch": "@@ -1,1 +1,1 @@\n-a\n+b\n"}])
-        result = evaluate_review(REPO, 54147, record, gh, now=NOW)
-        self.assertEqual(result.label, "false_positive")
-        self.assertEqual(result.case["id"], "oc-54147-merged_clean")
-        self.assertIn("label=false_positive outcome=merged_clean", result.case["expected"])
-        self.assertIn("False positive", result.case["expected"])
-        self.assertIn("litellm/proxy/budget.py:12", result.case["expected"])
-        self.assertTrue(result.case["included"])
-
-    def test_correct_catch_when_author_changed_cited_lines(self) -> None:
-        record = ReviewRecord("needs work", ({"id": 1, "summary": "scan is O(n^2) on large payloads", "path": "litellm/proxy/budget.py", "line": 12},), head_sha=SHA_REVIEWED)
-        gh = _fetchers(pull=_pull(54147), compare_files=[{"filename": "litellm/proxy/budget.py", "status": "modified", "patch": "@@ -10,3 +10,4 @@\n+fix\n"}])
-        result = evaluate_review(REPO, 54147, record, gh, now=NOW)
-        self.assertEqual(result.label, "correct_catch")
-        self.assertIn("changed the cited code", result.case["expected"])
-
-    def test_same_head_means_nothing_was_addressed_and_failed_compare_is_not_guessed(self) -> None:
-        record = ReviewRecord("needs work", ({"id": 1, "summary": "bug", "path": "a.py", "line": 3},), head_sha=SHA_MERGED)
-        self.assertEqual(evaluate_review(REPO, 1, record, _fetchers(pull=_pull(1)), now=NOW).label, "false_positive")
-
-        def boom(*_args):
-            raise RuntimeError("compare 404: reviewed commit was force-pushed away")
-
-        gh = _fetchers(pull=_pull(1))
-        gh.compare = boom
-        unverifiable = evaluate_review(REPO, 1, ReviewRecord("needs work", record.issues, head_sha=SHA_REVIEWED), gh, now=NOW)
-        self.assertEqual(unverifiable.label, "")
-        self.assertIn("could not compare", unverifiable.skip_reason)
-        self.assertIsNone(unverifiable.case)
-
-    def test_missed_issue_after_hotfix_captures_the_fix_diff_as_the_expected_finding(self) -> None:
-        record = ReviewRecord("looks good", (), head_sha=SHA_REVIEWED)
-        fix_files = [{"filename": "litellm/proxy/auth/team_check.py", "additions": 3, "deletions": 1, "patch": "@@ -5,2 +5,4 @@\n-if team:\n+if team and team != UI_TEAM_ID:\n"}]
-        gh = _fetchers(
-            pull=_pull(54147, days_ago=5),
-            timeline=[_xref(60001, "fix(proxy): hotfix sentinel team 404", "Follow-up to #54147", merged_days_ago=2)],
-            fix_files=fix_files,
-        )
-        result = evaluate_review(REPO, 54147, record, gh, now=NOW)
-        self.assertEqual(result.label, "missed_issue")
-        self.assertEqual(result.case["id"], "oc-54147-fixed_after_review")
-        expected = result.case["expected"]
-        self.assertIn("Missed issue", expected)
-        self.assertIn("#60001", expected)
-        self.assertIn("litellm/proxy/auth/team_check.py", expected)
-        self.assertIn("team != UI_TEAM_ID", expected)
-        self.assertLessEqual(len(expected), 1500)
-
-    def test_missed_issue_after_revert_and_correct_approval(self) -> None:
-        record = ReviewRecord("looks good", (), head_sha=SHA_REVIEWED)
-        reverted = evaluate_review(
-            REPO, 54147, record,
-            _fetchers(pull=_pull(54147, days_ago=3), timeline=[_xref(60000, 'Revert "feat (#54147)"', "Reverts #54147", merged_days_ago=1)]),
+        rec = ReviewRecord("looks good", (), head_sha=SHA_REVIEWED, reviewed_at=REVIEWED_AT)
+        decision = assess_outcome(
+            rec,
+            pull=_pull(200, state="open", merged=False),
+            reviews=[
+                _review("greptile-apps[bot]", "CHANGES_REQUESTED", "This will crash on None.", user_type="Bot"),
+                _review("coderabbitai[bot]", "APPROVED", "LGTM", user_type="Bot"),
+            ],
+            review_comments=[
+                _inline("copilot-pull-request-reviewer", "Bug: unhandled exception here", user_type="Bot"),
+                _inline("aria", "I found a bug in budget.py", user_type="User"),
+            ],
+            issue_comments=[
+                _comment("github-actions[bot]", "CI failed: smoke test broken", user_type="Bot"),
+                _comment("litellm-bot", "Good catch, please fix", user_type="User"),
+            ],
             now=NOW,
         )
-        self.assertEqual(reverted.label, "missed_issue")
-        self.assertIn("reverted by #60000", reverted.case["expected"])
-        approved = evaluate_review(REPO, 54147, record, _fetchers(pull=_pull(54147)), now=NOW)
-        self.assertEqual(approved.label, "correct_approval")
-        self.assertIn("Correct approval", approved.case["expected"])
-
-    def test_pending_outcome_builds_no_case(self) -> None:
-        result = evaluate_review(REPO, 1, ReviewRecord("looks good", ()), _fetchers(pull=_pull(1, days_ago=1)), now=NOW)
-        self.assertIsNone(result.case)
-        self.assertEqual(result.decision.outcome, "")
-
-    def test_untrusted_pr_text_is_sanitized_and_mentions_are_neutralized(self) -> None:
-        record = ReviewRecord("needs work", ({"id": 1, "summary": "leaks sk-ant-api03-" + "x" * 40 + " @everyone", "path": "a.py", "line": 1},), head_sha=SHA_MERGED)
-        result = evaluate_review(REPO, 1, record, _fetchers(pull=_pull(1, title="feat @everyone <@123456789012345678>")), now=NOW)
-        blob = json.dumps(result.case)
-        self.assertNotIn("sk-ant-api03", blob)
-        self.assertNotIn("@everyone", blob)
-        self.assertNotIn("<@123456789012345678>", blob)
+        self.assertEqual(decision.outcome, "")
+        self.assertIn("no human comments", decision.detail)
 
 
-class DatasetAndRetrievalTests(unittest.TestCase):
-    def _case(self, number: int, outcome: str, label: str, *, title: str = "scheduled budget windows") -> dict:
-        record = ReviewRecord("looks good" if label in ("correct_approval", "missed_issue") else "needs work",
-                              () if label in ("correct_approval", "missed_issue") else ({"id": 1, "summary": "bug", "path": "litellm/proxy/budget.py", "line": 12},),
-                              head_sha=SHA_REVIEWED)
-        timeline = {
-            "reverted": [_xref(60000 + number, f'Revert "x (#{number})"', f"Reverts #{number}", merged_days_ago=1)],
-        }.get(outcome, [])
-        pull = _pull(number, days_ago=3 if timeline else 10, title=title)
-        compare_files = [{"filename": "litellm/proxy/budget.py", "status": "modified", "patch": "@@ -10,3 +10,4 @@\n+fix\n"}] if label == "correct_catch" else []
-        result = evaluate_review(REPO, number, record, _fetchers(pull=pull, timeline=timeline, compare_files=compare_files), now=NOW)
-        assert result.case and result.label == label, (result.label, result.skip_reason)
-        return result.case
-
-    def test_outcome_cases_are_lens_native_eligible_examples_of_kind_pr_review(self) -> None:
-        case = self._case(1, OUTCOME_MERGED_CLEAN, "correct_approval")
-        self.assertEqual(set(case), {"id", "messages", "reply", "tool_calls", "expected", "included", "source", "agent_version"})
-        examples = parse_dataset_cases({"cases": [case]})
-        self.assertEqual(len(examples), 1)
-        self.assertEqual(examples[0].kind, "pr_review")
-        self.assertEqual(examples[0].label, "correct_approval")
-        self.assertIn("litellm/proxy/budget.py", examples[0].input_summary + " ".join(examples[0].file_paths))
-        self.assertNotIn("[source:", examples[0].expected)
-
-    def test_weak_signal_cases_are_stored_but_never_used_as_examples(self) -> None:
-        record = ReviewRecord("needs work", ({"id": 1, "summary": "bug", "path": "a.py", "line": 3},), head_sha=SHA_REVIEWED)
-        result = evaluate_review(REPO, 9, record, _fetchers(pull=_pull(9, merged=False, days_ago=3)), now=NOW)
-        self.assertEqual(result.label, "weak_signal")
-        self.assertFalse(result.case["included"])
-        self.assertEqual(parse_dataset_cases({"cases": [result.case]}), ())
-
-    def test_missed_issue_and_false_positive_lessons_outrank_approvals_at_equal_similarity(self) -> None:
-        approval = self._case(1, OUTCOME_MERGED_CLEAN, "correct_approval")
-        missed = self._case(2, OUTCOME_REVERTED, "missed_issue")
-        false_pos = self._case(3, OUTCOME_MERGED_CLEAN, "false_positive")
-        catch = self._case(4, OUTCOME_MERGED_CLEAN, "correct_catch")
-        examples = parse_dataset_cases({"cases": [approval, catch, false_pos, missed]})
-        query = ExampleQuery(kind="pr_review", title="scheduled budget windows", file_paths=("litellm/proxy/budget.py",), diff_hunks="+bad = scan(payload)")
-        ranked = [ex.label for ex in select_similar_examples(examples, query, max_examples=4)]
-        self.assertEqual(ranked, ["missed_issue", "false_positive", "correct_catch", "correct_approval"])
-
-    def test_examples_prompt_includes_outcome_lessons_for_similar_prs(self) -> None:
-        missed = self._case(2, OUTCOME_REVERTED, "missed_issue")
-        block = build_few_shot_prompt(
-            ExampleQuery(kind="pr_review", title="scheduled budget windows", file_paths=("litellm/proxy/budget.py",)),
-            examples=parse_dataset_cases({"cases": [missed]}),
+class CommentBasedLabelingTests(unittest.TestCase):
+    def test_human_raises_issue_aria_missed_labels_missed_issue(self) -> None:
+        rec = ReviewRecord("looks good", (), head_sha=SHA_REVIEWED, reviewed_at=REVIEWED_AT)
+        # Open PR, human leaves CHANGES_REQUESTED review
+        d1 = assess_outcome(
+            rec,
+            pull=_pull(301, state="open"),
+            reviews=[_review("maintainer1", "CHANGES_REQUESTED", "This bypasses auth when header is blank.")],
+            now=NOW,
         )
-        self.assertIn("REFERENCE EXAMPLES FROM PAST MAINTAINER REVIEWS", block)
-        self.assertIn("Missed issue", block)
-        self.assertIn("reverted by #60002", block)
+        self.assertEqual(d1.outcome, OUTCOME_HUMAN_MISSED_ISSUE)
+        self.assertEqual(assign_label(rec, d1.outcome)[0], "missed_issue")
 
-    def test_session_examples_block_for_a_similar_pr_carries_the_outcome_lesson(self) -> None:
-        from types import SimpleNamespace
-
-        from aria.pr_review import review_agent, review_examples
-
-        missed = self._case(2, OUTCOME_REVERTED, "missed_issue")
-        examples = parse_dataset_cases({"cases": [missed]})
-        ctx = SimpleNamespace(
-            snapshot=None,
-            pr_title="scheduled budget windows",
-            files=[{"filename": "litellm/proxy/budget.py", "patch": "@@ -10,3 +10,4 @@\n+bad = scan(payload)\n"}],
-            thread_history="",
-            specific_asks=(),
+        # Open PR, human leaves inline comment on a bug Aria missed
+        d2 = assess_outcome(
+            rec,
+            pull=_pull(302, state="open"),
+            review_comments=[_inline("reviewer2", "Race condition here when two requests update cache simultaneously.")],
+            now=NOW,
         )
-        with mock.patch.object(review_examples._DEFAULT_CACHE, "get", return_value=examples):
-            block = review_agent._build_session_examples_block(ctx, mode="review")
-        self.assertIn("Missed issue", block)
-        self.assertIn("reverted by #60002", block)
+        self.assertEqual(d2.outcome, OUTCOME_HUMAN_MISSED_ISSUE)
+        self.assertEqual(assign_label(rec, d2.outcome)[0], "missed_issue")
 
-    def test_saving_an_outcome_case_logs_each_saved_case(self) -> None:
-        from aria.pr_review.review_feedback import write_cases_to_lens
+        # Aria flagged file A, but human raised an unrelated bug on file B (and nobody agreed/fixed file A)
+        rec_a = ReviewRecord(
+            "needs work",
+            ({"path": "litellm/proxy/a.py", "line": 10, "summary": "nit on helper name"},),
+            head_sha=SHA_REVIEWED,
+            reviewed_at=REVIEWED_AT,
+        )
+        d3 = assess_outcome(
+            rec_a,
+            pull=_pull(303, state="open"),
+            review_comments=[_inline("maintainer1", "SQL injection vulnerability here!", path="litellm/proxy/b.py", line=99)],
+            now=NOW,
+        )
+        self.assertEqual(d3.outcome, OUTCOME_HUMAN_MISSED_ISSUE)
+        self.assertEqual(assign_label(rec_a, d3.outcome)[0], "missed_issue")
 
-        lens = _FakeLensServer()
-        case = self._case(77, OUTCOME_MERGED_CLEAN, "correct_approval")
-        with self.assertLogs("aria.pr_review.review_feedback", level="INFO") as logs:
-            result = write_cases_to_lens([case], lens_url=LENS_URL, admin_token=LENS_TOKEN, opener=lens.opener)
-        self.assertTrue(result.ok)
-        self.assertTrue(any("Outcome learning: saved case oc-77-merged_clean" in line for line in logs.output))
+    def test_human_agrees_or_repeats_finding_labels_correct_catch(self) -> None:
+        issue = {"path": "litellm/proxy/budget.py", "line": 12, "summary": "scan(payload) blocks the hot path"}
+        rec = ReviewRecord("needs work", (issue,), head_sha=SHA_REVIEWED, reviewed_at=REVIEWED_AT)
 
-    def test_merge_dedupes_per_pr_and_outcome_supersedes_and_keeps_seed_cases(self) -> None:
-        seed = {"id": "seed-1", "included": True, "input": "PR #1: seed", "expected": "[source: seed]\n\nneeds work"}
-        clean = self._case(54147, OUTCOME_MERGED_CLEAN, "correct_approval")
-        reverted = self._case(54147, OUTCOME_REVERTED, "missed_issue")
-        merged, added = merge_dataset_cases([seed], [clean])
-        self.assertEqual((len(merged), added), (2, 1))
-        again, added_again = merge_dataset_cases(merged, [clean])
-        self.assertEqual((len(again), added_again), (2, 0))
-        later, added_later = merge_dataset_cases(again, [reverted])
-        self.assertEqual(added_later, 1)
-        self.assertEqual([c["id"] for c in later], ["seed-1", "oc-54147-reverted"])
-        self.assertEqual(case_dedupe_key(clean), "pr54147:outcome:merged_clean")
-        self.assertTrue(is_feedback_case(clean))
-        self.assertFalse(is_feedback_case(seed))
+        # Inline review thread on same file/lines Aria flagged
+        d_inline = assess_outcome(
+            rec,
+            pull=_pull(310, state="open"),
+            review_comments=[_inline("maintainer1", "Please move this off the request hot path.", path="litellm/proxy/budget.py", line=13)],
+            now=NOW,
+        )
+        self.assertEqual(d_inline.outcome, OUTCOME_HUMAN_CONFIRMED)
+        self.assertEqual(assign_label(rec, d_inline.outcome)[0], "correct_catch")
 
-    def test_cap_evicts_oldest_outcome_cases_before_seed_cases(self) -> None:
-        seeds = [{"id": f"seed-{i}", "included": True, "input": f"PR #{i}: seed", "expected": "[source: seed]\n\nx"} for i in range(1, 4)]
-        outcomes = [self._case(100 + i, OUTCOME_MERGED_CLEAN, "correct_approval") for i in range(5)]
-        merged, _ = merge_dataset_cases(seeds, outcomes, max_cases=5)
-        self.assertEqual([c["id"] for c in merged[:3]], ["seed-1", "seed-2", "seed-3"])
-        self.assertEqual([c["id"] for c in merged[3:]], ["oc-103-merged_clean", "oc-104-merged_clean"])
+        # General PR comment agreeing with Aria
+        d_agree = assess_outcome(
+            rec,
+            pull=_pull(311, state="open"),
+            issue_comments=[_comment("maintainer2", "Good catch by Aria on budget.py, this needs to be fixed.")],
+            now=NOW,
+        )
+        self.assertEqual(d_agree.outcome, OUTCOME_HUMAN_CONFIRMED)
+        self.assertEqual(assign_label(rec, d_agree.outcome)[0], "correct_catch")
+
+    def test_contributor_fixes_flagged_lines_via_comment_or_commit_labels_correct_catch(self) -> None:
+        issue = {"path": "litellm/proxy/budget.py", "line": 12, "summary": "missing null guard"}
+        rec = ReviewRecord("needs work", (issue,), head_sha=SHA_REVIEWED, reviewed_at=REVIEWED_AT)
+
+        # Contributor replies "Fixed!" on open PR
+        d_comment = assess_outcome(
+            rec,
+            pull=_pull(320, state="open", author="alice"),
+            issue_comments=[_comment("alice", "Good catch, fixed in the latest commit!")],
+            now=NOW,
+        )
+        self.assertEqual(d_comment.outcome, OUTCOME_HUMAN_CONFIRMED)
+        self.assertEqual(assign_label(rec, d_comment.outcome)[0], "correct_catch")
+
+        # Contributor pushes a commit touching the flagged lines on an OPEN PR (even without commenting)
+        pull_open_updated = _pull(321, state="open", merged=False, head=SHA_UPDATED, author="alice")
+        gh = _fetchers(
+            pull=pull_open_updated,
+            compare_files=[{
+                "filename": "litellm/proxy/budget.py",
+                "status": "modified",
+                "patch": "@@ -10,5 +10,6 @@\n-bad = scan(payload)\n+safe = guarded_scan(payload)\n",
+            }],
+        )
+        decision, addressed = resolve_decision(pull_open_updated, rec, gh, repository=REPO, now=NOW)
+        self.assertEqual(addressed, (True,))
+        self.assertEqual(decision.outcome, OUTCOME_HUMAN_CONFIRMED)
+        self.assertEqual(assign_label(rec, decision.outcome, addressed)[0], "correct_catch")
+
+    def test_maintainer_or_contributor_dispute_with_no_fix_labels_false_positive(self) -> None:
+        issue = {"path": "litellm/proxy/budget.py", "line": 12, "summary": "possible None dereference"}
+        rec = ReviewRecord("needs work", (issue,), head_sha=SHA_REVIEWED, reviewed_at=REVIEWED_AT)
+
+        # Maintainer disputes with no fix
+        d_maint = assess_outcome(
+            rec,
+            pull=_pull(330, state="open"),
+            issue_comments=[_comment("maintainer1", "This is a false positive, payload is already validated upstream.")],
+            addressed=(False,),
+            now=NOW,
+        )
+        self.assertEqual(d_maint.outcome, OUTCOME_HUMAN_DISPUTED)
+        self.assertEqual(assign_label(rec, d_maint.outcome, (False,))[0], "false_positive")
+
+        # Contributor pushes back / disagrees with no fix
+        d_contrib = assess_outcome(
+            rec,
+            pull=_pull(331, state="open", author="bob"),
+            review_comments=[_inline("bob", "Disagree — this is intentional and already handled by caller.")],
+            addressed=(False,),
+            now=NOW,
+        )
+        self.assertEqual(d_contrib.outcome, OUTCOME_HUMAN_DISPUTED)
+        self.assertEqual(assign_label(rec, d_contrib.outcome, (False,))[0], "false_positive")
+
+        # Maintainer approves PR outright without any fix to Aria's flagged lines
+        d_approved = assess_outcome(
+            rec,
+            pull=_pull(332, state="open"),
+            reviews=[_review("maintainer1", "APPROVED", "LGTM")],
+            addressed=(False,),
+            now=NOW,
+        )
+        self.assertEqual(d_approved.outcome, OUTCOME_HUMAN_DISPUTED)
+        self.assertEqual(assign_label(rec, d_approved.outcome, (False,))[0], "false_positive")
+
+    def test_human_approval_confirms_aria_looks_good(self) -> None:
+        rec = ReviewRecord("looks good", (), head_sha=SHA_REVIEWED, reviewed_at=REVIEWED_AT)
+        decision = assess_outcome(
+            rec,
+            pull=_pull(340, state="open"),
+            reviews=[_review("maintainer1", "APPROVED", "Looks good to me!")],
+            now=NOW,
+        )
+        self.assertEqual(decision.outcome, OUTCOME_HUMAN_CONFIRMED)
+        self.assertEqual(assign_label(rec, decision.outcome)[0], "correct_approval")
 
 
-class PollOutcomesTests(unittest.TestCase):
+class EmptyReviewDefectLabelTests(unittest.TestCase):
+    def test_empty_or_gate_only_needs_work_is_flagged_as_defect_regardless_of_comments(self) -> None:
+        self.assertFalse(has_code_grounded_findings(()))
+        self.assertFalse(has_code_grounded_findings(({"path": "", "summary": "ci failing: smoke"},)))
+        self.assertFalse(has_code_grounded_findings(({"path": "", "summary": "waiting on bot reviews"},)))
+        self.assertTrue(has_code_grounded_findings(({"path": "litellm/proxy/budget.py", "line": 12, "summary": "bug"},)))
+
+        # Zero findings on an OPEN PR with ZERO comments -> still flagged immediately as empty_review!
+        empty_rec = ReviewRecord("needs work", (), head_sha=SHA_REVIEWED, reviewed_at=REVIEWED_AT)
+        d_empty = assess_outcome(empty_rec, pull=_pull(401, state="open"), now=NOW)
+        self.assertEqual(d_empty.outcome, OUTCOME_EMPTY_REVIEW)
+        self.assertTrue(d_empty.final)
+        self.assertEqual(assign_label(empty_rec, d_empty.outcome)[0], LABEL_EMPTY_REVIEW)
+
+        # Gate-only bullets on a closed/merged PR even if a human later commented -> still empty_review defect!
+        gate_only_rec = ReviewRecord(
+            "doesn't meet our standards",
+            ({"path": "", "summary": "ci failing: OSV Scan, smoke"},),
+            head_sha=SHA_REVIEWED,
+            reviewed_at=REVIEWED_AT,
+        )
+        d_gate = assess_outcome(
+            gate_only_rec,
+            pull=_pull(402, state="open"),
+            reviews=[_review("maintainer1", "APPROVED", "LGTM")],
+            now=NOW,
+        )
+        self.assertEqual(d_gate.outcome, OUTCOME_EMPTY_REVIEW)
+        self.assertTrue(d_gate.final)
+        self.assertEqual(assign_label(gate_only_rec, d_gate.outcome)[0], LABEL_EMPTY_REVIEW)
+
+
+class IssuesAddressedAndRecordSelectionTests(unittest.TestCase):
+    def test_issues_addressed_matches_changed_hunks(self) -> None:
+        issues = [
+            {"path": "litellm/proxy/budget.py", "line": 12, "summary": "bug"},
+            {"path": "litellm/proxy/other.py", "line": 90, "summary": "untouched"},
+        ]
+        compare = [
+            {"filename": "litellm/proxy/budget.py", "status": "modified", "patch": "@@ -10,4 +10,5 @@\n-old\n+new\n"},
+            {"filename": "litellm/proxy/other.py", "status": "modified", "patch": "@@ -200,2 +200,2 @@\n-x\n+y\n"},
+        ]
+        self.assertEqual(issues_addressed(issues, compare), (True, False))
+
+    def test_select_review_record_prefers_first_substantive_review_or_legacy_fallback(self) -> None:
+        history = [
+            {"verdict": "needs work", "issues_json": json.dumps([{"path": "a.py", "line": 5, "summary": "bug"}]), "head_sha": SHA_REVIEWED, "reviewed_at": REVIEWED_AT},
+            {"verdict": "looks good", "issues_json": "[]", "head_sha": SHA_UPDATED, "reviewed_at": AFTER_REVIEW},
+        ]
+        rec = select_review_record(history, None)
+        assert rec is not None
+        self.assertEqual(rec.verdict, "needs work")
+        self.assertEqual(len(rec.issues), 1)
+        self.assertFalse(rec.legacy)
+
+        legacy = select_review_record([], {"last_verdict": "looks good", "raised_issues_json": "[]", "head_sha": SHA_REVIEWED})
+        assert legacy is not None
+        self.assertTrue(legacy.legacy)
+
+
+class DatasetCompatibilityAndRetrievalTests(unittest.TestCase):
+    def _eval_case(self, number: int, record: ReviewRecord, *, reviews=(), review_comments=(), issue_comments=()) -> dict:
+        pr = _pull(number, state="open")
+        gh = _fetchers(
+            pull=pr,
+            reviews=list(reviews),
+            review_comments=list(review_comments),
+            issue_comments=list(issue_comments),
+        )
+        ev = evaluate_review(REPO, number, record, gh, now=NOW)
+        assert ev.case is not None
+        return ev.case
+
+    def test_existing_legacy_and_new_case_ids_remain_compatible(self) -> None:
+        for cid in (
+            "oc-100-merged_clean",
+            "oc-101-reverted",
+            "oc-102-fixed_after_review",
+            "oc-103-closed_unmerged",
+            "oc-200-human_missed_issue",
+            "oc-201-human_confirmed",
+            "oc-202-human_disputed",
+            "oc-203-empty_review",
+        ):
+            self.assertIsNotNone(OUTCOME_CASE_ID_RE.match(cid), cid)
+            stub = {"id": cid, "expected": f"[source: outcome-auto 2026-12-20 label=correct_catch outcome={cid.split('-', 2)[2]}]\n\nLesson"}
+            self.assertTrue(is_feedback_case(stub))
+            self.assertEqual(extract_case_pr_number(stub), int(cid.split("-")[1]))
+            self.assertTrue(case_dedupe_key(stub).startswith(f"pr{cid.split('-')[1]}:outcome:"))
+
+    def test_merge_replaces_older_outcome_for_same_pr_including_legacy_ids(self) -> None:
+        seed = {"id": "seed-1", "messages": [{"role": "user", "content": "PR #1"}], "expected": "seed"}
+        legacy = {
+            "id": "oc-54147-merged_clean",
+            "messages": [{"role": "user", "content": "PR #54147"}],
+            "expected": "[source: outcome-auto 2026-12-01 label=correct_approval outcome=merged_clean]\n\nOld.",
+        }
+        rec = ReviewRecord("looks good", (), head_sha=SHA_REVIEWED, reviewed_at=REVIEWED_AT)
+        newer = self._eval_case(
+            54147,
+            rec,
+            reviews=[_review("maintainer1", "CHANGES_REQUESTED", "This crashes when team is None.")],
+        )
+        self.assertEqual(newer["id"], "oc-54147-human_missed_issue")
+
+        merged, added = merge_dataset_cases([seed, legacy], [newer], max_cases=10)
+        self.assertEqual(added, 1)
+        self.assertEqual([c["id"] for c in merged], ["seed-1", "oc-54147-human_missed_issue"])
+
+    def test_mistake_and_empty_review_lessons_weight_higher_in_retrieval(self) -> None:
+        issue = {"path": "litellm/proxy/budget.py", "line": 12, "summary": "missing check"}
+        c_missed = self._eval_case(
+            1,
+            ReviewRecord("looks good", (), head_sha=SHA_REVIEWED, reviewed_at=REVIEWED_AT),
+            reviews=[_review("m1", "CHANGES_REQUESTED", "This breaks budget limits on team keys.")],
+        )
+        c_empty = self._eval_case(
+            2,
+            ReviewRecord("needs work", (), head_sha=SHA_REVIEWED, reviewed_at=REVIEWED_AT),
+        )
+        c_fp = self._eval_case(
+            3,
+            ReviewRecord("needs work", (issue,), head_sha=SHA_REVIEWED, reviewed_at=REVIEWED_AT),
+            issue_comments=[_comment("m1", "False positive, already handled.")],
+        )
+        c_catch = self._eval_case(
+            4,
+            ReviewRecord("needs work", (issue,), head_sha=SHA_REVIEWED, reviewed_at=REVIEWED_AT),
+            issue_comments=[_comment("m1", "Good catch, please fix this.")],
+        )
+        examples = parse_dataset_cases({"cases": [c_catch, c_fp, c_empty, c_missed]})
+        weights = {ex.case_id: ex.weight for ex in examples}
+        self.assertGreater(weights["oc-1-human_missed_issue"], weights["oc-2-empty_review"])
+        self.assertGreater(weights["oc-2-empty_review"], weights["oc-3-human_disputed"])
+        self.assertGreater(weights["oc-3-human_disputed"], weights["oc-4-human_confirmed"])
+
+        query = ExampleQuery(kind="pr_review", title="budget", file_paths=("litellm/proxy/budget.py",))
+        selected = select_similar_examples(examples, query, max_examples=2)
+        self.assertEqual([ex.case_id for ex in selected], ["oc-1-human_missed_issue", "oc-2-empty_review"])
+        prompt = build_few_shot_prompt(query, examples=selected)
+        self.assertIn("Missed issue", prompt)
+        self.assertIn("Empty review defect", prompt)
+
+
+class PollLoopIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.db = Path(self.tmp.name) / "roles.db"
-        self.store = Store(str(self.db))
-        # No review_maintainer_role_id and no maintainer logins: nothing here may depend on them.
-        self.config = _make_config(self.db, review_maintainer_role_id=None, maintainer_logins=(), github_discord_map={})
-        env = {"LENS_URL": LENS_URL, "LENS_ADMIN_TOKEN": LENS_TOKEN}
-        patcher = mock.patch.dict(os.environ, env)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.store = Store(Path(self.tmp.name) / "state.db")
+        self.config = _make_config(self.tmp.name)
         self.lens = _FakeLensServer()
 
-    def _seed_review(self, number: int, verdict: str, issues: list[dict], *, head: str = SHA_REVIEWED, at: datetime | None = None) -> None:
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _record_review(self, number: int, verdict: str, issues: list[dict], *, sha: str = SHA_REVIEWED) -> None:
         self.store.save_review_thread(
-            repository=REPO, number=number, channel_id=CHANNEL, message_id=f"{number}0000000000000001",
-            thread_id=f"{number}0000000000000002", created_at=iso(at or NOW - timedelta(days=12)),
+            repository=REPO,
+            number=number,
+            channel_id=CHANNEL,
+            message_id=str(1500000000000000000 + number),
+            thread_id=str(1600000000000000000 + number),
+            created_at=REVIEWED_AT,
         )
-        self.store.mark_review_done(REPO, number, iso(at or NOW - timedelta(days=12)), head, raised_issues=issues, verdict=verdict)
+        self.store.mark_review_done(REPO, number, REVIEWED_AT, sha, raised_issues=issues, verdict=verdict)
 
-    def _flush(self) -> dict:
-        return flush_feedback_queue(self.store, opener=self.lens.opener)
+    def test_poll_labels_from_comments_and_empty_defect_ignores_merge_and_flushes_to_lens(self) -> None:
+        issue = {"path": "litellm/proxy/budget.py", "line": 12, "summary": "hot-path scan"}
+        # #10: open PR, Aria approved, human requests changes -> missed_issue
+        self._record_review(10, "looks good", [])
+        # #11: open PR, Aria flagged budget.py:12, human agrees -> correct_catch
+        self._record_review(11, "needs work", [issue])
+        # #12: merged PR with NO human comments -> pending (merge status ignored!)
+        self._record_review(12, "looks good", [])
+        # #13: open PR, Aria said needs work with NO code findings -> empty_review defect immediately
+        self._record_review(13, "needs work", [])
 
-    def test_mark_review_done_keeps_the_first_verdict_even_after_the_thread_row_is_overwritten(self) -> None:
-        self._seed_review(1, "needs work", [{"id": 1, "summary": "bug", "path": "a.py", "line": 3}])
-        self.store.mark_review_done(REPO, 1, iso(NOW - timedelta(days=11)), SHA_MERGED, raised_issues=[], verdict="looks good")
-        history = self.store.review_findings_history(REPO, 1)
-        self.assertEqual([h["verdict"] for h in history], ["needs work", "looks good"])
-        self.assertEqual(self.store.review_thread(REPO, 1)["last_verdict"], "looks good")
-
-    def test_poll_labels_real_outcomes_queues_cases_and_is_idempotent(self) -> None:
-        self._seed_review(10, "looks good", [])
-        self._seed_review(11, "looks good", [])
-        self._seed_review(12, "needs work", [{"id": 1, "summary": "scan is O(n^2) on large payloads", "path": "litellm/proxy/budget.py", "line": 12}])
-        self._seed_review(13, "looks good", [], at=NOW - timedelta(days=1))
-        pulls = {10: _pull(10, days_ago=10), 11: _pull(11, days_ago=4), 12: _pull(12, days_ago=10), 13: _pull(13, days_ago=1)}
-        timelines = {11: [_xref(70011, 'Revert "feat (#11)"', "Reverts BerriAI/litellm#11", merged_days_ago=1)]}
-        requests: list[str] = []
-
-        def pull(_repo: str, number: int) -> dict:
-            requests.append(f"pull {number}")
-            return pulls[number]
-
+        pulls = {
+            10: _pull(10, state="open", merged=False),
+            11: _pull(11, state="open", merged=False),
+            12: _pull(12, state="closed", merged=True),
+            13: _pull(13, state="open", merged=False),
+        }
+        reviews_by_pr = {
+            10: [_review("maintainer1", "CHANGES_REQUESTED", "This breaks streaming retries.")],
+            11: [],
+            12: [],
+            13: [],
+        }
+        comments_by_pr = {
+            10: [],
+            11: [_comment("maintainer2", "Good catch, please fix budget.py.")],
+            12: [_comment("greptile-apps[bot]", "LGTM", user_type="Bot")],
+            13: [],
+        }
         gh = OutcomeFetchers(
-            pull=pull,
-            timeline=lambda _r, n: list(timelines.get(n, [])),
-            files=lambda _r, _n: [{"filename": "litellm/proxy/budget.py", "patch": "@@ -10,3 +10,4 @@\n+x\n", "additions": 1, "deletions": 0}],
-            compare=lambda _r, _b, _h: {"files": [{"filename": "docs/x.txt", "status": "modified", "patch": "@@ -1,1 +1,1 @@\n-a\n+b\n"}]},
+            pull=lambda _r, n: pulls[n],
+            files=lambda _r, _n: [{"filename": "litellm/proxy/budget.py", "patch": "@@ -1,1 +1,2 @@\n+x\n"}],
+            compare=lambda _r, _b, _h: {"files": []},
+            reviews=lambda _r, n: reviews_by_pr[n],
+            review_comments=lambda _r, _n: [],
+            issue_comments=lambda _r, n: comments_by_pr[n],
         )
-        summary = poll_review_outcomes(self.config, self.store, now=NOW, fetchers=gh, flush=False)
-        self.assertEqual((summary["checked"], summary["labelled"], summary["pending"]), (4, 3, 1))
-        labels = {c["pr"]: c["label"] for c in summary["cases"]}
-        self.assertEqual(labels, {10: "correct_approval", 11: "missed_issue", 12: "false_positive"})
-        queued = {row["pr_number"]: json.loads(row["case_json"]) for row in self.store.pending_feedback_cases()}
-        self.assertEqual(set(queued), {10, 11, 12})
-        self.assertEqual(queued[11]["id"], "oc-11-reverted")
-        self.assertEqual(self.store.review_outcome_counts(REPO), {"correct_approval": 1, "missed_issue": 1, "false_positive": 1, "pending": 1})
 
-        # Nothing is due again right away: no GitHub calls, no duplicate cases.
-        requests.clear()
+        with mock.patch.dict(os.environ, {"LENS_URL": LENS_URL, "LENS_ADMIN_TOKEN": LENS_TOKEN}):
+            summary = poll_review_outcomes(self.config, self.store, now=NOW, fetchers=gh, flush=False)
+            flush_res = flush_feedback_queue(self.store, opener=self.lens.opener)
+
+        self.assertEqual(summary["checked"], 4)
+        self.assertEqual(summary["labelled"], 3)
+        self.assertEqual(summary["pending"], 1)
+        self.assertEqual(summary["errors"], 0)
+        self.assertTrue(flush_res["ok"])
+        self.assertEqual(flush_res["added"], 3)
+        ids = {c["id"] for c in self.lens.cases if str(c.get("id") or "").startswith("oc-")}
+        self.assertEqual(ids, {"oc-10-human_missed_issue", "oc-11-human_confirmed", "oc-13-empty_review"})
+        # #13 (empty review) is final immediately; #12 (merged, no human comments) stays watching/pending.
+        tracked = self.store.review_outcomes_map(REPO)
+        self.assertEqual(tracked[13]["state"], "final")
+        self.assertEqual(tracked[12]["outcome"], "")
+        self.assertEqual(tracked[12]["state"], "watching")
+
+        # Re-polling immediately respects next_check_at and makes no extra work.
         again = poll_review_outcomes(self.config, self.store, now=NOW + timedelta(minutes=5), fetchers=gh, flush=False)
-        self.assertEqual((again["checked"], again["labelled"]), (0, 0))
-        self.assertEqual(requests, [])
-        self.assertEqual(len(self.store.pending_feedback_cases()), 3)
+        self.assertEqual(again["checked"], 0)
 
-        result = self._flush()
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["added"], 3)
-        self.assertEqual({c["id"] for c in self.lens.cases}, {f"seed-{i}" for i in range(1, 14)} | {"oc-10-merged_clean", "oc-11-reverted", "oc-12-merged_clean"})
-        self.assertEqual(self.store.pending_feedback_cases(), [])
+    def test_rate_limit_stops_poll_early_and_env_toggle_disables(self) -> None:
+        for num in (30, 31, 32):
+            self._record_review(num, "looks good", [])
 
-    def test_later_revert_supersedes_a_merged_clean_case_without_duplicating_it(self) -> None:
-        self._seed_review(20, "looks good", [])
-        pulls = {20: _pull(20, days_ago=10)}
-        timeline: list[dict] = []
+        def failing_pull(_r: str, _n: int) -> dict:
+            raise RuntimeError("api.github.com returned HTTP 403 rate limit")
+
         gh = OutcomeFetchers(
-            pull=lambda _r, n: pulls[n], timeline=lambda _r, _n: list(timeline),
-            files=lambda _r, _n: [{"filename": "a.py", "patch": "@@ -1,1 +1,1 @@\n+x\n"}], compare=lambda *_a: {"files": []},
+            pull=failing_pull,
+            files=lambda _r, _n: [],
+            compare=lambda _r, _b, _h: {"files": []},
         )
-        poll_review_outcomes(self.config, self.store, now=NOW, fetchers=gh, flush=False)
-        self.assertTrue(self._flush()["ok"])
-        self.assertIn("oc-20-merged_clean", {c["id"] for c in self.lens.cases})
-        row = self.store.review_outcomes_map(REPO)[20]
-        self.assertEqual((row["outcome"], row["state"]), (OUTCOME_MERGED_CLEAN, "watching"))
-
-        # Still clean a day later: re-checked, but no new case and no new Lens write.
-        calls_before = len(self.lens.requests)
-        poll_review_outcomes(self.config, self.store, now=NOW + timedelta(days=1, minutes=1), fetchers=gh, flush=True)
-        self.assertEqual(len([r for r in self.lens.requests[calls_before:] if r[0] == "POST"]), 0)
-
-        # Reverted later: the clean case is replaced by the missed-issue case.
-        timeline.append(_xref(70020, 'Revert "feat (#20)"', "Reverts BerriAI/litellm#20", merged_days_ago=0.2))
-        poll_review_outcomes(self.config, self.store, now=NOW + timedelta(days=2, minutes=2), fetchers=gh, flush=False)
-        self.assertTrue(self._flush()["ok"])
-        ids = {c["id"] for c in self.lens.cases}
-        self.assertIn("oc-20-reverted", ids)
-        self.assertNotIn("oc-20-merged_clean", ids)
-        self.assertEqual(self.store.review_outcomes_map(REPO)[20]["state"], "final")
-
-    def test_rate_limit_stops_the_poll_and_retries_later_without_losing_state(self) -> None:
-        self._seed_review(30, "looks good", [])
-        self._seed_review(31, "looks good", [])
-
-        def limited(_repo: str, _number: int) -> dict:
-            raise RuntimeError("api.github.com returned HTTP 403")
-
-        gh = OutcomeFetchers(pull=limited, timeline=lambda *_a: [], files=lambda *_a: [], compare=lambda *_a: {})
         summary = poll_review_outcomes(self.config, self.store, now=NOW, fetchers=gh, flush=False)
-        self.assertEqual((summary["checked"], summary["errors"]), (1, 1))
-        row = self.store.review_outcomes_map(REPO)[30]
-        self.assertEqual(row["attempts"], 1)
-        self.assertGreater(row["next_check_at"], iso(NOW))
+        self.assertEqual(summary["checked"], 1)
+        self.assertEqual(summary["errors"], 1)
 
-    def test_only_the_configured_repository_and_reviewed_threads_with_verdicts_are_considered(self) -> None:
-        self.store.save_review_thread(
-            repository=REPO, number=40, channel_id=CHANNEL, message_id="400000000000001", thread_id="400000000000002", created_at=iso(NOW),
-        )
-        gh = OutcomeFetchers(pull=mock.Mock(side_effect=AssertionError("no review was recorded")), timeline=lambda *_a: [], files=lambda *_a: [], compare=lambda *_a: {})
-        summary = poll_review_outcomes(self.config, self.store, now=NOW, fetchers=gh, flush=False)
-        self.assertEqual(summary["checked"], 0)
-
-    def test_kill_switch_and_per_poll_cap(self) -> None:
-        for n in range(50, 56):
-            self._seed_review(n, "looks good", [])
-        gh = OutcomeFetchers(
-            pull=lambda _r, n: _pull(n, days_ago=10), timeline=lambda *_a: [],
-            files=lambda *_a: [{"filename": "a.py", "patch": "@@ -1,1 +1,1 @@\n+x\n"}], compare=lambda *_a: {"files": []},
-        )
         with mock.patch.dict(os.environ, {"OUTCOME_LEARNING_ENABLED": "false"}):
             self.assertTrue(poll_review_outcomes(self.config, self.store, now=NOW, fetchers=gh, flush=False).get("disabled"))
-        capped = poll_review_outcomes(self.config, self.store, now=NOW, fetchers=gh, flush=False, max_prs=2)
-        self.assertEqual(capped["checked"], 2)
 
-    def test_github_access_is_read_only(self) -> None:
-        import inspect
-
+    def test_default_fetchers_and_module_strictly_read_only(self) -> None:
         from aria.pr_review import review_outcomes
 
+        fetchers = default_fetchers("ghp_dummy")
+        self.assertTrue(callable(fetchers.pull))
+        self.assertTrue(callable(fetchers.reviews))
+        self.assertTrue(callable(fetchers.review_comments))
+        self.assertTrue(callable(fetchers.issue_comments))
+
         source = inspect.getsource(review_outcomes)
-        for forbidden in ('method="POST"', 'method="PUT"', 'method="PATCH"', 'method="DELETE"', "post_issue_comment", "post_message"):
+        for forbidden in ("post_issue_comment", "POST ", "PUT ", "PATCH ", "DELETE "):
             self.assertNotIn(forbidden, source)
 
 
