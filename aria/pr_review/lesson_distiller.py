@@ -12,11 +12,12 @@ import json
 import logging
 import os
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from typing import Any
 
-from aria.core.schedule import UTC, iso
+from aria.core.schedule import UTC, iso, parse_time
 from aria.pr_review.review_examples import estimate_tokens
 from aria.pr_review.reviews import (
     STANDARDS_PATH,
@@ -803,3 +804,280 @@ def retire_contradicted_lessons(
             if updated is not None:
                 retired.append(updated)
     return retired
+
+
+_FEEDBACK_HEADER_STRIP_RE = re.compile(
+    r"^\s*\[source\s*:\s*maintainer-feedback\s+[^\]]*\]\s*",
+    re.IGNORECASE,
+)
+_FEEDBACK_HEADER_AUTHOR_RE = re.compile(
+    r"^\s*\[source\s*:\s*maintainer-feedback\s+\S+\s+([^\]]+)\]",
+    re.IGNORECASE,
+)
+_KIND_TO_SCOPE = {
+    "pr_review": "review",
+    "followup": "review",
+    "recheck": "recheck",
+    "planner": "planner",
+    "support": "support",
+}
+_LESSONS_LAST_RUN_KEY = "lessons_last_run"
+_LESSONS_PENDING_SIGNALS_KEY = "lessons_pending_signals"
+_LESSONS_CONSUMED_REFS_KEY = "lessons_consumed_refs"
+_MAX_PENDING_SIGNALS = 50
+_MAX_CONSUMED_REFS = 500
+DEFAULT_LESSON_CYCLE_HOURS = 6.0
+DEFAULT_LESSON_MIN_SIGNALS = 3
+
+
+def signal_from_queue_row(row: Mapping[str, Any]) -> dict | None:
+    """Adapt one ``feedback_queue`` row into a human distillation signal, or return None."""
+    if not isinstance(row, Mapping):
+        return None
+
+    raw_source = str(row.get("source") or "").strip().lower()
+    if raw_source == "posted_review_trace":
+        return None
+
+    raw_case = row.get("case_json")
+    if isinstance(raw_case, str):
+        try:
+            case = json.loads(raw_case)
+        except ValueError:
+            return None
+    elif isinstance(raw_case, Mapping):
+        case = dict(raw_case)
+    else:
+        return None
+    if not isinstance(case, dict):
+        return None
+
+    case_id = str(case.get("id") or row.get("dedupe_key") or "").strip()
+    if case_id.lower().startswith("tr-"):
+        return None
+
+    if raw_source in HUMAN_EVIDENCE_SOURCES:
+        mapped_source = raw_source
+    elif raw_source.startswith("github_") or raw_source in {"github", "review_comment", "pr_comment"}:
+        mapped_source = "maintainer_comment"
+    elif raw_source == "slash_command":
+        mapped_source = "slash_feedback"
+    elif raw_source in {"discord_thread_correction", "reaction_negative_reply"}:
+        mapped_source = "thread_correction"
+    elif raw_source.startswith("reaction_"):
+        mapped_source = "reaction"
+    else:
+        return None
+
+    raw_expected = str(case.get("expected") or row.get("expected") or "")
+    author = str(row.get("maintainer") or "").strip()
+    if not author:
+        header_match = _FEEDBACK_HEADER_AUTHOR_RE.match(raw_expected)
+        if header_match:
+            author = header_match.group(1).strip()
+    text = _FEEDBACK_HEADER_STRIP_RE.sub("", raw_expected).strip()
+
+    raw_input = case.get("input")
+    parsed_input: dict | None = None
+    if isinstance(raw_input, dict):
+        parsed_input = raw_input
+    elif isinstance(raw_input, str) and raw_input.strip().startswith("{"):
+        try:
+            maybe = json.loads(raw_input)
+            if isinstance(maybe, dict):
+                parsed_input = maybe
+        except ValueError:
+            parsed_input = None
+
+    repo = str((parsed_input or {}).get("repository") or row.get("repository") or "BerriAI/litellm").strip()
+    pr_num_raw = row.get("pr_number")
+    if not pr_num_raw and parsed_input:
+        pr_num_raw = parsed_input.get("pr_number")
+        if not pr_num_raw and isinstance(parsed_input.get("pr_numbers"), list) and parsed_input["pr_numbers"]:
+            pr_num_raw = parsed_input["pr_numbers"][0]
+    try:
+        pr_number = int(pr_num_raw) if pr_num_raw else 0
+    except (TypeError, ValueError):
+        pr_number = 0
+    source_pr = f"{repo}#{pr_number}" if repo and pr_number > 0 else (f"#{pr_number}" if pr_number > 0 else "")
+
+    kind = str(row.get("kind") or case.get("kind") or (parsed_input or {}).get("kind") or "pr_review").strip().lower()
+    scope = _KIND_TO_SCOPE.get(kind, "review")
+
+    first_path = ""
+    if parsed_input:
+        fp = parsed_input.get("file_paths") or parsed_input.get("files")
+        if isinstance(fp, list) and fp:
+            first_item = fp[0]
+            first_path = str(first_item.get("path") or first_item.get("filename") or "") if isinstance(first_item, dict) else str(first_item or "")
+        elif isinstance(parsed_input.get("path"), str):
+            first_path = parsed_input["path"]
+
+    signal: dict[str, object] = {
+        "source": mapped_source,
+        "scope": scope,
+        "author": author,
+        "source_pr": source_pr,
+        "ref": case_id,
+        "case_id": case_id,
+        "text": text,
+    }
+    if first_path.strip():
+        signal["path"] = first_path.strip()[:160]
+    return signal if is_human_signal(signal) else None
+
+
+def _load_json_list_state(store, key: str) -> list:
+    raw = store.get_feedback_state(key)
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except ValueError:
+        return []
+
+
+def record_pending_lesson_signals(
+    store,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Convert ``feedback_queue`` rows into human signals and buffer them before queue deletion."""
+    if store is None or not rows:
+        return 0
+    consumed = set(str(r) for r in _load_json_list_state(store, _LESSONS_CONSUMED_REFS_KEY) if str(r))
+    existing = [s for s in _load_json_list_state(store, _LESSONS_PENDING_SIGNALS_KEY) if isinstance(s, dict)]
+    seen_refs = {str(s.get("ref") or s.get("case_id") or "") for s in existing}
+
+    added = 0
+    for row in rows:
+        sig = signal_from_queue_row(row)
+        if sig is None:
+            continue
+        ref = str(sig.get("ref") or sig.get("case_id") or "").strip()
+        if ref and (ref in consumed or ref in seen_refs):
+            continue
+        existing.append(sig)
+        if ref:
+            seen_refs.add(ref)
+        added += 1
+
+    if added > 0:
+        bounded = existing[-_MAX_PENDING_SIGNALS:]
+        ts = iso(now or datetime.now(UTC))
+        store.set_feedback_state(_LESSONS_PENDING_SIGNALS_KEY, json.dumps(bounded, ensure_ascii=False), ts)
+    return added
+
+
+def run_lesson_cycle(
+    config,
+    store,
+    *,
+    complete_fn: Callable[[list[dict]], str] | None = None,
+    now: datetime | None = None,
+    min_interval_hours: float = DEFAULT_LESSON_CYCLE_HOURS,
+    min_signals: int = DEFAULT_LESSON_MIN_SIGNALS,
+) -> dict:
+    """Periodic worker lesson distillation cycle guarded by >=6h cooldown and >=3 human signals."""
+    if not lessons_enabled():
+        return {"ok": True, "skipped": True, "reason": "lessons_disabled"}
+    if store is None:
+        return {"ok": False, "skipped": True, "reason": "no_store"}
+
+    moment = now or datetime.now(UTC)
+    last_run_raw = store.get_feedback_state(_LESSONS_LAST_RUN_KEY)
+    if last_run_raw and min_interval_hours > 0:
+        try:
+            last_dt = parse_time(last_run_raw)
+            if moment - last_dt < timedelta(hours=float(min_interval_hours)):
+                return {"ok": True, "skipped": True, "reason": "cooldown"}
+        except ValueError:
+            pass
+
+    consumed = set(str(r) for r in _load_json_list_state(store, _LESSONS_CONSUMED_REFS_KEY) if str(r))
+    buffered = [s for s in _load_json_list_state(store, _LESSONS_PENDING_SIGNALS_KEY) if isinstance(s, dict)]
+
+    # Also include any un-flushed rows currently sitting in feedback_queue (without deleting them).
+    signals: list[dict] = []
+    seen_refs: set[str] = set()
+    for sig in buffered:
+        if not is_human_signal(sig):
+            continue
+        ref = str(sig.get("ref") or sig.get("case_id") or "").strip()
+        if ref and (ref in consumed or ref in seen_refs):
+            continue
+        signals.append(sig)
+        if ref:
+            seen_refs.add(ref)
+
+    try:
+        queue_rows = store.pending_feedback_cases(limit=50)
+    except Exception:
+        queue_rows = []
+    for row in queue_rows:
+        sig = signal_from_queue_row(row)
+        if sig is None:
+            continue
+        ref = str(sig.get("ref") or sig.get("case_id") or "").strip()
+        if ref and (ref in consumed or ref in seen_refs):
+            continue
+        signals.append(sig)
+        if ref:
+            seen_refs.add(ref)
+
+    if len(signals) < max(1, int(min_signals)):
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "insufficient_signals",
+            "signal_count": len(signals),
+        }
+
+    fn = complete_fn
+    if fn is None:
+        from aria.core.routing import select_review_model
+        from aria.pr_review.review_llm import complete_litellm
+        from aria.pr_review.review_planner import _has_model_credentials
+
+        route = select_review_model(config, "substep")
+        model = route.primary
+        if not model or not _has_model_credentials(model):
+            return {"ok": False, "skipped": True, "reason": "no_model_credentials", "signal_count": len(signals)}
+
+        def _default_complete(msgs: list[dict]) -> str:
+            return str(complete_litellm(model, msgs, max_tokens=600, temperature=0.0) or "")
+
+        fn = _default_complete
+
+    res = distill_lessons(signals, store, complete_fn=fn, now=moment)
+    if res.get("ok"):
+        ts = iso(moment)
+        store.set_feedback_state(_LESSONS_LAST_RUN_KEY, ts, ts)
+        new_consumed = list(_load_json_list_state(store, _LESSONS_CONSUMED_REFS_KEY))
+        consumed_set = set(str(r) for r in new_consumed if str(r))
+        for sig in signals:
+            ref = str(sig.get("ref") or sig.get("case_id") or "").strip()
+            if ref and ref not in consumed_set:
+                new_consumed.append(ref)
+                consumed_set.add(ref)
+        store.set_feedback_state(
+            _LESSONS_CONSUMED_REFS_KEY,
+            json.dumps(new_consumed[-_MAX_CONSUMED_REFS:], ensure_ascii=False),
+            ts,
+        )
+        remaining_pending = [
+            s for s in buffered
+            if str(s.get("ref") or s.get("case_id") or "").strip() not in consumed_set
+        ]
+        store.set_feedback_state(
+            _LESSONS_PENDING_SIGNALS_KEY,
+            json.dumps(remaining_pending[-_MAX_PENDING_SIGNALS:], ensure_ascii=False),
+            ts,
+        )
+    return {
+        **res,
+        "skipped": False,
+        "signal_count": len(signals),
+    }

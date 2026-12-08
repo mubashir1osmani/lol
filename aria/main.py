@@ -24,6 +24,12 @@ from aria.core.interactions import (
 )
 from aria.engagement.poller import poll_once, preview_roundup
 from aria.integrations.pr_board import sync_pr_board
+from aria.pr_review.lesson_ab_job import LESSON_SLASH_COMMANDS
+from aria.pr_review.lesson_distiller import (
+    lessons_enabled,
+    run_lesson_cycle,
+    seed_candidate_lessons,
+)
 from aria.pr_review.review_feedback import (
     DEFAULT_FEEDBACK_POLL_SECONDS,
     FEEDBACK_SLASH_COMMANDS,
@@ -188,6 +194,7 @@ def main(argv: list[str] | None = None) -> None:
         if config.pr_review_enabled or config.pr_board_enabled or config.contributor_roles_enabled:
             store = Store(config.roles_db_path)
             try:
+                _seed_lessons_on_startup(store)
                 if config.pr_review_enabled:
                     poll_review_channels(config, store)
                 if config.pr_board_enabled:
@@ -206,6 +213,7 @@ def main(argv: list[str] | None = None) -> None:
     if store is None and config.weekly_repost_once:
         owned_store = Store(config.roles_db_path)
         store = owned_store
+    _seed_lessons_on_startup(store)
     gateway = start_gateway(config, store)
     if internal_api is not None and gateway is not None and hasattr(gateway, "resolve_channel_name"):
         internal_api.set_channel_resolver(gateway.resolve_channel_name)
@@ -229,6 +237,18 @@ def main(argv: list[str] | None = None) -> None:
             owned_store.close()
         shutdown_shared_loop()
         shutdown_tracing()
+
+
+def _seed_lessons_on_startup(store: Store | None) -> None:
+    """Seed candidate lessons idempotently on boot without failing startup."""
+    if store is None or not lessons_enabled():
+        return
+    try:
+        inserted = seed_candidate_lessons(store)
+        if inserted:
+            logging.info("Seeded %d candidate lesson(s) into SQLite", len(inserted))
+    except Exception:
+        logging.warning("Could not seed candidate lessons on startup", exc_info=True)
 
 
 def run_backfill(config) -> None:
@@ -271,6 +291,8 @@ def start_contributor_roles(config):
         commands.extend(REVIEW_SLASH_COMMANDS)
         if is_lens_feedback_configured():
             commands.extend(FEEDBACK_SLASH_COMMANDS)
+            if lessons_enabled():
+                commands.extend(LESSON_SLASH_COMMANDS)
     if config.merged_weekly_enabled and config.discord_guild_id:
         commands.extend(MERGED_SLASH_COMMANDS)
     if (config.contributor_roles_enabled or config.merged_weekly_enabled) and config.discord_guild_id:
@@ -483,6 +505,10 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
                     flush_feedback_queue(store)
             except Exception:
                 logging.exception("PR review feedback poll/flush failed")
+            try:
+                run_lesson_cycle(config, store)
+            except Exception:
+                logging.exception("PR review lesson distillation cycle failed")
         if reviews and time.monotonic() >= next_outcome_poll:
             next_outcome_poll = time.monotonic() + outcome_poll_interval_seconds()
             try:

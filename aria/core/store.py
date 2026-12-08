@@ -4018,6 +4018,31 @@ class Store:
             rows = self._conn.execute(sql, tuple(params)).fetchall()
             return [_lesson_dict(row) for row in rows]
 
+    def save_lesson_ab_results(
+        self,
+        lesson_id: str,
+        *,
+        eval_baseline: dict | str,
+        eval_candidate: dict | str,
+    ) -> dict | None:
+        """Persist A/B eval results on a candidate lesson without changing its status."""
+        clean_id = (lesson_id or "").strip()
+        if not clean_id:
+            return None
+        base_str = eval_baseline if isinstance(eval_baseline, str) else json.dumps(eval_baseline, ensure_ascii=False)
+        cand_str = eval_candidate if isinstance(eval_candidate, str) else json.dumps(eval_candidate, ensure_ascii=False)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE lessons
+                SET eval_baseline = ?,
+                    eval_candidate = ?
+                WHERE id = ? AND status = 'candidate'
+                """,
+                (base_str, cand_str, clean_id),
+            )
+        return self.get_lesson(clean_id)
+
     def promote_lesson(
         self,
         lesson_id: str,
