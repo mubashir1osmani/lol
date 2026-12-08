@@ -643,6 +643,38 @@ def _lens_http_json(
     return json.loads(text)
 
 
+class DatasetNotFound(ValueError):
+    """Raised when a configured Lens dataset ID/name does not exist yet."""
+
+
+def _ensure_train_dataset(
+    base_url: str,
+    token: str,
+    name: str,
+    *,
+    agent_name: str = "aria-pr-review",
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+    opener: Callable[..., object] | None = None,
+) -> str:
+    """Create a missing non-protected Lens training dataset and return its ID."""
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise ValueError("Training dataset name must not be empty")
+    if _is_protected_eval_dataset("", clean_name):
+        raise ValueError(f"Refusing to create protected eval dataset {clean_name!r}")
+    payload = _lens_http_json(
+        "POST",
+        f"{base_url}/lens/admin/datasets",
+        token,
+        body={"name": clean_name, "agent_name": agent_name},
+        timeout=timeout,
+        opener=opener,
+    )
+    if not isinstance(payload, dict) or not str(payload.get("id") or "").strip():
+        raise ValueError(f"Lens create dataset response for {clean_name!r} missing id")
+    return str(payload["id"]).strip()
+
+
 def _fetch_latest_dataset_raw(
     base_url: str,
     token: str,
@@ -659,8 +691,11 @@ def _fetch_latest_dataset_raw(
         try:
             payload = _lens_http_json("GET", url, token, timeout=timeout, opener=opener)
         except HTTPError as err:
-            if err.code == 404 and ds_name:
-                payload = None
+            if err.code == 404:
+                if ds_name:
+                    payload = None
+                else:
+                    raise DatasetNotFound(f"Lens dataset {ds_id!r} not found") from err
             else:
                 raise
 
@@ -675,7 +710,7 @@ def _fetch_latest_dataset_raw(
                 matched_id = str(entry.get("id") or "").strip()
                 break
         if not matched_id:
-            raise ValueError(f"Lens dataset {ds_name!r} not found")
+            raise DatasetNotFound(f"Lens dataset {ds_name!r} not found")
         resolved_id = matched_id
         detail_url = f"{base_url}/lens/admin/datasets/{quote(matched_id, safe='')}"
         payload = _lens_http_json("GET", detail_url, token, timeout=timeout, opener=opener)
@@ -745,14 +780,29 @@ def write_cases_to_lens(
     retried = False
     for attempt in range(2):
         try:
-            resolved_id, base_revision, existing_cases = _fetch_latest_dataset_raw(
-                base_url,
-                token,
-                ds_id,
-                ds_name,
-                timeout=timeout,
-                opener=opener,
-            )
+            try:
+                resolved_id, base_revision, existing_cases = _fetch_latest_dataset_raw(
+                    base_url,
+                    token,
+                    ds_id,
+                    ds_name,
+                    timeout=timeout,
+                    opener=opener,
+                )
+            except DatasetNotFound:
+                target_name = ds_name or DEFAULT_TRAIN_DATASET_NAME
+                if not target_name or _is_protected_eval_dataset(ds_id, target_name):
+                    raise
+                log.info("Lens training dataset %r not found; creating it automatically", target_name)
+                resolved_id = _ensure_train_dataset(
+                    base_url,
+                    token,
+                    target_name,
+                    timeout=timeout,
+                    opener=opener,
+                )
+                base_revision = 0
+                existing_cases = []
             if _is_protected_eval_dataset(resolved_id, ds_name):
                 log.error("Refusing to mutate resolved pinned Lens eval dataset %s", resolved_id)
                 return LensWriteResult(ok=False, skipped=True, reason="eval_dataset_protected")
@@ -869,6 +919,7 @@ def flush_feedback_queue(
         return {"ok": True, "skipped": False, "flushed": 0, "remaining": 0, "reason": "empty"}
 
     valid_keys: list[str] = []
+    valid_rows: list[dict] = []
     cases: list[dict] = []
     corrupt_keys: list[str] = []
     for row in rows:
@@ -877,6 +928,7 @@ def flush_feedback_queue(
             parsed = json.loads(str(row.get("case_json") or ""))
             if isinstance(parsed, dict):
                 valid_keys.append(key)
+                valid_rows.append(row)
                 cases.append(parsed)
             else:
                 corrupt_keys.append(key)
@@ -904,6 +956,12 @@ def flush_feedback_queue(
         opener=opener,
     )
     if result.ok:
+        try:
+            from aria.pr_review.lesson_distiller import record_pending_lesson_signals
+
+            record_pending_lesson_signals(store, valid_rows)
+        except Exception as err:
+            log.warning("Could not buffer lesson signals before queue cleanup (%s)", _redact_live_env_secrets(str(err)))
         try:
             store.delete_feedback_cases(valid_keys)
         except Exception as err:

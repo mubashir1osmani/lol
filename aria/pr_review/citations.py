@@ -355,18 +355,20 @@ def _has_code_grounded_findings(reply: dict) -> bool:
 
 
 def _checked_files_prefix(checked_files: list[str]) -> str:
-    """Short clause naming 1-2 files actually read by the reviewer for looks-good replies."""
+    """Short clause naming files actually read by the reviewer for looks-good replies."""
     from aria.pr_review.reviews import _is_test_path
 
-    clean = [str(p).strip() for p in (checked_files or ()) if str(p).strip()]
+    clean = list(dict.fromkeys(str(p).strip() for p in (checked_files or ()) if str(p).strip()))
     if not clean:
         return ""
     non_test = [p for p in clean if not _is_test_path(p)]
-    chosen = (non_test or clean)[:2]
-    names = [f"`{p.rsplit('/', 1)[-1]}`" for p in chosen]
+    chosen = (non_test or clean)[:3]
+    names = list(dict.fromkeys(f"`{p.rsplit('/', 1)[-1]}`" for p in chosen))
     if len(names) == 1:
         return f"I checked {names[0]} and "
-    return f"I checked {names[0]} and {names[1]} and "
+    if len(names) == 2:
+        return f"I checked {names[0]} and {names[1]} and "
+    return f"I checked {', '.join(names[:-1])}, and {names[-1]} and "
 
 
 def ensure_finding_links(text: str, findings: list[dict] | tuple[dict, ...]) -> str:

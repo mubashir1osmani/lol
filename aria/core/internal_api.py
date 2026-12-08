@@ -526,7 +526,7 @@ def _build_recheck_spec(
     raised_issues = [dict(i) for i in raw_issues if isinstance(i, dict)] if isinstance(raw_issues, list) else []
     raw_diff = data.get("diff")
     diff: dict[str, Any] | str = dict(raw_diff) if isinstance(raw_diff, dict) else str(raw_diff or "")
-    return {
+    spec: dict[str, Any] = {
         "mode": "recheck_step",
         "repository": repo,
         "pr_number": pr_number,
@@ -536,6 +536,28 @@ def _build_recheck_spec(
         "raised_issue_count": int(data.get("raised_issue_count") or len(raised_issues)),
         "diff": diff,
     }
+    raw_bot_reviews = data.get("bot_reviews")
+    if isinstance(raw_bot_reviews, list):
+        spec["bot_reviews"] = [dict(r) for r in raw_bot_reviews if isinstance(r, dict)]
+    return spec
+
+
+def _normalize_active_lesson_ids(raw: object) -> list[str] | None:
+    if raw is None or not isinstance(raw, (list, tuple)):
+        return None
+    out: list[str] = []
+    for item in raw:
+        clean = str(item or "").strip()[:80]
+        if clean and clean not in out:
+            out.append(clean)
+    return out
+
+
+def _attach_active_lesson_ids(spec: dict[str, Any], raw: object) -> dict[str, Any]:
+    lesson_ids = _normalize_active_lesson_ids(raw)
+    if lesson_ids is not None and "active_lesson_ids" not in spec:
+        spec["active_lesson_ids"] = lesson_ids
+    return spec
 
 
 def parse_eval_input(
@@ -545,6 +567,30 @@ def parse_eval_input(
     _system_hint: str = "",
 ) -> dict[str, Any]:
     """Parse a Lens eval ``input`` field into a typed eval spec."""
+    spec = _parse_eval_input_inner(
+        raw_input,
+        default_repository=default_repository,
+        _system_hint=_system_hint,
+    )
+    if isinstance(raw_input, dict) and "active_lesson_ids" in raw_input:
+        _attach_active_lesson_ids(spec, raw_input.get("active_lesson_ids"))
+    elif isinstance(raw_input, str) and raw_input.strip().startswith("{"):
+        try:
+            decoded = json.loads(raw_input)
+        except json.JSONDecodeError:
+            decoded = None
+        if isinstance(decoded, dict) and "active_lesson_ids" in decoded:
+            _attach_active_lesson_ids(spec, decoded.get("active_lesson_ids"))
+    return spec
+
+
+def _parse_eval_input_inner(
+    raw_input: object,
+    *,
+    default_repository: str,
+    _system_hint: str = "",
+) -> dict[str, Any]:
+    """Internal implementation of ``parse_eval_input``."""
     if raw_input is None:
         raise ValueError("input is required")
 
@@ -861,6 +907,92 @@ def _normalize_eval_findings(outcomes: list[Any]) -> list[dict[str, Any]]:
     return normalized
 
 
+def _build_eval_store(
+    live_store: Store | None,
+    *,
+    active_lesson_ids: list[str] | tuple[str, ...] | None = None,
+) -> Store:
+    """Create an ephemeral in-memory store seeded with active lessons (+ requested A/B candidates)."""
+    eval_store = Store(":memory:")
+    if live_store is None:
+        return eval_store
+
+    copied_ids: set[str] = set()
+    try:
+        active_rows = live_store.list_lessons(status="active", limit=200)
+    except Exception:
+        active_rows = []
+    for row in active_rows:
+        if not isinstance(row, dict):
+            continue
+        lid = str(row.get("id") or "").strip()
+        if not lid or lid in copied_ids:
+            continue
+        try:
+            eval_store.create_lesson(
+                lesson_id=lid,
+                scope=str(row.get("scope") or "review"),
+                rule=str(row.get("rule") or ""),
+                evidence=list(row.get("evidence") or ()),
+                source_pr=str(row.get("source_pr") or ""),
+                path_glob=str(row.get("path_glob") or ""),
+                status="active",
+                created_at=str(row.get("promoted_at") or row.get("created_at") or ""),
+                version=int(row.get("version") or 1),
+            )
+            copied_ids.add(lid)
+        except Exception:
+            continue
+
+    for raw_id in active_lesson_ids or ():
+        lid = str(raw_id or "").strip()
+        if not lid or lid in copied_ids:
+            continue
+        try:
+            row = live_store.get_lesson(lid)
+        except Exception:
+            row = None
+        if not isinstance(row, dict) or str(row.get("status") or "") != "candidate":
+            continue
+        try:
+            eval_store.create_lesson(
+                lesson_id=lid,
+                scope=str(row.get("scope") or "review"),
+                rule=str(row.get("rule") or ""),
+                evidence=list(row.get("evidence") or ()),
+                source_pr=str(row.get("source_pr") or ""),
+                path_glob=str(row.get("path_glob") or ""),
+                status="active",
+                created_at=str(row.get("created_at") or ""),
+                version=int(row.get("version") or 1),
+            )
+            copied_ids.add(lid)
+        except Exception:
+            continue
+
+    return eval_store
+
+
+class _EvalSupportStoreOverlay:
+    """Read-only proxy giving support evals access to live KB rows plus A/B overlay lessons."""
+
+    def __init__(self, live_store: Store, lessons_store: Store) -> None:
+        self._live = live_store
+        self._lessons = lessons_store
+
+    def list_lessons(self, *args: Any, **kwargs: Any) -> list[dict]:
+        return self._lessons.list_lessons(*args, **kwargs)
+
+    def get_lesson(self, *args: Any, **kwargs: Any) -> dict | None:
+        return self._lessons.get_lesson(*args, **kwargs)
+
+    def count_live_lessons(self) -> int:
+        return self._lessons.count_live_lessons()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._live, name)
+
+
 def _run_eval_pr_review(
     *,
     repository: str,
@@ -872,6 +1004,8 @@ def _run_eval_pr_review(
     base_cfg: Config,
     head_sha: str | None = None,
     route_plan: dict[str, Any] | None = None,
+    live_store: Store | None = None,
+    active_lesson_ids: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     from aria.pr_review.citations import render_verdict_reply
     from aria.pr_review.review_agent import run_review_session
@@ -899,7 +1033,7 @@ def _run_eval_pr_review(
     checked_files: list[str] = []
     risk_plans: list[dict[str, Any]] = []
     any_incomplete = False
-    eval_store = Store(":memory:")
+    eval_store = _build_eval_store(live_store, active_lesson_ids=active_lesson_ids)
     try:
         for number in pr_numbers:
             try:
@@ -986,31 +1120,44 @@ def _run_eval_pr_review(
                         reply=reply_obj if isinstance(reply_obj, dict) else None,
                     )
                 )
+
+        plan = ReviewPlan(
+            intent="review",
+            pr_numbers=tuple(pr_numbers),
+            specific_asks=specific_asks,
+            should_act=True,
+            reason="eval",
+            model_id="eval",
+            source="eval",
+            raw_text=content,
+        )
+        composed = compose_consolidated_review(eval_cfg, plan, outcomes, store=eval_store)
     finally:
         eval_store.close()
 
-    plan = ReviewPlan(
-        intent="review",
-        pr_numbers=tuple(pr_numbers),
-        specific_asks=specific_asks,
-        should_act=True,
-        reason="eval",
-        model_id="eval",
-        source="eval",
-        raw_text=content,
-    )
-    composed = compose_consolidated_review(eval_cfg, plan, outcomes)
     reply_text = (composed.text or "").strip()
     if not reply_text and len(outcomes) == 1 and outcomes[0].reply:
         reply_text = render_verdict_reply(outcomes[0].reply).strip()
     reply_text = discord_safe(redact_secrets(reply_text)).strip()
 
-    verdict = "incomplete" if any_incomplete and all(
-        str(getattr(o, "verdict", "") or "").strip().lower() == "incomplete"
-        for o in outcomes
-        if o.status == "reviewed"
-    ) else _combined_eval_verdict(outcomes)
-    code_verdict = "incomplete" if verdict == "incomplete" else _combined_eval_code_verdict(outcomes)
+    combined_verdict = _combined_eval_verdict(outcomes)
+    if any_incomplete and (
+        combined_verdict == "looks good"
+        or all(
+            str(getattr(o, "verdict", "") or "").strip().lower() == "incomplete"
+            for o in outcomes
+            if o.status == "reviewed"
+        )
+    ):
+        verdict = "incomplete"
+    else:
+        verdict = combined_verdict
+    combined_code_verdict = _combined_eval_code_verdict(outcomes)
+    code_verdict = (
+        "incomplete"
+        if (verdict == "incomplete" or (any_incomplete and combined_code_verdict == "looks good"))
+        else combined_code_verdict
+    )
     status_notes = _combined_eval_status_notes(outcomes)
     all_ready = bool(outcomes) and not any_incomplete and all(o.status == "reviewed" and o.ready for o in outcomes)
     if not reply_text:
@@ -1072,6 +1219,7 @@ def _run_eval_support(
     tier: str,
     base_cfg: Config,
     store: Store,
+    active_lesson_ids: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     from aria.support.support_agent import answer_support_question
 
@@ -1087,16 +1235,30 @@ def _run_eval_support(
     if tier:
         route_info["tier"] = tier
 
-    outcome = answer_support_question(
-        eval_cfg,
-        channel_id,
-        question,
-        store=store,
-        poster=lambda _ch, _text: "",
-        bypass_cooldown=True,
-        message_id=None,
-        route_info=route_info,
+    lessons_overlay = (
+        _build_eval_store(store, active_lesson_ids=active_lesson_ids)
+        if active_lesson_ids is not None
+        else None
     )
+    effective_store: Any = (
+        _EvalSupportStoreOverlay(store, lessons_overlay)
+        if lessons_overlay is not None
+        else store
+    )
+    try:
+        outcome = answer_support_question(
+            eval_cfg,
+            channel_id,
+            question,
+            store=effective_store,
+            poster=lambda _ch, _text: "",
+            bypass_cooldown=True,
+            message_id=None,
+            route_info=route_info,
+        )
+    finally:
+        if lessons_overlay is not None:
+            lessons_overlay.close()
     reply_text = discord_safe(redact_secrets(outcome.reply or "")).strip()
     if reply_text:
         output_str = reply_text
@@ -1157,6 +1319,7 @@ def run_eval_request(
     """Execute one side-effect-free eval request through Aria's real pipeline."""
     mode = str(parsed_input.get("mode") or "")
     base_cfg = config if config is not None else _eval_fallback_config(default_repository)
+    active_lesson_ids = _normalize_active_lesson_ids(parsed_input.get("active_lesson_ids"))
 
     if mode == "pr_review":
         pr_numbers = [int(n) for n in (parsed_input.get("pr_numbers") or ())]
@@ -1169,6 +1332,8 @@ def run_eval_request(
             specific_asks=tuple(str(a) for a in (parsed_input.get("specific_asks") or ()) if str(a).strip()),
             base_cfg=base_cfg,
             head_sha=str(parsed_input.get("head_sha") or "").strip() or None,
+            live_store=store,
+            active_lesson_ids=active_lesson_ids,
         )
 
     if mode == "planner":
@@ -1179,18 +1344,23 @@ def run_eval_request(
         thread_pr_numbers = [int(n) for n in (parsed_input.get("thread_pr_numbers") or ())]
         thread_history = str(parsed_input.get("thread_history") or "")
         eval_cfg = replace(base_cfg, github_repository=repository, review_dry_run=True)
-        with agent_span(
-            "eval_planner",
-            input_value={"repository": repository, "message": message_text[:800]},
-            attributes={"eval.mode": "planner"},
-        ):
-            plan = plan_review_request(
-                eval_cfg,
-                {"content": message_text},
-                thread_pr_numbers=thread_pr_numbers,
-                thread_history=thread_history,
-                complete_fn=plan_complete_fn,
-            )
+        eval_store = _build_eval_store(store, active_lesson_ids=active_lesson_ids)
+        try:
+            with agent_span(
+                "eval_planner",
+                input_value={"repository": repository, "message": message_text[:800]},
+                attributes={"eval.mode": "planner"},
+            ):
+                plan = plan_review_request(
+                    eval_cfg,
+                    {"content": message_text},
+                    thread_pr_numbers=thread_pr_numbers,
+                    thread_history=thread_history,
+                    complete_fn=plan_complete_fn,
+                    store=eval_store,
+                )
+        finally:
+            eval_store.close()
         plan_obj = {
             "intent": plan.intent,
             "pr_numbers": list(plan.pr_numbers),
@@ -1204,7 +1374,7 @@ def run_eval_request(
         }
 
     if mode == "recheck_step":
-        from aria.core.api import fetch_commit_compare, fetch_pull_files_detail
+        from aria.core.api import fetch_commit_compare, fetch_pull_files_detail, resolve_commit_sha
         from aria.pr_review.review_recheck import build_recheck_diff_context, evaluate_recheck_llm
 
         repository = str(parsed_input.get("repository") or default_repository)
@@ -1213,6 +1383,12 @@ def run_eval_request(
         head_sha = str(parsed_input.get("head_sha") or "")
         raised_issues = [dict(i) for i in (parsed_input.get("raised_issues") or ()) if isinstance(i, dict)]
         raised_issue_count = int(parsed_input.get("raised_issue_count") or 0)
+        raw_bot_reviews = parsed_input.get("bot_reviews")
+        bot_reviews = (
+            [dict(r) for r in raw_bot_reviews if isinstance(r, dict)]
+            if isinstance(raw_bot_reviews, list)
+            else None
+        )
         eval_cfg = replace(base_cfg, github_repository=repository, review_dry_run=True)
 
         with agent_span(
@@ -1253,12 +1429,28 @@ def run_eval_request(
             else:
                 compare_payload = None
                 fallback_files = None
+                resolved_base = base_sha
+                resolved_head = head_sha
                 if base_sha and head_sha:
                     try:
+                        if len(base_sha) < 40:
+                            resolved_base = resolve_commit_sha(
+                                repository,
+                                base_sha,
+                                eval_cfg.github_token,
+                                pr_number=pr_number,
+                            )
+                        if len(head_sha) < 40:
+                            resolved_head = resolve_commit_sha(
+                                repository,
+                                head_sha,
+                                eval_cfg.github_token,
+                                pr_number=pr_number,
+                            )
                         compare_payload = fetch_commit_compare(
                             repository,
-                            base_sha,
-                            head_sha,
+                            resolved_base,
+                            resolved_head,
                             eval_cfg.github_token,
                         )
                     except Exception as err:
@@ -1274,32 +1466,35 @@ def run_eval_request(
                     raised_issues=raised_issues,
                 )
 
-            recheck_out = evaluate_recheck_llm(
-                eval_cfg,
-                repository=repository,
-                number=pr_number,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                raised_issues=raised_issues,
-                diff_context=diff_context,
-                complete=recheck_complete_fn,
-            )
+            eval_store = _build_eval_store(store, active_lesson_ids=active_lesson_ids)
+            try:
+                recheck_out = evaluate_recheck_llm(
+                    eval_cfg,
+                    repository=repository,
+                    number=pr_number,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    raised_issues=raised_issues,
+                    diff_context=diff_context,
+                    complete=recheck_complete_fn,
+                    store=eval_store,
+                    bot_reviews=bot_reviews,
+                )
+            finally:
+                eval_store.close()
             raw_items = (recheck_out or {}).get("items") or []
 
             def _fmt_recheck_item(item: dict) -> dict[str, Any]:
-                out_item: dict[str, Any] = {
+                return {
                     "id": item.get("id"),
                     "status": str(item.get("status") or ""),
                     "note": str(item.get("note") or ""),
                 }
-                if item.get("nit") is True:
-                    out_item["nit"] = True
-                return out_item
 
             items = [_fmt_recheck_item(item) for item in raw_items if isinstance(item, dict)]
             resolved_items = [item for item in items if item["status"] == "resolved"]
             remaining_items = [item for item in items if item["status"] != "resolved"]
-            out_obj = {"items": items, "resolved": resolved_items, "remaining": remaining_items}
+            out_obj = {"items": items}
             return {
                 "output": json.dumps(out_obj, ensure_ascii=False),
                 "mode": "recheck_step",
@@ -1332,13 +1527,18 @@ def run_eval_request(
             default_message_id=f"eval-thread-{thread_id}",
             default_guild_id=base_cfg.discord_guild_id or "1",
         )
-        plan = plan_review_request(
-            eval_cfg,
-            message,
-            thread_pr_numbers=pr_numbers,
-            thread_history=history,
-            complete_fn=plan_complete_fn,
-        )
+        plan_store = _build_eval_store(store, active_lesson_ids=active_lesson_ids)
+        try:
+            plan = plan_review_request(
+                eval_cfg,
+                message,
+                thread_pr_numbers=pr_numbers,
+                thread_history=history,
+                complete_fn=plan_complete_fn,
+                store=plan_store,
+            )
+        finally:
+            plan_store.close()
         decision = decide_thread_action(eval_cfg, message, pr_numbers, plan)
         if decision.action == "silent":
             with agent_span(
@@ -1373,6 +1573,8 @@ def run_eval_request(
             base_cfg=eval_cfg,
             head_sha=str(parsed_input.get("head_sha") or "").strip() or None,
             route_plan=plan.to_dict(),
+            live_store=store,
+            active_lesson_ids=active_lesson_ids,
         )
         return res
 
@@ -1401,7 +1603,7 @@ def run_eval_request(
             default_message_id="eval-discord-msg",
             default_guild_id=base_cfg.discord_guild_id or "1",
         )
-        eval_store = Store(":memory:")
+        eval_store = _build_eval_store(store, active_lesson_ids=active_lesson_ids)
         try:
             decision = classify_route(
                 eval_cfg,
@@ -1410,39 +1612,41 @@ def run_eval_request(
                 store=eval_store,
                 jev_transport=jev_transport,
             )
+            route_dict = decision.to_trace_dict()
+
+            if decision.target == ROUTE_PR_REVIEW:
+                plan = plan_review_request(eval_cfg, message, complete_fn=plan_complete_fn, store=eval_store)
+                if plan.should_act and plan.pr_numbers:
+                    res = _run_eval_pr_review(
+                        repository=repository,
+                        pr_numbers=list(plan.pr_numbers),
+                        content=content,
+                        history="",
+                        thread_id=thread_id or f"eval-{plan.pr_numbers[0]}",
+                        specific_asks=tuple(plan.specific_asks),
+                        base_cfg=eval_cfg,
+                        route_plan=plan.to_dict(),
+                        live_store=store,
+                        active_lesson_ids=active_lesson_ids,
+                    )
+                    res["route"] = route_dict
+                    return res
+                with agent_span(
+                    "eval_discord_message",
+                    input_value={"channel_id": channel_id, "content": content[:400]},
+                    attributes={"eval.mode": "discord_message", "eval.action": "silent"},
+                ):
+                    silent_obj = {"action": "silent", "reason": plan.reason or "no_pr_numbers"}
+                    return {
+                        "output": json.dumps(silent_obj, ensure_ascii=False),
+                        "mode": "discord_message",
+                        "action": "silent",
+                        "reason": plan.reason or "no_pr_numbers",
+                        "route": route_dict,
+                        "plan": plan.to_dict(),
+                    }
         finally:
             eval_store.close()
-        route_dict = decision.to_trace_dict()
-
-        if decision.target == ROUTE_PR_REVIEW:
-            plan = plan_review_request(eval_cfg, message, complete_fn=plan_complete_fn)
-            if plan.should_act and plan.pr_numbers:
-                res = _run_eval_pr_review(
-                    repository=repository,
-                    pr_numbers=list(plan.pr_numbers),
-                    content=content,
-                    history="",
-                    thread_id=thread_id or f"eval-{plan.pr_numbers[0]}",
-                    specific_asks=tuple(plan.specific_asks),
-                    base_cfg=eval_cfg,
-                    route_plan=plan.to_dict(),
-                )
-                res["route"] = route_dict
-                return res
-            with agent_span(
-                "eval_discord_message",
-                input_value={"channel_id": channel_id, "content": content[:400]},
-                attributes={"eval.mode": "discord_message", "eval.action": "silent"},
-            ):
-                silent_obj = {"action": "silent", "reason": plan.reason or "no_pr_numbers"}
-                return {
-                    "output": json.dumps(silent_obj, ensure_ascii=False),
-                    "mode": "discord_message",
-                    "action": "silent",
-                    "reason": plan.reason or "no_pr_numbers",
-                    "route": route_dict,
-                    "plan": plan.to_dict(),
-                }
 
         if decision.target == ROUTE_SUPPORT:
             res = _run_eval_support(
@@ -1451,6 +1655,7 @@ def run_eval_request(
                 tier="",
                 base_cfg=eval_cfg,
                 store=store,
+                active_lesson_ids=active_lesson_ids,
             )
             res["route"] = route_dict
             return res
@@ -1476,6 +1681,7 @@ def run_eval_request(
             tier=str(parsed_input.get("tier") or "").strip(),
             base_cfg=base_cfg,
             store=store,
+            active_lesson_ids=active_lesson_ids,
         )
 
     raise ValueError(f"Unsupported eval mode: {mode}")
@@ -1495,6 +1701,11 @@ def _handle_eval_request(
     clean_idem = _clean_idempotency_value(idempotency_key, field_name="Idempotency-Key")
     clean_req_id = _clean_idempotency_value(payload.get("request_id"), field_name="request_id")
     parsed_input = parse_eval_input(payload.get("input"), default_repository=default_repository)
+    if "active_lesson_ids" in payload:
+        top_lesson_ids = _normalize_active_lesson_ids(payload.get("active_lesson_ids"))
+        if top_lesson_ids is not None:
+            parsed_input = dict(parsed_input)
+            parsed_input["active_lesson_ids"] = top_lesson_ids
 
     dedupe_keys: list[str] = []
     for candidate in (clean_idem, clean_req_id):

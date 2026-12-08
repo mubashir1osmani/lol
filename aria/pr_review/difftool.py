@@ -69,7 +69,13 @@ _GENERATED_NAMES = frozenset({
     "swagger.json",
     "schema.graphql",
     "schema.json",
+    "schema.d.ts",
 })
+
+_GENERATED_PATH_SUBSTRINGS = (
+    "litellm-dashboard/src/lib/http/",
+    "generated/db_settings.json",
+)
 
 _GENERATED_SUFFIXES = (
     ".pb.go",
@@ -318,6 +324,7 @@ def classify_file(
     elif (
         name in _GENERATED_NAMES
         or any(low.endswith(suf) for suf in _GENERATED_SUFFIXES)
+        or any(sub in low for sub in _GENERATED_PATH_SUBSTRINGS)
         or any(seg in {"generated", "__generated__", "gen"} for seg in parts[:-1])
         or _patch_looks_generated(patch)
     ):
@@ -338,6 +345,11 @@ def classify_file(
         "skip_by_default": skip,
         "skip_reason": category if skip else "",
     }
+
+
+def is_generated_or_lock_path(path: str, *, patch: str | None = None) -> bool:
+    """True when ``path`` is a generated artifact or lockfile that should not be flagged."""
+    return classify_file(path, patch=patch)["category"] in {"generated", "lockfile"}
 
 
 def _count_hunks(patch: str | None) -> int:

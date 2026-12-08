@@ -43,6 +43,8 @@ from aria.core.message_router import (
 )
 from aria.pr_review.pr_review_agent import handle_thread_followup
 from aria.pr_review.review_job import is_thread_review_request
+from aria.pr_review.lesson_ab_job import LESSON_SLASH_COMMANDS
+from aria.pr_review.lesson_distiller import lessons_enabled
 from aria.pr_review.review_feedback import (
     FEEDBACK_SLASH_COMMANDS,
     handle_reaction_feedback,
@@ -758,6 +760,8 @@ def commands_for_guild(config: Config) -> list[dict]:
         commands.extend(REVIEW_SLASH_COMMANDS)
         if is_lens_feedback_configured():
             commands.extend(FEEDBACK_SLASH_COMMANDS)
+            if lessons_enabled():
+                commands.extend(LESSON_SLASH_COMMANDS)
     if config.merged_weekly_enabled and config.discord_guild_id:
         commands.extend(MERGED_SLASH_COMMANDS)
     if (config.contributor_roles_enabled or config.merged_weekly_enabled) and config.discord_guild_id:
@@ -1206,6 +1210,21 @@ def _bind_command_tree(discord, client, config: Config, store: Store | None):
                 kind="Dataset case kind (pr_review, recheck, followup, planner)",
             )(aria_feedback)
             add(feedback_spec, described_fb)
+            if lessons_enabled():
+                lesson_spec = LESSON_SLASH_COMMANDS[0]
+
+                async def lesson(
+                    interaction,
+                    action: Literal["approve", "list", "retire"],
+                    id: str | None = None,
+                ):
+                    await _dispatch_command(discord, interaction, config, store, client=client)
+
+                described_lesson = app.describe(
+                    action="Action to perform: approve, list, or retire",
+                    id="Lesson ID (required for approve or retire)",
+                )(lesson)
+                add(lesson_spec, described_lesson)
     if config.merged_weekly_enabled and config.discord_guild_id:
         spec = MERGED_SLASH_COMMANDS[0]
 

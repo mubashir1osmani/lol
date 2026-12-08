@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import textwrap
 import threading
 from datetime import datetime
 
@@ -18,6 +19,7 @@ from aria.core.api import (
     fetch_commit_compare,
     fetch_pull_files_detail,
     fetch_pull_request,
+    fetch_pull_reviews,
     post_message,
 )
 from aria.pr_review.difftool import pr_hunks, pr_summary
@@ -64,7 +66,7 @@ _RECHECK_SYSTEM_PROMPT = (
     "- remaining: the diff does not address the issue, only partially fixes it, or does not touch the relevant code.\n"
     "Be conservative: only mark an issue resolved when the diff clearly shows the fix.\n"
     "Return ONE raw JSON object and nothing else — NO markdown code fences (no ```json or ```) and no surrounding prose:\n"
-    '{"items": [{"id": 1, "status": "resolved" | "remaining", "note": "brief plain reason (<= 140 chars)"}]}\n'
+    '{"items": [{"id": 1, "status": "resolved" | "remaining", "note": "brief plain reason (<= 120 chars)"}]}\n'
     "Style for notes: plain, direct, concise, constructive, no emojis, no em-dashes, no praise."
 )
 
@@ -200,6 +202,24 @@ def build_recheck_diff_context(
     }
 
 
+def _trim_recheck_note(text: str, limit: int = 140) -> str:
+    """Trim a recheck note at a sentence or word boundary <= ``limit`` (never mid-word)."""
+    cleaned = clean_review_text(text)
+    if len(cleaned) <= limit:
+        return cleaned
+    window = cleaned[:limit]
+    for punct in (". ", "! ", "? "):
+        idx = window.rfind(punct)
+        if idx >= limit // 2:
+            return window[: idx + 1].strip()
+    if window[-1] in ".!?":
+        return window.strip()
+    shortened = textwrap.shorten(cleaned, width=limit, placeholder="...")
+    if shortened:
+        return shortened
+    return window.rsplit(" ", 1)[0].strip() if " " in window else window
+
+
 def _extract_json_object(raw: str) -> dict | None:
     return parse_json_object_tolerant(raw)
 
@@ -226,7 +246,7 @@ def parse_recheck_response(raw: str, raised_issues: list[dict]) -> dict | None:
             continue
         status_raw = str(entry.get("status") or "").strip().lower()
         status = "resolved" if status_raw in {"resolved", "fixed", "addressed"} else "remaining"
-        note = clean_review_text(str(entry.get("note") or ""))[:140]
+        note = _trim_recheck_note(str(entry.get("note") or ""), limit=140)
         by_id[item_id] = {"status": status, "note": note}
 
     if not by_id:
@@ -414,6 +434,109 @@ def _resolve_inline_import_issue(
     return enriched
 
 
+_KNOWN_REVIEW_BOT_NAMES = (
+    "veria-ai",
+    "coderabbitai",
+    "greptile-apps",
+    "cubic-dev-ai",
+    "cursor",
+)
+_BOT_GATE_ISSUE_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:veria-ai|coderabbitai|greptile-apps|cubic-dev-ai)\b"
+    r"|[a-z0-9_-]+\[bot\]"
+    r"|\bbot\s+(?:re-?)?reviews?\b"
+    r"|\b(?:re-?review(?:ed)?|hasn['’]t\s+reviewed|has\s+not\s+(?:re-?)?reviewed)\b"
+    r"|\bmerge\s+gate\b"
+    r")"
+)
+_EXPLICIT_BOT_TOKEN_RE = re.compile(
+    r"(?i)\b(veria-ai(?:\[bot\])?|coderabbitai(?:\[bot\])?|greptile-apps(?:\[bot\])?|cubic-dev-ai(?:\[bot\])?|[a-z0-9][a-z0-9_-]*\[bot\])"
+)
+
+
+def is_bot_review_gate_issue(issue: dict, *, bot_logins: tuple[str, ...] = ()) -> str | None:
+    """Return the bot name (or '' for generic bot gate) if ``issue`` is a bot-review gate item, else None."""
+    if not isinstance(issue, dict):
+        return None
+    path = str(issue.get("path") or "").strip()
+    summary = str(issue.get("summary") or issue.get("text") or "").strip()
+    if not summary:
+        return None
+    # A raised item pointing at a specific source code file+line is a code finding, not a bot-review gate.
+    if path and isinstance(issue.get("line"), int) and issue.get("line", 0) > 0:
+        return None
+    low = summary.lower()
+    for login in bot_logins or ():
+        clean_login = str(login or "").strip()
+        if not clean_login:
+            continue
+        base = clean_login.lower().removesuffix("[bot]")
+        if base and base in low:
+            return base
+    m = _EXPLICIT_BOT_TOKEN_RE.search(summary)
+    if m:
+        return m.group(1).lower().removesuffix("[bot]")
+    if not path and _BOT_GATE_ISSUE_RE.search(summary):
+        for known in _KNOWN_REVIEW_BOT_NAMES:
+            if known in low:
+                return known
+        return ""
+    return None
+
+
+def _sha_matches(commit_id: str, head_sha: str) -> bool:
+    c = (commit_id or "").strip().lower()
+    h = (head_sha or "").strip().lower()
+    if not c or not h:
+        return False
+    return c == h or c.startswith(h) or h.startswith(c)
+
+
+def _resolve_bot_review_gate_issue(
+    issue: dict,
+    *,
+    head_sha: str,
+    bot_reviews: list[dict] | tuple[dict, ...] | None,
+    bot_name: str = "",
+) -> dict:
+    """Deterministically resolve a bot-review gate item from GitHub PR review state."""
+    enriched = dict(issue)
+    sha7 = (str(head_sha or "").strip()[:7]) or "latest"
+    target = (bot_name or "").strip().lower().removesuffix("[bot]")
+    display_bot = target or "bot reviewer"
+
+    reviewed_head = False
+    matched_bot = display_bot
+    for review in bot_reviews or ():
+        if not isinstance(review, dict):
+            continue
+        user = review.get("user") if isinstance(review.get("user"), dict) else {}
+        login = str(user.get("login") or review.get("login") or "").strip()
+        login_base = login.lower().removesuffix("[bot]")
+        if not login_base:
+            continue
+        is_bot = login.lower().endswith("[bot]") or str(user.get("type") or "").lower() == "bot" or login_base in _KNOWN_REVIEW_BOT_NAMES
+        if target:
+            if login_base != target:
+                continue
+        elif not is_bot:
+            continue
+        commit_id = str(review.get("commit_id") or "").strip()
+        if _sha_matches(commit_id, head_sha) or review.get("reviewed_head") is True:
+            reviewed_head = True
+            matched_bot = login_base
+            break
+
+    if reviewed_head:
+        enriched["status"] = "resolved"
+        enriched["note"] = f"{matched_bot} reviewed head {sha7}"
+    else:
+        enriched["status"] = "remaining"
+        enriched["note"] = f"{display_bot} hasn't reviewed head {sha7} yet"
+    return enriched
+
+
 def evaluate_recheck_llm(
     config,
     *,
@@ -426,14 +549,42 @@ def evaluate_recheck_llm(
     complete=None,
     head_files: dict[str, str] | None = None,
     store=None,
+    bot_reviews: list[dict] | tuple[dict, ...] | None = None,
+    fetch_reviews_fn=None,
 ) -> dict | None:
-    """Run one cheap, prompt-cached LLM call for non-inline issues and resolve inline-import issues deterministically."""
+    """Run one cheap, prompt-cached LLM call for code issues; resolve inline-import and bot-gate items deterministically."""
     all_raised = [dict(item) for item in (raised_issues or []) if isinstance(item, dict)]
     if not all_raised:
         return {"resolved": [], "remaining": [], "items": []}
 
+    configured_bots = tuple(getattr(config, "review_bot_logins", ()) or ())
+    loaded_bot_reviews: list[dict] | tuple[dict, ...] | None = bot_reviews
+    bot_reviews_fetched = bot_reviews is not None
+
+    def _get_bot_reviews() -> list[dict] | tuple[dict, ...]:
+        nonlocal loaded_bot_reviews, bot_reviews_fetched
+        if bot_reviews_fetched:
+            return loaded_bot_reviews or ()
+        bot_reviews_fetched = True
+        if fetch_reviews_fn is not None:
+            try:
+                loaded_bot_reviews = list(fetch_reviews_fn(repository, number, getattr(config, "github_token", None)) or ())
+            except Exception as err:
+                log.warning("PR #%s recheck bot review lookup failed: %s", number, err)
+                loaded_bot_reviews = []
+        elif complete is None and number > 0:
+            try:
+                token = getattr(config, "effective_github_token", None) or getattr(config, "github_token", None)
+                loaded_bot_reviews = list(fetch_pull_reviews(repository, number, token) or ())
+            except Exception as err:
+                log.warning("PR #%s recheck bot review lookup failed: %s", number, err)
+                loaded_bot_reviews = []
+        else:
+            loaded_bot_reviews = []
+        return loaded_bot_reviews
+
     ordered_ids: list[int] = []
-    inline_results: dict[int, dict] = {}
+    deterministic_results: dict[int, dict] = {}
     llm_issues: list[dict] = []
     for idx, item in enumerate(all_raised, start=1):
         raw_id = item.get("id")
@@ -446,14 +597,23 @@ def evaluate_recheck_llm(
         item["id"] = issue_id
         ordered_ids.append(issue_id)
         if is_inline_import_issue(item):
-            inline_results[issue_id] = _resolve_inline_import_issue(item, diff_context, head_files=head_files)
-        else:
-            llm_issues.append(item)
+            deterministic_results[issue_id] = _resolve_inline_import_issue(item, diff_context, head_files=head_files)
+            continue
+        bot_gate_name = is_bot_review_gate_issue(item, bot_logins=configured_bots)
+        if bot_gate_name is not None:
+            deterministic_results[issue_id] = _resolve_bot_review_gate_issue(
+                item,
+                head_sha=head_sha,
+                bot_reviews=_get_bot_reviews(),
+                bot_name=bot_gate_name,
+            )
+            continue
+        llm_issues.append(item)
 
     def _merge_results(llm_parsed: dict | None) -> dict | None:
         if llm_issues and llm_parsed is None:
             return None
-        by_id: dict[int, dict] = dict(inline_results)
+        by_id: dict[int, dict] = dict(deterministic_results)
         for entry in (llm_parsed or {}).get("items") or ():
             if isinstance(entry, dict) and entry.get("id") is not None:
                 by_id[int(entry["id"])] = entry
