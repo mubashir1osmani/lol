@@ -310,7 +310,7 @@ class CommitRecheckTests(unittest.TestCase):
     def test_new_commits_post_one_status_and_same_sha_never_duplicates_across_restart(self) -> None:
         issues = normalize_raised_issues(
             bullets=[
-                "litellm/utils.py:42 - move inline import to module top",
+                "litellm/utils.py:42 - guard None before indexing response payload",
                 "tests/test_utils.py:10 - add unit test for retry path",
             ]
         )
@@ -335,14 +335,14 @@ class CommitRecheckTests(unittest.TestCase):
             return {
                 "status": "ahead",
                 "ahead_by": 1,
-                "commits": [{"sha": SHA_2, "commit": {"message": "move import to top of utils.py"}}],
+                "commits": [{"sha": SHA_2, "commit": {"message": "guard None in utils.py"}}],
                 "files": [
                     {
                         "filename": "litellm/utils.py",
                         "status": "modified",
-                        "additions": 1,
+                        "additions": 2,
                         "deletions": 1,
-                        "patch": "@@ -1,3 +1,4 @@\n+import httpx\n def foo():\n-    import httpx\n     return httpx\n",
+                        "patch": "@@ -40,3 +40,4 @@\n def foo(payload):\n-    return payload['x']\n+    if payload is None:\n+        return None\n+    return payload['x']\n",
                     }
                 ],
             }
@@ -352,7 +352,7 @@ class CommitRecheckTests(unittest.TestCase):
             return json.dumps(
                 {
                     "items": [
-                        {"id": 1, "status": "resolved", "note": "moved httpx import to module top"},
+                        {"id": 1, "status": "resolved", "note": "added None guard before indexing payload"},
                         {"id": 2, "status": "remaining", "note": "no test added yet in tests/test_utils.py"},
                     ]
                 }

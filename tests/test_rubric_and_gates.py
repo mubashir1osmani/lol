@@ -686,7 +686,7 @@ class VerifierAndSubmitVerdictTests(unittest.TestCase):
             second = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_NEEDS_WORK, "findings": findings}))
             self.assertFalse(second.get("resubmit_required", False))
             self.assertTrue(ctx.verdict_posted)
-            self.assertTrue(any("Actions" in r or "approval" in r for r in second.get("reasons") or ()))
+            self.assertTrue(any("Actions" in r or "approval" in r for r in second.get("status_notes") or ()))
             trimmed_text = ctx.verdict_findings[0]["text"]
             self.assertLessEqual(len(trimmed_text.split()), 40)
             self.assertTrue(trimmed_text.endswith("."))

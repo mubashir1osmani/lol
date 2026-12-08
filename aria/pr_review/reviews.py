@@ -553,9 +553,29 @@ def scan_patch_added_comments(path: str, patch: str, *, max_per_file: int = 5) -
     return comments
 
 
+def _first_changed_line(patch: str) -> int | None:
+    """Return the first added (or changed context) new-file line number from a unified patch."""
+    new_line = 0
+    first_context: int | None = None
+    for raw in (patch or "").splitlines():
+        hm = _HUNK_HEADER_RE.match(raw)
+        if hm:
+            new_line = int(hm.group(1))
+            continue
+        if raw.startswith(("---", "+++", "\\", "-")):
+            continue
+        if new_line > 0:
+            if raw.startswith("+"):
+                return new_line
+            if first_context is None:
+                first_context = new_line
+            new_line += 1
+    return first_context
+
+
 def scan_missing_tests(files: list[dict]) -> list[dict]:
     """Deterministic check: flag PRs that change `litellm/**/*.py` with no test files."""
-    prod_py: list[str] = []
+    prod_py: list[tuple[str, str]] = []
     has_tests = False
     for entry in files or []:
         if not isinstance(entry, dict):
@@ -567,11 +587,13 @@ def scan_missing_tests(files: list[dict]) -> list[dict]:
         if _is_test_path(path):
             has_tests = True
         elif path.startswith("litellm/") and path.endswith(".py"):
-            prod_py.append(path)
+            patch = entry.get("patch") if isinstance(entry.get("patch"), str) else ""
+            prod_py.append((path, patch))
     if prod_py and not has_tests:
+        first_path, first_patch = prod_py[0]
         return [{
-            "path": prod_py[0],
-            "line": None,
+            "path": first_path,
+            "line": _first_changed_line(first_patch),
             "reason": "no tests added or updated",
             "suggestion": "Add unit tests under tests/unit/ (and e2e coverage where applicable) for this change.",
             "rule": "missing_tests",
@@ -1257,6 +1279,33 @@ def _quote_matches_near_line(file_text: str, line: int, quote_text: str, *, radi
     return all(ql in window for ql in quote_lines)
 
 
+def _find_quote_line(file_text: str, quote_text: str, *, prefer_line: int | None = None) -> int | None:
+    """Search the entire ``file_text`` for ``quote_text`` and return the best 1-based line number."""
+    if not file_text or not quote_text:
+        return None
+    quote_lines = [re.sub(r"\s+", " ", ln.strip()) for ln in quote_text.splitlines() if ln.strip()]
+    if not quote_lines:
+        return None
+    file_lines = [re.sub(r"\s+", " ", ln.strip()) for ln in file_text.splitlines()]
+    matches: list[int] = []
+    span_len = len(quote_lines)
+    first_q = quote_lines[0]
+    for idx, norm_ln in enumerate(file_lines):
+        if first_q not in norm_ln:
+            continue
+        if span_len == 1:
+            matches.append(idx + 1)
+            continue
+        window = "\n".join(file_lines[idx : min(len(file_lines), idx + span_len + 2)])
+        if all(ql in window for ql in quote_lines):
+            matches.append(idx + 1)
+    if not matches:
+        return None
+    if prefer_line is not None and prefer_line > 0:
+        return min(matches, key=lambda ln: (abs(ln - prefer_line), ln))
+    return matches[0]
+
+
 def _line_has_suppression(file_text: str, line: int | None, quote_text: str = "") -> bool:
     if quote_text and _SUPPRESSION_TOKEN_RE.search(quote_text):
         return True
@@ -1543,10 +1592,12 @@ def verify_findings(
                 dropped.append({"index": idx, "path": path, "reason": "never-flag: cast has # cast-ok suppression and LIT006 count did not increase"})
                 continue
 
-        # 2. Non-code topic check -> move to summary rather than anchoring to a source file.
+        # 2. Non-code topic check -> move to summary only when there is no path:line anchor.
         is_summary_scope = str(item.get("scope") or "").strip().lower() == "summary"
+        has_path_line_anchor = _is_valid_code_path(path) and line is not None
         if is_summary_scope or (
             _NON_CODE_FINDING_RE.search(combined_text)
+            and not has_path_line_anchor
             and not quote_text
             and not evidence.get("callers")
             and not any(tok in combined_text.lower() for tok in ("def ", "class ", "endpoints.py", "return ", "raise "))
@@ -1577,28 +1628,58 @@ def verify_findings(
         if lint_rejected:
             continue
 
-        # 4. Rule claim check.
-        # Rule definitions legitimately mention their suppression syntax (e.g. "# cast-ok: <reason>"),
-        # so suppression tokens in rule_text never invalidate a finding (code-line suppressions are
-        # handled in step 1). Verified positive lint_delta also backs the rule even if paraphrased.
-        if rule_text and rules_corpus and not has_positive_lint_delta:
-            if not _rule_text_matches_corpus(rule_text, rules_corpus):
-                dropped.append({"index": idx, "path": path, "reason": "rule claim unverified: quote not found in repo_rules corpus"})
-                continue
-
-        # 5. Anchor + quote check (when evidence.quote is supplied and head file is available).
+        # 4. Anchor + quote check (re-anchor to matching quote or nearby diff line before dropping).
+        reanchored_line = line
         if quote_text and file_text and line is not None:
             if not _quote_matches_near_line(file_text, line, quote_text, radius=3):
-                dropped.append({"index": idx, "path": path, "reason": f"anchor mismatch: quote not found within +-3 lines of {path}:{line}"})
-                continue
+                found_line = _find_quote_line(file_text, quote_text, prefer_line=line)
+                if found_line is not None:
+                    reanchored_line = found_line
+                else:
+                    dropped.append({"index": idx, "path": path, "reason": f"anchor mismatch: quote not found in {path}"})
+                    continue
         elif evidence and path in diff_map and diff_map[path] and line is not None:
             near_diff = any(abs(line - dl) <= 3 for dl in diff_map[path])
-            if not near_diff and not (quote_text and file_text and _quote_matches_near_line(file_text, line, quote_text, radius=3)):
-                dropped.append({"index": idx, "path": path, "reason": f"anchor mismatch: {path}:{line} is not in the PR diff"})
-                continue
+            if not near_diff:
+                found_line = _find_quote_line(file_text, quote_text, prefer_line=line) if (quote_text and file_text) else None
+                if found_line is not None:
+                    reanchored_line = found_line
+                else:
+                    nearest_diff = min(diff_map[path], key=lambda dl: abs(dl - line))
+                    if abs(nearest_diff - line) <= 15:
+                        reanchored_line = nearest_diff
+                    else:
+                        dropped.append({"index": idx, "path": path, "reason": f"anchor mismatch: {path}:{line} is not in the PR diff"})
+                        continue
+
+        # 5. Rule claim check.
+        # Do not drop a real changed-line finding solely because evidence.rule wasn't in the
+        # fetched rules_corpus; strip evidence.rule instead. Drop only when unanchored.
+        strip_unverified_rule = False
+        if rule_text and rules_corpus and not has_positive_lint_delta:
+            if not _rule_text_matches_corpus(rule_text, rules_corpus):
+                has_changed_line_anchor = (
+                    reanchored_line is not None
+                    and _is_valid_code_path(path)
+                    and (
+                        (path in diff_map and bool(diff_map[path]) and any(abs(reanchored_line - dl) <= 15 for dl in diff_map[path]))
+                        or not diff_map
+                    )
+                )
+                if has_changed_line_anchor:
+                    strip_unverified_rule = True
+                else:
+                    dropped.append({"index": idx, "path": path, "reason": "rule claim unverified: quote not found in repo_rules corpus"})
+                    continue
 
         # 6. Word-count check for rubric-format `text` findings (15-40 words).
         normalized_item = dict(item)
+        if reanchored_line is not None and reanchored_line != line:
+            normalized_item["line"] = reanchored_line
+        if strip_unverified_rule and isinstance(normalized_item.get("evidence"), dict):
+            ev_copy = dict(normalized_item["evidence"])
+            ev_copy.pop("rule", None)
+            normalized_item["evidence"] = ev_copy
         if text_field:
             normalized_item["text"] = text_field
         elif reason_field and item.get("reason"):
@@ -1853,6 +1934,58 @@ def is_actionable_summary_item(text: str) -> bool:
     return not is_non_actionable
 
 
+def _is_blocking_gate_reason(reason: str) -> bool:
+    """True when a gate reason is a content blocker (unresolved bot finding or merge conflict)."""
+    low = (reason or "").strip().lower()
+    if not low:
+        return False
+    if "merge conflicts" in low or "merge conflict" in low:
+        return True
+    if "unresolved" in low:
+        return True
+    return False
+
+
+def _partition_gate_reasons(reasons: list[str] | tuple[str, ...]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split gate reasons into ``(blocking_reasons, status_reasons)``."""
+    blocking: list[str] = []
+    status: list[str] = []
+    for raw in reasons or ():
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        if _is_blocking_gate_reason(text):
+            blocking.append(text)
+        else:
+            status.append(text)
+    return tuple(blocking), tuple(status)
+
+
+def _gate_reason_parts(gate: object) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    blocking = getattr(gate, "blocking_reasons", None)
+    status = getattr(gate, "status_reasons", None)
+    if blocking is not None and status is not None and (blocking or status or not getattr(gate, "reasons", ())):
+        return tuple(blocking), tuple(status)
+    return _partition_gate_reasons(getattr(gate, "reasons", ()) or ())
+
+
+def collect_status_notes(
+    gate: object,
+    summary_items: list[str] | tuple[str, ...] = (),
+) -> tuple[str, ...]:
+    """Return deduplicated status-only notes (non-blocking gate reasons + summary items)."""
+    _blocking, status_reasons = _gate_reason_parts(gate)
+    notes: list[str] = []
+    seen: set[str] = set()
+    for raw in (*status_reasons, *(summary_items or ())):
+        cleaned = clean_review_text(str(raw), limit=MAX_BULLET_CHARS)
+        key = cleaned.lower()
+        if cleaned and key not in seen:
+            seen.add(key)
+            notes.append(cleaned)
+    return tuple(notes)
+
+
 def resolve_verdict(
     gate: "Gate",
     *,
@@ -1864,10 +1997,13 @@ def resolve_verdict(
 ) -> tuple[str, bool, tuple[str, ...]]:
     """Combine the deterministic PR gate, deterministic diff checks, and agent review.
 
-    Returns ``(verdict, ready, bullets)``. Severity rules (RUBRIC §3):
+    Returns ``(verdict, ready, bullets)``. Verdict reflects code + content blockers:
     - Any blocker finding (or explicit ``doesn't meet our standards``) -> ``doesn't meet our standards``.
-    - Any bug/suggestion finding, blocking deterministic check, or red/pending gate -> ``needs work``.
-    - ``looks good`` requires zero blocker/bug/suggestion findings plus a green gate.
+    - Any bug/suggestion finding, blocking deterministic check, or content-blocking gate
+      reason (merge conflicts / unresolved bot findings) -> ``needs work``.
+    - Otherwise -> ``looks good``, with ``ready = bool(gate.ready)`` so status-only gate
+      reasons (pending/failing CI without cited code defects, waiting bots, draft, etc.)
+      never flip the headline verdict to ``needs work`` while still preventing maintainer pings.
     """
     requested = normalize_verdict(requested_verdict)
     raw_items = list(findings or ())
@@ -1923,19 +2059,9 @@ def resolve_verdict(
             seen.add(key)
             det_bullets.append(bullet)
 
-    extra_summary_bullets: list[str] = []
-    actionable_summary_count = 0
-    for item in summary_items or ():
-        bullet = clean_review_text(str(item), limit=MAX_BULLET_CHARS)
-        key = bullet.lower()
-        if bullet and key not in seen:
-            seen.add(key)
-            extra_summary_bullets.append(bullet)
-            if is_actionable_summary_item(bullet):
-                actionable_summary_count += 1
-
+    blocking_reasons, _status_reasons = _gate_reason_parts(gate)
     gate_bullets: list[str] = []
-    for reason in gate.reasons:
+    for reason in blocking_reasons:
         bullet = clean_review_text(reason, limit=MAX_BULLET_CHARS)
         key = bullet.lower()
         if bullet and key not in seen:
@@ -1943,22 +2069,22 @@ def resolve_verdict(
             gate_bullets.append(bullet)
 
     if has_blocker or requested == VERDICT_BELOW_STANDARDS:
-        combined = agent_bullets + det_bullets + extra_summary_bullets + gate_bullets
+        combined = agent_bullets + det_bullets + gate_bullets
         bullets = combined[:max_bullets]
         for b in det_bullets:
             if _extract_md_path_from_bullet(b) and b not in bullets:
                 bullets.append(b)
         return VERDICT_BELOW_STANDARDS, False, tuple(bullets)
 
-    if not gate.ready or has_non_nit_finding or det_bullets or actionable_summary_count > 0 or requested == VERDICT_NEEDS_WORK:
-        combined = agent_bullets + det_bullets + extra_summary_bullets + gate_bullets
+    if gate_bullets or has_non_nit_finding or det_bullets or requested == VERDICT_NEEDS_WORK:
+        combined = agent_bullets + det_bullets + gate_bullets
         bullets = combined[:max_bullets]
         for b in det_bullets:
             if _extract_md_path_from_bullet(b) and b not in bullets:
                 bullets.append(b)
         return VERDICT_NEEDS_WORK, False, tuple(bullets)
 
-    return VERDICT_LOOKS_GOOD, True, ()
+    return VERDICT_LOOKS_GOOD, bool(gate.ready), ()
 
 
 def _format_md_list(md_paths: list[str]) -> str:
@@ -1972,12 +2098,52 @@ def _format_md_list(md_paths: list[str]) -> str:
     return f" ({joined})"
 
 
+def _format_status_notes_clause(status_notes: list[str] | tuple[str, ...]) -> str:
+    """Turn status-only gate notes into a concise, plain-text waiting clause (no bold markdown)."""
+    parts: list[str] = []
+    ci_added = False
+    bot_names: list[str] = []
+    for raw in status_notes or ():
+        cleaned = clean_review_text(str(raw), limit=160).replace("**", "").strip().rstrip(".")
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if low.startswith(("ci ", "github actions", "no github actions", "couldn't read ci")):
+            if not ci_added:
+                if "failing" in low:
+                    parts.append("failing CI checks")
+                elif "awaiting maintainer approval" in low or "action_required" in low:
+                    parts.append("CI approval")
+                else:
+                    parts.append("CI checks")
+                ci_added = True
+            continue
+        bot_match = re.match(r"(?i)^([^\s:]+)\[bot\]\s+has\s+not\s+(?:reviewed|re-reviewed)", cleaned)
+        if bot_match:
+            short = bot_match.group(1).split("-")[0]
+            if short and short not in bot_names:
+                bot_names.append(short)
+            continue
+        if "already merged" in low or "pr is closed" in low or "couldn't read review-thread" in low:
+            continue
+        if cleaned not in parts:
+            parts.append(cleaned)
+    if bot_names:
+        parts.append(("bot reviews from " + " and ".join(bot_names)) if len(bot_names) <= 2 else "bot reviews")
+    if not parts:
+        return "the remaining checks"
+    if len(parts) == 1:
+        return parts[0]
+    return ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
 def render_review(
     verdict: str,
     bullets: list[str] | tuple[str, ...] = (),
     *,
     max_bullets: int = MAX_REVIEW_BULLETS,
     praise: str = "",
+    status_notes: list[str] | tuple[str, ...] = (),
 ) -> str:
     """Render contributor-facing feedback in a friendly, experienced LiteLLM maintainer voice.
 
@@ -1986,7 +2152,8 @@ def render_review(
     caveats stay out of contributor-facing bullets. Praise/summary statements never
     appear in the "do better" list; at most one concise positive sentence (from the
     optional ``praise`` argument or a pure-praise line) follows the thank-you opening.
-    When no actionable findings remain, renders the warm approval form.
+    When no actionable findings remain, renders the warm approval form (or looks-good
+    with status notes when checks/bots are still pending).
     """
     norm_verdict = normalize_verdict(verdict)
     is_non_approved = norm_verdict in {VERDICT_NEEDS_WORK, VERDICT_BELOW_STANDARDS}
@@ -1995,9 +2162,14 @@ def render_review(
     praise_note: str | None = extract_praise_sentence(praise) if praise else None
     seen: set[str] = set()
     had_status_bullet = False
+    clean_status_notes = [
+        clean_review_text(str(n), limit=MAX_BULLET_CHARS).replace("**", "").strip()
+        for n in (status_notes or ())
+        if clean_review_text(str(n), limit=MAX_BULLET_CHARS).replace("**", "").strip()
+    ]
 
     for raw in bullets:
-        bullet = _strip_severity_tag(clean_review_text(str(raw), limit=MAX_BULLET_CHARS))
+        bullet = _strip_severity_tag(clean_review_text(str(raw), limit=MAX_BULLET_CHARS)).replace("**", "").strip()
         if not bullet:
             continue
         md_path = _extract_md_path_from_bullet(bullet)
@@ -2033,6 +2205,12 @@ def render_review(
             if had_status_bullet:
                 return "Thank you for the PR! It's waiting on the remaining checks before a maintainer can take it."
             return "Thank you for the PR! This still needs some updates before a maintainer can take it."
+        if clean_status_notes:
+            notes_clause = _format_status_notes_clause(clean_status_notes)
+            return (
+                f"Thank you for the PR! The code looks good to me. "
+                f"It's still waiting on {notes_clause} before a maintainer can take it."
+            )
         if praise_note:
             if "looks good" in praise_note.lower():
                 return f"Thank you for the PR!{praise_prefix} Happy to pass this along to a maintainer."
@@ -2366,6 +2544,14 @@ class Gate:
     reasons: tuple[str, ...]
     bots: tuple[BotGate, ...]
     ci: str
+    blocking_reasons: tuple[str, ...] = ()
+    status_reasons: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.reasons and not self.blocking_reasons and not self.status_reasons:
+            blocking, status = _partition_gate_reasons(self.reasons)
+            object.__setattr__(self, "blocking_reasons", blocking)
+            object.__setattr__(self, "status_reasons", status)
 
 
 def _normalized_patch_changes(patch: str) -> tuple[str, ...]:
@@ -2654,16 +2840,22 @@ def assess_gate(
     combined_state: str | None,
     workflow_runs: list[dict] | None = None,
     equivalent_head_shas: tuple[str, ...] = (),
+    ignore_live_gate: bool = False,
 ) -> Gate:
-    """Decide ready-for-maintainer vs needs-work from already-fetched GitHub data.
+    """Decide ready-for-maintainer vs status/blocking reasons from already-fetched GitHub data.
 
-    ``threads is None`` means GraphQL resolution could not be read. The gate
-    then stays needs-work and treats latest-commit comments as still open.
+    ``threads is None`` means GraphQL resolution could not be read.
+    ``ignore_live_gate=True`` (used by offline/eval runs) treats merged/closed PRs as a
+    status note rather than not-ready so historical PRs can be evaluated cleanly.
     """
     if merged:
-        return Gate(False, ("already merged",), (), "skipped")
+        if ignore_live_gate:
+            return Gate(True, (), (), "skipped", blocking_reasons=(), status_reasons=("already merged",))
+        return Gate(False, ("already merged",), (), "skipped", blocking_reasons=(), status_reasons=("already merged",))
     if state != "open":
-        return Gate(False, ("pr is closed",), (), "skipped")
+        if ignore_live_gate:
+            return Gate(True, (), (), "skipped", blocking_reasons=(), status_reasons=("pr is closed",))
+        return Gate(False, ("pr is closed",), (), "skipped", blocking_reasons=(), status_reasons=("pr is closed",))
 
     wanted = tuple(bot.lower() for bot in bots)
     valid_shas = {head_sha, *(sha for sha in equivalent_head_shas if isinstance(sha, str) and sha)}
@@ -2699,7 +2891,15 @@ def assess_gate(
         reasons.append("couldn't read review-thread resolution from github")
     for bot in bot_gates:
         reasons.extend(_bot_reasons(bot))
-    return Gate(not reasons, tuple(reasons), tuple(bot_gates), ci_kind)
+    blocking_reasons, status_reasons = _partition_gate_reasons(reasons)
+    return Gate(
+        not reasons,
+        tuple(reasons),
+        tuple(bot_gates),
+        ci_kind,
+        blocking_reasons=blocking_reasons,
+        status_reasons=status_reasons,
+    )
 
 
 def short_sha(sha: str) -> str:
@@ -2710,8 +2910,9 @@ def short_sha(sha: str) -> str:
 
 def render_status(gate: Gate, *, number: int, title: str, url: str, head_sha: str) -> str:
     del number, title, url, head_sha
-    verdict = VERDICT_LOOKS_GOOD if gate.ready else VERDICT_NEEDS_WORK
-    return render_review(verdict, gate.reasons)
+    blocking, status = _gate_reason_parts(gate)
+    verdict = VERDICT_NEEDS_WORK if blocking else VERDICT_LOOKS_GOOD
+    return render_review(verdict, blocking, status_notes=status)
 
 
 def render_written(review: dict | None, error: str | None = None) -> str:
@@ -3023,6 +3224,22 @@ def thread_message_skip_reason(config, message: dict) -> str | None:
     return None
 
 
+def is_inline_import_issue(item: object) -> bool:
+    """True when an issue/finding is about inline imports (PLC0415 / no_inline_imports)."""
+    if isinstance(item, dict):
+        rule = str(item.get("rule") or "").strip().lower()
+        if rule in {"no_inline_imports", "plc0415"}:
+            return True
+        text = " ".join(
+            str(item.get(k) or "")
+            for k in ("summary", "text", "reason", "message", "title", "problem")
+        )
+    else:
+        text = str(item or "")
+    low = text.lower()
+    return "plc0415" in low or bool(_NEVER_FLAG_INLINE_IMPORT_RE.search(text))
+
+
 def normalize_raised_issues(
     findings: list[dict] | tuple[dict, ...] | None = None,
     bullets: list[str] | tuple[str, ...] | None = None,
@@ -3037,6 +3254,8 @@ def normalize_raised_issues(
         clean_summary = clean_review_text(summary)[:MAX_BULLET_CHARS]
         clean_path = clean_review_text(path).lstrip("./")[:200] if path else ""
         if not clean_summary and not clean_path:
+            return
+        if is_inline_import_issue(clean_summary):
             return
         dedupe_key = f"{clean_path}:{line or ''}:{clean_summary.lower()}"
         if dedupe_key in seen:
@@ -3069,6 +3288,8 @@ def normalize_raised_issues(
             if len(items) >= limit:
                 break
             if isinstance(finding, dict):
+                if is_inline_import_issue(finding):
+                    continue
                 path = str(finding.get("path") or finding.get("file") or "").strip()
                 raw_line = finding.get("line")
                 line = raw_line if isinstance(raw_line, int) and raw_line > 0 else None

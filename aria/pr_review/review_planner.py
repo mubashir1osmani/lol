@@ -121,7 +121,8 @@ _COMPOSE_SYSTEM_PROMPT = (
     "- Cover EVERY pull request listed in the input in the EXACT same order.\n"
     "- Always open with a genuine thank-you (e.g. 'Thank you for the PR!'). NEVER say or open with a verdict label "
     "like 'doesn't meet standards', 'doesn't meet our standards', 'needs work', or 'rejected'.\n"
-    "- For multi-PR replies, label each section with `**PR #<number>**` on its own line.\n"
+    "- For multi-PR replies, label each section with `**PR #<number>**` on its own line. "
+    "For single-PR replies, NEVER add a `**PR #<number>**` header or any `**` bold markdown.\n"
     "- If unnecessary .md files were flagged, mention them gently in the opening sentence (e.g. "
     "'It looks like you have some .md files (`...`) which seem unnecessary...').\n"
     "- Use a friendly lead-in ('Here are a couple things I'd want this PR to do better:') ONLY when there are "
@@ -137,16 +138,15 @@ _COMPOSE_SYSTEM_PROMPT = (
     "- If there are no actionable findings AND the verdict is 'looks good' with a complete review, use a short warm approval "
     "instead of a 'do better' list (never promise to approve CI workflows, since Aria cannot approve GitHub Actions).\n"
     "- Do NOT invent new findings or drop real findings. Preserve any failure or cooldown status accurately.\n"
-    "- The input's `reviews` list holds each PR's real verdict, findings, reviewer_notes and review_incomplete flag. "
-    "The reply MUST match that verdict: only sound approving ('looks good', 'everything looks good', 'happy to pass this along') "
-    "when the verdict is 'looks good', review_incomplete is false and there are no findings. When the verdict is 'needs work' "
-    "or 'doesn't meet our standards', NEVER say 'looks good', 'everything looks good', 'I didn't spot any code issues', "
+    "- The input's `reviews` list holds each PR's real verdict, status_notes, findings, reviewer_notes and review_incomplete flag. "
+    "The reply MUST match `verdict`: when `verdict` is 'looks good' and `status_notes` is empty (with review_incomplete false and no findings), "
+    "use a short warm approval; when `verdict` is 'looks good' and `status_notes` is non-empty, say the code looks good and note what it is still waiting on "
+    "(never claim 'everything looks good on my end' or 'happy to pass this along' while status_notes remain). "
+    "When `verdict` is 'needs work' or 'doesn't meet our standards', NEVER say 'looks good', 'everything looks good', 'I didn't spot any code issues', "
     "'no code issues', or 'the code change looks correct'. If review_incomplete is true, give the findings on what "
-    "was reviewed, or name the reviewed_files you focused on without claiming no code issues were spotted. Never mention a "
-    "review budget, cost, step or time limits, never say the review was cut short, and never ask a maintainer to read files "
-    "by hand. Never turn a needs-work review into a CI-only or bot-status-only reply: keep every cited code finding and "
-    "diff link intact, and treat CI/bot status as secondary context. Only say the code looks fine alongside CI/bot status "
-    "when the verified verdict explicitly has code_verdict='looks good'.\n"
+    "was reviewed, or name the reviewed_files you focused on without claiming no code issues were spotted; when review_incomplete is false, "
+    "never write 'I focused on <files>'. Never mention a review budget, cost, step or time limits, never say the review was cut short, "
+    "and never ask a maintainer to read files by hand. Keep every cited code finding and diff link intact.\n"
     "- Keep every finding bullet's GitHub diff link (https://github.com/.../changes#diff-...) exactly as written, at the start of its bullet.\n"
     "- End with a warm closing like 'Happy to take another look once these are in!' (or a warm short approval if clean).\n"
     "- Output ONLY the final message text."
@@ -717,6 +717,19 @@ def build_structured_review_draft(
     return "\n\n".join(s for s in sections if s.strip()).strip()
 
 
+_SINGLE_PR_HEADER_RE = re.compile(r"(?im)^\s*\*{0,2}\s*PR\s*#\d+\s*\*{0,2}\s*:?\s*$")
+
+
+def _strip_single_pr_artifacts(text: str, *, multi_pr: bool) -> str:
+    """Remove multi-PR headers and stray bold ``**`` markers when rendering a single-PR reply."""
+    if multi_pr or not isinstance(text, str):
+        return text or ""
+    lines = [ln for ln in text.split("\n") if not _SINGLE_PR_HEADER_RE.match(ln)]
+    cleaned = "\n".join(lines).replace("**", "")
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
 def _compose_review_facts(outcome: PRReviewOutcome) -> dict:
     """What the compose model must stay faithful to for one reviewed PR."""
     reply = outcome.reply if isinstance(outcome.reply, dict) else {}
@@ -732,7 +745,8 @@ def _compose_review_facts(outcome: PRReviewOutcome) -> dict:
         "review_incomplete": bool(reply.get("review_incomplete")),
         "reviewed_files": list(reply.get("reviewed_files") or ()),
         "code_verdict": str(reply.get("code_verdict") or ""),
-        "waiting_on_gate": bool(reply.get("gate_reasons")),
+        "status_notes": list(reply.get("status_notes") or ()),
+        "waiting_on_gate": bool(reply.get("status_notes") or reply.get("gate_reasons")),
     }
 
 
@@ -740,10 +754,13 @@ def _verify_reply_matches_verdicts(text: str, outcomes: list[PRReviewOutcome]) -
     from aria.pr_review.citations import is_gate_status, reply_matches_verdict
 
     numbers = [o.number for o in outcomes]
+    multi_pr = len(numbers) > 1
     for outcome in outcomes:
         if outcome.status != "reviewed":
             continue
-        section = _pr_section(text, outcome.number, numbers) if len(numbers) > 1 else text
+        section = _pr_section(text, outcome.number, numbers) if multi_pr else text
+        if not multi_pr and "**" in section:
+            return False, f"#{outcome.number}: stray bold markdown in single-PR reply"
         if isinstance(outcome.reply, dict):
             reply = outcome.reply
         else:
@@ -753,6 +770,8 @@ def _verify_reply_matches_verdicts(text: str, outcomes: list[PRReviewOutcome]) -
                 "findings": [f for f in outcome.findings if isinstance(f, dict)],
                 "other_bullets": code_bullets,
             }
+        if not reply.get("review_incomplete") and re.search(r"(?i)\bi\s+focused\s+on\b", section):
+            return False, f"#{outcome.number}: leaked partial-review 'I focused on' line on complete review"
         ok, problem = reply_matches_verdict(section, reply)
         if not ok:
             return False, f"#{outcome.number}: {problem}"
@@ -979,7 +998,7 @@ def compose_consolidated_review(
                 )
                 model_used = normalize_model_name(used_model)
                 fallback_used = fb
-                scrubbed = scrub_ai_tells(edited_raw)
+                scrubbed = _strip_single_pr_artifacts(scrub_ai_tells(edited_raw), multi_pr=multi_pr)
                 verdict_ok, verdict_problem = _verify_reply_matches_verdicts(scrubbed, outcomes)
                 if not verdict_ok:
                     logging.warning(
@@ -1013,14 +1032,14 @@ def compose_consolidated_review(
                     )
                     model_used = normalize_model_name(retry_model)
                     fallback_used = fallback_used or retry_fb
-                    scrubbed = scrub_ai_tells(retry_raw)
+                    scrubbed = _strip_single_pr_artifacts(scrub_ai_tells(retry_raw), multi_pr=multi_pr)
                     verdict_ok, verdict_problem = _verify_reply_matches_verdicts(scrubbed, outcomes)
                     if not verdict_ok:
                         logging.warning(
                             "Compose self-check rejected retry for %s (%s); using verified draft",
                             list(ordered_nums), verdict_problem,
                         )
-                        final_text = scrub_ai_tells(draft)
+                        final_text = _strip_single_pr_artifacts(scrub_ai_tells(draft), multi_pr=multi_pr)
                         rewritten = False
                         self_check_passed = False
                     elif _verify_all_prs_covered(scrubbed, ordered_nums, multi_pr=multi_pr, failed_prs=failed_prs):
@@ -1032,7 +1051,7 @@ def compose_consolidated_review(
                             "Compose self-check detected missing/reordered PRs in retry for %s; using verified draft",
                             list(ordered_nums),
                         )
-                        final_text = scrub_ai_tells(draft)
+                        final_text = _strip_single_pr_artifacts(scrub_ai_tells(draft), multi_pr=multi_pr)
                         rewritten = False
                         self_check_passed = False
                 elif _verify_all_prs_covered(scrubbed, ordered_nums, multi_pr=multi_pr, failed_prs=failed_prs):
@@ -1044,15 +1063,15 @@ def compose_consolidated_review(
                         "Compose self-check detected missing/reordered PRs in rewrite for %s; using verified draft",
                         list(ordered_nums),
                     )
-                    final_text = scrub_ai_tells(draft)
+                    final_text = _strip_single_pr_artifacts(scrub_ai_tells(draft), multi_pr=multi_pr)
                     rewritten = False
                     self_check_passed = False
             except Exception as error:
                 logging.warning("Compose edit pass failed (%s); using verified deterministic draft", error)
-                final_text = scrub_ai_tells(draft)
+                final_text = _strip_single_pr_artifacts(scrub_ai_tells(draft), multi_pr=multi_pr)
                 self_check_passed = True
         else:
-            final_text = scrub_ai_tells(draft)
+            final_text = _strip_single_pr_artifacts(scrub_ai_tells(draft), multi_pr=multi_pr)
 
         chunks = split_review_chunks(final_text)
         composed = ComposedReview(

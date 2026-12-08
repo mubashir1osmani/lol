@@ -362,6 +362,7 @@ def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
     code_verdict = normalize_verdict(reply.get("code_verdict")) or ""
     findings = [f for f in reply.get("findings") or () if isinstance(f, dict) and f.get("text")]
     gate_reasons = [str(r) for r in reply.get("gate_reasons") or () if str(r).strip()]
+    status_notes = [str(n) for n in reply.get("status_notes") or () if str(n).strip()]
     incomplete = bool(reply.get("review_incomplete"))
     reviewed_files = [str(p) for p in reply.get("reviewed_files") or () if str(p).strip()]
     other = [str(b) for b in reply.get("other_bullets") or () if str(b).strip()]
@@ -375,7 +376,7 @@ def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
 
     if incomplete:
         files = _code_list(reviewed_files)
-        waiting = _waiting_on(gate_reasons)
+        waiting = _waiting_on(status_notes or gate_reasons)
         if files and waiting:
             return (
                 f"Thank you for the PR! I focused on {files}, and this still needs another look "
@@ -391,14 +392,31 @@ def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
         # Non-code actionable items (e.g. stray .md files) keep the existing renderer,
         # without approval praise on non-approved verdicts so a needs-work reply stays needs-work.
         praise_for_render = str(reply.get("praise") or "") if verdict == VERDICT_LOOKS_GOOD else ""
-        rendered = render_review(verdict or "needs work", other + gate_actionable, praise=praise_for_render)
+        rendered = render_review(
+            verdict or "needs work",
+            other + gate_actionable,
+            praise=praise_for_render,
+            status_notes=status_notes,
+        )
         if verdict == VERDICT_LOOKS_GOOD or not APPROVAL_PHRASES_RE.search(rendered):
             return rendered
 
-    if verdict == VERDICT_LOOKS_GOOD and not gate_reasons:
+    if verdict == VERDICT_LOOKS_GOOD and not gate_reasons and not status_notes:
         return APPROVAL_TEXT
 
-    if code_verdict == VERDICT_LOOKS_GOOD or verdict == VERDICT_LOOKS_GOOD:
+    if verdict == VERDICT_LOOKS_GOOD:
+        notes_source = status_notes or gate_reasons
+        if notes_source:
+            from aria.pr_review.reviews import _format_status_notes_clause
+
+            notes_clause = _format_status_notes_clause(notes_source)
+            return (
+                f"Thank you for the PR! The code looks good to me. "
+                f"It's still waiting on {notes_clause} before a maintainer can take it."
+            )
+        return APPROVAL_TEXT
+
+    if code_verdict == VERDICT_LOOKS_GOOD:
         if gate_actionable:
             bullets = "\n".join(f"- {b}" for b in gate_actionable[:4])
             text = (
@@ -409,7 +427,7 @@ def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
             if waiting:
                 text += f"\n\nIt's also waiting on {waiting}."
             return text
-        waiting = _waiting_on(gate_reasons)
+        waiting = _waiting_on(status_notes or gate_reasons)
         if waiting:
             return f"Thank you for the PR! The code looks fine; it's waiting on {waiting} before a maintainer can take it."
         return APPROVAL_TEXT
@@ -437,16 +455,23 @@ def reply_matches_verdict(text: str, reply: dict) -> tuple[bool, str]:
     code_verdict = normalize_verdict(reply.get("code_verdict")) or ""
     incomplete = bool(reply.get("review_incomplete"))
     has_code_findings = _has_code_grounded_findings(reply)
-    approved = verdict == VERDICT_LOOKS_GOOD and not incomplete and not reply.get("findings")
+    has_status_notes = bool(reply.get("status_notes") or reply.get("gate_reasons"))
+    approved = verdict == VERDICT_LOOKS_GOOD and not incomplete and not reply.get("findings") and not has_status_notes
+    looks_good_with_status = (
+        verdict == VERDICT_LOOKS_GOOD
+        and not incomplete
+        and not reply.get("findings")
+        and has_status_notes
+    )
     code_clean_gate_only = (
         code_verdict == VERDICT_LOOKS_GOOD
         and not incomplete
         and not has_code_findings
-        and bool(reply.get("gate_reasons"))
+        and has_status_notes
     )
     if approved:
         pass
-    elif code_clean_gate_only:
+    elif looks_good_with_status or code_clean_gate_only:
         if _FULL_APPROVAL_RE.search(body):
             return False, "full approval tone when CI/bot gates are still blocking"
     else:
