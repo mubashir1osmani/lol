@@ -2151,6 +2151,178 @@ def resolve_verdict(
     return VERDICT_LOOKS_GOOD, bool(gate.ready), ()
 
 
+BANNED_STOCK_PHRASES_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:here(?:'s|\u2019s|\s+is|\s+are)\s+)?"
+    r"(?:a\s+couple(?:\s+of)?|a\s+few|some|several|one|two|three|the)?\s*"
+    r"things?\s+(?:i(?:'d|\u2019d|\s+would)\s+(?:want|like)\s+(?:this\s+pr|it)\s+to\s+do\s+better"
+    r"|(?:this\s+pr|it)\s+(?:could|should|needs?\s+to)\s+do\s+better)"
+    r"|\b(?:i(?:'d|\u2019d|\s+would)\s+)?(?:want|like)\s+(?:this\s+pr|it)\s+to\s+do\s+better\b"
+    r"|\bhappy\s+to\s+take\s+another\s+look\s+once\s+(?:these\s+are\s+in|this\s+is\s+updated|that(?:'s|\u2019s|\s+is)\s+cleaned\s+up)\b"
+    r"|\beverything\s+looks\s+good\s+on\s+my\s+end,\s*happy\s+to\s+pass\s+this\s+along\s+to\s+a\s+maintainer\b"
+    r"|\bwhich\s+seem\s+unnecessary,\s*since\s+we\s+generally\s+keep\s+markdown\s+changes\s+out\s+of\s+contributor\s+prs\b"
+    r"|\bthis\s+one(?:'s|\u2019s|\s+is)\s+already\s+merged,\s*so\s+these\s+would\s+need\s+a\s+follow-?up\s+pr\b"
+    r"|\bhere\s+are\s+some\s+things\s+that\s+can\s+be\s+done\s+differently\b"
+    r"|\bthis\s+still\s+needs\s+(?:another\s+look|some\s+updates)\s+before\s+a\s+maintainer\s+can\s+take\s+it\b"
+    r"|\bit(?:'s|\u2019s|\s+is)\s+still\s+a\s+draft,\s*so\s+let\s+me\s+know\s+when\s+it(?:'s|\u2019s|\s+is)\s+ready\s+for\s+a\s+full\s+review\b"
+    r")"
+)
+
+BANNED_STOCK_PHRASES_GUIDANCE = (
+    "NEVER reuse canned stock phrases or close variants such as: "
+    "'Here are a couple things I'd want this PR to do better:', "
+    "'Here's one thing I'd want this PR to do better:', "
+    "'Happy to take another look once these are in!', "
+    "'Happy to take another look once this is updated!', "
+    "'Everything looks good on my end, happy to pass this along to a maintainer.', "
+    "'which seem unnecessary, since we generally keep markdown changes out of contributor PRs', "
+    "'This one's already merged, so these would need a follow-up PR:', "
+    "'Here are some things that can be done differently:', "
+    "'This still needs another look before a maintainer can take it.', or "
+    "'It's still a draft, so let me know when it's ready for a full review.'."
+)
+
+_GENUINE_THANK_YOU_RE = re.compile(r"(?i)\b(?:thank\s+you|thanks|appreciate(?:d)?|grateful|cheers\s+for)\b")
+_FORBIDDEN_VERDICT_OR_TAG_RE = re.compile(
+    r"(?i)(?:"
+    r"doesn['\u2019]?t\s+meet\s+(?:our\s+)?standards"
+    r"|\bneeds\s+work\b"
+    r"|\brejected\b"
+    r"|\[(?:blocker|bug|suggestion|nit)\]"
+    r")"
+)
+_FORBIDDEN_BOT_SPEAK_RE = re.compile(
+    r"(?im)(?:"
+    r"\b(?:great|good|excellent)\s+question\b"
+    r"|\bi\s+hope\s+this\s+helps\b"
+    r"|\bhope\s+this\s+helps\b"
+    r"|\bhappy\s+to\s+help\b"
+    r"|\blet\s+me\s+know\s+if\s+you\s+have\s+any\s+(?:other\s+)?questions\b"
+    r"|\bfeel\s+free\s+to\s+(?:reach\s+out|ask|ping)\b"
+    r"|^\s*(?:overall|in\s+summary|to\s+summarize)\s*[,:;]"
+    r"|^\s*(?:certainly|absolutely|of\s+course)[!.,:;]"
+    r"|\b(?:as\s+an\s+ai|as\s+a\s+language\s+model)\b"
+    r")"
+)
+_INTERNAL_STATUS_TEXT_RE = re.compile(
+    r"(?im)(?:"
+    r"couldn['\u2019]t\s+read\s+review-thread(?:\s+resolution)?"
+    r"|\baction_required\b"
+    r"|github\s+actions\s+awaiting\s+maintainer\s+approval"
+    r"|i\s+couldn['\u2019]t\s+run\s+(?:search_code|find_callers|lint_delta|read_file|pr_hunks|symbol|grep)"
+    r"|\breviewer_notes\b"
+    r"|^\s*-\s+(?:already\s+merged|pr\s+is\s+closed|still\s+a\s+draft)\s*\.?\s*$"
+    r")"
+)
+_CI_APPROVAL_PROMISE_RE = re.compile(
+    r"(?i)\b(?:i(?:'ll|\u2019ll|\s+will)|happy\s+to|let\s+me)\s+approve\s+(?:the\s+)?(?:ci|github\s+actions|workflows?)\b"
+)
+_HARSH_MD_RE = re.compile(
+    r"(?:\b(?:FORBIDDEN|BANNED|PROHIBITED|VIOLATION|DO\s+NOT\s+ADD|MUST\s+DELETE)\b"
+    r"|(?i:\b(?:strictly\s+forbidden|strictly\s+banned|violates?\s+policy|not\s+allowed\s+at\s+all)\b))"
+)
+_MULTI_PR_HEADER_LINE_RE = re.compile(r"^\s*(?:\*\*)?(?:PR\s*)?#\d+\b(?:\*\*)?[:\-\s]*$", re.IGNORECASE)
+_LEADING_MENTION_LINE_RE = re.compile(r"^\s*[‹<]@!?\d+>\s*$")
+_INLINE_BOT_FILLER_RE = re.compile(
+    r"(?i)^\s*(?:(?:great|good|excellent)\s+question[!.,:; ]*|(?:sure|certainly|absolutely|of\s+course)[!.,:; ]*(?:here(?:'s| is)\b[^:\n]*:\s*)?|(?:overall|in\s+summary|to\s+summarize)[,:; ]+|#{1,6}\s+)"
+)
+_TRAILING_BOT_CLOSER_RE = re.compile(
+    r"(?i)(?:\n+\s*|\s+)(?:"
+    r"i\s+hope\s+this\s+helps[^.\n]*[.!]?"
+    r"|hope\s+this\s+helps[^.\n]*[.!]?"
+    r"|happy\s+to\s+help[^.\n]*[.!]?"
+    r"|let\s+me\s+know\s+if\s+you\s+have\s+any\s+(?:other\s+)?questions[^.\n]*[.!]?"
+    r"|feel\s+free\s+to\s+(?:reach\s+out|ask|ping)[^.\n]*[.!]?"
+    r")\s*$"
+)
+
+
+def contains_banned_stock_phrase(text: str) -> bool:
+    """True when ``text`` reuses any banned stock contributor-reply phrasing."""
+    return bool(BANNED_STOCK_PHRASES_RE.search(text or ""))
+
+
+def has_genuine_thank_you(text: str) -> bool:
+    """True when the first prose line (skipping PR headers/mentions) includes a thank-you."""
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _MULTI_PR_HEADER_LINE_RE.match(line) or _LEADING_MENTION_LINE_RE.match(line):
+            continue
+        return bool(_GENUINE_THANK_YOU_RE.search(line[:240]))
+    return False
+
+
+def sanitize_contributor_reply(text: str, *, multi_pr: bool = False) -> str:
+    """Lightly sanitize a model-drafted contributor reply while preserving the model's voice."""
+    if not isinstance(text, str):
+        return ""
+    cleaned = redact_secrets(discord_safe(text)).replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _EMOJI_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s*[\u2014\u2013]\s*", ": ", cleaned)
+    cleaned = _TRAILING_BOT_CLOSER_RE.sub("", cleaned)
+
+    out_lines: list[str] = []
+    for raw_line in cleaned.split("\n"):
+        line = raw_line.rstrip()
+        if not line.strip():
+            if out_lines and out_lines[-1] != "":
+                out_lines.append("")
+            continue
+        if not multi_pr and re.match(r"(?i)^\s*\*{0,2}\s*PR\s*#\d+\s*\*{0,2}\s*:?\s*$", line):
+            continue
+        stripped = line
+        for _ in range(3):
+            nxt = _INLINE_BOT_FILLER_RE.sub("", stripped).strip()
+            if nxt == stripped:
+                break
+            stripped = nxt
+        if not stripped:
+            continue
+        if not multi_pr:
+            stripped = stripped.replace("**", "")
+        elif not _MULTI_PR_HEADER_LINE_RE.match(stripped):
+            stripped = stripped.replace("**", "")
+        out_lines.append(stripped)
+
+    result = "\n".join(out_lines).strip()
+    result = _TRAILING_BOT_CLOSER_RE.sub("", result).strip()
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result
+
+
+def check_contributor_prose_rules(
+    text: str,
+    *,
+    multi_pr: bool = False,
+    check_thank_you: bool = True,
+) -> tuple[bool, str]:
+    """Validate contributor-facing prose rules without imposing any fixed wording template."""
+    body = (text or "").strip()
+    if not body:
+        return False, "empty reply"
+    if contains_banned_stock_phrase(body):
+        return False, "uses banned stock phrasing"
+    if check_thank_you and not has_genuine_thank_you(body):
+        return False, "missing genuine thank-you opening"
+    if _FORBIDDEN_VERDICT_OR_TAG_RE.search(body):
+        return False, "contains verdict label or severity tag"
+    if _FORBIDDEN_BOT_SPEAK_RE.search(body):
+        return False, "contains bot-speak"
+    if _INTERNAL_STATUS_TEXT_RE.search(body):
+        return False, "contains internal status or tool-failure line"
+    if _CI_APPROVAL_PROMISE_RE.search(body):
+        return False, "promises to approve CI workflows"
+    if not multi_pr and "**" in body:
+        return False, "stray bold markdown in single-PR reply"
+    if multi_pr:
+        for line in body.splitlines():
+            if "**" in line and not _MULTI_PR_HEADER_LINE_RE.match(line):
+                return False, "stray bold markdown outside PR header"
+    return True, ""
+
+
 def _format_md_list(md_paths: list[str]) -> str:
     shown = [f"`{p}`" for p in md_paths[:4] if p != ".md"]
     if not shown:
@@ -2177,7 +2349,9 @@ def _format_status_notes_clause(status_notes: list[str] | tuple[str, ...]) -> st
         if not cleaned:
             continue
         low = cleaned.lower()
-        if "already merged" in low or "pr is closed" in low or "couldn't read review-thread" in low:
+        if "already merged" in low or "pr is closed" in low or "already closed" in low or "couldn't read review-thread" in low:
+            continue
+        if "draft" in low:
             continue
         if "merge conflict" in low:
             if not conflict_added:
@@ -2217,36 +2391,106 @@ def _format_status_notes_clause(status_notes: list[str] | tuple[str, ...]) -> st
 
 
 def _format_looks_good_status_reply(status_notes: list[str] | tuple[str, ...], *, checked_prefix: str = "") -> str:
-    """Format a looks-good reply that accounts for merged state, rebase notes, or waiting checks."""
-    merged = any("already merged" in str(n).lower() for n in (status_notes or ()))
+    """Minimal neutral fallback for a clean-code PR when no model draft is available."""
+    notes = [str(n) for n in (status_notes or ()) if str(n).strip()]
+    low_notes = [n.lower() for n in notes]
+    merged = any("already merged" in n for n in low_notes)
+    closed = (not merged) and any("pr is closed" in n or "already closed" in n for n in low_notes)
+    is_draft = any("draft" in n for n in low_notes)
+    prefix = f"Thanks for the PR. {checked_prefix}" if checked_prefix else "Thanks for the PR. "
+    code_ok = "the code looks good" if checked_prefix else "The code looks good"
     if merged:
-        if checked_prefix:
-            return f"Thank you for the PR! {checked_prefix}the code looks good to me, and it's already merged."
-        return "Thank you for the PR! The code looks good to me, and it's already merged."
-    notes_clause = _format_status_notes_clause(status_notes)
-    if not notes_clause:
-        if checked_prefix:
-            return f"Thank you for the PR! {checked_prefix}everything looks good on my end, happy to pass this along to a maintainer."
-        return "Thank you for the PR! Everything looks good on my end, happy to pass this along to a maintainer."
-    if notes_clause == "a rebase onto the latest main":
-        if checked_prefix:
-            return (
-                f"Thank you for the PR! {checked_prefix}the code looks good to me, "
-                "though it needs a rebase onto the latest main before a maintainer can take it."
-            )
-        return (
-            "Thank you for the PR! The code looks good to me, "
-            "though it needs a rebase onto the latest main before a maintainer can take it."
-        )
-    if checked_prefix:
-        return (
-            f"Thank you for the PR! {checked_prefix}the code looks good to me. "
-            f"It's still waiting on {notes_clause} before a maintainer can take it."
-        )
-    return (
-        f"Thank you for the PR! The code looks good to me. "
-        f"It's still waiting on {notes_clause} before a maintainer can take it."
+        return f"{prefix}{code_ok}; noting that this PR is already merged."
+    if closed:
+        return f"{prefix}{code_ok}; noting that this PR is closed."
+    notes_clause = _format_status_notes_clause(notes)
+    if is_draft and notes_clause:
+        return f"{prefix}{code_ok}; noting it is still a draft and waiting on {notes_clause}."
+    if is_draft:
+        return f"{prefix}{code_ok}; noting it is still a draft."
+    if notes_clause:
+        return f"{prefix}{code_ok}; still waiting on {notes_clause}."
+    return f"{prefix}{code_ok}."
+
+
+def _append_missing_review_bullets(
+    text: str,
+    other_bullets: list[str],
+    md_paths: list[str],
+    *,
+    is_staff_author: bool = False,
+) -> str:
+    """Append any dropped bullet or .md house-rule item onto a model draft instead of replacing it."""
+    missing: list[str] = []
+    for bullet in other_bullets:
+        path_match = re.match(r"^([A-Za-z0-9_./-]+\.[A-Za-z0-9_+-]+(?::\d+)?)", bullet)
+        if path_match:
+            token = path_match.group(1)
+            if token in text:
+                continue
+        elif bullet[:32].lower() in text.lower():
+            continue
+        missing.append(f"- {bullet}")
+    if md_paths and not is_staff_author:
+        missing_md = [
+            p for p in md_paths
+            if p != ".md" and p not in text and p.rsplit("/", 1)[-1] not in text
+        ]
+        if missing_md:
+            md_names = _format_md_list(missing_md)
+            missing.append(f"- Please remove the markdown file(s){md_names}, as we keep .md files out of contributor PRs.")
+    if not missing:
+        return text
+    lines = text.splitlines()
+    last_bullet = -1
+    for idx, line in enumerate(lines):
+        if re.match(r"^\s*-\s+\S", line):
+            last_bullet = idx
+    if last_bullet >= 0:
+        updated = lines[: last_bullet + 1] + missing + lines[last_bullet + 1 :]
+        return "\n".join(updated).strip()
+    return f"{text.rstrip()}\n\n" + "\n".join(missing)
+
+
+def _validate_review_draft(
+    draft: str,
+    *,
+    is_non_approved: bool,
+    other_bullets: list[str],
+    md_paths: list[str],
+    merged: bool,
+    closed: bool,
+    is_draft_pr: bool,
+    has_status_notes: bool,
+    is_staff_author: bool = False,
+) -> tuple[str | None, str]:
+    """Sanitize, append dropped findings, and validate a model-drafted review reply."""
+    from aria.pr_review.citations import APPROVAL_PHRASES_RE, _FULL_APPROVAL_RE, mentions_review_limits
+
+    cleaned = sanitize_contributor_reply(draft, multi_pr=False)
+    if not cleaned:
+        return None, "empty draft"
+    repaired = _append_missing_review_bullets(
+        cleaned, other_bullets, md_paths, is_staff_author=is_staff_author,
     )
+    if mentions_review_limits(repaired):
+        return None, "talks about review limits or hands files to a maintainer"
+    ok, problem = check_contributor_prose_rules(repaired, multi_pr=False, check_thank_you=True)
+    if not ok:
+        return None, problem
+    if md_paths and not is_staff_author and _HARSH_MD_RE.search(repaired):
+        return None, "harsh wording on .md house rule"
+    if is_non_approved and APPROVAL_PHRASES_RE.search(repaired):
+        return None, "approval tone on a non-approved verdict"
+    if not is_non_approved and has_status_notes and _FULL_APPROVAL_RE.search(repaired):
+        return None, "full approval tone while status notes remain"
+    if merged and not re.search(r"(?i)\b(?:merged|follow[- ]?up)\b", repaired):
+        return None, "dropped merged status note"
+    if closed and not re.search(r"(?i)\bclosed\b", repaired):
+        return None, "dropped closed status note"
+    if is_draft_pr and not other_bullets and not md_paths and not re.search(r"(?i)\bdraft\b", repaired):
+        return None, "dropped draft status note"
+    return repaired, ""
 
 
 def render_review(
@@ -2256,16 +2500,18 @@ def render_review(
     max_bullets: int = MAX_REVIEW_BULLETS,
     praise: str = "",
     status_notes: list[str] | tuple[str, ...] = (),
+    draft: str = "",
+    draft_fn=None,
+    is_staff_author: bool = False,
 ) -> str:
-    """Render contributor-facing feedback in a friendly, experienced LiteLLM maintainer voice.
+    """Render contributor-facing feedback from a model draft, retrying once before a minimal neutral fallback.
 
-    Internal verdict labels (looks good / needs work / doesn't meet our standards),
-    severity tags, internal bot/GitHub/CI status lines, and reviewer tool-failure
-    caveats stay out of contributor-facing bullets. Praise/summary statements never
-    appear in the "do better" list; at most one concise positive sentence (from the
-    optional ``praise`` argument or a pure-praise line) follows the thank-you opening.
-    When no actionable findings remain, renders the warm approval form (or looks-good
-    with status notes when checks/bots are still pending).
+    Internal verdict labels, severity tags, internal bot/GitHub/CI status lines, and
+    reviewer tool-failure caveats stay out of contributor-facing bullets. When a model
+    draft is provided (or generated via ``draft_fn``), it is lightly sanitized, any
+    dropped finding is appended rather than replacing the reply, and prose/verdict rules
+    are validated. Only when no usable model draft is available (or retry also fails)
+    does this return a minimal neutral message without any old canned wording.
     """
     norm_verdict = normalize_verdict(verdict)
     is_non_approved = norm_verdict in {VERDICT_NEEDS_WORK, VERDICT_BELOW_STANDARDS}
@@ -2273,7 +2519,6 @@ def render_review(
     other_bullets: list[str] = []
     praise_note: str | None = extract_praise_sentence(praise) if praise else None
     seen: set[str] = set()
-    had_status_bullet = False
     clean_status_notes = [
         clean_review_text(str(n), limit=MAX_BULLET_CHARS).replace("**", "").strip()
         for n in (status_notes or ())
@@ -2290,7 +2535,6 @@ def render_review(
                 md_paths.append(md_path)
             continue
         if _is_actions_approval_bullet(bullet) or _is_internal_status_bullet(bullet) or is_reviewer_note_text(bullet):
-            had_status_bullet = True
             continue
         is_non_actionable, maybe_praise = _classify_praise_or_summary(bullet)
         if is_non_actionable:
@@ -2310,65 +2554,108 @@ def render_review(
         if APPROVAL_PHRASES_RE.search(praise_note):
             praise_note = None
 
-    praise_prefix = f" {praise_note}" if praise_note else ""
     merged = any("already merged" in n.lower() for n in clean_status_notes)
+    closed = (not merged) and any("pr is closed" in n.lower() or "already closed" in n.lower() for n in clean_status_notes)
+    is_draft_pr = any("draft" in n.lower() for n in clean_status_notes)
 
+    candidate = (draft or "").strip()
+    last_problem = ""
+    if candidate:
+        validated, last_problem = _validate_review_draft(
+            candidate,
+            is_non_approved=is_non_approved,
+            other_bullets=other_bullets,
+            md_paths=md_paths,
+            merged=merged,
+            closed=closed,
+            is_draft_pr=is_draft_pr,
+            has_status_notes=bool(clean_status_notes),
+            is_staff_author=is_staff_author,
+        )
+        if validated is not None:
+            return validated
+
+    if draft_fn is not None:
+        context = {
+            "verdict": norm_verdict or verdict,
+            "bullets": list(other_bullets),
+            "md_paths": list(md_paths),
+            "status_notes": list(clean_status_notes),
+            "praise": praise_note or "",
+            "is_staff_author": is_staff_author,
+        }
+        attempts = 1 if candidate else 2
+        for attempt in range(attempts):
+            try:
+                generated = draft_fn(context, last_problem if (candidate or attempt > 0) else "")
+            except Exception:
+                generated = ""
+            if isinstance(generated, str) and generated.strip():
+                validated, last_problem = _validate_review_draft(
+                    generated,
+                    is_non_approved=is_non_approved,
+                    other_bullets=other_bullets,
+                    md_paths=md_paths,
+                    merged=merged,
+                    closed=closed,
+                    is_draft_pr=is_draft_pr,
+                    has_status_notes=bool(clean_status_notes),
+                    is_staff_author=is_staff_author,
+                )
+                if validated is not None:
+                    return validated
+            else:
+                last_problem = "empty draft"
+
+    # Minimal neutral last-resort fallback (never uses old canned wording).
+    praise_prefix = f" {praise_note}" if praise_note else ""
     if not md_paths and not other_bullets:
         if is_non_approved:
-            if had_status_bullet:
-                return "Thank you for the PR! This still needs some updates before a maintainer can take it."
-            return "Thank you for the PR! This still needs some updates before a maintainer can take it."
-        if merged or clean_status_notes:
+            if is_draft_pr:
+                return "Thanks for the PR. Noting it is still a draft; tag me when it is ready for review."
+            if merged:
+                return "Thanks for the PR. Noting this PR is already merged."
+            if closed:
+                return "Thanks for the PR. Noting this PR is closed."
+            return "Thanks for the PR. This needs a follow-up pass."
+        if merged or closed or clean_status_notes:
             return _format_looks_good_status_reply(clean_status_notes)
         if praise_note:
             if "looks good" in praise_note.lower():
-                return f"Thank you for the PR!{praise_prefix} Happy to pass this along to a maintainer."
-            return f"Thank you for the PR!{praise_prefix} Everything looks good on my end, happy to pass this along to a maintainer."
-        return "Thank you for the PR! Everything looks good on my end, happy to pass this along to a maintainer."
+                return f"Thanks for the PR.{praise_prefix}"
+            return f"Thanks for the PR.{praise_prefix} The changes look good."
+        return "Thanks for the PR. The changes look good."
 
     if md_paths and not other_bullets:
         md_names = _format_md_list(md_paths)
         if merged:
             return (
-                f"Thank you for the PR! This one's already merged, so these would need a follow-up PR:\n\n"
-                f"- Remove unnecessary .md files{md_names}, since we generally keep markdown changes out of contributor PRs."
+                f"Thanks for the PR. Since this PR is already merged, removing the markdown files{md_names} "
+                "would need a follow-up PR."
+            )
+        if closed:
+            return (
+                f"Thanks for the PR. Since this PR is closed, note that we keep markdown files{md_names} "
+                "out of contributor PRs if you reopen it."
             )
         return (
-            f"Thank you for the PR!{praise_prefix} It looks like you have some .md files{md_names} which seem unnecessary, "
-            "since we generally keep markdown changes out of contributor PRs. I'd remove those before we merge.\n\n"
-            "Happy to take another look once that's cleaned up!"
+            f"Thanks for the PR.{praise_prefix} We keep markdown files{md_names} out of contributor PRs, "
+            "so please remove those before merging."
         )
 
-    if merged:
-        all_followups = list(other_bullets)
-        if md_paths:
-            md_names = _format_md_list(md_paths)
-            all_followups.insert(0, f"Remove unnecessary .md files{md_names} in a follow-up PR.")
-        bullet_block = "\n".join(f"- {b}" for b in all_followups)
-        return f"Thank you for the PR! This one's already merged, so these would need a follow-up PR:\n\n{bullet_block}"
-
+    all_bullets = list(other_bullets)
     if md_paths:
         md_names = _format_md_list(md_paths)
-        lead_in = (
-            "Also, here's one thing I'd want this PR to do better:"
-            if len(other_bullets) == 1
-            else "Also, here are a couple things I'd want this PR to do better:"
-        )
-        opener = (
-            f"Thank you for the PR!{praise_prefix} It looks like you have some .md files{md_names} which seem unnecessary, "
-            f"since we generally keep markdown changes out of contributor PRs. {lead_in}"
-        )
-        closer = "Happy to take another look once these are in!"
-    else:
-        if len(other_bullets) == 1:
-            opener = f"Thank you for the PR!{praise_prefix} Here's one thing I'd want this PR to do better:"
-            closer = "Happy to take another look once this is updated!"
+        if merged:
+            all_bullets.insert(0, f"Remove the markdown files{md_names} in a follow-up PR.")
         else:
-            opener = f"Thank you for the PR!{praise_prefix} Here are a couple things I'd want this PR to do better:"
-            closer = "Happy to take another look once these are in!"
-
-    bullet_block = "\n".join(f"- {b}" for b in other_bullets)
-    return f"{opener}\n\n{bullet_block}\n\n{closer}"
+            all_bullets.insert(0, f"Please remove the markdown files{md_names}, as we keep .md files out of contributor PRs.")
+    bullet_block = "\n".join(f"- {b}" for b in all_bullets)
+    if merged:
+        return f"Thanks for the PR. Since this PR is already merged, please consider these in a follow-up PR:\n\n{bullet_block}"
+    if closed:
+        return f"Thanks for the PR. Since this PR is closed, here are notes if you reopen it or open a new PR:\n\n{bullet_block}"
+    return f"Thanks for the PR.{praise_prefix} Please take a look at the following:\n\n{bullet_block}"
 
 
 def asks_for_review(text: str) -> bool:

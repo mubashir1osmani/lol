@@ -38,9 +38,6 @@ APPROVAL_PHRASES_RE = re.compile(
     r"(?:the\s+)?code(?:\s+change)?\s+looks\s+(?:good|correct|clean|fine))\b"
 )
 
-REVIEW_LEAD_IN = "Here are some things that can be done differently:"
-APPROVAL_TEXT = "Thank you for the PR! Everything looks good on my end, happy to pass this along to a maintainer."
-
 
 def diff_anchor(path: str) -> str:
     """GitHub's file anchor in the PR "Files changed" view: sha256 of the file path."""
@@ -372,13 +369,119 @@ def _checked_files_prefix(checked_files: list[str]) -> str:
     return f"I checked {names[0]} and {names[1]} and "
 
 
-def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
-    """Contributor-facing reply that always matches the verdict.
+def ensure_finding_links(text: str, findings: list[dict] | tuple[dict, ...]) -> str:
+    """Upgrade plain ``path:line`` mentions to markdown diff links when a verified link exists."""
+    updated = text or ""
+    for item in findings or ():
+        if not isinstance(item, dict):
+            continue
+        link = str(item.get("link") or "").strip()
+        path = str(item.get("path") or "").strip()
+        line = item.get("line")
+        if not (link and path and isinstance(line, int) and line > 0):
+            continue
+        if link in updated:
+            continue
+        target = f"{path}:{line}"
+        pattern = re.compile(
+            rf"(?<!\[)`?{re.escape(target)}`?(?!\]\()",
+        )
+        if pattern.search(updated):
+            updated = pattern.sub(f"[{target}]({link})", updated, count=1)
+    return updated
 
-    - looks good + complete review + no findings -> approval
-    - code-cited findings -> thank-you, lead-in, one linked bullet per finding (+ secondary CI/gate notes)
-    - code_verdict looks good + red CI/waiting bots -> "The code looks fine; ..." + CI/bot status note
-    - partial coverage / incomplete -> neutral line handing off for a human pass; never "looks good"
+
+def _line_has_concrete_fix(line: str, *, link: str = "", path: str = "") -> bool:
+    """True when a line citing a finding also carries concrete explanation/fix prose."""
+    stripped = re.sub(r"\[[^\]]*\]\([^)]+\)", " ", line or "")
+    if link:
+        stripped = stripped.replace(link, " ")
+    if path:
+        stripped = re.sub(rf"`?{re.escape(path)}(?::\d+)?`?", " ", stripped)
+    stripped = re.sub(r"^\s*[-*•]+\s*", "", stripped)
+    stripped = re.sub(r"[^A-Za-z0-9]+", " ", stripped).strip()
+    return len(stripped) >= 8
+
+
+def _finding_present_with_fix(text: str, item: dict) -> bool:
+    """True when ``item``'s link or file:line (and concrete fix prose) survives in ``text``."""
+    body = text or ""
+    link = str(item.get("link") or "").strip()
+    path = str(item.get("path") or "").strip()
+    line = item.get("line")
+    if link:
+        if link not in body:
+            return False
+        for ln in body.splitlines():
+            if link in ln and _line_has_concrete_fix(ln, link=link, path=path):
+                return True
+        return False
+    if path and isinstance(line, int) and line > 0:
+        token = f"{path}:{line}"
+        if token in body:
+            for ln in body.splitlines():
+                if token in ln and _line_has_concrete_fix(ln, path=path):
+                    return True
+            return False
+    if path:
+        bare = path.rstrip("/")
+        if path in body or (bare and bare in body):
+            for ln in body.splitlines():
+                if (path in ln or (bare and bare in ln)) and _line_has_concrete_fix(ln, path=path):
+                    return True
+            return False
+        return False
+    snippet = str(item.get("text") or "").strip()[:32].lower()
+    return bool(snippet and snippet in body.lower())
+
+
+def append_missing_findings(text: str, reply: dict) -> str:
+    """Preserve a model-drafted reply while appending any finding or .md item the draft dropped."""
+    from aria.pr_review.reviews import (
+        MAX_BULLET_CHARS,
+        _extract_md_path_from_bullet,
+        clean_review_text,
+    )
+
+    findings = [f for f in reply.get("findings") or () if isinstance(f, dict) and finding_text(f)]
+    updated = ensure_finding_links(text or "", findings)
+    missing: list[str] = []
+
+    for item in findings[:6]:
+        if not _finding_present_with_fix(updated, item):
+            missing.append(render_finding_bullet(item))
+
+    if not reply.get("is_staff_author"):
+        for other_bullet in reply.get("other_bullets") or ():
+            raw_other = str(other_bullet or "").strip()
+            if not raw_other:
+                continue
+            md_path = _extract_md_path_from_bullet(raw_other)
+            if md_path and md_path != ".md":
+                filename = md_path.rsplit("/", 1)[-1]
+                if md_path not in updated and filename not in updated:
+                    cleaned = clean_review_text(raw_other, limit=MAX_BULLET_CHARS).replace("**", "").strip()
+                    missing.append(f"- {cleaned}" if cleaned else f"- Please remove `{md_path}` from the PR.")
+
+    if not missing:
+        return updated
+
+    lines = updated.splitlines()
+    last_bullet = -1
+    for idx, line in enumerate(lines):
+        if re.match(r"^\s*-\s+\S", line):
+            last_bullet = idx
+    if last_bullet >= 0:
+        combined = lines[: last_bullet + 1] + missing + lines[last_bullet + 1 :]
+        return "\n".join(combined).strip()
+    return f"{updated.rstrip()}\n\n" + "\n".join(missing)
+
+
+def render_minimal_neutral_reply(reply: dict) -> str:
+    """Minimal neutral last-resort fallback when no usable model draft is available.
+
+    Never emits any old canned phrasing. Preserves verdict agreement, natural
+    status notes (merged, closed, draft, pending checks), and every finding bullet.
     """
     from aria.pr_review.reviews import (
         VERDICT_LOOKS_GOOD,
@@ -398,49 +501,46 @@ def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
     checked_files = [str(p) for p in reply.get("checked") or () if str(p).strip()]
     other = [str(b) for b in reply.get("other_bullets") or () if str(b).strip()]
     all_notes = status_notes or gate_reasons
-    merged = any("already merged" in n.lower() for n in (status_notes + gate_reasons))
+    combined_notes = status_notes + gate_reasons
+    merged = any("already merged" in n.lower() for n in combined_notes)
+    closed = (not merged) and any("pr is closed" in n.lower() or "already closed" in n.lower() for n in combined_notes)
+    is_draft = any("draft" in n.lower() for n in combined_notes)
 
-    gate_actionable = _actionable_other(gate_reasons)
+    gate_actionable = [
+        b for b in _actionable_other(gate_reasons)
+        if "still a draft" not in b.lower()
+    ]
     if findings:
         bullet_lines = [render_finding_bullet(f) for f in findings[:6]]
         extra_bullets = [f"- {b}" for b in _actionable_other(other + gate_actionable) if b not in "\n".join(bullet_lines)][:4]
         all_bullets = bullet_lines + extra_bullets
         if merged:
-            lines = ["Thank you for the PR! This one's already merged, so these would need a follow-up PR:", ""]
-            lines += all_bullets
-            return "\n".join(lines)
-        lead_in = (
-            "Here's one thing I'd want this PR to do better:"
-            if len(all_bullets) == 1
-            else "Here are a couple things I'd want this PR to do better:"
-        )
-        lines = [f"Thank you for the PR! {lead_in}", ""]
-        lines += all_bullets
-        return "\n".join(lines) + "\n\nHappy to take another look once these are in!"
+            header = "Thanks for the PR. Since this PR is already merged, please consider these in a follow-up PR:"
+        elif closed:
+            header = "Thanks for the PR. Since this PR is closed, here are notes if you reopen it or open a new PR:"
+        else:
+            header = "Thanks for the PR. Please take a look at the following:"
+        return "\n".join([header, "", *all_bullets])
 
     if incomplete:
         files = _code_list(reviewed_files or checked_files)
         waiting = _waiting_on(all_notes)
         if files and waiting:
-            return (
-                f"Thank you for the PR! I focused on {files}, and this still needs another look "
-                f"before a maintainer can take it (also waiting on {waiting})."
-            )
+            return f"Thanks for the PR. I reviewed {files}, and this needs a follow-up pass (still waiting on {waiting})."
         if files:
-            return f"Thank you for the PR! I focused on {files}, and this still needs another look before a maintainer can take it."
+            return f"Thanks for the PR. I reviewed {files}, and this needs a follow-up pass."
         if waiting:
-            return f"Thank you for the PR! This still needs another look before a maintainer can take it (also waiting on {waiting})."
-        return "Thank you for the PR! This still needs another look before a maintainer can take it."
+            return f"Thanks for the PR. This needs a follow-up pass (still waiting on {waiting})."
+        return "Thanks for the PR. This needs a follow-up pass."
 
     if other:
-        # Non-code actionable items (e.g. stray .md files) keep the existing renderer,
-        # without approval praise on non-approved verdicts so a needs-work reply stays needs-work.
         praise_for_render = str(reply.get("praise") or "") if verdict == VERDICT_LOOKS_GOOD else ""
         rendered = render_review(
             verdict or "needs work",
             other + gate_actionable,
             praise=praise_for_render,
-            status_notes=status_notes,
+            status_notes=all_notes,
+            is_staff_author=bool(reply.get("is_staff_author")),
         )
         if verdict == VERDICT_LOOKS_GOOD or not APPROVAL_PHRASES_RE.search(rendered):
             return rendered
@@ -448,43 +548,102 @@ def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
     checked_prefix = _checked_files_prefix(checked_files)
     if verdict == VERDICT_LOOKS_GOOD and not gate_reasons and not status_notes:
         if checked_prefix:
-            return f"Thank you for the PR! {checked_prefix}everything looks good on my end, happy to pass this along to a maintainer."
-        return APPROVAL_TEXT
+            return f"Thanks for the PR. {checked_prefix}the changes look good."
+        return "Thanks for the PR. The changes look good."
 
     if verdict == VERDICT_LOOKS_GOOD:
         return _format_looks_good_status_reply(all_notes, checked_prefix=checked_prefix)
 
     if code_verdict == VERDICT_LOOKS_GOOD:
-        if merged:
+        if merged or closed:
             return _format_looks_good_status_reply(all_notes, checked_prefix=checked_prefix)
         if gate_actionable:
             bullets = "\n".join(f"- {b}" for b in gate_actionable[:4])
-            text = (
-                "Thank you for the PR! The code looks fine, though a couple of checks still need attention "
-                "before a maintainer can take it:\n\n" + bullets
-            )
+            text = "Thanks for the PR. The code looks fine, though these checks still need attention:\n\n" + bullets
             waiting = _waiting_on([r for r in gate_reasons if r not in gate_actionable])
             if waiting:
-                text += f"\n\nIt's also waiting on {waiting}."
+                text += f"\n\nStill waiting on {waiting}."
             return text
         waiting = _waiting_on(all_notes)
+        if is_draft and waiting:
+            return f"Thanks for the PR. The code looks fine; noting it is still a draft and waiting on {waiting}."
+        if is_draft:
+            return "Thanks for the PR. The code looks fine; noting it is still a draft."
         if waiting:
-            return f"Thank you for the PR! The code looks fine; it's still waiting on {waiting} before a maintainer can take it."
-        return "Thank you for the PR! The code looks fine."
+            return f"Thanks for the PR. The code looks fine; still waiting on {waiting}."
+        return "Thanks for the PR. The code looks fine."
 
-    if any("draft" in r.lower() for r in gate_reasons):
-        return "Thank you for the PR! It's still a draft, so let me know when it's ready for a full review."
+    if is_draft:
+        return "Thanks for the PR. Noting this PR is still a draft; tag me when it is ready for review."
+    if merged:
+        return "Thanks for the PR. Noting this PR is already merged."
+    if closed:
+        return "Thanks for the PR. Noting this PR is closed."
+    return "Thanks for the PR. This needs a follow-up pass."
 
-    return "Thank you for the PR! This still needs another look before a maintainer can take it."
+
+def _try_use_model_draft(draft: str, reply: dict) -> tuple[str | None, str]:
+    """Sanitize a model draft, append any dropped findings, and validate against reply rules."""
+    from aria.pr_review.reviews import sanitize_contributor_reply
+
+    cleaned = sanitize_contributor_reply(draft, multi_pr=False)
+    if not cleaned:
+        return None, "empty draft"
+    repaired = append_missing_findings(cleaned, reply)
+    ok, problem = reply_matches_verdict(repaired, reply)
+    if ok:
+        return repaired, ""
+    return None, problem
 
 
-def reply_matches_verdict(text: str, reply: dict) -> tuple[bool, str]:
-    """Self-check for an edited reply: verdict tone, code-grounded findings, and no dropped links."""
+def render_verdict_reply(reply: dict, *, legacy_bullets=None, draft_fn=None) -> str:
+    """Contributor-facing reply sourced from the model's own draft.
+
+    - Uses ``reply['reply_text']`` / ``reply['draft']`` when valid (appending any
+      dropped finding rather than discarding the model's reply).
+    - If missing or unusable and ``draft_fn`` is provided, drafts and retries once.
+    - Only if drafting is unavailable or both attempts fail does it return the
+      minimal neutral fallback (never any old canned wording).
+    """
+    raw_draft = str(reply.get("reply_text") or reply.get("draft") or "").strip()
+    last_problem = ""
+    if raw_draft:
+        usable, last_problem = _try_use_model_draft(raw_draft, reply)
+        if usable is not None:
+            return usable
+
+    if draft_fn is not None:
+        attempts = 1 if raw_draft else 2
+        for attempt in range(attempts):
+            try:
+                generated = draft_fn(reply, last_problem if (raw_draft or attempt > 0) else "")
+            except Exception:
+                generated = ""
+            if isinstance(generated, str) and generated.strip():
+                usable, last_problem = _try_use_model_draft(generated, reply)
+                if usable is not None:
+                    return usable
+            else:
+                last_problem = "empty draft"
+
+    return render_minimal_neutral_reply(reply)
+
+
+def reply_matches_verdict(
+    text: str,
+    reply: dict,
+    *,
+    multi_pr: bool = False,
+    check_thank_you: bool = True,
+) -> tuple[bool, str]:
+    """Self-check for a contributor reply: verdict tone, prose rules, and no dropped findings."""
     from aria.pr_review.reviews import (
         VERDICT_BELOW_STANDARDS,
         VERDICT_LOOKS_GOOD,
         VERDICT_NEEDS_WORK,
+        _HARSH_MD_RE,
         _extract_md_path_from_bullet,
+        check_contributor_prose_rules,
         normalize_verdict,
     )
 
@@ -495,7 +654,11 @@ def reply_matches_verdict(text: str, reply: dict) -> tuple[bool, str]:
     code_verdict = normalize_verdict(reply.get("code_verdict")) or ""
     incomplete = bool(reply.get("review_incomplete")) or str(reply.get("verdict") or "").strip().lower() == "incomplete"
     has_code_findings = _has_code_grounded_findings(reply)
-    has_status_notes = bool(reply.get("status_notes") or reply.get("gate_reasons"))
+    combined_notes = [str(n) for n in (list(reply.get("status_notes") or ()) + list(reply.get("gate_reasons") or ())) if str(n).strip()]
+    has_status_notes = bool(combined_notes)
+    merged = any("already merged" in n.lower() for n in combined_notes)
+    closed = (not merged) and any("pr is closed" in n.lower() or "already closed" in n.lower() for n in combined_notes)
+    is_draft = any("draft" in n.lower() for n in combined_notes)
     approved = verdict == VERDICT_LOOKS_GOOD and not incomplete and not reply.get("findings") and not has_status_notes
     looks_good_with_status = (
         verdict == VERDICT_LOOKS_GOOD
@@ -523,6 +686,20 @@ def reply_matches_verdict(text: str, reply: dict) -> tuple[bool, str]:
             and not has_code_findings
         ):
             return False, "needs-work reply has no code-grounded findings"
+
+    prose_ok, prose_problem = check_contributor_prose_rules(
+        body, multi_pr=multi_pr, check_thank_you=check_thank_you,
+    )
+    if not prose_ok:
+        return False, prose_problem
+
+    if merged and not re.search(r"(?i)\b(?:merged|follow[- ]?up)\b", body):
+        return False, "dropped merged status note"
+    if closed and not re.search(r"(?i)\bclosed\b", body):
+        return False, "dropped closed status note"
+    if is_draft and not merged and not closed and not reply.get("findings") and not reply.get("other_bullets") and not re.search(r"(?i)\bdraft\b", body):
+        return False, "dropped draft status note"
+
     for item in reply.get("findings") or ():
         if not isinstance(item, dict):
             continue
@@ -531,11 +708,15 @@ def reply_matches_verdict(text: str, reply: dict) -> tuple[bool, str]:
             return False, f"dropped finding link for {item.get('path')}:{item.get('line')}"
         if not link and item.get("path") and str(item.get("path")) not in body:
             return False, f"dropped finding for {item.get('path')}"
+        if finding_text(item) and not _finding_present_with_fix(body, item):
+            return False, f"dropped concrete fix for {item.get('path')}:{item.get('line')}"
     for other_bullet in reply.get("other_bullets") or ():
         if reply.get("is_staff_author"):
             continue
         md_path = _extract_md_path_from_bullet(str(other_bullet or ""))
         if md_path and md_path != ".md":
+            if _HARSH_MD_RE.search(body):
+                return False, f"harsh wording on .md house rule for {md_path}"
             filename = md_path.rsplit("/", 1)[-1]
             if md_path not in body and filename not in body:
                 return False, f"dropped .md house-rule finding for {md_path}"

@@ -25,6 +25,7 @@ from urllib.parse import quote, urlencode
 from aria.core.api import GITHUB_API, edit_message, github_get_json, post_message
 from aria.pr_review.review_github import gather_snapshot
 from aria.pr_review.reviews import (
+    BANNED_STOCK_PHRASES_GUIDANCE,
     KIND_DEFECT,
     KIND_REVIEWER_NOTE,
     SEVERITY_BLOCKER,
@@ -119,14 +120,15 @@ _BASE_SYSTEM_PROMPT_BODY = (
     f"(any blocker -> \"{VERDICT_BELOW_STANDARDS}\"; any bug or code defect -> \"{VERDICT_NEEDS_WORK}\"; "
     f"\"{VERDICT_LOOKS_GOOD}\" when you have reviewed the diff and found zero code defects — CI/bot gate status is checked automatically by submit_verdict and noted separately). "
     "Max 5 inline findings, max 1 nit; if 2+ blockers exist, drop nits and suggestions.\n"
-    "   - Every item in findings MUST be ONE concrete PR defect with a real file path, line number, and concrete fix (1-2 concise sentences, roughly 15-35 words, never cut off mid-sentence), written like a friendly, constructive LiteLLM maintainer ('I'd...', direct, concrete fix, ask a question when unsure; contributor-facing output always opens with a warm thank-you like 'Thank you for the PR!'). NEVER start a defect bullet with praise (like 'The X change looks fine: ...') or pack multiple topics into one bullet.\n"
-    "   - NEVER put verdict labels ('doesn't meet standards', 'doesn't meet our standards', 'needs work', 'rejected'), severity tags ([blocker]/[bug]), rubric jargon, bot-speak, harsh wording, all-caps, no headings, no emojis, and no em-dashes, internal GitHub/CI/Actions status lines, or tool-failure caveats into findings, summary, or follow-up replies.\n"
-    "   - Put ANY tool-failure caveat, search error, file-too-large limit, or reviewer uncertainty in reviewer_notes (or tag an item kind='reviewer_note') — NEVER as a defect in findings and NEVER in summary. Reviewer notes go to maintainer-only status and are never shown to the contributor.\n"
+    "   - Every item in findings MUST be ONE concrete PR defect with a real file path, line number, and concrete fix (1-2 concise sentences, roughly 15-35 words, never cut off mid-sentence), written like a friendly, constructive LiteLLM maintainer ('I'd...', direct, concrete fix, ask a question when unsure). NEVER start a defect bullet with praise (like 'The X change looks fine: ...') or pack multiple topics into one bullet.\n"
+    "   - NEVER put verdict labels ('doesn't meet standards', 'doesn't meet our standards', 'needs work', 'rejected'), severity tags ([blocker]/[bug]), rubric jargon, bot-speak, harsh wording, all-caps, no headings, no emojis, and no em-dashes, internal GitHub/CI/Actions status lines, or tool-failure caveats into findings, reply_text, summary, or follow-up replies.\n"
+    "   - Put ANY tool-failure caveat, search error, file-too-large limit, or reviewer uncertainty in reviewer_notes (or tag an item kind='reviewer_note') — NEVER as a defect in findings and NEVER in reply_text or summary. Reviewer notes go to maintainer-only status and are never shown to the contributor.\n"
     "5b. Code citations (required): raise the concrete issues you actually read in the diff (unnecessary or out-of-scope changes such as edits under deploy/ or unrelated files, new env variables or config the change doesn't need, missing or weak tests for new behavior, and real bugs). "
     "Every finding MUST cite path plus a line inside a changed hunk: use a RIGHT-side (new file) line from the citable_lines.right ranges that read_file_diff/pr_hunks return, or side='LEFT' with a citable_lines.left line for a deleted line. "
     "Keep the explanation short and specific. For a judgment call (scope, folder placement, design preference) set maintainer_call=true; it may cite a folder or file without a line. "
     "NEVER submit needs work (or doesn't meet our standards) with zero cited changed-line findings — even when CI is failing or bot reviews are pending. Always read the diff and review the actual code first; CI/bot gate status is secondary, not a substitute for reviewing the code. Cite changed lines for concrete issues, or submit looks good only if you reviewed the diff and the code itself is clean.\n"
-    "6. Call submit_verdict once with verdict, findings (concrete PR defects only), optional summary (at most ONE short positive sentence for after 'Thank you for the PR!', or empty), and optional reviewer_notes (maintainer-only caveats such as tool errors or incomplete checks). "
+    "6. Call submit_verdict once with verdict, findings (concrete PR defects only), reply_text (the full contributor-facing Discord reply written in your own words for this specific PR: open with a genuine thank-you of your choice, present each finding with its path:line and concrete fix, ask questions when unsure, gently mention any unnecessary .md files, note merged/closed/draft/pending-CI status naturally if relevant, and close naturally — no `**` bold markers, no verdict labels, no bot-speak, no internal status lines; "
+    f"{BANNED_STOCK_PHRASES_GUIDANCE}), optional summary, and optional reviewer_notes (maintainer-only caveats such as tool errors or incomplete checks).\n"
     "   - For a new third-party provider, note plainly that we do not have credentials to test it and ask for e2e proof.\n"
     "   - For a follow-up question in the thread, answer concisely with post_message. Call submit_verdict on a follow-up only when explicitly asked to recheck (never re-review on pure thanks like 'thanks.' or maintainer instructions to the contributor like 'hey can you fix these comments ^').\n"
     "   - Never ping the maintainer role yourself. ping_maintainer refuses unless submit_verdict marked the PR looks good.\n\n"
@@ -692,7 +694,10 @@ TOOLS = [
         "severity (blocker|bug|suggestion|nit), path, line (a changed line from citable_lines; RIGHT side by default), side ('RIGHT' or 'LEFT' for a deleted line), "
         "maintainer_call (true for a judgment call to leave to a maintainer), text (15-35 words, 1-2 complete concise sentences: one concrete defect + fix, no praise lead-in), "
         "evidence ({quote, rule, callers, lint_delta, sibling}), and root_cause. "
-        "summary is OPTIONAL one-line positive praise ONLY (placed after 'Thank you for the PR!'). "
+        "reply_text is the full contributor-facing Discord reply drafted in your own natural voice for this specific PR "
+        "(genuine thank-you in your own words, findings with path:line and concrete fixes, questions, natural status notes, and closing; "
+        "no canned stock phrases, no verdict labels, no bot-speak, no internal status lines, no ** bold markers). "
+        "summary is OPTIONAL one-line positive note. "
         "reviewer_notes is an OPTIONAL list of maintainer-only caveats (tool failures, search errors, unverified checks) never shown to the contributor. "
         "The tool runs a deterministic verifier and enforces the CI/Actions/bot/mergeability gate.",
         {
@@ -733,6 +738,7 @@ TOOLS = [
                     "required": ["path"],
                 },
             },
+            "reply_text": {"type": "string"},
             "summary": {"type": "string"},
             "reviewer_notes": {"type": "array", "items": {"type": "string"}},
             "blocking": {"type": "array", "items": {"type": "object"}},
@@ -790,10 +796,12 @@ class ReviewContext:
     verdict_bullets: list = field(default_factory=list)
     verdict_summary: str = ""
     verdict_praise: str = ""
+    verdict_reply_text: str = ""
     verdict_posted_body: str = ""
     verdict_reviewer_notes: list = field(default_factory=list)
     verdict_resubmits: int = 0
     citation_resubmits: int = 0
+    reply_draft_resubmits: int = 0
     verdict_reply: dict | None = None
     read_diff_paths: set = field(default_factory=set)
     strict_rubric_verifier: bool = False
@@ -2648,6 +2656,8 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
             ctx.number,
         )
 
+    raw_reply_text = str(args.get("reply_text") or args.get("draft") or "").strip()
+    pr_title = str(getattr(pull, "title", "") or "")
     reply = _build_verdict_reply(
         ctx,
         verdict=verdict,
@@ -2663,15 +2673,41 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         checked_files=checked,
         is_staff_author=is_staff,
         force_incomplete=budget_forced_incomplete,
+        reply_text=raw_reply_text,
+        pr_title=pr_title,
     )
     if reply.get("review_incomplete"):
         # Partial coverage is never handed to a maintainer as ready.
         ready = False
         ctx.verdict_incomplete = True
-    from aria.pr_review.citations import render_verdict_reply
+    from aria.pr_review.citations import _try_use_model_draft, render_verdict_reply
+
+    if (
+        ctx.post_to_discord
+        and raw_reply_text
+        and not ctx.forced_final_turn
+        and ctx.reply_draft_resubmits == 0
+    ):
+        usable_draft, draft_problem = _try_use_model_draft(raw_reply_text, reply)
+        if usable_draft is None:
+            ctx.reply_draft_resubmits += 1
+            logging.info(
+                "Review #%s submit_verdict bounced unusable reply_text (%s) for one retry",
+                ctx.number, draft_problem,
+            )
+            return _json({
+                "resubmit_required": True,
+                "draft_problem": draft_problem,
+                "note": (
+                    f"reply_text was rejected ({draft_problem}). Rewrite reply_text in your own natural words "
+                    "for this specific PR with a genuine thank-you, no banned stock phrases, no verdict labels or bot-speak, "
+                    "no ** bold markers, and no internal status lines, then resubmit submit_verdict once."
+                ),
+            })
 
     body = render_verdict_reply(reply)
     ctx.verdict_reply = reply
+    ctx.verdict_reply_text = raw_reply_text
     link = ctx.store.link_for_github_user(pull.author_id) if pull.author_id else None
     user_id = link["discord_id"] if link else None
     role_id = ctx.config.review_maintainer_role_id
@@ -2746,6 +2782,8 @@ def _build_verdict_reply(
     checked_files: list | None = None,
     is_staff_author: bool = False,
     force_incomplete: bool = False,
+    reply_text: str = "",
+    pr_title: str = "",
 ) -> dict:
     """Structured, contributor-safe reply data that rendering and compose both honor."""
     from aria.pr_review.citations import is_gate_status, review_incomplete_from, reviewed_files_from
@@ -2779,7 +2817,7 @@ def _build_verdict_reply(
         or (bool(ctx.forced_final_turn) and not code_findings and verdict != VERDICT_LOOKS_GOOD)
     )
     checked = list(checked_files) if checked_files is not None else _checked_files(ctx)
-    return {
+    payload: dict = {
         "repository": ctx.config.github_repository,
         "number": int(ctx.number),
         "verdict": verdict,
@@ -2798,6 +2836,11 @@ def _build_verdict_reply(
         "is_staff_author": bool(is_staff_author),
         "praise": praise,
     }
+    if pr_title:
+        payload["title"] = pr_title
+    if reply_text:
+        payload["reply_text"] = reply_text
+    return payload
 
 
 def tool_ping_maintainer(ctx: ReviewContext, _args: dict) -> str:
@@ -3715,6 +3758,7 @@ def _sdk_tools(sdk, *, kg_enabled: bool = False) -> list:
         ctx,
         verdict: str = VERDICT_NEEDS_WORK,
         findings_json: str = "",
+        reply_text: str = "",
         summary: str = "",
         reviewer_notes_json: str = "",
         blocking_json: str = "",
@@ -3727,6 +3771,7 @@ def _sdk_tools(sdk, *, kg_enabled: bool = False) -> list:
         return execute_tool(ctx.context, "submit_verdict", {
             "verdict": verdict,
             "findings": _blocking(findings_json),
+            "reply_text": reply_text,
             "summary": summary,
             "reviewer_notes": notes,
             "blocking": _blocking(blocking_json),
@@ -3780,7 +3825,10 @@ def _sdk_tools(sdk, *, kg_enabled: bool = False) -> list:
             "{kind ('defect'|'reviewer_note'), severity, path, line (changed line from citable_lines; RIGHT side unless side='LEFT' for a deleted line), side, "
             "maintainer_call (true = judgment call for a maintainer), text (15-35 words, 1-2 complete sentences: one concrete defect + fix, no praise lead-in), "
             "evidence: {quote, rule, callers, lint_delta, sibling}, root_cause}. "
-            "summary is OPTIONAL one-line positive praise ONLY (shown after 'Thank you for the PR!'). "
+            "reply_text is the full contributor-facing Discord reply drafted in your own natural words for this specific PR "
+            "(open with a genuine thank-you of your choice, include each finding's path:line and fix, questions, natural status notes, and closing; "
+            "no canned stock phrases, no verdict labels, no bot-speak, no internal status lines, no ** bold markers). "
+            "summary is OPTIONAL one-line positive note. "
             "reviewer_notes_json is an OPTIONAL JSON list of maintainer-only caveats (tool failures, search errors, unverified checks) never shown to the contributor. "
             "The tool runs the deterministic verifier and enforces the CI/Actions/bot/mergeability gate.",
         ),
