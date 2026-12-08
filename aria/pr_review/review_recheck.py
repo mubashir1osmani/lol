@@ -29,6 +29,7 @@ from aria.pr_review.reviews import (
     MAX_REVIEW_BULLETS,
     clean_review_text,
     discord_safe,
+    is_inline_import_issue,
     parse_json_object_tolerant,
     parse_raised_issues,
     split_discord_messages,
@@ -340,6 +341,9 @@ def evaluate_recheck_llm(
     complete=None,
 ) -> dict | None:
     """Run one cheap, prompt-cached LLM call to judge each raised issue against the new diff."""
+    raised_issues = [item for item in (raised_issues or []) if not is_inline_import_issue(item)]
+    if not raised_issues:
+        return {"resolved": [], "remaining": [], "items": []}
     payload = {
         "repository": repository,
         "pr_number": number,
@@ -537,7 +541,7 @@ def recheck_pr_issues(
 
         base_sha = _valid_sha(record.get("head_sha"))
         rechecked_sha = _valid_sha(record.get("rechecked_sha"))
-        raised_issues = parse_raised_issues(record)
+        raised_issues = [item for item in parse_raised_issues(record) if not is_inline_import_issue(item)]
         if not base_sha or not raised_issues:
             return {"ok": False, "skipped": "no_tracked_issues", "number": number}
 

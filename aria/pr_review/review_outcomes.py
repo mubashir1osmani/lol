@@ -1165,7 +1165,7 @@ def poll_review_outcomes(
             )
             continue
         state = "final" if decision.final else "watching"
-        if evaluation.case is not None:
+        if evaluation.case is not None and str(evaluation.case.get("expected") or "").strip():
             case = evaluation.case
             store.enqueue_feedback_case(
                 case_dedupe_key(case),

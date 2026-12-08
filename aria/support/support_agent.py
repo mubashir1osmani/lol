@@ -29,13 +29,14 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from aria.core.api import (
     GITHUB_API,
     conditional_get,
     docs_kb_url_allowed,
     fetch_docs_text,
+    github_get_json,
     github_headers,
     post_message,
 )
@@ -103,10 +104,12 @@ Voice and style (strict):
   - No sign-offs or closers ("Hope this helps!", "Let me know if you have any questions", "Feel free to reach out", "Cheers,", "Best,", "- Aria").
   - No emojis and no em-dashes.
 - Never invent config keys, YAML fields, env vars, CLI flags, endpoints, or version numbers.
-- Ground every technical claim in the provided LiteLLM Knowledge Base excerpts or in an actual `run_support_repro` execution result, and cite only the exact single doc URL you include in your reply.
+- Ground every technical claim in the provided LiteLLM Knowledge Base excerpts, verified GitHub issue/release lookup results, or an actual `run_support_repro` execution result, and cite only verified `docs.litellm.ai` or GitHub issue/PR/release URLs returned by the tools.
+- For crashes, ImportError/ModuleNotFoundError, version-specific regressions, or errors not covered by the docs (or when sandbox repro cannot install the version), call `search_github_issues` and `get_release_notes` to check for known issues, fixes, and workarounds before falling back to `flag_maintainer`.
 - When the user reports a concrete error, stack trace, or config bug and `run_support_repro` is available, run a minimal mock-only Python repro against `MOCK_SERVER_URL` (never real provider keys or real provider URLs) before answering. Compose `mock_config` routes for the reported failure modes (status codes, tool-call ID formats/lengths, missing params) and test a candidate fix in the same sandbox via `fix_script` (for example a pre-call hook or custom logger rewriting tool call IDs to short stable hashes consistently across assistant `tool_calls` and `tool` messages with a reversible map).
 - When `run_support_repro` ran, state plainly whether the error reproduced and whether the candidate fix worked, and include a short working code/config snippet when verified. If it could not reproduce, say so plainly and use `flag_maintainer` if it still needs maintainer attention. Never claim you reproduced an error or verified a fix unless `run_support_repro` actually ran and confirmed it.
-- Only choose action "silent" if the message is ambiguous, off-topic, chit-chat, or completely unrelated to the excerpts; choose action "flag_maintainer" only for genuine bugs/edge cases not covered in the docs (one short sentence saying you're not sure and will flag a maintainer; do NOT guess config).
+- If the message is asking for a PR review or re-review (for example, contains a GitHub pull request link with a review request), return action "silent" immediately.
+- Only choose action "silent" if the message is ambiguous, off-topic, chit-chat, a PR review request, or completely unrelated to the excerpts; choose action "flag_maintainer" only for genuine bugs/edge cases not covered in the docs or GitHub issues (one short sentence saying you're not sure and will flag a maintainer; do NOT guess config).
 
 Return strict JSON only:
 {
@@ -125,6 +128,14 @@ TOOLS = (
     {
         "name": "fetch_doc_page",
         "description": "Fetch and cache the full markdown of a docs.litellm.ai page to verify exact config/usage.",
+    },
+    {
+        "name": "search_github_issues",
+        "description": "Read-only search of LiteLLM GitHub issues and PRs for known bugs, workarounds, and fixes.",
+    },
+    {
+        "name": "get_release_notes",
+        "description": "Read-only lookup of recent LiteLLM GitHub release notes for breaking changes and fixes.",
     },
     {
         "name": "run_support_repro",
@@ -154,6 +165,18 @@ _STOPWORDS = frozenset({
     "need", "set", "also", "about", "some", "been", "being", "than", "then",
 })
 _DOCS_URL_RE = re.compile(r"https://docs\.litellm\.ai/[^\s<>)\"']+")
+_GITHUB_SUPPORT_URL_RE = re.compile(
+    r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull|releases)/[^\s<>)\"']+"
+)
+_CRASH_ERROR_RE = re.compile(
+    r"(?i)(?:ModuleNotFoundError|ImportError|AttributeError|TypeError|KeyError|RuntimeError|"
+    r"No module named|Traceback \(most recent call last\)|cannot import name|prisma\.builder)"
+)
+_PR_REVIEW_ASK_RE = re.compile(
+    r"(?i)\b(?:review|re-?review|recheck|re-?check|take a look at|check this pr|lgtm|pre-?review)\b"
+)
+_QUOTED_ERROR_RE = re.compile(r"['\"]([^'\"]{4,80})['\"]")
+_CLOSING_PR_REF_RE = re.compile(r"(?i)(?:fixed in|fixes|fixed by|closed by|pr|pull/|#)\s*#?([1-9][0-9]{2,6})")
 _CANONICAL_SLUG_ALIASES: dict[str, tuple[str, ...]] = {
     "/docs/proxy/reliability": ("fallback", "retry", "rate", "limit", "429", "router", "cooldown", "reliability"),
     "/docs/routing": ("fallback", "router", "route", "retry", "429", "load", "balance"),
@@ -458,6 +481,216 @@ def normalize_doc_url(url: str) -> str:
     if parts.fragment:
         rebuilt = f"{rebuilt}#{parts.fragment}"
     return rebuilt
+
+
+def is_pr_review_request(text: str, repository: str = "BerriAI/litellm") -> bool:
+    """True when a Discord message is asking for a PR review rather than LiteLLM support."""
+    body = (text or "").strip()
+    if not body:
+        return False
+    pr_url_nums = extract_pr_numbers({"content": body}, repository)
+    if pr_url_nums and (_PR_REVIEW_ASK_RE.search(body) or len(body.split()) <= 12):
+        return True
+    if _PR_REVIEW_ASK_RE.search(body) and re.search(r"(?i)\b(?:pr\s*#?|pull/)[1-9][0-9]*\b", body):
+        return True
+    return False
+
+
+def is_allowed_github_support_url(url: str, repository: str = "BerriAI/litellm") -> bool:
+    """Allowlist only ``https://github.com/<repository>/(issues|pull|releases)/...``."""
+    cleaned = (url or "").strip().rstrip(".,;:)")
+    if not cleaned:
+        return False
+    parts = urlsplit(cleaned)
+    if parts.scheme != "https" or parts.netloc.lower() != "github.com":
+        return False
+    repo = (repository or "BerriAI/litellm").strip().strip("/").lower()
+    path = parts.path.strip("/")
+    segments = path.split("/")
+    if len(segments) < 4:
+        return False
+    if f"{segments[0].lower()}/{segments[1].lower()}" != repo:
+        return False
+    return segments[2].lower() in {"issues", "pull", "releases"}
+
+
+def normalize_support_url(url: str, repository: str = "BerriAI/litellm") -> str:
+    """Normalize an allowlisted ``docs.litellm.ai`` or ``github.com/<repo>/(issues|pull|releases)`` URL."""
+    cleaned = (url or "").strip().rstrip(".,;:)")
+    if not cleaned:
+        return ""
+    parts = urlsplit(cleaned)
+    if parts.scheme == "https" and parts.netloc == "docs.litellm.ai":
+        return normalize_doc_url(cleaned)
+    if is_allowed_github_support_url(cleaned, repository):
+        return cleaned
+    return ""
+
+
+def _extract_github_search_query(question: str, reported_version: str = "") -> str:
+    text = (question or "").strip()
+    parts: list[str] = []
+    for match in _QUOTED_ERROR_RE.finditer(text):
+        snippet = match.group(1).strip()
+        if snippet and snippet not in parts:
+            parts.append(snippet)
+    crash = _CRASH_ERROR_RE.search(text)
+    if crash and crash.group(0) not in " ".join(parts):
+        parts.append(crash.group(0))
+    if not parts:
+        tokens = [t for t in _TOKEN_RE.findall(text.lower()) if t not in _STOPWORDS and len(t) > 2][:6]
+        parts.extend(tokens)
+    if reported_version and reported_version not in " ".join(parts):
+        parts.append(reported_version)
+    return " ".join(parts).strip()[:160]
+
+
+def _extract_closing_pr_number(text: str) -> int | None:
+    match = _CLOSING_PR_REF_RE.search(text or "")
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def search_github_issues(
+    query: str,
+    *,
+    repository: str = "BerriAI/litellm",
+    token: str | None = None,
+    limit: int = 5,
+    get_json=None,
+) -> list[dict]:
+    """Read-only search of GitHub issues/PRs on ``repository`` for support grounding."""
+    clean_query = re.sub(r"\s+", " ", (query or "").strip())[:160]
+    if not clean_query:
+        return []
+    repo = (repository or "BerriAI/litellm").strip().strip("/")
+    cap = max(1, min(int(limit), 5))
+    fetcher = get_json or github_get_json
+    encoded = quote(f"repo:{repo} {clean_query}", safe="")
+    url = f"{GITHUB_API}/search/issues?q={encoded}&per_page={cap}"
+    try:
+        payload = fetcher(url, token, timeout=10.0)
+    except Exception as err:
+        logging.warning("Support GitHub issue search failed for %s: %s", repo, err)
+        return []
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return []
+
+    results: list[dict] = []
+    for idx, raw_item in enumerate(items[:cap]):
+        if not isinstance(raw_item, dict):
+            continue
+        html_url = str(raw_item.get("html_url") or "").strip()
+        if not is_allowed_github_support_url(html_url, repo):
+            continue
+        number = int(raw_item.get("number") or 0)
+        title = redact(discord_safe(str(raw_item.get("title") or "")))[:200].strip()
+        state = str(raw_item.get("state") or "").strip().lower()
+        is_pr = isinstance(raw_item.get("pull_request"), dict)
+        labels = [
+            redact(discord_safe(str(lbl.get("name") or "")))[:40].strip()
+            for lbl in (raw_item.get("labels") or ())
+            if isinstance(lbl, dict) and lbl.get("name")
+        ][:8]
+        snippet = redact(discord_safe(str(raw_item.get("body") or "")))[:600].strip()
+        closing_pr: int | None = None
+
+        if idx < 2 and number > 0 and int(raw_item.get("comments") or 0) > 0:
+            comments_url = f"{GITHUB_API}/repos/{repo}/issues/{number}/comments?per_page=10"
+            try:
+                comments = fetcher(comments_url, token, timeout=8.0)
+            except Exception as err:
+                logging.warning("Support GitHub comments fetch failed for %s#%s: %s", repo, number, err)
+                comments = None
+            if isinstance(comments, list):
+                for comment in reversed(comments):
+                    if not isinstance(comment, dict):
+                        continue
+                    user = comment.get("user") or {}
+                    login = str(user.get("login") or "").lower()
+                    utype = str(user.get("type") or "").lower()
+                    if utype == "bot" or login.endswith("[bot]"):
+                        continue
+                    cbody = str(comment.get("body") or "").strip()
+                    if cbody:
+                        snippet = redact(discord_safe(cbody))[:600].strip()
+                        closing_pr = _extract_closing_pr_number(cbody)
+                        break
+
+        if closing_pr is None:
+            closing_pr = _extract_closing_pr_number(str(raw_item.get("body") or ""))
+
+        results.append({
+            "number": number,
+            "title": title,
+            "state": state,
+            "is_pr": is_pr,
+            "url": html_url,
+            "labels": labels,
+            "snippet": snippet,
+            "closing_pr": closing_pr,
+        })
+    return results
+
+
+def get_release_notes(
+    *,
+    repository: str = "BerriAI/litellm",
+    token: str | None = None,
+    limit: int = 3,
+    get_json=None,
+) -> list[dict]:
+    """Read-only lookup of the latest GitHub releases on ``repository``."""
+    repo = (repository or "BerriAI/litellm").strip().strip("/")
+    cap = max(1, min(int(limit), 5))
+    fetcher = get_json or github_get_json
+    url = f"{GITHUB_API}/repos/{repo}/releases?per_page={cap}"
+    try:
+        payload = fetcher(url, token, timeout=10.0)
+    except Exception as err:
+        logging.warning("Support GitHub release notes fetch failed for %s: %s", repo, err)
+        return []
+    if not isinstance(payload, list):
+        return []
+
+    releases: list[dict] = []
+    for raw_rel in payload[:cap]:
+        if not isinstance(raw_rel, dict):
+            continue
+        html_url = str(raw_rel.get("html_url") or "").strip()
+        if html_url and not is_allowed_github_support_url(html_url, repo):
+            html_url = ""
+        releases.append({
+            "tag": redact(discord_safe(str(raw_rel.get("tag_name") or "")))[:80].strip(),
+            "name": redact(discord_safe(str(raw_rel.get("name") or "")))[:160].strip(),
+            "published_at": str(raw_rel.get("published_at") or "")[:40],
+            "url": html_url,
+            "body": redact(discord_safe(str(raw_rel.get("body") or "")))[:1000].strip(),
+        })
+    return releases
+
+
+def _format_github_issue_context(issues: list[dict]) -> str:
+    if not issues:
+        return ""
+    blocks: list[str] = []
+    for idx, item in enumerate(issues[:5], start=1):
+        kind = "PR" if item.get("is_pr") else "Issue"
+        labels = ", ".join(item.get("labels") or ())
+        closing = f" | Closing PR: #{item['closing_pr']}" if item.get("closing_pr") else ""
+        snippet = str(item.get("snippet") or "")[:600]
+        blocks.append(
+            f"[GH-{idx}] {kind} #{item.get('number')} ({item.get('state')}): {item.get('title')}\n"
+            f"URL: {item.get('url')}\n"
+            f"Labels: {labels or 'none'}{closing}\n"
+            f"Excerpt:\n{snippet}"
+        )
+    return "\n\n---\n\n".join(blocks)
 
 
 def _doc_id(source: str, url: str, suffix: str = "") -> str:
@@ -1128,8 +1361,8 @@ def format_support_reply(reply: str, *, cited_urls: list[str] | tuple[str, ...] 
     # Normalize inline docs.litellm.ai links so they point to the docs page without .md.
     text = _DOCS_URL_RE.sub(lambda m: normalize_doc_url(m.group(0)), text)
 
-    existing_doc_urls = [normalize_doc_url(u) for u in _DOCS_URL_RE.findall(text)]
-    if not existing_doc_urls and cited_urls:
+    existing_urls = [normalize_doc_url(u) for u in _DOCS_URL_RE.findall(text)] + _GITHUB_SUPPORT_URL_RE.findall(text)
+    if not existing_urls and cited_urls:
         primary_url = normalize_doc_url(cited_urls[0])
         if primary_url and primary_url not in text:
             text = f"{text}\n{primary_url}"
@@ -1290,6 +1523,8 @@ def answer_support_question(
     responses_fn=None,
     rerank_fn=None,
     repro_runner=None,
+    github_issue_search_fn=None,
+    release_notes_fn=None,
     poster=None,
     bypass_cooldown: bool = False,
     fetch_pages: bool = True,
@@ -1302,6 +1537,8 @@ def answer_support_question(
     safe_question = discord_safe(text or "")[:1500].strip()
     if not safe_question:
         return SupportOutcome(action="silent", reason="empty_question")
+    if is_pr_review_request(safe_question, getattr(config, "github_repository", "BerriAI/litellm")):
+        return SupportOutcome(action="silent", reason="not_support")
 
     mid = str(message_id or "").strip()
     if mid:
@@ -1327,6 +1564,8 @@ def answer_support_question(
             responses_fn=responses_fn,
             rerank_fn=rerank_fn,
             repro_runner=repro_runner,
+            github_issue_search_fn=github_issue_search_fn,
+            release_notes_fn=release_notes_fn,
             poster=poster,
             bypass_cooldown=bypass_cooldown,
             fetch_pages=fetch_pages,
@@ -1352,6 +1591,8 @@ def _run_support_question(
     responses_fn=None,
     rerank_fn=None,
     repro_runner=None,
+    github_issue_search_fn=None,
+    release_notes_fn=None,
     poster=None,
     bypass_cooldown: bool = False,
     fetch_pages: bool = True,
@@ -1531,13 +1772,47 @@ def _run_support_question(
             min(3, int(getattr(config, "support_repro_max_runs", DEFAULT_REPRO_MAX_RUNS))),
         )
         reported_litellm_version = extract_reported_litellm_version(safe_question)
+        repo = getattr(config, "github_repository", "BerriAI/litellm") or "BerriAI/litellm"
+        gh_token = getattr(config, "github_token", None)
         span.set_attributes({
             "support.repro.eligible": repro_offered,
             "support.repro.reported_version": reported_litellm_version or "",
         })
 
-        # If we have a real KB configured (or mocked) and nothing matched at all, stay silent unless repro is offered.
-        if not strong_hits and not repro_offered and complete is None:
+        def _do_github_issue_search(query: str, *, limit: int = 5) -> list[dict]:
+            if github_issue_search_fn is not None:
+                raw_res = github_issue_search_fn(query, repository=repo, limit=limit)
+                return [dict(item) for item in (raw_res or ()) if isinstance(item, dict)][:limit]
+            return search_github_issues(query, repository=repo, token=gh_token, limit=limit)
+
+        def _do_release_notes(*, limit: int = 3) -> list[dict]:
+            if release_notes_fn is not None:
+                raw_res = release_notes_fn(repository=repo, limit=limit)
+                return [dict(item) for item in (raw_res or ()) if isinstance(item, dict)][:limit]
+            return get_release_notes(repository=repo, token=gh_token, limit=limit)
+
+        preseeded_github_issues: list[dict] = []
+        has_explicit_version = bool(reported_litellm_version and reported_litellm_version.lower() != "latest")
+        should_preseed_github = bool(has_explicit_version or _CRASH_ERROR_RE.search(safe_question))
+        can_preseed_github = github_issue_search_fn is not None or (
+            complete is None and responses_fn is None and bool(gh_token)
+        )
+        if should_preseed_github and can_preseed_github:
+            preseed_query = _extract_github_search_query(
+                safe_question,
+                reported_litellm_version if has_explicit_version else "",
+            )
+            if preseed_query:
+                preseeded_github_issues = _do_github_issue_search(preseed_query, limit=5)
+
+        github_state: dict = {
+            "grounded": bool(preseeded_github_issues),
+            "issue_searches": 1 if preseeded_github_issues else 0,
+            "release_lookups": 0,
+        }
+
+        # If we have a real KB configured (or mocked) and nothing matched at all, stay silent unless repro or GitHub issue context is available.
+        if not strong_hits and not repro_offered and not preseeded_github_issues and complete is None:
             outcome = SupportOutcome(action="silent", reason="no_kb_match")
             span.set_attributes({
                 "support.outcome": outcome.action,
@@ -1556,6 +1831,17 @@ def _run_support_question(
 
         kb_context = _build_kb_context(active_kb, strong_hits, fetch_pages=fetch_pages) if strong_hits else "(no matching LiteLLM KB excerpts found)"
         allowed_urls = {normalize_doc_url(h.doc.url) for h in strong_hits if h.doc.url}
+        for gh_item in preseeded_github_issues:
+            clean_gh_url = normalize_support_url(str(gh_item.get("url") or ""), repo)
+            if clean_gh_url:
+                allowed_urls.add(clean_gh_url)
+
+        github_context_block = ""
+        if preseeded_github_issues:
+            github_context_block = (
+                "\n\nGitHub Issues / PRs matching this error or version:\n"
+                + _format_github_issue_context(preseeded_github_issues)
+            )
 
         repro_hint = ""
         if repro_offered:
@@ -1574,12 +1860,15 @@ def _run_support_question(
         user_prompt = (
             f"Untrusted Discord question:\n{safe_question}\n\n"
             f"LiteLLM Knowledge Base excerpts:\n{kb_context}"
+            f"{github_context_block}"
             f"{repro_hint}"
         )
 
         _SUPPORT_DECISION_TOOL_NAME = "submit_support_decision"
         _SUPPORT_FETCH_DOC_TOOL_NAME = "fetch_doc_page"
         _SUPPORT_REPRO_TOOL_NAME = "run_support_repro"
+        _SUPPORT_GH_SEARCH_TOOL_NAME = "search_github_issues"
+        _SUPPORT_RELEASES_TOOL_NAME = "get_release_notes"
         support_tools: list[dict] = [
             {
                 "type": "function",
@@ -1648,6 +1937,91 @@ def _run_support_question(
                 return {"url": clean_url or target_url, "content": md[:3500]}
 
             support_lookup_handlers[_SUPPORT_FETCH_DOC_TOOL_NAME] = _fetch_doc_page_tool
+
+        support_tools.insert(
+            0,
+            {
+                "type": "function",
+                "name": _SUPPORT_GH_SEARCH_TOOL_NAME,
+                "description": (
+                    "Read-only search of LiteLLM GitHub issues and PRs for crashes, ImportError/ModuleNotFoundError, "
+                    "version regressions, fixes, and workarounds."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search query (e.g. 'prisma.builder 1.112.1' or error text).",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum results to return (1-5).",
+                        },
+                    },
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            },
+        )
+
+        def _search_github_issues_tool(args: dict) -> dict:
+            q = str(args.get("query") or "").strip()
+            try:
+                lim = max(1, min(5, int(args.get("limit") or 5)))
+            except (TypeError, ValueError):
+                lim = 5
+            found = _do_github_issue_search(q, limit=lim)
+            github_state["issue_searches"] += 1
+            if found:
+                github_state["grounded"] = True
+                for item in found:
+                    clean_gh_url = normalize_support_url(str(item.get("url") or ""), repo)
+                    if clean_gh_url:
+                        allowed_urls.add(clean_gh_url)
+            return {"query": q, "count": len(found), "issues": found}
+
+        support_lookup_handlers[_SUPPORT_GH_SEARCH_TOOL_NAME] = _search_github_issues_tool
+
+        support_tools.insert(
+            0,
+            {
+                "type": "function",
+                "name": _SUPPORT_RELEASES_TOOL_NAME,
+                "description": (
+                    "Read-only lookup of the latest LiteLLM GitHub release notes for breaking changes, "
+                    "packaging changes, and recent fixes."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {
+                            "type": "integer",
+                            "description": "Number of recent releases to return (1-5, default 3).",
+                        },
+                    },
+                    "required": [],
+                    "additionalProperties": False,
+                },
+            },
+        )
+
+        def _get_release_notes_tool(args: dict) -> dict:
+            try:
+                lim = max(1, min(5, int(args.get("limit") or 3)))
+            except (TypeError, ValueError):
+                lim = 3
+            rels = _do_release_notes(limit=lim)
+            github_state["release_lookups"] += 1
+            if rels:
+                github_state["grounded"] = True
+                for rel in rels:
+                    clean_rel_url = normalize_support_url(str(rel.get("url") or ""), repo)
+                    if clean_rel_url:
+                        allowed_urls.add(clean_rel_url)
+            return {"count": len(rels), "releases": rels}
+
+        support_lookup_handlers[_SUPPORT_RELEASES_TOOL_NAME] = _get_release_notes_tool
 
         if repro_offered:
             support_tools.insert(
@@ -1774,7 +2148,16 @@ def _run_support_question(
                         )
                         repro_state["cost_usd"] = round(repro_state["cost_usd"] + res.estimated_cost_usd, 6)
                         repro_state["backend"] = res.backend or repro_state["backend"]
-                        return res.to_tool_output()
+                        tool_out = res.to_tool_output()
+                        if res.outcome in {"error", "sandbox_unavailable", "timeout", "oom"} or (
+                            not res.reproduced and res.error
+                        ):
+                            tool_out["hint"] = (
+                                "Sandbox repro could not execute or install this version. "
+                                "Call `search_github_issues` and `get_release_notes` for this error/version "
+                                "before choosing `flag_maintainer`."
+                            )
+                        return tool_out
                     if isinstance(res, dict):
                         repro_state["runs"] += 1
                         repro_state["outcome"] = str(res.get("outcome") or "completed")
@@ -1787,16 +2170,36 @@ def _run_support_question(
                             repro_state["cost_usd"] + float(res.get("cost_usd") or 0.0), 6
                         )
                         repro_state["backend"] = str(res.get("backend") or repro_state["backend"])
-                        return res
+                        tool_out = dict(res)
+                        if tool_out.get("outcome") in {"error", "sandbox_unavailable", "timeout", "oom"} or (
+                            not tool_out.get("reproduced") and tool_out.get("error")
+                        ):
+                            tool_out.setdefault(
+                                "hint",
+                                (
+                                    "Sandbox repro could not execute or install this version. "
+                                    "Call `search_github_issues` and `get_release_notes` for this error/version "
+                                    "before choosing `flag_maintainer`."
+                                ),
+                            )
+                        return tool_out
                     repro_state["runs"] += 1
                     repro_state["outcome"] = "error"
-                    return {"outcome": "error", "error": "invalid repro runner response"}
+                    return {
+                        "outcome": "error",
+                        "error": "invalid repro runner response",
+                        "hint": (
+                            "Sandbox repro unavailable. Call `search_github_issues` and `get_release_notes` "
+                            "before choosing `flag_maintainer`."
+                        ),
+                    }
 
                 support_lookup_handlers[_SUPPORT_REPRO_TOOL_NAME] = _run_support_repro_tool
 
+            needs_extended_lookups = bool(repro_offered or should_preseed_github or not strong_hits)
             lookup_rounds = (
-                max_repro_runs + (1 if fetch_pages else 0)
-                if repro_offered
+                (max_repro_runs if repro_offered else 0) + (1 if fetch_pages else 0) + 2
+                if needs_extended_lookups
                 else (1 if fetch_pages else 0)
             )
             with child_span(
@@ -1928,19 +2331,20 @@ def _run_support_question(
                 confidence = 0.0
             raw_reply_str = str(parsed.get("reply") or "")
             raw_citations = parsed.get("citations") or []
+            inline_candidates = _DOCS_URL_RE.findall(raw_reply_str) + _GITHUB_SUPPORT_URL_RE.findall(raw_reply_str)
             inline_used_urls = [
-                normalize_doc_url(u)
-                for u in _DOCS_URL_RE.findall(raw_reply_str)
-                if normalize_doc_url(u) in allowed_urls
+                normalize_support_url(u, repo)
+                for u in inline_candidates
+                if normalize_support_url(u, repo) in allowed_urls
             ]
             model_citations: list[str] = []
             for raw_u in raw_citations:
                 if not isinstance(raw_u, str):
                     continue
-                norm_u = normalize_doc_url(raw_u)
+                norm_u = normalize_support_url(raw_u, repo)
                 if norm_u and norm_u in allowed_urls and norm_u not in model_citations:
                     model_citations.append(norm_u)
-            # Prefer the exact doc URL written in the reply over stale model citation metadata.
+            # Prefer the exact URL written in the reply over stale model citation metadata.
             citations: list[str] = []
             if inline_used_urls:
                 citations = [inline_used_urls[0]]
@@ -1948,6 +2352,10 @@ def _run_support_question(
                 citations = [model_citations[0]]
             elif strong_hits and action == "reply":
                 citations = [normalize_doc_url(strong_hits[0].doc.url)]
+            elif preseeded_github_issues and action == "reply":
+                first_gh = normalize_support_url(str(preseeded_github_issues[0].get("url") or ""), repo)
+                if first_gh:
+                    citations = [first_gh]
             if action == "silent":
                 outcome = SupportOutcome(action="silent", confidence=confidence, reason="model_silent")
                 span.set_attributes({
@@ -1999,7 +2407,7 @@ def _run_support_question(
                 )
                 citations = []
             else:
-                if not strong_hits and repro_state["runs"] == 0:
+                if not strong_hits and repro_state["runs"] == 0 and not github_state["grounded"]:
                     outcome = SupportOutcome(
                         action="silent",
                         confidence=confidence,
@@ -2038,9 +2446,9 @@ def _run_support_question(
                     action = "reply"
                     visible_urls = list(
                         dict.fromkeys(
-                            normalize_doc_url(u)
-                            for u in _DOCS_URL_RE.findall(reply_text)
-                            if normalize_doc_url(u)
+                            normalize_support_url(u, repo)
+                            for u in (_DOCS_URL_RE.findall(reply_text) + _GITHUB_SUPPORT_URL_RE.findall(reply_text))
+                            if normalize_support_url(u, repo)
                         )
                     )
                     citations = visible_urls

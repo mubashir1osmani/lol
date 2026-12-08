@@ -690,7 +690,7 @@ class InternalEvalEndpointTests(unittest.TestCase):
             }),
             default_repository=_REPO,
         )
-        self.assertEqual(p2["mode"], "pr_review")
+        self.assertEqual(p2["mode"], "thread_followup")
         self.assertEqual(p2["pr_numbers"], [56004])
         self.assertEqual(p2["content"], "please review #56004")
 

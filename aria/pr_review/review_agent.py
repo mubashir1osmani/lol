@@ -36,6 +36,7 @@ from aria.pr_review.reviews import (
     VERDICT_NEEDS_WORK,
     analyze_pr_files,
     assess_gate,
+    collect_status_notes,
     discord_length,
     discord_safe,
     extract_linked_issue_numbers,
@@ -1246,6 +1247,50 @@ def _slice_rule_lines(
     return [f"{ln}|{lines[ln - 1]}" for ln in picked[:max_lines]]
 
 
+_PRELOAD_RULE_FILES: tuple[str, ...] = (
+    "AGENTS.md",
+    "litellm/scripts/check_type_discipline.py",
+    ".github/linters/ruff-strict.toml",
+)
+_RULES_CORPUS_MAX_CHARS = 120_000
+
+
+def _append_rules_corpus(ctx: ReviewContext, chunks: list[str]) -> None:
+    """Append rule text to ``ctx.rules_corpus`` without truncating earlier entries from the front."""
+    if not chunks:
+        return
+    existing = ctx.rules_corpus
+    to_add: list[str] = []
+    for chunk in chunks:
+        text = (chunk or "").strip()
+        if not text:
+            continue
+        marker = text[:200]
+        if marker and marker in existing:
+            continue
+        to_add.append(text)
+    if not to_add:
+        return
+    combined = (existing + "\n" + "\n".join(to_add)).strip() if existing else "\n".join(to_add)
+    if len(combined) > _RULES_CORPUS_MAX_CHARS:
+        combined = combined[:_RULES_CORPUS_MAX_CHARS]
+    ctx.rules_corpus = combined
+
+
+def _preload_rules_corpus(ctx: ReviewContext) -> None:
+    """Preload core LiteLLM rule files into ``ctx.rules_corpus`` at session start (fail-open)."""
+    chunks: list[str] = []
+    for path in _PRELOAD_RULE_FILES:
+        try:
+            text = _fetch_rule_file_cached(ctx, path)
+        except Exception:
+            text = None
+        if isinstance(text, str) and text.strip():
+            chunks.append(text[:20000])
+    if chunks:
+        _append_rules_corpus(ctx, chunks)
+
+
 def tool_repo_rules(ctx: ReviewContext, args: dict) -> str:
     raw_topic = str(args.get("topic") or "all").strip()
     topic_low = raw_topic.lower()
@@ -1308,7 +1353,7 @@ def tool_repo_rules(ctx: ReviewContext, args: dict) -> str:
         corpus_chunks.append(text[:12000])
 
     if corpus_chunks:
-        ctx.rules_corpus = (ctx.rules_corpus + "\n" + "\n".join(corpus_chunks))[-40000:]
+        _append_rules_corpus(ctx, corpus_chunks)
     if not excerpts:
         return _json({"topic": raw_topic, "excerpts": [], "note": "rule files unavailable at base SHA"})
     return _json({"topic": raw_topic, "resolved_topic": resolved, "excerpts": excerpts})
@@ -1739,6 +1784,7 @@ def tool_list_bot_reviews(ctx: ReviewContext, _args: dict) -> str:
         combined_state=pull.combined_state,
         workflow_runs=getattr(pull, "workflow_runs", None),
         equivalent_head_shas=getattr(pull, "equivalent_head_shas", ()),
+        ignore_live_gate=bool(getattr(ctx.config, "eval_ignore_live_gate", False)),
     )
     bots = []
     for bot in gate.bots:
@@ -1834,6 +1880,7 @@ def tool_review_bundle(ctx: ReviewContext, _args: dict) -> str:
         combined_state=pull.combined_state,
         workflow_runs=getattr(pull, "workflow_runs", None),
         equivalent_head_shas=getattr(pull, "equivalent_head_shas", ()),
+        ignore_live_gate=bool(getattr(ctx.config, "eval_ignore_live_gate", False)),
     )
     bots = []
     for bot in gate.bots:
@@ -2115,6 +2162,7 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         combined_state=pull.combined_state,
         workflow_runs=getattr(pull, "workflow_runs", None),
         equivalent_head_shas=getattr(pull, "equivalent_head_shas", ()),
+        ignore_live_gate=bool(getattr(ctx.config, "eval_ignore_live_gate", False)),
     )
     requested_verdict = args.get("verdict")
     findings = _extract_findings(args)
@@ -2149,6 +2197,19 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         pr_template_kept_lines=tuple(getattr(pull, "pr_template_kept_lines", ()) or ()),
         strict_word_count=uses_rubric_text,
         enforce_truncate=ctx.verdict_resubmits >= 1,
+    )
+    if verified["dropped"]:
+        logging.info(
+            "Review #%s verifier dropped %d finding(s): %s",
+            ctx.number, len(verified["dropped"]), verified["dropped"][:5],
+        )
+    logging.info(
+        "Review #%s verify_findings: kept=%d dropped=%d summary_items=%d reviewer_notes=%d",
+        ctx.number,
+        len(verified["kept"]),
+        len(verified["dropped"]),
+        len(verified["summary_items"]),
+        len(verified.get("reviewer_notes") or ()),
     )
     if (
         ctx.strict_rubric_verifier
@@ -2334,6 +2395,9 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         deterministic_findings=deterministic,
         summary_items=summary_items,
     )
+    status_notes = collect_status_notes(gate, summary_items)
+    if not getattr(ctx.config, "eval_ignore_live_gate", False) and status_notes:
+        ready = False
     reply = _build_verdict_reply(
         ctx,
         verdict=verdict,
@@ -2342,6 +2406,7 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         kept_findings=kept_findings,
         bullets=bullets,
         gate_reasons=list(gate.reasons),
+        status_notes=list(status_notes),
         reviewer_notes=reviewer_notes,
         praise=praise_line,
         files_for_checks=files_for_checks,
@@ -2397,8 +2462,10 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
     )
     return _json({
         "verdict": verdict,
+        "code_verdict": verdict,
         "ready": ready,
         "reasons": list(bullets),
+        "status_notes": list(status_notes),
         "reviewer_notes": list(reviewer_notes),
         "dropped": verified["dropped"],
         "posted_message_ids": list(ctx.posted_ids),
@@ -2414,6 +2481,7 @@ def _build_verdict_reply(
     kept_findings: list,
     bullets,
     gate_reasons: list,
+    status_notes: list | tuple = (),
     reviewer_notes: list,
     praise: str,
     files_for_checks,
@@ -2444,7 +2512,7 @@ def _build_verdict_reply(
         if str(b).lower() not in finding_bullets and str(b).lower() not in gate_set and not is_gate_status(str(b))
     ]
     incomplete = review_incomplete_from(reviewer_notes, budget_exceeded=bool(ctx.budget_exceeded)) or (
-        bool(ctx.forced_final_turn) and not code_findings
+        bool(ctx.forced_final_turn) and not code_findings and verdict != VERDICT_LOOKS_GOOD
     )
     return {
         "repository": ctx.config.github_repository,
@@ -2456,6 +2524,7 @@ def _build_verdict_reply(
             for f in code_findings
         ],
         "gate_reasons": [str(r) for r in gate_reasons],
+        "status_notes": [str(n) for n in status_notes],
         "other_bullets": other,
         "reviewer_notes": list(reviewer_notes),
         "review_incomplete": bool(incomplete),
@@ -2947,6 +3016,7 @@ PREFETCH_DIFF_CHARS = 60_000
 
 
 def _prefetch_review_context(ctx: ReviewContext, *, max_chars: int = PREFETCH_DIFF_CHARS) -> str:
+    _preload_rules_corpus(ctx)
     try:
         files = list(_files(ctx) or [])
     except Exception as error:

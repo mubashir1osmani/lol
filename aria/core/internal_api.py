@@ -35,6 +35,7 @@ from aria.core.insights import (
     target_guild_id,
 )
 from aria.core.store import Store, normalize_claim_name
+from aria.core.tracing import agent_span, capture_trace_id, current_trace_context
 from aria.pr_review.reviews import discord_safe, redact_secrets
 
 log = logging.getLogger(__name__)
@@ -402,20 +403,154 @@ def _clean_idempotency_value(raw: object, *, field_name: str) -> str:
     return text
 
 
-def parse_eval_input(raw_input: object, *, default_repository: str) -> dict[str, Any]:
-    """Parse a Lens eval ``input`` field into either a ``pr_review`` or ``support`` spec."""
+def _extract_system_and_user_from_messages(messages: list[Any]) -> tuple[str, Any]:
+    system_hint = ""
+    for item in messages:
+        if isinstance(item, dict) and str(item.get("role") or "").lower() == "system":
+            raw_content = item.get("content")
+            if isinstance(raw_content, str) and raw_content.strip():
+                system_hint = raw_content.strip()
+                break
+    for item in reversed(messages):
+        if isinstance(item, dict) and str(item.get("role") or "").lower() == "user":
+            return system_hint, item.get("content")
+    for item in reversed(messages):
+        if isinstance(item, dict) and item.get("content") is not None:
+            return system_hint, item.get("content")
+    raise ValueError("input is required")
+
+
+def _extract_text_field(structured: Mapping[str, Any], keys: tuple[str, ...], *, limit: int = 4000) -> str:
+    for key in keys:
+        val = structured.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:limit]
+    return ""
+
+
+def _parse_int_list_soft(raw: object) -> list[int]:
+    if not isinstance(raw, list):
+        return []
+    out: list[int] = []
+    for item in raw:
+        try:
+            num = _parse_pr_number(int(item) if isinstance(item, str) and item.strip().isdigit() else item)
+        except ValueError:
+            continue
+        if num not in out:
+            out.append(num)
+    return out
+
+
+def _normalize_eval_kind(raw: object) -> str:
+    text = str(raw or "").strip().lower()
+    if text in {"planner", "plan"}:
+        return "planner"
+    if text in {"recheck", "recheck_step"}:
+        return "recheck_step"
+    if text in {"thread", "thread_followup"}:
+        return "thread_followup"
+    if text in {"discord", "discord_message"}:
+        return "discord_message"
+    if text in {"support", "qa"}:
+        return "support"
+    if text in {"review", "pr_review"}:
+        return "pr_review"
+    return ""
+
+
+def _extract_embedded_json_object(text: str) -> dict[str, Any] | None:
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+    idx = text.find("{")
+    while idx >= 0:
+        try:
+            obj, _end = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            idx = text.find("{", idx + 1)
+            continue
+        if isinstance(obj, dict):
+            return obj
+        idx = text.find("{", idx + 1)
+    return None
+
+
+def _build_planner_spec(
+    structured: Mapping[str, Any] | None,
+    plain_text: str,
+    *,
+    default_repository: str,
+) -> dict[str, Any]:
+    data: dict[str, Any] = dict(structured) if isinstance(structured, Mapping) else {}
+    if not data and plain_text:
+        parsed = _extract_embedded_json_object(plain_text)
+        if isinstance(parsed, dict):
+            data = parsed
+    repo = _validate_repository(data.get("repository"), default=default_repository)
+    message = _extract_text_field(data, ("message", "content", "text")) or plain_text[:4000]
+    history = _extract_text_field(data, ("thread_history", "history"))
+    thread_prs = _parse_int_list_soft(data.get("thread_pr_numbers"))
+    extracted_prs = _parse_int_list_soft(data.get("extracted_pr_numbers"))
+    return {
+        "mode": "planner",
+        "repository": repo,
+        "message": message,
+        "thread_pr_numbers": thread_prs,
+        "extracted_pr_numbers": extracted_prs,
+        "thread_history": history,
+    }
+
+
+def _build_recheck_spec(
+    structured: Mapping[str, Any] | None,
+    plain_text: str,
+    *,
+    default_repository: str,
+) -> dict[str, Any]:
+    data: dict[str, Any] = dict(structured) if isinstance(structured, Mapping) else {}
+    if not data and plain_text:
+        parsed = _extract_embedded_json_object(plain_text)
+        if isinstance(parsed, dict):
+            data = parsed
+    repo = _validate_repository(data.get("repository"), default=default_repository)
+    pr_numbers = _extract_eval_pr_numbers(data) if data else []
+    pr_number = pr_numbers[0] if pr_numbers else 0
+    base_sha = str(data.get("reviewed_sha") or data.get("base_sha") or "").strip()[:64]
+    head_sha = str(data.get("new_head_sha") or data.get("head_sha") or "").strip()[:64]
+    raw_issues = data.get("raised_issues")
+    raised_issues = [dict(i) for i in raw_issues if isinstance(i, dict)] if isinstance(raw_issues, list) else []
+    raw_diff = data.get("diff")
+    diff: dict[str, Any] | str = dict(raw_diff) if isinstance(raw_diff, dict) else str(raw_diff or "")
+    return {
+        "mode": "recheck_step",
+        "repository": repo,
+        "pr_number": pr_number,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "raised_issues": raised_issues,
+        "raised_issue_count": int(data.get("raised_issue_count") or len(raised_issues)),
+        "diff": diff,
+    }
+
+
+def parse_eval_input(
+    raw_input: object,
+    *,
+    default_repository: str,
+    _system_hint: str = "",
+) -> dict[str, Any]:
+    """Parse a Lens eval ``input`` field into a typed eval spec."""
     if raw_input is None:
         raise ValueError("input is required")
 
     if isinstance(raw_input, list):
-        # OpenAI-style messages list fallback: pick the last user message content.
-        for item in reversed(raw_input):
-            if isinstance(item, dict) and str(item.get("role") or "").lower() == "user":
-                return parse_eval_input(item.get("content"), default_repository=default_repository)
-        for item in reversed(raw_input):
-            if isinstance(item, dict) and item.get("content") is not None:
-                return parse_eval_input(item.get("content"), default_repository=default_repository)
-        raise ValueError("input is required")
+        system_hint, user_payload = _extract_system_and_user_from_messages(raw_input)
+        return parse_eval_input(
+            user_payload,
+            default_repository=default_repository,
+            _system_hint=system_hint or _system_hint,
+        )
 
     structured: dict[str, Any] | None = None
     plain_text = ""
@@ -434,33 +569,85 @@ def parse_eval_input(raw_input: object, *, default_repository: str) -> dict[str,
             if isinstance(decoded, dict):
                 structured = decoded
             elif isinstance(decoded, list):
-                return parse_eval_input(decoded, default_repository=default_repository)
+                return parse_eval_input(
+                    decoded,
+                    default_repository=default_repository,
+                    _system_hint=_system_hint,
+                )
         if structured is None:
             plain_text = stripped
     else:
         raise ValueError("input must be a non-empty string or JSON object")
 
+    hint_stripped = (_system_hint or "").lstrip()
+    hint_kind = ""
+    if hint_stripped.startswith("You parse one Discord message"):
+        hint_kind = "planner"
+    elif hint_stripped.startswith("You check whether new commits"):
+        hint_kind = "recheck_step"
+
+    explicit_kind = ""
+    if structured is not None:
+        explicit_kind = _normalize_eval_kind(structured.get("kind") or structured.get("step"))
+
+    resolved_kind = explicit_kind or hint_kind
+    if resolved_kind == "planner":
+        return _build_planner_spec(structured, plain_text, default_repository=default_repository)
+    if resolved_kind == "recheck_step":
+        return _build_recheck_spec(structured, plain_text, default_repository=default_repository)
+
     if structured is not None:
         pr_numbers = _extract_eval_pr_numbers(structured)
-        if pr_numbers:
+        if (
+            resolved_kind != "pr_review"
+            and pr_numbers
+            and structured.get("base_sha")
+            and structured.get("head_sha")
+            and ("raised_issues" in structured or "raised_issue_count" in structured)
+        ):
+            return _build_recheck_spec(structured, plain_text, default_repository=default_repository)
+
+        content = _extract_text_field(structured, ("content", "message", "text"))
+        history = _extract_text_field(structured, ("thread_history", "history"))
+        raw_asks = structured.get("specific_asks")
+        asks: list[str] = []
+        if isinstance(raw_asks, list):
+            asks = [str(a).strip()[:200] for a in raw_asks if isinstance(a, str) and a.strip()][:5]
+        raw_thread = str(structured.get("thread_id") or "").strip()
+
+        is_recheck_review = str(structured.get("source") or "").strip().lower() == "recheck"
+        if resolved_kind == "thread_followup" or (
+            resolved_kind == ""
+            and not is_recheck_review
+            and pr_numbers
+            and bool(raw_thread)
+            and bool(content)
+        ):
+            if not pr_numbers:
+                raise ValueError("thread_followup input must include pr_number or pr_numbers")
             repo = _validate_repository(structured.get("repository"), default=default_repository)
-            content = ""
-            for key in ("content", "message", "text"):
-                val = structured.get(key)
-                if isinstance(val, str) and val.strip():
-                    content = val.strip()[:4000]
-                    break
-            history = ""
-            for key in ("thread_history", "history"):
-                val = structured.get(key)
-                if isinstance(val, str) and val.strip():
-                    history = val.strip()[:4000]
-                    break
-            raw_asks = structured.get("specific_asks")
-            asks: list[str] = []
-            if isinstance(raw_asks, list):
-                asks = [str(a).strip()[:200] for a in raw_asks if isinstance(a, str) and a.strip()][:5]
-            raw_thread = str(structured.get("thread_id") or "").strip()
+            thread_id = raw_thread if raw_thread and len(raw_thread) <= 64 else f"eval-{pr_numbers[0]}"
+            spec: dict[str, Any] = {
+                "mode": "thread_followup",
+                "repository": repo,
+                "pr_numbers": pr_numbers,
+                "content": content,
+                "thread_history": history,
+                "thread_id": thread_id,
+                "specific_asks": asks,
+            }
+            if isinstance(structured.get("author"), dict):
+                spec["author"] = dict(structured["author"])
+            if isinstance(structured.get("mentions"), list):
+                spec["mentions"] = [dict(m) for m in structured["mentions"] if isinstance(m, dict)]
+            if structured.get("bot_user_id"):
+                spec["bot_user_id"] = str(structured["bot_user_id"]).strip()[:64]
+            if structured.get("message_id"):
+                spec["message_id"] = str(structured["message_id"]).strip()[:64]
+            return spec
+
+        if pr_numbers and resolved_kind in {"", "pr_review"}:
+            repo = _validate_repository(structured.get("repository"), default=default_repository)
             thread_id = raw_thread if raw_thread and len(raw_thread) <= 64 else f"eval-{pr_numbers[0]}"
             return {
                 "mode": "pr_review",
@@ -472,15 +659,40 @@ def parse_eval_input(raw_input: object, *, default_repository: str) -> dict[str,
                 "specific_asks": asks,
             }
 
-        question = ""
-        for key in ("question", "content", "message", "text"):
-            val = structured.get(key)
-            if isinstance(val, str) and val.strip():
-                question = val.strip()[:4000]
-                break
+        raw_channel = str(structured.get("channel_id") or "").strip()[:64]
+        raw_message_id = str(structured.get("message_id") or "").strip()[:64]
+        has_question_key = isinstance(structured.get("question"), str) and bool(structured["question"].strip())
+        if resolved_kind == "discord_message" or (
+            resolved_kind == ""
+            and raw_channel
+            and not pr_numbers
+            and (bool(raw_message_id) or (bool(content) and not has_question_key))
+        ):
+            msg_text = content or _extract_text_field(structured, ("question",))
+            if not msg_text:
+                raise ValueError("discord_message input requires non-empty content")
+            spec = {
+                "mode": "discord_message",
+                "repository": _validate_repository(structured.get("repository"), default=default_repository),
+                "channel_id": raw_channel or "eval-channel",
+                "message_id": raw_message_id or "eval-discord-msg",
+                "content": msg_text,
+                "thread_id": raw_thread[:64] if raw_thread else "",
+            }
+            if isinstance(structured.get("author"), dict):
+                spec["author"] = dict(structured["author"])
+            if isinstance(structured.get("mentions"), list):
+                spec["mentions"] = [dict(m) for m in structured["mentions"] if isinstance(m, dict)]
+            if structured.get("bot_user_id"):
+                spec["bot_user_id"] = str(structured["bot_user_id"]).strip()[:64]
+            if structured.get("guild_id"):
+                spec["guild_id"] = str(structured["guild_id"]).strip()[:64]
+            return spec
+
+        question = _extract_text_field(structured, ("question", "content", "message", "text"))
         if not question:
             raise ValueError("input must include pr_number, pr_numbers, or a non-empty question/content")
-        channel_id = str(structured.get("channel_id") or "eval-support").strip()[:64] or "eval-support"
+        channel_id = raw_channel or "eval-support"
         tier = str(structured.get("tier") or "").strip()[:32]
         return {
             "mode": "support",
@@ -544,35 +756,437 @@ def _combined_eval_verdict(outcomes: list[Any]) -> str:
     return next((v for v in verdicts if v), VERDICT_NEEDS_WORK)
 
 
+def _combined_eval_code_verdict(outcomes: list[Any]) -> str:
+    from aria.pr_review.reviews import (
+        VERDICT_BELOW_STANDARDS,
+        VERDICT_LOOKS_GOOD,
+        VERDICT_NEEDS_WORK,
+    )
+
+    reviewed = [o for o in outcomes if getattr(o, "status", "") == "reviewed"]
+    if not reviewed:
+        return "error"
+    verdicts: list[str] = []
+    for o in reviewed:
+        reply = getattr(o, "reply", None)
+        cv = ""
+        if isinstance(reply, dict):
+            cv = str(reply.get("code_verdict") or "").strip().lower()
+        verdicts.append(cv or str(getattr(o, "verdict", "") or "").strip().lower())
+    if any(v == VERDICT_BELOW_STANDARDS for v in verdicts):
+        return VERDICT_BELOW_STANDARDS
+    if any(v == VERDICT_NEEDS_WORK for v in verdicts):
+        return VERDICT_NEEDS_WORK
+    if all(v == VERDICT_LOOKS_GOOD for v in verdicts) and len(reviewed) == len(outcomes):
+        return VERDICT_LOOKS_GOOD
+    return next((v for v in verdicts if v), VERDICT_NEEDS_WORK)
+
+
+def _combined_eval_status_notes(outcomes: list[Any]) -> list[str]:
+    notes: list[str] = []
+    seen: set[str] = set()
+    for o in outcomes:
+        reply = getattr(o, "reply", None)
+        if not isinstance(reply, dict):
+            continue
+        for raw in reply.get("status_notes") or ():
+            clean = str(raw or "").strip()
+            if clean and clean.lower() not in seen:
+                seen.add(clean.lower())
+                notes.append(clean)
+    return notes
+
+
+def _run_eval_pr_review(
+    *,
+    repository: str,
+    pr_numbers: list[int],
+    content: str,
+    history: str,
+    thread_id: str,
+    specific_asks: tuple[str, ...],
+    base_cfg: Config,
+) -> dict[str, Any]:
+    from aria.pr_review.citations import render_verdict_reply
+    from aria.pr_review.review_agent import run_review_session
+    from aria.pr_review.review_planner import (
+        PRReviewOutcome,
+        ReviewPlan,
+        compose_consolidated_review,
+    )
+
+    if not pr_numbers:
+        raise ValueError("pr_numbers must not be empty")
+
+    eval_cfg = replace(
+        base_cfg,
+        github_repository=repository,
+        review_dry_run=True,
+        e2e_sandbox_enabled=False,
+        review_maintainer_role_id=None,
+        github_actor_token=None,
+        eval_ignore_live_gate=True,
+    )
+
+    outcomes: list[PRReviewOutcome] = []
+    eval_store = Store(":memory:")
+    try:
+        for number in pr_numbers:
+            try:
+                result = run_review_session(
+                    eval_cfg,
+                    eval_store,
+                    number,
+                    thread_id,
+                    mode="review",
+                    history=history,
+                    post_to_discord=False,
+                    specific_asks=specific_asks,
+                    total_prs_in_plan=len(pr_numbers),
+                )
+            except Exception as err:
+                log.warning("Eval PR review failed for %s#%s: %s", repository, number, err)
+                outcomes.append(
+                    PRReviewOutcome(
+                        number=number,
+                        status="error",
+                        error_detail=str(err) or "reviewer hit an error",
+                        thread_id=thread_id,
+                    )
+                )
+                continue
+
+            verdict_posted = bool(getattr(result, "verdict_posted", False))
+            exhausted = getattr(result, "exhausted", None)
+            if not verdict_posted and exhausted:
+                outcomes.append(
+                    PRReviewOutcome(
+                        number=number,
+                        status="error",
+                        title=str(getattr(result, "pr_title", "") or ""),
+                        error_detail=str(getattr(result, "text", "") or f"review exhausted ({exhausted})"),
+                        head_sha=str(getattr(result, "head_sha", "") or ""),
+                        model_used=str(getattr(result, "model_used", "") or ""),
+                        fallback_used=bool(getattr(result, "fallback_used", False)),
+                        escalated=bool(getattr(result, "escalated", False)),
+                        thread_id=thread_id,
+                    )
+                )
+            else:
+                outcomes.append(
+                    PRReviewOutcome(
+                        number=number,
+                        status="reviewed",
+                        title=str(getattr(result, "pr_title", "") or ""),
+                        verdict=str(getattr(result, "verdict", "") or ""),
+                        ready=bool(getattr(result, "ready", False)),
+                        bullets=tuple(getattr(result, "bullets", ()) or ()),
+                        findings=list(getattr(result, "findings", ()) or ()),
+                        head_sha=str(getattr(result, "head_sha", "") or ""),
+                        author_id=getattr(result, "author_id", None),
+                        model_used=str(getattr(result, "model_used", "") or ""),
+                        fallback_used=bool(getattr(result, "fallback_used", False)),
+                        escalated=bool(getattr(result, "escalated", False)),
+                        thread_id=thread_id,
+                        snapshot=getattr(result, "snapshot", None),
+                        files=list(getattr(result, "files", ()) or ()),
+                        reply=getattr(result, "reply", None)
+                        if isinstance(getattr(result, "reply", None), dict)
+                        else None,
+                    )
+                )
+    finally:
+        eval_store.close()
+
+    plan = ReviewPlan(
+        intent="review",
+        pr_numbers=tuple(pr_numbers),
+        specific_asks=specific_asks,
+        should_act=True,
+        reason="eval",
+        model_id="eval",
+        source="eval",
+        raw_text=content,
+    )
+    composed = compose_consolidated_review(eval_cfg, plan, outcomes)
+    reply_text = (composed.text or "").strip()
+    if not reply_text and len(outcomes) == 1 and outcomes[0].reply:
+        reply_text = render_verdict_reply(outcomes[0].reply).strip()
+    reply_text = discord_safe(redact_secrets(reply_text)).strip()
+
+    verdict = _combined_eval_verdict(outcomes)
+    code_verdict = _combined_eval_code_verdict(outcomes)
+    status_notes = _combined_eval_status_notes(outcomes)
+    all_ready = bool(outcomes) and all(o.status == "reviewed" and o.ready for o in outcomes)
+    if not reply_text:
+        reply_text = f"{verdict}." if verdict else "review did not produce a reply."
+
+    output_obj: dict[str, Any] = {
+        "verdict": verdict,
+        "code_verdict": code_verdict,
+        "status_notes": status_notes,
+        "reply": reply_text,
+        "ready": all_ready,
+        "repository": repository,
+        "pr_numbers": pr_numbers,
+    }
+    if len(outcomes) > 1:
+        output_obj["outcomes"] = [
+            {
+                "pr_number": o.number,
+                "status": o.status,
+                "verdict": o.verdict,
+                "ready": bool(o.ready),
+            }
+            for o in outcomes
+        ]
+    output_str = json.dumps(output_obj, ensure_ascii=False)
+    return {
+        "output": output_str,
+        "mode": "pr_review",
+        "verdict": verdict,
+        "code_verdict": code_verdict,
+        "status_notes": status_notes,
+        "reply": reply_text,
+        "ready": all_ready,
+        "repository": repository,
+        "pr_numbers": pr_numbers,
+    }
+
+
+def _run_eval_support(
+    *,
+    question: str,
+    channel_id: str,
+    tier: str,
+    base_cfg: Config,
+    store: Store,
+) -> dict[str, Any]:
+    from aria.support.support_agent import answer_support_question
+
+    if not question:
+        raise ValueError("input is required")
+    eval_cfg = replace(base_cfg, review_dry_run=True)
+    route_info: dict[str, Any] = {
+        "target": "aria-support",
+        "intent": "support_question",
+        "reason": "support_question",
+        "source": "eval",
+    }
+    if tier:
+        route_info["tier"] = tier
+
+    outcome = answer_support_question(
+        eval_cfg,
+        channel_id,
+        question,
+        store=store,
+        poster=lambda _ch, _text: "",
+        bypass_cooldown=True,
+        message_id=None,
+        route_info=route_info,
+    )
+    reply_text = discord_safe(redact_secrets(outcome.reply or "")).strip()
+    if reply_text:
+        output_str = reply_text
+    else:
+        output_str = json.dumps(
+            {
+                "action": outcome.action,
+                "reason": outcome.reason or "silent",
+                "reply": "",
+            },
+            ensure_ascii=False,
+        )
+    return {
+        "output": output_str,
+        "mode": "support",
+        "action": outcome.action,
+        "reason": outcome.reason,
+        "reply": reply_text,
+        "citations": list(outcome.citations),
+    }
+
+
+def _build_eval_discord_message(
+    parsed_input: Mapping[str, Any],
+    *,
+    channel_id: str,
+    default_message_id: str,
+    default_guild_id: str = "1",
+) -> dict[str, Any]:
+    raw_author = parsed_input.get("author")
+    author = dict(raw_author) if isinstance(raw_author, dict) else {"id": "eval-user", "bot": False}
+    author.setdefault("id", "eval-user")
+    author.setdefault("bot", False)
+    message: dict[str, Any] = {
+        "id": str(parsed_input.get("message_id") or default_message_id),
+        "channel_id": channel_id,
+        "content": str(parsed_input.get("content") or ""),
+        "author": author,
+        "guild_id": str(parsed_input.get("guild_id") or default_guild_id or "1"),
+    }
+    if isinstance(parsed_input.get("mentions"), list):
+        message["mentions"] = list(parsed_input["mentions"])
+    if parsed_input.get("bot_user_id"):
+        message["bot_user_id"] = str(parsed_input["bot_user_id"])
+    return message
+
+
 def run_eval_request(
     parsed_input: Mapping[str, Any],
     *,
     config: Config | None,
     store: Store,
     default_repository: str,
+    jev_transport: Any = None,
+    plan_complete_fn: Any = None,
+    recheck_complete_fn: Any = None,
 ) -> dict[str, Any]:
-    """Execute one side-effect-free PR review or support eval through Aria's real pipeline."""
+    """Execute one side-effect-free eval request through Aria's real pipeline."""
     mode = str(parsed_input.get("mode") or "")
     base_cfg = config if config is not None else _eval_fallback_config(default_repository)
 
     if mode == "pr_review":
-        from aria.pr_review.citations import render_verdict_reply
-        from aria.pr_review.review_agent import run_review_session
-        from aria.pr_review.review_planner import (
-            PRReviewOutcome,
-            ReviewPlan,
-            compose_consolidated_review,
+        pr_numbers = [int(n) for n in (parsed_input.get("pr_numbers") or ())]
+        return _run_eval_pr_review(
+            repository=str(parsed_input.get("repository") or default_repository),
+            pr_numbers=pr_numbers,
+            content=str(parsed_input.get("content") or ""),
+            history=str(parsed_input.get("thread_history") or ""),
+            thread_id=str(parsed_input.get("thread_id") or (f"eval-{pr_numbers[0]}" if pr_numbers else "eval-0")),
+            specific_asks=tuple(str(a) for a in (parsed_input.get("specific_asks") or ()) if str(a).strip()),
+            base_cfg=base_cfg,
         )
+
+    if mode == "planner":
+        from aria.pr_review.review_planner import plan_review_request
+
+        repository = str(parsed_input.get("repository") or default_repository)
+        message_text = str(parsed_input.get("message") or "")
+        thread_pr_numbers = [int(n) for n in (parsed_input.get("thread_pr_numbers") or ())]
+        thread_history = str(parsed_input.get("thread_history") or "")
+        eval_cfg = replace(base_cfg, github_repository=repository, review_dry_run=True)
+        with agent_span(
+            "eval_planner",
+            input_value={"repository": repository, "message": message_text[:800]},
+            attributes={"eval.mode": "planner"},
+        ):
+            plan = plan_review_request(
+                eval_cfg,
+                {"content": message_text},
+                thread_pr_numbers=thread_pr_numbers,
+                thread_history=thread_history,
+                complete_fn=plan_complete_fn,
+            )
+        plan_obj = {
+            "intent": plan.intent,
+            "pr_numbers": list(plan.pr_numbers),
+            "specific_asks": list(plan.specific_asks),
+            "reason": plan.reason,
+        }
+        return {
+            "output": json.dumps(plan_obj, ensure_ascii=False),
+            "mode": "planner",
+            "plan": plan_obj,
+        }
+
+    if mode == "recheck_step":
+        from aria.core.api import fetch_commit_compare, fetch_pull_files_detail
+        from aria.pr_review.review_recheck import build_recheck_diff_context, evaluate_recheck_llm
+
+        repository = str(parsed_input.get("repository") or default_repository)
+        pr_number = int(parsed_input.get("pr_number") or 0)
+        base_sha = str(parsed_input.get("base_sha") or "")
+        head_sha = str(parsed_input.get("head_sha") or "")
+        raised_issues = [dict(i) for i in (parsed_input.get("raised_issues") or ()) if isinstance(i, dict)]
+        eval_cfg = replace(base_cfg, github_repository=repository, review_dry_run=True)
+
+        with agent_span(
+            "eval_recheck_step",
+            input_value={
+                "repository": repository,
+                "pr_number": pr_number,
+                "base_sha": base_sha[:7],
+                "head_sha": head_sha[:7],
+                "raised_issue_count": len(raised_issues),
+            },
+            attributes={"eval.mode": "recheck_step"},
+        ):
+            if not raised_issues:
+                empty_obj = {"items": [], "reason": "no_raised_issues"}
+                return {
+                    "output": json.dumps(empty_obj, ensure_ascii=False),
+                    "mode": "recheck_step",
+                    "items": [],
+                    "reason": "no_raised_issues",
+                }
+            raw_diff = parsed_input.get("diff")
+            diff_context: dict[str, Any]
+            if isinstance(raw_diff, dict) and raw_diff:
+                diff_context = raw_diff
+            elif isinstance(raw_diff, str) and raw_diff.strip():
+                diff_context = {"hunks": [{"path": "", "hunks": raw_diff}]}
+            else:
+                compare_payload = None
+                fallback_files = None
+                if base_sha and head_sha:
+                    try:
+                        compare_payload = fetch_commit_compare(
+                            repository,
+                            base_sha,
+                            head_sha,
+                            eval_cfg.github_token,
+                        )
+                    except Exception as err:
+                        log.warning("Eval recheck compare failed for %s#%s: %s", repository, pr_number, err)
+                if compare_payload is None and pr_number > 0:
+                    try:
+                        fallback_files = fetch_pull_files_detail(repository, pr_number, eval_cfg.github_token)
+                    except Exception as err:
+                        log.warning("Eval recheck files fetch failed for %s#%s: %s", repository, pr_number, err)
+                diff_context = build_recheck_diff_context(
+                    compare_payload,
+                    fallback_files=fallback_files,
+                    raised_issues=raised_issues,
+                )
+
+            recheck_out = evaluate_recheck_llm(
+                eval_cfg,
+                repository=repository,
+                number=pr_number,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                raised_issues=raised_issues,
+                diff_context=diff_context,
+                complete=recheck_complete_fn,
+            )
+            raw_items = (recheck_out or {}).get("items") or []
+            items = [
+                {
+                    "id": item.get("id"),
+                    "status": str(item.get("status") or ""),
+                    "note": str(item.get("note") or ""),
+                }
+                for item in raw_items
+                if isinstance(item, dict)
+            ]
+            out_obj = {"items": items}
+            return {
+                "output": json.dumps(out_obj, ensure_ascii=False),
+                "mode": "recheck_step",
+                "items": items,
+            }
+
+    if mode == "thread_followup":
+        from aria.pr_review.review_job import decide_thread_action
+        from aria.pr_review.review_planner import plan_review_request
 
         repository = str(parsed_input.get("repository") or default_repository)
         pr_numbers = [int(n) for n in (parsed_input.get("pr_numbers") or ())]
-        if not pr_numbers:
-            raise ValueError("pr_numbers must not be empty")
+        thread_id = str(parsed_input.get("thread_id") or (f"eval-{pr_numbers[0]}" if pr_numbers else "eval-thread"))
         content = str(parsed_input.get("content") or "")
         history = str(parsed_input.get("thread_history") or "")
-        thread_id = str(parsed_input.get("thread_id") or f"eval-{pr_numbers[0]}")
-        specific_asks = tuple(str(a) for a in (parsed_input.get("specific_asks") or ()) if str(a).strip())
-
         eval_cfg = replace(
             base_cfg,
             github_repository=repository,
@@ -580,175 +1194,158 @@ def run_eval_request(
             e2e_sandbox_enabled=False,
             review_maintainer_role_id=None,
             github_actor_token=None,
+            eval_ignore_live_gate=True,
         )
+        message = _build_eval_discord_message(
+            parsed_input,
+            channel_id=thread_id,
+            default_message_id=f"eval-thread-{thread_id}",
+            default_guild_id=base_cfg.discord_guild_id or "1",
+        )
+        plan = plan_review_request(
+            eval_cfg,
+            message,
+            thread_pr_numbers=pr_numbers,
+            thread_history=history,
+            complete_fn=plan_complete_fn,
+        )
+        decision = decide_thread_action(eval_cfg, message, pr_numbers, plan)
+        if decision.action == "silent":
+            with agent_span(
+                "eval_thread_followup",
+                input_value={"thread_id": thread_id, "pr_numbers": pr_numbers, "content": content[:400]},
+                attributes={"eval.mode": "thread_followup", "eval.action": "silent"},
+            ):
+                silent_obj = {
+                    "thread_id": thread_id,
+                    "pr_numbers": pr_numbers,
+                    "action": "silent",
+                    "reason": decision.reason,
+                }
+                return {
+                    "output": json.dumps(silent_obj, ensure_ascii=False),
+                    "mode": "thread_followup",
+                    "action": "silent",
+                    "reason": decision.reason,
+                    "thread_id": thread_id,
+                    "pr_numbers": pr_numbers,
+                    "plan": plan.to_dict(),
+                }
+        target_nums = list(decision.target_nums) or pr_numbers
+        asks = tuple(str(a) for a in (plan.specific_asks or parsed_input.get("specific_asks") or ()) if str(a).strip())
+        res = _run_eval_pr_review(
+            repository=repository,
+            pr_numbers=target_nums,
+            content=content,
+            history=history,
+            thread_id=thread_id,
+            specific_asks=asks,
+            base_cfg=eval_cfg,
+        )
+        res["plan"] = plan.to_dict()
+        return res
 
-        outcomes: list[PRReviewOutcome] = []
+    if mode == "discord_message":
+        from aria.core.message_router import ROUTE_PR_REVIEW, ROUTE_SUPPORT, classify_route
+        from aria.pr_review.review_planner import plan_review_request
+
+        repository = str(parsed_input.get("repository") or default_repository)
+        channel_id = str(parsed_input.get("channel_id") or "eval-channel")
+        content = str(parsed_input.get("content") or "")
+        thread_id = str(parsed_input.get("thread_id") or "")
+        eval_cfg = replace(
+            base_cfg,
+            github_repository=repository,
+            pr_review_enabled=True,
+            review_channel_ids=tuple(dict.fromkeys((*base_cfg.review_channel_ids, channel_id))),
+            review_dry_run=True,
+            e2e_sandbox_enabled=False,
+            review_maintainer_role_id=None,
+            github_actor_token=None,
+            eval_ignore_live_gate=True,
+        )
+        message = _build_eval_discord_message(
+            parsed_input,
+            channel_id=channel_id,
+            default_message_id="eval-discord-msg",
+            default_guild_id=base_cfg.discord_guild_id or "1",
+        )
         eval_store = Store(":memory:")
         try:
-            for number in pr_numbers:
-                try:
-                    result = run_review_session(
-                        eval_cfg,
-                        eval_store,
-                        number,
-                        thread_id,
-                        mode="review",
-                        history=history,
-                        post_to_discord=False,
-                        specific_asks=specific_asks,
-                        total_prs_in_plan=len(pr_numbers),
-                    )
-                except Exception as err:
-                    log.warning("Eval PR review failed for %s#%s: %s", repository, number, err)
-                    outcomes.append(
-                        PRReviewOutcome(
-                            number=number,
-                            status="error",
-                            error_detail=str(err) or "reviewer hit an error",
-                            thread_id=thread_id,
-                        )
-                    )
-                    continue
-
-                verdict_posted = bool(getattr(result, "verdict_posted", False))
-                exhausted = getattr(result, "exhausted", None)
-                if not verdict_posted and exhausted:
-                    outcomes.append(
-                        PRReviewOutcome(
-                            number=number,
-                            status="error",
-                            title=str(getattr(result, "pr_title", "") or ""),
-                            error_detail=str(getattr(result, "text", "") or f"review exhausted ({exhausted})"),
-                            head_sha=str(getattr(result, "head_sha", "") or ""),
-                            model_used=str(getattr(result, "model_used", "") or ""),
-                            fallback_used=bool(getattr(result, "fallback_used", False)),
-                            escalated=bool(getattr(result, "escalated", False)),
-                            thread_id=thread_id,
-                        )
-                    )
-                else:
-                    outcomes.append(
-                        PRReviewOutcome(
-                            number=number,
-                            status="reviewed",
-                            title=str(getattr(result, "pr_title", "") or ""),
-                            verdict=str(getattr(result, "verdict", "") or ""),
-                            ready=bool(getattr(result, "ready", False)),
-                            bullets=tuple(getattr(result, "bullets", ()) or ()),
-                            findings=list(getattr(result, "findings", ()) or ()),
-                            head_sha=str(getattr(result, "head_sha", "") or ""),
-                            author_id=getattr(result, "author_id", None),
-                            model_used=str(getattr(result, "model_used", "") or ""),
-                            fallback_used=bool(getattr(result, "fallback_used", False)),
-                            escalated=bool(getattr(result, "escalated", False)),
-                            thread_id=thread_id,
-                            snapshot=getattr(result, "snapshot", None),
-                            files=list(getattr(result, "files", ()) or ()),
-                            reply=getattr(result, "reply", None)
-                            if isinstance(getattr(result, "reply", None), dict)
-                            else None,
-                        )
-                    )
+            decision = classify_route(
+                eval_cfg,
+                channel_id,
+                message,
+                store=eval_store,
+                jev_transport=jev_transport,
+            )
         finally:
             eval_store.close()
+        route_dict = decision.to_trace_dict()
 
-        plan = ReviewPlan(
-            intent="review",
-            pr_numbers=tuple(pr_numbers),
-            specific_asks=specific_asks,
-            should_act=True,
-            reason="eval",
-            model_id="eval",
-            source="eval",
-            raw_text=content,
-        )
-        composed = compose_consolidated_review(eval_cfg, plan, outcomes)
-        reply_text = (composed.text or "").strip()
-        if not reply_text and len(outcomes) == 1 and outcomes[0].reply:
-            reply_text = render_verdict_reply(outcomes[0].reply).strip()
-        reply_text = discord_safe(redact_secrets(reply_text)).strip()
-
-        verdict = _combined_eval_verdict(outcomes)
-        all_ready = bool(outcomes) and all(o.status == "reviewed" and o.ready for o in outcomes)
-        if not reply_text:
-            reply_text = f"{verdict}." if verdict else "review did not produce a reply."
-
-        output_obj: dict[str, Any] = {
-            "verdict": verdict,
-            "reply": reply_text,
-            "ready": all_ready,
-            "repository": repository,
-            "pr_numbers": pr_numbers,
-        }
-        if len(outcomes) > 1:
-            output_obj["outcomes"] = [
-                {
-                    "pr_number": o.number,
-                    "status": o.status,
-                    "verdict": o.verdict,
-                    "ready": bool(o.ready),
+        if decision.target == ROUTE_PR_REVIEW:
+            plan = plan_review_request(eval_cfg, message, complete_fn=plan_complete_fn)
+            if plan.should_act and plan.pr_numbers:
+                res = _run_eval_pr_review(
+                    repository=repository,
+                    pr_numbers=list(plan.pr_numbers),
+                    content=content,
+                    history="",
+                    thread_id=thread_id or f"eval-{plan.pr_numbers[0]}",
+                    specific_asks=tuple(plan.specific_asks),
+                    base_cfg=eval_cfg,
+                )
+                res["route"] = route_dict
+                res["plan"] = plan.to_dict()
+                return res
+            with agent_span(
+                "eval_discord_message",
+                input_value={"channel_id": channel_id, "content": content[:400]},
+                attributes={"eval.mode": "discord_message", "eval.action": "silent"},
+            ):
+                silent_obj = {"action": "silent", "reason": plan.reason or "no_pr_numbers"}
+                return {
+                    "output": json.dumps(silent_obj, ensure_ascii=False),
+                    "mode": "discord_message",
+                    "action": "silent",
+                    "reason": plan.reason or "no_pr_numbers",
+                    "route": route_dict,
+                    "plan": plan.to_dict(),
                 }
-                for o in outcomes
-            ]
-        output_str = json.dumps(output_obj, ensure_ascii=False)
-        return {
-            "output": output_str,
-            "mode": "pr_review",
-            "verdict": verdict,
-            "reply": reply_text,
-            "ready": all_ready,
-            "repository": repository,
-            "pr_numbers": pr_numbers,
-        }
+
+        if decision.target == ROUTE_SUPPORT:
+            res = _run_eval_support(
+                question=content,
+                channel_id=channel_id,
+                tier="",
+                base_cfg=eval_cfg,
+                store=store,
+            )
+            res["route"] = route_dict
+            return res
+
+        with agent_span(
+            "eval_discord_message",
+            input_value={"channel_id": channel_id, "content": content[:400]},
+            attributes={"eval.mode": "discord_message", "eval.action": "silent"},
+        ):
+            silent_obj = {"action": "silent", "reason": decision.reason or "none"}
+            return {
+                "output": json.dumps(silent_obj, ensure_ascii=False),
+                "mode": "discord_message",
+                "action": "silent",
+                "reason": decision.reason or "none",
+                "route": route_dict,
+            }
 
     if mode == "support":
-        from aria.support.support_agent import answer_support_question
-
-        question = str(parsed_input.get("question") or "").strip()
-        if not question:
-            raise ValueError("input is required")
-        channel_id = str(parsed_input.get("channel_id") or "eval-support")
-        tier = str(parsed_input.get("tier") or "").strip()
-        eval_cfg = replace(base_cfg, review_dry_run=True)
-        route_info: dict[str, Any] = {
-            "target": "aria-support",
-            "intent": "support_question",
-            "reason": "support_question",
-            "source": "eval",
-        }
-        if tier:
-            route_info["tier"] = tier
-
-        outcome = answer_support_question(
-            eval_cfg,
-            channel_id,
-            question,
+        return _run_eval_support(
+            question=str(parsed_input.get("question") or "").strip(),
+            channel_id=str(parsed_input.get("channel_id") or "eval-support"),
+            tier=str(parsed_input.get("tier") or "").strip(),
+            base_cfg=base_cfg,
             store=store,
-            poster=lambda _ch, _text: "",
-            bypass_cooldown=True,
-            message_id=None,
-            route_info=route_info,
         )
-        reply_text = discord_safe(redact_secrets(outcome.reply or "")).strip()
-        if reply_text:
-            output_str = reply_text
-        else:
-            output_str = json.dumps(
-                {
-                    "action": outcome.action,
-                    "reason": outcome.reason or "silent",
-                    "reply": "",
-                },
-                ensure_ascii=False,
-            )
-        return {
-            "output": output_str,
-            "mode": "support",
-            "action": outcome.action,
-            "reason": outcome.reason,
-            "reply": reply_text,
-            "citations": list(outcome.citations),
-        }
 
     raise ValueError(f"Unsupported eval mode: {mode}")
 
@@ -805,15 +1402,16 @@ def _handle_eval_request(
             return 500, {"error": "eval request failed"}
 
     try:
-        if eval_runner is not None:
-            result = eval_runner(parsed_input)
-        else:
-            result = run_eval_request(
-                parsed_input,
-                config=config,
-                store=store,
-                default_repository=default_repository,
-            )
+        with capture_trace_id() as captured_traces:
+            if eval_runner is not None:
+                result = eval_runner(parsed_input)
+            else:
+                result = run_eval_request(
+                    parsed_input,
+                    config=config,
+                    store=store,
+                    default_repository=default_repository,
+                )
         if not isinstance(result, dict):
             raise RuntimeError("Eval runner returned non-object response")
         raw_output = result.get("output")
@@ -825,6 +1423,9 @@ def _handle_eval_request(
             raise RuntimeError("Eval runner returned empty sanitized output")
         if clean_req_id and "request_id" not in response:
             response["request_id"] = clean_req_id
+        trace_id = captured_traces[-1] if captured_traces else current_trace_context()[0]
+        if trace_id and "trace_id" not in response:
+            response["trace_id"] = trace_id
 
         if dedupe_keys:
             moment = now_fn()

@@ -198,6 +198,7 @@ class Config:
     e2e_judge_model: str = "anthropic/claude-opus-5-5"
     internal_api_token: str | None = field(default=None, repr=False)
     aria_eval_token: str | None = field(default=None, repr=False)
+    eval_ignore_live_gate: bool = False
     internal_api_port: int = 10000
     kg_enabled: bool = False
     kg_db_path: str = ".data/litellm_kg.db"

@@ -11,6 +11,12 @@
       "description": "needs-work must cite at least one changed line",
       "callable": "evals.review_evals:score_needs_work_cites_changed_line",
       "required": true
+    },
+    {
+      "id": "verdict_text_agreement",
+      "description": "headline verdict and contributor reply text must agree",
+      "callable": "evals.review_evals:score_verdict_text_agreement",
+      "required": true
     }
   ],
   "judge_rubric": [

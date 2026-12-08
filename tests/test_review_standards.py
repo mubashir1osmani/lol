@@ -339,9 +339,10 @@ class OutputFormatTests(unittest.TestCase):
             combined_state=None,
         )
         verdict, ready, bullets = resolve_verdict(gate, requested_verdict=VERDICT_LOOKS_GOOD, findings=[])
-        self.assertEqual(verdict, VERDICT_NEEDS_WORK)
+        self.assertEqual(verdict, VERDICT_LOOKS_GOOD)
         self.assertFalse(ready)
-        self.assertTrue(any("ci failing: unit-tests" in b for b in bullets))
+        self.assertEqual(bullets, ())
+        self.assertTrue(any("ci failing: unit-tests" in r for r in gate.status_reasons))
 
     def test_review_llm_parses_standards_verdict_and_findings(self):
         payload = json.dumps({

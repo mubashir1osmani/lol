@@ -9,6 +9,7 @@ import logging
 import re
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from aria.core.ack import acknowledge_message
@@ -2406,6 +2407,78 @@ _THREAD_QUESTION_RE = re.compile(
 )
 
 
+@dataclass(frozen=True)
+class ThreadDecision:
+    action: str  # "silent" | "recheck" | "followup"
+    reason: str
+    target_nums: tuple[int, ...] = ()
+    trigger_reason: str = ""
+
+
+def decide_thread_action(
+    config: Config,
+    message: dict,
+    known_nums: list[int] | tuple[int, ...],
+    plan,
+    *,
+    records: list[dict] | None = None,
+) -> ThreadDecision:
+    """Pure decision helper shared by production thread handling and eval ``thread_followup``."""
+    text = str(message.get("content") or "")
+    known = [int(n) for n in known_nums]
+    effective_records = records if records is not None else [{"number": n} for n in known]
+    matched = (
+        _mentioned_numbers_in_thread(text, config.github_repository, effective_records)
+        if len(effective_records) > 1
+        else []
+    )
+    recheck_by_phrase = wants_recheck(text)
+    explicit_bot_mention = mentions_bot_in_text(config, message)
+    recheck_by_mention = explicit_bot_mention and (
+        asks_for_review(text)
+        or bool(matched)
+        or bool(_LOOK_AT_RE.search(text))
+        or (not _THREAD_QUESTION_RE.search(text) and not (plan.source == "fast_llm" and plan.intent == "other"))
+    )
+    is_recheck = recheck_by_phrase or recheck_by_mention or plan.intent in {"re_review", "review"}
+    if not is_recheck and (not plan.should_act or plan.intent == "other") and not explicit_bot_mention:
+        return ThreadDecision(
+            action="silent",
+            reason=plan.reason or "thread_not_addressed_to_bot",
+        )
+    if is_recheck:
+        trigger_reason = (
+            "phrase" if recheck_by_phrase
+            else ("bot_mention" if recheck_by_mention else f"plan:{plan.intent}")
+        )
+        lookup = message.get("_pr_lookup")
+        lookup_nums = list(getattr(lookup, "numbers", []) or [])
+        if lookup_nums:
+            target_nums = [n for n in lookup_nums if n in known] or list(known)
+        elif plan.pr_numbers:
+            target_nums = list(plan.pr_numbers)
+        elif matched:
+            target_nums = [int(rec["number"]) for rec in matched]
+        else:
+            target_nums = list(known)
+        return ThreadDecision(
+            action="recheck",
+            reason=trigger_reason,
+            target_nums=tuple(target_nums),
+            trigger_reason=trigger_reason,
+        )
+    target_nums = (
+        [int(rec["number"]) for rec in matched]
+        if matched
+        else (list(plan.pr_numbers) if plan.pr_numbers else list(known))
+    )
+    return ThreadDecision(
+        action="followup",
+        reason=plan.reason or plan.intent or "followup",
+        target_nums=tuple(target_nums),
+    )
+
+
 def _handle_thread_message_body(
     config: Config,
     store: Store,
@@ -2433,44 +2506,23 @@ def _handle_thread_message_body(
         thread_history=thread_history,
     )
 
-    matched = _mentioned_numbers_in_thread(text, config.github_repository, records) if len(records) > 1 else []
-    recheck_by_phrase = wants_recheck(text)
-    explicit_bot_mention = mentions_bot_in_text(config, message)
-    recheck_by_mention = explicit_bot_mention and (
-        asks_for_review(text)
-        or bool(matched)
-        or bool(_LOOK_AT_RE.search(text))
-        or (not _THREAD_QUESTION_RE.search(text) and not (plan.source == "fast_llm" and plan.intent == "other"))
-    )
-    is_recheck = recheck_by_phrase or recheck_by_mention or plan.intent in {"re_review", "review"}
-    if not is_recheck and (not plan.should_act or plan.intent == "other") and not explicit_bot_mention:
+    decision = decide_thread_action(config, message, known_nums, plan, records=records)
+    if decision.action == "silent":
         log_decision(
             "review_thread_skipped",
             "Skipping message in thread %s (%s)",
             channel_id,
-            plan.reason or "thread_not_addressed_to_bot",
+            decision.reason,
             attributes={
                 "discord.thread_id": channel_id,
-                "review.skip_reason": plan.reason or "thread_not_addressed_to_bot",
+                "review.skip_reason": decision.reason,
                 "review.plan_intent": plan.intent,
             },
         )
         return
-    if is_recheck:
-        trigger_reason = (
-            "phrase" if recheck_by_phrase
-            else ("bot_mention" if recheck_by_mention else f"plan:{plan.intent}")
-        )
-        lookup = message.get("_pr_lookup")
-        lookup_nums = list(getattr(lookup, "numbers", []) or [])
-        if lookup_nums:
-            target_nums = [n for n in lookup_nums if n in known_nums] or list(known_nums)
-        elif plan.pr_numbers:
-            target_nums = list(plan.pr_numbers)
-        elif matched:
-            target_nums = [int(rec["number"]) for rec in matched]
-        else:
-            target_nums = list(known_nums)
+    if decision.action == "recheck":
+        trigger_reason = decision.trigger_reason or decision.reason
+        target_nums = list(decision.target_nums) or list(known_nums)
         current_span().set_attributes({
             "review.request_detected": True,
             "review.recheck_trigger": trigger_reason,
@@ -2535,7 +2587,8 @@ def _handle_thread_message_body(
             if in_agent and isinstance(worker, threading.Thread):
                 worker.join()
         return
-    record = matched[0] if matched else records[0]
+    target_num = decision.target_nums[0] if decision.target_nums else int(records[0]["number"])
+    record = next((rec for rec in records if int(rec["number"]) == target_num), records[0])
     number = int(record["number"])
     remaining = cooldown_remaining(
         {"last_reviewed_at": record.get("last_followup_at")},
