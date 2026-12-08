@@ -659,15 +659,23 @@ def _perform_review(
     has_code_findings = bool(
         findings or (isinstance(reply_dict, dict) and bool(reply_dict.get("findings")))
     )
-    # A model/provider failure or incomplete empty needs-work review is not a finished review:
-    # don't start the cooldown or mark the request done so it can be re-run.
+    # A model/provider failure or incomplete empty review is not a finished review:
+    # never ship looks good when review_incomplete, and don't start the cooldown or mark done.
     model_failed = bool(result.exhausted == "error" and not result.verdict_posted)
+    review_is_incomplete = bool(
+        getattr(result, "incomplete", False)
+        or (isinstance(reply_dict, dict) and bool(reply_dict.get("review_incomplete")))
+        or str(getattr(result, "verdict", "") or "").strip().lower() == "incomplete"
+    )
+    if review_is_incomplete and str(getattr(result, "verdict", "") or "").strip().lower() == "looks good":
+        result.verdict = "incomplete"
+        result.ready = False
+        if isinstance(reply_dict, dict):
+            reply_dict["verdict"] = "incomplete"
+            reply_dict["code_verdict"] = "incomplete"
     incomplete_empty = bool(
-        not result.verdict_posted
-        and (
-            result.exhausted == "incomplete"
-            or (isinstance(reply_dict, dict) and bool(reply_dict.get("review_incomplete")) and not has_code_findings)
-        )
+        (not result.verdict_posted and result.exhausted == "incomplete")
+        or (review_is_incomplete and not has_code_findings)
     )
     if post_to_discord and model_failed:
         _record_request_outcome(

@@ -2209,6 +2209,7 @@ _INTERNAL_STATUS_TEXT_RE = re.compile(
     r"couldn['\u2019]t\s+read\s+review-thread(?:\s+resolution)?"
     r"|\baction_required\b"
     r"|github\s+actions\s+awaiting\s+maintainer\s+approval"
+    r"|isn['\u2019]t\s+known\s+yet"
     r"|i\s+couldn['\u2019]t\s+run\s+(?:search_code|find_callers|lint_delta|read_file|pr_hunks|symbol|grep)"
     r"|\breviewer_notes\b"
     r"|^\s*-\s+(?:already\s+merged|pr\s+is\s+closed|still\s+a\s+draft)\s*\.?\s*$"
@@ -2351,6 +2352,8 @@ def _format_status_notes_clause(status_notes: list[str] | tuple[str, ...]) -> st
         low = cleaned.lower()
         if "already merged" in low or "pr is closed" in low or "already closed" in low or "couldn't read review-thread" in low:
             continue
+        if "mergeability isn't known yet" in low or "isn't known yet" in low or "isn\u2019t known yet" in low:
+            continue
         if "draft" in low:
             continue
         if "merge conflict" in low:
@@ -2378,6 +2381,8 @@ def _format_status_notes_clause(status_notes: list[str] | tuple[str, ...]) -> st
             short = bot_match.group(1).split("-")[0]
             if short and short not in bot_names:
                 bot_names.append(short)
+            continue
+        if _is_internal_status_bullet(cleaned):
             continue
         if cleaned not in parts:
             parts.append(cleaned)

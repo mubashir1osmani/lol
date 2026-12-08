@@ -166,6 +166,7 @@ def _github_request_allowed(method: str, path: str) -> bool:
     pull = rf"/repos/{_OWNER_REPO}/pulls/{_PR_NUMBER}"
     issue = rf"/repos/{_OWNER_REPO}/issues/{_PR_NUMBER}"
     commit = rf"/repos/{_OWNER_REPO}/commits/[0-9a-fA-F]{{40}}"
+    short_commit = rf"/repos/{_OWNER_REPO}/commits/[0-9a-fA-F]{{7,40}}"
     compare = rf"/repos/{_OWNER_REPO}/compare/[0-9a-fA-F]{{40}}\.\.\.[0-9a-fA-F]{{40}}"
     check_run = rf"/repos/{_OWNER_REPO}/check-runs/{_PR_NUMBER}"
     if method == "GET" and (
@@ -177,7 +178,7 @@ def _github_request_allowed(method: str, path: str) -> bool:
         or re.fullmatch(issue, path)
         or re.fullmatch(issue + r"/comments", path)
         or re.fullmatch(issue + r"/timeline", path)  # outcome learning: reverts and fixes cross-reference the PR
-        or re.fullmatch(commit, path)
+        or re.fullmatch(short_commit, path)
         or re.fullmatch(commit + r"/check-runs", path)
         or re.fullmatch(commit + r"/status", path)
         or re.fullmatch(rf"/repos/{_OWNER_REPO}/actions/runs", path)
@@ -779,6 +780,78 @@ def fetch_pull_files_detail(repository: str, number: int, token: str | None) -> 
             return files
         page += 1
     return files
+
+
+def fetch_commit(
+    repository: str,
+    sha: str,
+    token: str | None,
+) -> dict[str, Any]:
+    """Fetch one commit object by full or 7+ char short SHA (read-only GET)."""
+    clean = (sha or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", clean):
+        raise ValueError("Commit lookup requires a 7-to-40 character hex SHA")
+    payload = github_get_json(
+        f"{GITHUB_API}/repos/{repository}/commits/{clean}",
+        token,
+        pace=True,
+    )
+    if not isinstance(payload, dict):
+        raise RuntimeError("GitHub returned an unexpected commit response")
+    return payload
+
+
+def fetch_pull_commits(
+    repository: str,
+    number: int,
+    token: str | None,
+) -> list[dict[str, Any]]:
+    """List commits on a pull request (read-only GET)."""
+    commits: list[dict[str, Any]] = []
+    page = 1
+    while page <= 5:
+        payload = github_get_json(
+            f"{GITHUB_API}/repos/{repository}/pulls/{number}/commits?per_page=100&page={page}",
+            token,
+            pace=True,
+        )
+        if not isinstance(payload, list):
+            raise RuntimeError("GitHub returned an unexpected pull commits response")
+        for item in payload:
+            if isinstance(item, dict):
+                commits.append(item)
+        if len(payload) < 100:
+            return commits
+        page += 1
+    return commits
+
+
+def resolve_commit_sha(
+    repository: str,
+    sha: str,
+    token: str | None,
+    *,
+    pr_number: int = 0,
+) -> str:
+    """Expand a 7-39 char short SHA to its 40-char commit SHA via read-only GitHub APIs."""
+    clean = (sha or "").strip().lower()
+    if re.fullmatch(r"[0-9a-f]{40}", clean):
+        return clean
+    if not re.fullmatch(r"[0-9a-f]{7,39}", clean):
+        raise ValueError(f"Commit SHA must be 7-40 hex characters (got {sha!r})")
+    try:
+        commit_obj = fetch_commit(repository, clean, token)
+        full = str(commit_obj.get("sha") or "").strip().lower()
+        if re.fullmatch(r"[0-9a-f]{40}", full):
+            return full
+    except Exception:
+        pass
+    if pr_number > 0:
+        for item in fetch_pull_commits(repository, pr_number, token):
+            full = str(item.get("sha") or "").strip().lower()
+            if full.startswith(clean) and re.fullmatch(r"[0-9a-f]{40}", full):
+                return full
+    raise ValueError(f"Could not expand short commit SHA {clean!r} for {repository}")
 
 
 def fetch_commit_compare(
