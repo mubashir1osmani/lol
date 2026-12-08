@@ -892,7 +892,7 @@ class ThreadNoReReviewAndDistilledLessonsTests(unittest.TestCase):
         standards = load_review_standards()
         self.assertIn("bypass `llm_router`", standards)
         self.assertIn("router_bypass_signals", review_agent.SYSTEM_PROMPT)
-        self.assertIn("Thank you for the PR!", review_agent.SYSTEM_PROMPT)
+        self.assertIn("genuine thank-you", review_agent.SYSTEM_PROMPT.lower())
         self.assertIn("doesn't meet standards", review_agent.SYSTEM_PROMPT)
 
         # Router bypass deterministic signal fires on proxy direct litellm.acompletion calls.
@@ -903,9 +903,9 @@ class ThreadNoReReviewAndDistilledLessonsTests(unittest.TestCase):
         signals = analyze_pr_files([{"filename": "litellm/proxy/summarize.py", "status": "modified", "patch": patch}])
         self.assertTrue(signals["router_bypass_signals"])
 
-        # Rendered review opens with warm thank-you and never outputs "doesn't meet standards".
+        # Rendered review opens with a thank-you and never outputs "doesn't meet standards".
         rendered = render_review("doesn't meet our standards", ["litellm/proxy/summarize.py:11: route via llm_router"])
-        self.assertTrue(rendered.startswith("Thank you for the PR!"))
+        self.assertIn("thank", rendered.lower())
         self.assertNotIn("doesn't meet", rendered.lower())
 
         # Existing .md hard-blocking rule remains unchanged with zero exemptions.

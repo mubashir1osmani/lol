@@ -20,7 +20,6 @@ from aria.core.config import Config
 from aria.core.store import Store
 from aria.pr_review import review_agent, review_job
 from aria.pr_review.citations import (
-    APPROVAL_TEXT,
     cite_findings,
     citable_lines,
     diff_anchor,
@@ -32,7 +31,12 @@ from aria.pr_review.citations import (
 )
 from aria.pr_review.review_agent import ReviewContext, execute_tool, tool_submit_verdict
 from aria.pr_review.review_planner import PRReviewOutcome, ReviewPlan, compose_consolidated_review
-from aria.pr_review.reviews import VERDICT_LOOKS_GOOD, VERDICT_NEEDS_WORK
+from aria.pr_review.reviews import (
+    VERDICT_LOOKS_GOOD,
+    VERDICT_NEEDS_WORK,
+    contains_banned_stock_phrase,
+    has_genuine_thank_you,
+)
 
 REPO = "BerriAI/litellm"
 NO_KEYS = {"ANTHROPIC_API_KEY": "", "OPENAI_API_KEY": ""}
@@ -135,20 +139,22 @@ class LinkAndLineValidationTests(unittest.TestCase):
 
 class VerdictAwareRenderingTests(unittest.TestCase):
     def test_approval_only_for_complete_looks_good(self) -> None:
-        self.assertEqual(render_verdict_reply({"verdict": VERDICT_LOOKS_GOOD}), APPROVAL_TEXT)
+        clean = render_verdict_reply({"verdict": VERDICT_LOOKS_GOOD})
+        self.assertTrue(has_genuine_thank_you(clean))
+        self.assertIn("look good", clean.lower())
+        self.assertFalse(contains_banned_stock_phrase(clean))
         cut = render_verdict_reply({"verdict": VERDICT_LOOKS_GOOD, "review_incomplete": True, "reviewed_files": ["a.py"]})
         self.assertNotIn("looks good", cut.lower())
         self.assertNotIn("didn't spot any code issues", cut.lower())
-        self.assertEqual(cut, "Thank you for the PR! I focused on `a.py`, and this still needs another look before a maintainer can take it.")
+        self.assertFalse(contains_banned_stock_phrase(cut))
+        self.assertIn("`a.py`", cut)
 
     def test_gate_only_needs_work_is_rejected_and_clean_code_notes_ci(self) -> None:
         # Gate-only needs-work without code findings or code_verdict="looks good" is rejected.
         empty_reply = {"verdict": VERDICT_NEEDS_WORK, "gate_reasons": list(GATE_51974)}
         text = render_verdict_reply(empty_reply)
-        self.assertEqual(
-            text,
-            "Thank you for the PR! This still needs another look before a maintainer can take it.",
-        )
+        self.assertTrue(has_genuine_thank_you(text))
+        self.assertFalse(contains_banned_stock_phrase(text))
         self.assertNotIn("didn't spot any code issues", text.lower())
         self.assertNotIn("looks good", text.lower())
         ok, reason = reply_matches_verdict(text, empty_reply)
@@ -164,6 +170,7 @@ class VerdictAwareRenderingTests(unittest.TestCase):
         clean_text = render_verdict_reply(clean_code_reply)
         self.assertIn("code looks fine", clean_text.lower())
         self.assertIn("waiting on CI approval and bot reviews from greptile and veria", clean_text)
+        self.assertFalse(contains_banned_stock_phrase(clean_text))
         self.assertTrue(reply_matches_verdict(clean_text, clean_code_reply)[0])
         self.assertFalse(
             reply_matches_verdict("Thank you for the PR! Everything looks good, ready for maintainer.", clean_code_reply)[0]
@@ -177,12 +184,11 @@ class VerdictAwareRenderingTests(unittest.TestCase):
             "reviewed_files": ["litellm/router_rust/invoke/streaming.py", "litellm/router_utils/cooldown_handlers.py"],
         }
         text = render_verdict_reply(reply)
-        self.assertEqual(
-            text,
-            "Thank you for the PR! I focused on `litellm/router_rust/invoke/streaming.py` and "
-            "`litellm/router_utils/cooldown_handlers.py`, and this still needs another look "
-            "before a maintainer can take it (also waiting on CI approval and bot reviews from greptile and veria).",
-        )
+        self.assertTrue(has_genuine_thank_you(text))
+        self.assertIn("`litellm/router_rust/invoke/streaming.py`", text)
+        self.assertIn("`litellm/router_utils/cooldown_handlers.py`", text)
+        self.assertIn("waiting on CI approval and bot reviews from greptile and veria", text)
+        self.assertFalse(contains_banned_stock_phrase(text))
         self.assertFalse(mentions_review_limits(text))
         self.assertNotIn("looks good", text.lower())
         self.assertNotIn("didn't spot any code issues", text.lower())
@@ -195,8 +201,9 @@ class VerdictAwareRenderingTests(unittest.TestCase):
             "reviewed_files": ["a.py"],
             "findings": [{"path": "a.py", "line": 3, "text": "This drops the retry when the router is None."}],
         })
+        self.assertTrue(has_genuine_thank_you(text))
         self.assertIn("a.py:3: This drops the retry", text)
-        self.assertTrue(text.endswith("Happy to take another look once these are in!"))
+        self.assertFalse(contains_banned_stock_phrase(text))
         self.assertFalse(mentions_review_limits(text))
         self.assertNotIn("maintainer should", text)
 
@@ -230,12 +237,15 @@ class VerdictAwareRenderingTests(unittest.TestCase):
         )
         text = render_verdict_reply({"verdict": VERDICT_NEEDS_WORK, "findings": cited.cited + cited.uncited})
         link = pr_diff_link(REPO, 50839, "litellm/proxy/config_loader.py", 21)
-        self.assertEqual(
+        self.assertTrue(has_genuine_thank_you(text))
+        self.assertFalse(contains_banned_stock_phrase(text))
+        self.assertIn(
+            f"- [litellm/proxy/config_loader.py:21]({link}) These env variables are unnecessary, the loader already reads LITELLM_* settings.",
             text,
-            "Thank you for the PR! Here are a couple things I'd want this PR to do better:\n\n"
-            f"- [litellm/proxy/config_loader.py:21]({link}) These env variables are unnecessary, the loader already reads LITELLM_* settings.\n"
-            "- I'd argue the deploy/ folder should not be changed in this PR, but I'd let a maintainer make the call.\n\n"
-            "Happy to take another look once these are in!",
+        )
+        self.assertIn(
+            "- I'd argue the deploy/ folder should not be changed in this PR, but I'd let a maintainer make the call.",
+            text,
         )
 
 
@@ -263,7 +273,7 @@ class ComposeSelfCheckTests(unittest.TestCase):
             composed = compose_consolidated_review(SimpleNamespace(), self._plan(), [self._make_outcome(reply)], complete_fn=fake_complete)
         self.assertFalse(composed.self_check_passed)
         self.assertNotIn("looks good", composed.text.lower())
-        self.assertIn("I focused on `litellm/router_utils/cooldown_handlers.py`", composed.text)
+        self.assertIn("`litellm/router_utils/cooldown_handlers.py`", composed.text)
         self.assertFalse(mentions_review_limits(composed.text))
         # Compose now receives the real verdict, notes and incomplete flag.
         payload = json.loads(seen[0][seen[0].index("{\"pr_numbers_in_order\""):])
@@ -272,7 +282,7 @@ class ComposeSelfCheckTests(unittest.TestCase):
         self.assertTrue(facts["review_incomplete"])
         self.assertEqual(facts["reviewer_notes"], [CUT_SHORT_NOTE])
 
-    def test_self_check_rejects_dropped_finding_link(self) -> None:
+    def test_self_check_appends_dropped_finding_link_instead_of_replacing_reply(self) -> None:
         link = pr_diff_link(REPO, 51974, "litellm/proxy/config_loader.py", 21)
         reply = {"verdict": VERDICT_NEEDS_WORK, "findings": [
             {"path": "litellm/proxy/config_loader.py", "line": 21, "text": "Drop the env vars.", "link": link},
@@ -280,10 +290,13 @@ class ComposeSelfCheckTests(unittest.TestCase):
         with mock.patch.dict(os.environ, NO_KEYS):
             composed = compose_consolidated_review(
                 SimpleNamespace(), self._plan(), [self._make_outcome(reply)],
-                complete_fn=lambda *_a, **_k: "Thank you for the PR! I'd drop the env vars. Happy to take another look!",
+                complete_fn=lambda *_a, **_k: "Thank you for the PR! I'd drop the extra env vars before merging.",
             )
-        self.assertFalse(composed.self_check_passed)
+        self.assertTrue(composed.self_check_passed)
+        self.assertTrue(composed.rewritten)
+        self.assertIn("I'd drop the extra env vars before merging.", composed.text)
         self.assertIn(link, composed.text)
+        self.assertIn("Drop the env vars.", composed.text)
 
 
 class SubmitVerdictCitationTests(unittest.TestCase):
@@ -380,12 +393,11 @@ class SubmitVerdictCitationTests(unittest.TestCase):
         )
         self.assertFalse(out["ready"])
         body = render_verdict_reply(reply)
-        self.assertEqual(
-            body,
-            "Thank you for the PR! I focused on `litellm/router_rust/invoke/streaming.py` and "
-            "`litellm/router_utils/cooldown_handlers.py`, and this still needs another look "
-            "before a maintainer can take it (also waiting on CI approval and bot reviews from greptile and veria).",
-        )
+        self.assertTrue(has_genuine_thank_you(body))
+        self.assertFalse(contains_banned_stock_phrase(body))
+        self.assertIn("`litellm/router_rust/invoke/streaming.py`", body)
+        self.assertIn("`litellm/router_utils/cooldown_handlers.py`", body)
+        self.assertIn("waiting on CI approval and bot reviews from greptile and veria", body)
         self.assertFalse(mentions_review_limits(body))
         self.assertNotIn("didn't spot any code issues", body.lower())
         self.assertNotIn("health.py", body)
@@ -457,7 +469,8 @@ class FindingsCountTests(unittest.TestCase):
         posted = post.call_args_list[0].args[2]["content"]
         self.assertNotIn("looks good", posted.lower())
         self.assertNotIn("didn't spot any code issues", posted.lower())
-        self.assertIn("needs another look", posted)
+        self.assertFalse(contains_banned_stock_phrase(posted))
+        self.assertIn("follow-up pass", posted)
         self.assertIn("waiting on CI approval", posted)
         self.assertEqual(result["status"], "posted")
 

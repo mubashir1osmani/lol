@@ -1115,31 +1115,39 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertNotIn("[blocker]", sample_bullet)
 
         rendered = render_review(verdict, bullets)
-        self.assertTrue(rendered.startswith("Thank you for the PR!"))
+        self.assertIn("thank", rendered.lower())
         self.assertIn("REVIEW_NOTES.md", rendered)
-        self.assertIn("which seem unnecessary", rendered)
-        self.assertIn("Also, here are a couple things I'd want this PR to do better:", rendered)
-        self.assertIn("Happy to take another look once these are in!", rendered)
         low = rendered.lower()
-        for forbidden in ("doesn't meet our standards", "needs work", "[blocker]", "[bug]", "[suggestion]", "[nit]", "rejected"):
+        for forbidden in (
+            "doesn't meet our standards",
+            "needs work",
+            "[blocker]",
+            "[bug]",
+            "[suggestion]",
+            "[nit]",
+            "rejected",
+            "couple things i'd want this pr to do better",
+            "happy to take another look once these are in",
+            "which seem unnecessary",
+        ):
             self.assertNotIn(forbidden, low)
         self.assertNotIn("—", rendered)
 
     def test_maintainer_tone_md_only_and_clean(self) -> None:
-        from aria.pr_review.reviews import render_review
+        from aria.pr_review.reviews import contains_banned_stock_phrase, has_genuine_thank_you, render_review
 
         md_only = render_review(
             VERDICT_NEEDS_WORK,
             ["NOTES.md: contributors should not add or modify .md files in PRs; remove or revert this file."],
         )
-        self.assertTrue(md_only.startswith("Thank you for the PR!"))
+        self.assertTrue(has_genuine_thank_you(md_only))
         self.assertIn("NOTES.md", md_only)
-        self.assertNotIn("Also, here are", md_only)
-        self.assertIn("Happy to take another look once", md_only)
+        self.assertFalse(contains_banned_stock_phrase(md_only))
 
         clean = render_review(VERDICT_LOOKS_GOOD, [])
-        self.assertTrue(clean.startswith("Thank you for the PR!"))
-        self.assertIn("looks good", clean.lower())
+        self.assertTrue(has_genuine_thank_you(clean))
+        self.assertIn("look good", clean.lower())
+        self.assertFalse(contains_banned_stock_phrase(clean))
         self.assertEqual(len(clean.splitlines()), 1)
 
     def test_note_finding_and_forced_submit_never_drop_discovered_findings(self) -> None:
@@ -1322,7 +1330,8 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
                 "already merged",
             ],
         )
-        self.assertTrue(rendered_praise_only.startswith("Thank you for the PR! The root-cause fix looks right to me."))
+        self.assertIn("thank", rendered_praise_only.lower())
+        self.assertIn("The root-cause fix looks right to me.", rendered_praise_only)
         self.assertNotIn("do better", rendered_praise_only.lower())
         self.assertNotIn("\n- ", rendered_praise_only)
         self.assertNotIn("already merged", rendered_praise_only.lower())
@@ -1336,7 +1345,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
                 "github actions awaiting maintainer approval (11 workflow runs action_required: Tests)",
             ],
         )
-        self.assertTrue(rendered_actions_only.startswith("Thank you for the PR!"))
+        self.assertIn("thank", rendered_actions_only.lower())
         self.assertNotIn("everything looks good", rendered_actions_only.lower())
         self.assertNotIn("looks good", rendered_actions_only.lower())
         self.assertNotIn("didn't spot any code issues", rendered_actions_only.lower())
@@ -1353,11 +1362,9 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
                 "litellm/integrations/telemetry.py:42: Accessing llm_router directly breaks standalone SDK callers when llm_router is None. I'd guard on llm_router before calling it.",
             ],
         )
-        self.assertTrue(
-            rendered_praise_plus_finding.startswith(
-                "Thank you for the PR! The root-cause fix looks right to me. Here's one thing I'd want this PR to do better:"
-            )
-        )
+        self.assertIn("thank", rendered_praise_plus_finding.lower())
+        self.assertIn("The root-cause fix looks right to me.", rendered_praise_plus_finding)
+        self.assertNotIn("do better", rendered_praise_plus_finding.lower())
         bullet_lines = [ln for ln in rendered_praise_plus_finding.splitlines() if ln.startswith("- ")]
         self.assertEqual(len(bullet_lines), 1)
         self.assertIn("litellm/integrations/telemetry.py:42:", bullet_lines[0])
@@ -1484,10 +1491,9 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
         self.assertEqual(ctx.verdict_findings, [])
         self.assertGreaterEqual(len(ctx.verdict_reviewer_notes), 3)
         rendered = render_review(ctx.verdict, ctx.verdict_bullets, praise=ctx.verdict_praise)
-        self.assertEqual(
-            rendered,
-            "Thank you for the PR! Everything looks good on my end, happy to pass this along to a maintainer.",
-        )
+        self.assertIn("thank", rendered.lower())
+        self.assertIn("look good", rendered.lower())
+        self.assertNotIn("everything looks good on my end", rendered.lower())
         self.assertNotIn("search_code", rendered)
         self.assertNotIn("couldn't", rendered.lower())
         self.assertNotIn("do better", rendered.lower())
@@ -1546,7 +1552,9 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
 
         self.assertEqual(res["verdict"], VERDICT_BELOW_STANDARDS)
         rendered = render_review(ctx.verdict, ctx.verdict_bullets, praise=ctx.verdict_praise)
-        self.assertTrue(rendered.startswith("Thank you for the PR! The Reco cleanup looks solid. Here's one thing"))
+        self.assertIn("thank", rendered.lower())
+        self.assertIn("The Reco cleanup looks solid.", rendered)
+        self.assertNotIn("do better", rendered.lower())
         self.assertNotIn("Extra second sentence", rendered)
         bullet_lines = [ln for ln in rendered.splitlines() if ln.startswith("- ")]
         self.assertEqual(len(bullet_lines), 1)
@@ -1693,7 +1701,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
             VERDICT_BELOW_STANDARDS,
             ["litellm/proxy/common_utils/http_parsing_utils.py:162: regex scan runs on every response body; only fall back on parse error."],
         )
-        self.assertTrue(rendered.startswith("Thank you for the PR!"))
+        self.assertIn("thank", rendered.lower())
 
 
 if __name__ == "__main__":

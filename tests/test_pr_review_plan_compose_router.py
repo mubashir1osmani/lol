@@ -455,11 +455,12 @@ class EndToEndMultiPrPlanExecuteComposeTests(unittest.TestCase):
                 return (
                     "Great question!\n\n"
                     "<@222000000000000001>\n\n"
-                    "**#54805** - needs work\n"
+                    "**PR #54805**\n"
+                    "Thanks for putting together the Gnani client changes! One timeout fix to land before merge:\n"
                     "- litellm/llms/gnani/client.py:42: root cause is missing request timeout in `GnaniClient.call` — "
                     "pass `timeout=timeout or DEFAULT_REQUEST_TIMEOUT` to `httpx.AsyncClient`.\n\n"
-                    "**#54852** - looks good\n"
-                    "Clean diff and tests cover the retry path.\n\n"
+                    "**PR #54852**\n"
+                    "Thanks for the retry update! Clean diff and tests cover the retry path, looks good to me.\n\n"
                     "I hope this helps! 🎉"
                 )
 
@@ -553,7 +554,7 @@ class EndToEndMultiPrPlanExecuteComposeTests(unittest.TestCase):
             self.assertIn("#54805", reply)
             self.assertIn("#54852", reply)
             self.assertLess(reply.index("#54805"), reply.index("#54852"))
-            self.assertIn("needs work", reply)
+            self.assertNotIn("needs work", reply.lower())
             self.assertIn("looks good", reply)
             self.assertIn("litellm/llms/gnani/client.py:42", reply)
             # Zero AI tells survived!

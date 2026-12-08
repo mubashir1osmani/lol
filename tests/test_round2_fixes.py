@@ -20,7 +20,7 @@ from aria.core.tracing import capture_trace_id
 from aria.pr_review import review_agent, review_examples, review_github
 from aria.pr_review.citations import cite_findings, render_finding_bullet, render_verdict_reply
 from aria.pr_review.review_github import Snapshot, gather_snapshot
-from aria.pr_review.review_planner import ReviewPlan, normalize_lead_in_count
+from aria.pr_review.review_planner import ReviewPlan
 from aria.pr_review.review_recheck import evaluate_recheck_llm
 from aria.pr_review.reviews import (
     VERDICT_LOOKS_GOOD,
@@ -28,6 +28,8 @@ from aria.pr_review.reviews import (
     _format_looks_good_status_reply,
     analyze_pr_files,
     assess_gate,
+    contains_banned_stock_phrase,
+    has_genuine_thank_you,
     is_staff_pr_author,
     resolve_verdict,
     verify_findings,
@@ -310,8 +312,8 @@ class ReviewFixesR1ToR10Tests(unittest.TestCase):
             r"^- \[litellm/proxy/auth\.py:11\]\(https://github\.com/BerriAI/litellm/pull/26103/(?:changes|files)#diff-[0-9a-f]+R11\) ",
         )
 
-    # R6: Lead-in count matches actual bullet count (singular vs plural)
-    def test_r6_lead_in_count_matches_actual_bullet_count(self) -> None:
+    # R6: Stock lead-in phrasing is banned and replaced by model-drafted or minimal neutral prose
+    def test_r6_banned_stock_lead_in_is_rejected_and_never_emitted(self) -> None:
         one_finding_reply = render_verdict_reply(
             {
                 "repository": "BerriAI/litellm",
@@ -328,23 +330,22 @@ class ReviewFixesR1ToR10Tests(unittest.TestCase):
                 ],
             }
         )
-        self.assertIn("Here's one thing", one_finding_reply)
+        self.assertTrue(has_genuine_thank_you(one_finding_reply))
+        self.assertFalse(contains_banned_stock_phrase(one_finding_reply))
+        self.assertIn("Guard missing key before indexing.", one_finding_reply)
 
-        fixed_singular = normalize_lead_in_count(
-            "Thank you for the PR! Here are a couple things I'd want this PR to do better:\n\n"
-            "- [litellm/proxy/x.py:5](https://github.com/BerriAI/litellm/pull/26104/changes#diff-1R5) Guard missing key.\n\n"
-            "Happy to take another look once this is updated!"
+        self.assertTrue(
+            contains_banned_stock_phrase(
+                "Thank you for the PR! Here are a couple things I'd want this PR to do better:\n\n"
+                "- [litellm/proxy/x.py:5](https://github.com/BerriAI/litellm/pull/26104/changes#diff-1R5) Guard missing key."
+            )
         )
-        self.assertRegex(fixed_singular, r"Here(?:'s| is) one thing")
-        self.assertNotIn("couple things", fixed_singular)
-
-        fixed_plural = normalize_lead_in_count(
-            "Thank you for the PR! Here's one thing I'd want this PR to do better:\n\n"
-            "- [litellm/proxy/x.py:5](https://github.com/BerriAI/litellm/pull/26104/changes#diff-1R5) Guard missing key.\n"
-            "- [litellm/proxy/y.py:9](https://github.com/BerriAI/litellm/pull/26104/changes#diff-2R9) Add unit test.\n"
+        self.assertTrue(
+            contains_banned_stock_phrase(
+                "Thank you for the PR! Here's one thing I'd want this PR to do better:\n\n"
+                "- [litellm/proxy/x.py:5](https://github.com/BerriAI/litellm/pull/26104/changes#diff-1R5) Guard missing key."
+            )
         )
-        self.assertIn("Here are a couple things", fixed_plural)
-        self.assertNotIn("one thing", fixed_plural)
 
     # R7: Coverage guard bounces unread zero-finding looks_good once, carries noted_findings, emits checked
     def test_r7_coverage_guard_noted_findings_carryover_and_checked_list(self) -> None:
