@@ -172,7 +172,8 @@ class WeeklyRepostOnceTests(unittest.TestCase):
         content = posted[0][1]["content"]
         self.assertTrue(content.startswith(f"{WEEKLY_HEADER}\n\n"))
         self.assertIn("<@200000000000000001>", content)
-        self.assertIn("[unmatched-contrib](<https://github.com/unmatched-contrib>)", content)
+        self.assertNotIn("unmatched-contrib", content)
+        self.assertNotIn("https://github.com/unmatched-contrib", content)
 
         # SQLite merged_weeks updated for 2026-W49 via repost_once.
         info = store.merged_week_info("BerriAI/litellm", "2026-W49")
@@ -243,9 +244,9 @@ class WeeklyRepostOnceTests(unittest.TestCase):
             since = weekly_lookback_since(st, config.github_repository, moment)
             observed_since.append(since)
             return WeeklyReport(
-                chunks=[f"{WEEKLY_HEADER}\n\n[alice-dev](<https://github.com/alice-dev>) - fix bug"],
-                matched_count=0,
-                skipped_count=1,
+                chunks=[f"{WEEKLY_HEADER}\n\n<@200000000000000001> - fix bug"],
+                matched_count=1,
+                skipped_count=0,
                 since=since,
                 rate_limited=False,
                 contributor_count=1,

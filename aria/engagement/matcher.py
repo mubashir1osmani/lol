@@ -3972,7 +3972,7 @@ def _match_community_contributors_with_diagnostics_impl(
 
         pending.append(group)
 
-    if members is None and (pending or sqlite_resolved_keys):
+    if members is None and (pending or resolved):
         t_members = time.monotonic()
         guild_members, members_source = load_guild_members_with_source(
             guild,
@@ -3988,15 +3988,24 @@ def _match_community_contributors_with_diagnostics_impl(
             time.monotonic() - t_members,
         )
 
-    member_index = _MemberIndex(guild_members)
-    member_by_id = member_index.by_id
+    member_by_id = {m.discord_id: m for m in guild_members}
+    cache_incomplete = guild is not None and not _cache_is_complete(guild, guild_members)
+    guild_membership_known = (members_source == "provided") or (bool(member_by_id) and not cache_incomplete)
 
-    if member_by_id and sqlite_resolved_keys:
-        for login_key in list(sqlite_resolved_keys):
-            group, cid, _method, _conf = resolved[login_key]
+    if guild_membership_known and resolved:
+        for login_key in list(resolved):
+            group, cid, method, _conf = resolved[login_key]
             if cid not in member_by_id:
                 del resolved[login_key]
-                pending.append(group)
+                evidence_by_login.pop(login_key, None)
+                if login_key in sqlite_resolved_keys:
+                    pending.append(group)
+                else:
+                    skip_reason_by_login[login_key] = "not_in_guild"
+                    skip_meta_by_login[login_key] = (
+                        0.0,
+                        f"{method} discord_id={cid} not in guild",
+                    )
 
     ambiguous_candidates: list[CandidatePair] = []
     llm_source = "none"
@@ -4004,7 +4013,6 @@ def _match_community_contributors_with_diagnostics_impl(
     last_response_call_id: str | None = None
     attempt_signatures: dict[str, str] = {}
 
-    cache_incomplete = guild is not None and not _cache_is_complete(guild, guild_members)
     if (
         members is None
         and pending
@@ -4024,10 +4032,10 @@ def _match_community_contributors_with_diagnostics_impl(
                 searched_members[found.discord_id] = found
         if found_via_search:
             guild_members = list(searched_members.values())
-            member_index = _MemberIndex(guild_members)
-            member_by_id = member_index.by_id
+            member_by_id = {m.discord_id: m for m in guild_members}
             members_source = "guild_cache+rest_search" if members_source == "guild_cache" else "rest_search"
 
+    member_index: _MemberIndex | None = None
     enrichment_deferred = 0
     failed_enrichment_logins: set[str] = set()
     if pending and not guild_members:
@@ -4036,6 +4044,7 @@ def _match_community_contributors_with_diagnostics_impl(
             skip_reason_by_login[login_key] = "no_guild_members"
             skip_meta_by_login[login_key] = (0.0, "guild member list empty")
     elif pending and guild_members:
+        member_index = _MemberIndex(guild_members)
         token = getattr(config, "github_token", None) or getattr(config, "github_actor_token", None)
         repository = getattr(config, "github_repository", "") or ""
         org = repository.split("/", 1)[0] if "/" in repository else ""

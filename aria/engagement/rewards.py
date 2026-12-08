@@ -446,17 +446,18 @@ def announce_pending_role_grants(
     now: datetime | None = None,
     limit: int = ROLE_ANNOUNCEMENT_CHUNK_LIMIT,
     post=None,
+    present_member_ids: frozenset[str] | set[str] | None = None,
 ) -> int:
     """Post all unannounced role grants batched into one message (chunked if needed).
 
-    Posts nothing when there are no unannounced grants. Marks each chunk's grants
-    as announced immediately after that chunk succeeds so retries never duplicate.
-    Returns the number of chunks posted.
+    Posts nothing when there are no unannounced grants for current guild members.
+    Marks each chunk's grants as announced immediately after that chunk succeeds
+    so retries never duplicate. Returns the number of chunks posted.
     """
     rows = store.all_unannounced_grants()
+    announced_at = iso(now or datetime.now(UTC))
     if not config.roles_announce_enabled:
         if rows:
-            announced_at = iso(now or datetime.now(UTC))
             by_user: dict[str, list[str]] = {}
             for row in rows:
                 by_user.setdefault(str(row["discord_id"]), []).append(str(row["role_key"]))
@@ -484,10 +485,20 @@ def announce_pending_role_grants(
 
     entries: list[tuple[str, list[str], str]] = []
     for uid, grants in grouped.items():
+        if present_member_ids is not None and uid not in present_member_ids:
+            logging.warning(
+                "Skipping role announcement for discord_id=%s: member is not currently in the guild",
+                uid,
+            )
+            store.mark_grants_announced(uid, [str(grant["role_key"]) for grant in grants], announced_at)
+            continue
         grants.sort(key=lambda grant: _ROLE_ORDER.get(grant["role_key"], len(ROLE_KEYS)))
         names = [grant["role_name"] for grant in grants]
         keys = [grant["role_key"] for grant in grants]
         entries.append((uid, keys, announcement_text(uid, names)))
+
+    if not entries:
+        return 0
 
     chunks: list[tuple[str, list[tuple[str, list[str]]]]] = []
     current_lines: list[str] = []
@@ -512,7 +523,6 @@ def announce_pending_role_grants(
         chunks.append(("\n".join(current_lines), current_items))
 
     sender = post or post_message
-    announced_at = iso(now or datetime.now(UTC))
     posted_chunks = 0
     for content, items in chunks:
         users = [uid for uid, _keys in items]

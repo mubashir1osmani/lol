@@ -233,15 +233,28 @@ def contributor_list(config: Config, state: dict, release_numbers: set[str]) -> 
     return sorted(groups.values(), key=lambda g: g["github_login"].lower())
 
 
-def build_announcements(config: Config, state: dict, contributors: list[dict], preview=False) -> list[dict]:
-    """Use the requested copy; only confirmed mappings are taggable."""
+def build_announcements(
+    config: Config,
+    state: dict,
+    contributors: list[dict],
+    preview: bool = False,
+    *,
+    present_member_ids: frozenset[str] | set[str] | None = None,
+) -> list[dict]:
+    """Use the requested copy; credit only confirmed Discord guild members by mention."""
+    eligible = [
+        person
+        for person in contributors
+        if is_discord_id(str(person.get("discord_id") or ""))
+        and (present_member_ids is None or str(person["discord_id"]) in present_member_ids)
+    ]
+
     def row(person):
-        login, uid = person["github_login"], person["discord_id"]
-        name = f"<@{uid}> ({login})" if uid else f"[{login}](https://github.com/{login})"
+        uid = person["discord_id"]
         numbers = person["pr_numbers"]
         links = [f"[#{n}](https://github.com/{config.github_repository}/pull/{n})" for n in numbers[:15]]
         suffix = f" (+{len(numbers) - 15} more)" if len(numbers) > 15 else ""
-        return f"- {name} - merged " + ", ".join(links) + suffix
+        return f"- <@{uid}> - merged " + ", ".join(links) + suffix
 
     def batch(people):
         content = OPENING + "\n\n" + "\n".join(row(p) for p in people) + "\n\n" + CLOSING
@@ -255,7 +268,7 @@ def build_announcements(config: Config, state: dict, contributors: list[dict], p
                             "flags": 4}}
 
     batches, people = [], []
-    for person in contributors:
+    for person in eligible:
         candidate = batch(people + [person])
         if (len(candidate["payload"]["content"].encode("utf-16-le")) // 2 > 2000
                 or len(candidate["discord_ids"]) > 100):

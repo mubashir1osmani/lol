@@ -1232,6 +1232,7 @@ def poll_merged_prs_for_roles(
                             store,
                             now=moment,
                             limit=announcement_chunk_limit,
+                            present_member_ids=present_member_ids if (guild_members_loaded and (present_member_ids or members is not None)) else None,
                         )
                     except TransientAPIError:
                         pass
@@ -1517,12 +1518,18 @@ def poll_merged_prs_for_roles(
         ) as announce_span:
             announced_chunks = 0
             announce_deferred = False
+            announce_present_ids: frozenset[str] | None = None
+            if config.roles_announce_enabled and pending_before_announce > 0:
+                _gm, loaded_present_ids, _rm = _ensure_guild_members()
+                if loaded_present_ids or members is not None:
+                    announce_present_ids = loaded_present_ids
             try:
                 announced_chunks = announce_pending_role_grants(
                     config,
                     store,
                     now=moment,
                     limit=announcement_chunk_limit,
+                    present_member_ids=announce_present_ids,
                 )
             except TransientAPIError as error:
                 logging.warning("Batched role announcement deferred due to Discord rate limit: %s", error)

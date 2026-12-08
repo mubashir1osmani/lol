@@ -346,7 +346,8 @@ class WeeklyMemoryBoundsTests(unittest.TestCase):
         self.assertEqual(report.skipped_count, 34)
         joined = "\n".join(report.chunks)
         self.assertIn("<@200000000000000000>", joined)
-        self.assertIn("[coauthor-dev-0](<https://github.com/coauthor-dev-0>)", joined)
+        self.assertNotIn("coauthor-dev-0", joined)
+        self.assertNotIn("https://github.com/coauthor-dev-0", joined)
         self.assertLess(peak, 16 * 1024 * 1024, f"full weekly report peak {peak / 1e6:.2f} MB exceeded 16 MB bound")
 
     def test_conditional_cache_evicts_and_stays_bounded(self) -> None:

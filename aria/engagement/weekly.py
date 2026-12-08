@@ -66,7 +66,6 @@ _weekly_last_skip_log: dict[tuple[str, str], str] = {}
 _weekly_repost_attempted: set[tuple[str, str]] = set()
 
 _MENTION_ID = re.compile(r"<@([1-9][0-9]{0,19})>")
-_SAFE_GITHUB_LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$")
 _LEADING_BRACKET_TAG = re.compile(r"^\s*\[[^\]]{1,40}\]\s*")
 _TICKET_PREFIX = re.compile(r"^\s*(?:[A-Z]{2,12}-[0-9]+|GH-[0-9]+|#[0-9]+)\s*[:\-–—]?\s*", re.IGNORECASE)
 _CONVENTIONAL_PREFIX = re.compile(
@@ -706,25 +705,11 @@ def chunk_mention_user_ids(chunk: str) -> list[str]:
     return ordered
 
 
-def _safe_github_label(login: str) -> str:
-    """Format an unmatched GitHub login safely without triggering Discord mentions or embeds."""
-    raw = (login or "").strip()
-    if not raw:
-        return ""
-    if _SAFE_GITHUB_LOGIN.fullmatch(raw):
-        return f"[{raw}](<https://github.com/{raw}>)"
-    cleaned = discord_safe(redact_secrets(raw))
-    cleaned = _DISALLOWED_MENTIONS.sub("", cleaned)
-    cleaned = cleaned.replace("@", "@\u200b")
-    cleaned = re.sub(r"[\r\n<>[\]()]+", " ", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
-
-
 def _contributor_label(group: dict) -> str:
     discord_id = group.get("discord_id")
     if discord_id and is_discord_id(str(discord_id)):
         return f"<@{discord_id}>"
-    return _safe_github_label(str(group.get("login") or ""))
+    return ""
 
 
 def _pull_entry(pull: dict, summaries: dict[int, str] | None = None) -> str:
@@ -749,7 +734,7 @@ def _contributor_lines(
     """Render one line per contributor, splitting only if a single line exceeds ``limit``."""
     label = _contributor_label(group)
     if not label:
-        raise ValueError("Weekly contributor lines require a Discord user ID or GitHub login")
+        raise ValueError("Weekly contributor lines require a resolved Discord user ID")
     badge = " 🎉" if group.get("first_time") else ""
     prefix = f"{label}{badge} - "
     entries = [_pull_entry(pull, summaries) for pull in group.get("pulls", ())]
@@ -808,11 +793,15 @@ def weekly_chunks(
     summaries: dict[int, str] | None = None,
     issues_url: str | None = None,
 ) -> list[str]:
-    """Render the weekly thank-you post, splitting cleanly only when over ``limit``."""
+    """Render the weekly thank-you post, crediting only Discord-matched members."""
     start = since.date().isoformat()
-    credited = [group for group in groups if _contributor_label(group) and group.get("pulls")]
+    credited = [
+        group
+        for group in groups
+        if _contributor_label(group) and group.get("pulls")
+    ]
     if not credited:
-        empty = f"no community pull requests merged since {start}."
+        empty = f"no discord-matched community pull requests merged since {start}."
         if note:
             empty = f"{empty}\n\n{note}"
         return [empty[:limit]]
@@ -831,21 +820,29 @@ def weekly_chunks(
 
     chunks: list[str] = []
     current = WEEKLY_HEADER
+    current_mentions: set[str] = set()
     first_in_chunk = True
 
     for line in rendered_lines:
+        line_mentions = {match.group(1) for match in _MENTION_ID.finditer(line)}
         sep = "\n\n" if (not chunks and first_in_chunk) else "\n"
         candidate = f"{current}{sep}{line}" if current else line
-        if _utf16_len(candidate) <= limit:
+        if (
+            _utf16_len(candidate) <= limit
+            and len(current_mentions | line_mentions) <= 100
+        ):
             current = candidate
+            current_mentions |= line_mentions
             first_in_chunk = False
             continue
         if current:
             chunks.append(current)
         if max_chunks is not None and len(chunks) >= max_chunks:
             current = ""
+            current_mentions = set()
             break
         current = line
+        current_mentions = set(line_mentions)
         first_in_chunk = False
 
     if current:
@@ -1220,28 +1217,16 @@ def build_weekly_report(
         deadline=deadline,
         org_members=org_members,
     )
-    matched_by_login = {
-        group["login"].strip().casefold(): group
-        for group in matched
-    }
-    credited_groups: list[dict] = []
-    for group in raw_groups:
-        login_key = group["login"].strip().casefold()
-        if login_key in matched_by_login:
-            credited_groups.append(matched_by_login[login_key])
-        else:
-            credited_groups.append({**group, "discord_id": None})
-    if credited_groups and not rate_limited:
-        credited_groups = _mark_first_time_contributors(
-            credited_groups,
+    if matched and not rate_limited:
+        matched = _mark_first_time_contributors(
+            matched,
             config.github_repository,
             token,
             deadline=(deadline - 10.0) if deadline is not None else None,
         )
     logging.info(
-        "Weekly merge summary: %d contributors credited (%d matched in Discord, %d credited by GitHub login) "
+        "Weekly merge summary: %d contributors matched in Discord, %d unmatched skipped "
         "(matched=%d/%d, elapsed=%.2fs, members=%d, source=%s, llm=%s)",
-        len(credited_groups),
         len(matched),
         skipped,
         len(matched),
@@ -1254,21 +1239,21 @@ def build_weekly_report(
     summaries = (
         summarize_pr_titles(
             config,
-            credited_groups,
+            matched,
             summarizer=title_summarizer,
             deadline=deadline,
             previous_response_id=diagnostics.last_response_id,
             previous_call_id=diagnostics.last_response_call_id,
         )
-        if credited_groups
+        if matched
         else {}
     )
-    issues_url = good_first_issue_url(config.github_repository, token) if credited_groups else ""
+    issues_url = good_first_issue_url(config.github_repository, token) if matched else ""
     note = ""
     if rate_limited:
         note = "(stopped early because of github search rate limits; set GITHUB_TOKEN for higher limits.)"
     chunks = weekly_chunks(
-        credited_groups,
+        matched,
         since=window_since,
         limit=limit,
         max_chunks=max_chunks,
@@ -1277,10 +1262,10 @@ def build_weekly_report(
         issues_url=issues_url,
     )
     logging.info(
-        "Weekly report: built %d chunks (%d contributors, %d discord-matched) in %.2fs total",
+        "Weekly report: built %d chunks (%d discord-matched of %d community contributors) in %.2fs total",
         len(chunks),
-        len(credited_groups),
         len(matched),
+        len(raw_groups),
         time.monotonic() - t_start,
     )
     return WeeklyReport(
@@ -1292,7 +1277,7 @@ def build_weekly_report(
         match_details=tuple(details),
         issues_url=issues_url,
         diagnostics=diagnostics,
-        contributor_count=len(credited_groups),
+        contributor_count=len(raw_groups),
     )
 
 
@@ -1849,37 +1834,33 @@ def _post_weekly_locked(
         )
         return None
 
-    if report.total_contributors == 0:
+    if report.matched_count == 0:
         diag = report.diagnostics.summary_line() if report.diagnostics is not None else ""
         if not force:
             with _weekly_state_lock:
                 _weekly_retry_after[(repo.lower(), key)] = clock() + WEEKLY_ZERO_MATCH_RETRY_SECONDS
-        logging.warning(
-            "Weekly merge summary skipped for %s: 0 community contributors %s "
-            "(week left unmarked in SQLite; will retry in %ds)",
-            key,
-            diag,
-            int(WEEKLY_ZERO_MATCH_RETRY_SECONDS),
-        )
-        return None
-
-    if (
-        (not force or defer_on_incomplete)
-        and report.matched_count == 0
-        and report.diagnostics is not None
-        and report.diagnostics.member_count == 0
-    ):
-        diag = report.diagnostics.summary_line()
-        if not force:
-            with _weekly_state_lock:
-                _weekly_retry_after[(repo.lower(), key)] = clock() + WEEKLY_ZERO_MATCH_RETRY_SECONDS
-        logging.warning(
-            "Weekly merge summary deferred for %s: Discord guild member list unavailable %s "
-            "(week left unmarked in SQLite; will retry in %ds)",
-            key,
-            diag,
-            int(WEEKLY_ZERO_MATCH_RETRY_SECONDS),
-        )
+        if (
+            report.total_contributors > 0
+            and report.diagnostics is not None
+            and report.diagnostics.member_count == 0
+        ):
+            logging.warning(
+                "Weekly merge summary deferred for %s: Discord guild member list unavailable %s "
+                "(week left unmarked in SQLite; will retry in %ds)",
+                key,
+                diag,
+                int(WEEKLY_ZERO_MATCH_RETRY_SECONDS),
+            )
+        else:
+            logging.warning(
+                "Weekly merge summary skipped for %s: 0 discord-matched contributors "
+                "(%d total community contributors) %s "
+                "(week left unmarked in SQLite; will retry in %ds)",
+                key,
+                report.total_contributors,
+                diag,
+                int(WEEKLY_ZERO_MATCH_RETRY_SECONDS),
+            )
         return None
 
     with _weekly_state_lock:
