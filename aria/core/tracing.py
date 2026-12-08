@@ -103,6 +103,9 @@ _ACTIVE_SESSION_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
 _ACTIVE_USER_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
     "contributor_bot_active_user_id", default=""
 )
+_CAPTURED_TRACE_IDS: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "contributor_bot_captured_trace_ids", default=None
+)
 
 
 def _is_snowflake(value: object) -> bool:
@@ -609,6 +612,7 @@ def configure_litellm_tracing(env: Mapping[str, str] | None = None) -> bool:
 
         if env is None:
             os.environ.setdefault("OTEL_SERVICE_NAME", _DEFAULT_SERVICE_NAME)
+            os.environ.setdefault("OTEL_ATTRIBUTE_COUNT_LIMIT", "512")
 
         existing = getattr(litellm, "callbacks", None)
         if not existing:
@@ -1047,6 +1051,7 @@ def agent_span(
         with root_cm as span:
             _ensure_session_span_processor()
             _register_trace_session(span, sid)
+            _record_captured_trace_id(span)
             handle = _SpanHandle(span, sid)
             agent_handle_token = _ACTIVE_AGENT_SPAN_HANDLE.set(handle)
             handle_token = _ACTIVE_SPAN_HANDLE.set(handle)
@@ -1179,6 +1184,31 @@ def current_trace_context() -> tuple[str, str]:
         else ""
     )
     return trace_hex, span_hex
+
+
+def _record_captured_trace_id(span) -> None:
+    sink = _CAPTURED_TRACE_IDS.get()
+    if sink is None:
+        return
+    tid = _span_trace_id(span)
+    if tid is not None:
+        trace_hex = f"{tid:032x}"
+        if trace_hex not in sink:
+            sink.append(trace_hex)
+
+
+@contextmanager
+def capture_trace_id() -> Iterator[list[str]]:
+    """Capture 32-char hex OTel trace IDs started within this block (e.g. for Lens eval responses)."""
+    captured: list[str] = []
+    existing_trace_id, _ = current_trace_context()
+    if existing_trace_id:
+        captured.append(existing_trace_id)
+    token = _CAPTURED_TRACE_IDS.set(captured)
+    try:
+        yield captured
+    finally:
+        _CAPTURED_TRACE_IDS.reset(token)
 
 
 @contextmanager
