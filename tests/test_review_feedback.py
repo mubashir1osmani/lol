@@ -1224,7 +1224,7 @@ class PostedReviewTraceCaptureTests(unittest.TestCase):
         )
         self.assertEqual(case["id"], "tr-56004-a087a7fc5f75")
         self.assertEqual(case["expected"], "")
-        self.assertTrue(case["included"])
+        self.assertFalse(case["included"])
         self.assertEqual(case["source"]["trace_id"], "a087a7fc5f758a54e481dab39552ab7e")
         self.assertEqual(case["source"]["span_id"], "1234567890abcdef")
         self.assertNotIn("ghp_1234567890", case["reply"])
@@ -1233,13 +1233,41 @@ class PostedReviewTraceCaptureTests(unittest.TestCase):
         self.assertTrue(is_feedback_case(case))
         # Unlabelled trace cases are NOT injected as few-shot ground-truth examples.
         self.assertEqual(parse_dataset_cases({"cases": [case]}), ())
-        # Once a human labels `expected` in Lens, review_examples picks it up.
-        labelled = dict(case, expected="Needs work: remove bare cast(str, ...) calls.")
+        # Once an expected outcome is supplied, build_posted_review_trace_case sets included=True.
+        labelled = build_posted_review_trace_case(
+            pr_number=56004,
+            repository="BerriAI/litellm",
+            posted_body="Thank you for the PR! Here are some things that can be done differently:",
+            verdict="needs work",
+            title="fix: compression test",
+            head_sha="a" * 40,
+            files=[{"filename": "tests/unit/compression/test_compress.py", "patch": "@@ -270,1 +270,2 @@\n+a = cast(str, x)\n"}],
+            model_used="anthropic/claude-opus-5-5",
+            trace_id="a087a7fc5f758a54e481dab39552ab7e",
+            span_id="1234567890abcdef",
+            expected="Needs work: remove bare cast(str, ...) calls.",
+        )
+        self.assertTrue(labelled["included"])
         self.assertEqual(len(parse_dataset_cases({"cases": [labelled]})), 1)
 
-        # Capture end-to-end with existing LENS_URL + LENS_ADMIN_TOKEN (no new env var).
+        # Capture requires a non-empty expected outcome before saving or flushing.
         server = _FakeLensServer(revision=19)
+        initial_case_count = len(server.cases)
         with mock.patch.dict(os.environ, {"LENS_URL": LENS_URL, "LENS_ADMIN_TOKEN": LENS_TOKEN}):
+            skipped_unlabelled = capture_posted_review_trace(
+                self.store,
+                pr_number=56004,
+                posted_body="Thank you for the PR! Here are some things that can be done differently:",
+                verdict="needs work",
+                trace_id="a087a7fc5f758a54e481dab39552ab7e",
+                span_id="1234567890abcdef",
+                opener=server.opener,
+            )
+            self.assertTrue(skipped_unlabelled["skipped"])
+            self.assertEqual(skipped_unlabelled["reason"], "missing_expected")
+            self.assertEqual(self.store.pending_feedback_cases(), [])
+            self.assertEqual(len(server.cases), initial_case_count)
+
             res = capture_posted_review_trace(
                 self.store,
                 pr_number=56004,
@@ -1250,6 +1278,7 @@ class PostedReviewTraceCaptureTests(unittest.TestCase):
                 model_used="anthropic/claude-opus-5-5",
                 trace_id="a087a7fc5f758a54e481dab39552ab7e",
                 span_id="1234567890abcdef",
+                expected="Needs work: remove bare cast(str, ...) calls.",
                 opener=server.opener,
             )
             # Duplicate capture for same PR + trace_id is deduped cleanly.
@@ -1260,11 +1289,13 @@ class PostedReviewTraceCaptureTests(unittest.TestCase):
                 verdict="needs work",
                 trace_id="a087a7fc5f758a54e481dab39552ab7e",
                 span_id="1234567890abcdef",
+                expected="Needs work: remove bare cast(str, ...) calls.",
                 opener=server.opener,
             )
         self.assertTrue(res["ok"])
         self.assertEqual(res["revision"], 20)
         self.assertEqual(server.cases[-1]["id"], "tr-56004-a087a7fc5f75")
+        self.assertTrue(server.cases[-1]["included"])
         self.assertEqual(server.cases[-1]["source"]["trace_id"], "a087a7fc5f758a54e481dab39552ab7e")
         self.assertTrue(res_dup["ok"])
         matching = [c for c in server.cases if c.get("id") == "tr-56004-a087a7fc5f75"]

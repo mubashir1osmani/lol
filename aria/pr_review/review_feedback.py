@@ -562,6 +562,20 @@ def merge_dataset_cases(
         seen_keys.add(key)
         new_outcome = OUTCOME_CASE_ID_RE.match(str(raw.get("id") or ""))
         if new_outcome:
+            outcome_expected = str(raw.get("expected") or "").strip()
+            outcome_pr = int(new_outcome.group(1))
+            # If unlabelled trace case(s) exist for this PR, fill their expected field in place
+            # instead of appending a duplicate oc-<pr>-* case.
+            if outcome_expected:
+                filled_trace = False
+                for existing_item in merged:
+                    if _is_unlabelled_trace_case(existing_item) and extract_case_pr_number(existing_item) == outcome_pr:
+                        existing_item["expected"] = outcome_expected
+                        existing_item["included"] = bool(raw.get("included", True))
+                        filled_trace = True
+                if filled_trace:
+                    added += 1
+                    continue
             # The latest real outcome wins: drop an earlier outcome case for the same PR
             # (for example ``merged_clean`` once the PR is later reverted). Seed and
             # maintainer cases are never touched.
@@ -931,6 +945,19 @@ def record_and_flush_feedback(
             "queued": False,
             "flushed": 0,
             "reason": "unconfigured",
+        }
+
+    if (
+        source == "posted_review_trace"
+        or TRACE_CASE_ID_RE.match(str(case.get("id") or ""))
+        or OUTCOME_CASE_ID_RE.match(str(case.get("id") or ""))
+    ) and not str(case.get("expected") or "").strip():
+        return {
+            "ok": False,
+            "skipped": True,
+            "queued": False,
+            "flushed": 0,
+            "reason": "missing_expected",
         }
 
     key = case_dedupe_key(case)
@@ -1861,11 +1888,13 @@ def build_posted_review_trace_case(
     trace_id: str = "",
     span_id: str = "",
     posted_message_id: str = "",
+    expected: str = "",
 ) -> dict[str, object]:
     """Build a sanitized, Lens-native dataset case for a finished posted PR review trace.
 
-    Leaves ``expected`` empty so ``review_examples`` does not inject unlabelled bot output
-    into future prompts until a maintainer labels it in Lens.
+    Marks ``included: False`` whenever ``expected`` is empty so unlabelled bot output
+    is never scored as an active eval case or injected as ground truth until an expected
+    outcome is supplied.
     """
     file_paths: list[str] = []
     hunk_parts: list[str] = []
@@ -1893,6 +1922,7 @@ def build_posted_review_trace_case(
         reviewed_sha=head_sha,
     )
     clean_reply = sanitize_feedback_text(posted_body)[:2400]
+    clean_expected = sanitize_feedback_text(expected)[:2400].strip()
     clean_trace_id = (trace_id or "").strip().lower()
     if not _HEX_ID_RE.match(clean_trace_id):
         clean_trace_id = ""
@@ -1911,8 +1941,8 @@ def build_posted_review_trace_case(
         "messages": [{"role": "user", "content": input_text, "name": "", "tool_calls": []}],
         "reply": clean_reply,
         "tool_calls": [],
-        "expected": "",
-        "included": True,
+        "expected": clean_expected,
+        "included": bool(clean_expected),
         "source": {
             "trace_id": clean_trace_id,
             "trace_ref": clean_trace_id,
@@ -1938,6 +1968,7 @@ def capture_posted_review_trace(
     trace_id: str | None = None,
     span_id: str | None = None,
     posted_message_id: str = "",
+    expected: str = "",
     now: datetime | None = None,
     lens_url: str | None = None,
     admin_token: str | None = None,
@@ -1948,13 +1979,17 @@ def capture_posted_review_trace(
 ) -> dict[str, object]:
     """Queue and flush a finished posted PR review trace to Lens ``aria-pr-review-cases``.
 
-    Uses existing ``LENS_URL`` and ``LENS_ADMIN_TOKEN`` (no new env vars). Skips silently
-    when Lens feedback is unconfigured and fails open on all errors.
+    Requires a non-empty ``expected`` outcome before persisting or uploading so unlabelled
+    traces never land in the eval dataset without ground truth. Skips silently when Lens
+    feedback is unconfigured and fails open on all errors.
     """
     if not is_lens_feedback_configured(lens_url=lens_url, admin_token=admin_token):
         return {"ok": False, "skipped": True, "queued": False, "flushed": 0, "reason": "unconfigured"}
     if not isinstance(pr_number, int) or pr_number <= 0 or not (posted_body or "").strip():
         return {"ok": False, "skipped": True, "queued": False, "flushed": 0, "reason": "empty"}
+    clean_expected = sanitize_feedback_text(expected).strip()
+    if not clean_expected:
+        return {"ok": False, "skipped": True, "queued": False, "flushed": 0, "reason": "missing_expected"}
 
     resolved_trace_id = trace_id
     resolved_span_id = span_id
@@ -1979,6 +2014,7 @@ def capture_posted_review_trace(
         trace_id=resolved_trace_id or "",
         span_id=resolved_span_id or "",
         posted_message_id=posted_message_id,
+        expected=clean_expected,
     )
     return record_and_flush_feedback(
         store,

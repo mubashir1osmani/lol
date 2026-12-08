@@ -476,6 +476,37 @@ def score_needs_work_cites_changed_line(
     return False, "needs-work must cite at least one changed line"
 
 
+def score_verdict_text_agreement(
+    verdict: str,
+    reply_text: str,
+    *,
+    findings: list[dict] | tuple[dict, ...] = (),
+    status_notes: list[str] | tuple[str, ...] = (),
+    review_incomplete: bool = False,
+    code_verdict: str = "",
+) -> tuple[bool, str]:
+    """Deterministic scorer: headline verdict and rendered contributor reply must agree."""
+    from aria.pr_review.citations import APPROVAL_PHRASES_RE, _FULL_APPROVAL_RE
+
+    norm_verdict = normalize_verdict(verdict) or ""
+    body = (reply_text or "").strip()
+    if not body:
+        return False, "empty review reply"
+    if norm_verdict in {VERDICT_NEEDS_WORK, VERDICT_BELOW_STANDARDS}:
+        if APPROVAL_PHRASES_RE.search(body):
+            return False, f"reply uses approval language for {norm_verdict!r} verdict"
+        if not review_incomplete and not findings and normalize_verdict(code_verdict) != VERDICT_LOOKS_GOOD:
+            return False, f"{norm_verdict!r} verdict has no findings"
+        return True, ""
+    if norm_verdict == VERDICT_LOOKS_GOOD:
+        if status_notes and _FULL_APPROVAL_RE.search(body):
+            return False, "looks-good reply with status_notes must not claim full approval / ready for maintainer"
+        if "needs work" in body.lower() or "doesn't meet our standards" in body.lower():
+            return False, "looks-good reply contains non-approved verdict label"
+        return True, ""
+    return True, ""
+
+
 def score_eval_case(
     case: EvalCase,
     findings: list[dict] | tuple[dict, ...],
