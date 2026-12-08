@@ -274,7 +274,7 @@ def _capture_posted_review_trace_if_configured(
     model_used: str = "",
     posted_message_id: str = "",
 ) -> None:
-    """Capture a finished posted PR review trace into Lens dataset ``aria-pr-review-cases`` (fail-open)."""
+    """Capture a finished posted PR review trace into the Lens training dataset ``aria-train`` (fail-open)."""
     if getattr(config, "review_dry_run", False):
         return
     try:

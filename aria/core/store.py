@@ -403,6 +403,25 @@ CREATE TABLE IF NOT EXISTS eval_idempotency (
 CREATE INDEX IF NOT EXISTS eval_idempotency_created_at
     ON eval_idempotency (created_at);
 
+CREATE TABLE IF NOT EXISTS lessons (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    path_glob TEXT NOT NULL DEFAULT '',
+    rule TEXT NOT NULL,
+    evidence TEXT NOT NULL DEFAULT '[]',
+    source_pr TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'candidate',
+    created_at TEXT NOT NULL,
+    promoted_at TEXT NOT NULL DEFAULT '',
+    eval_baseline TEXT NOT NULL DEFAULT '',
+    eval_candidate TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 1,
+    retired_at TEXT NOT NULL DEFAULT '',
+    retired_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_lessons_status_scope
+    ON lessons (status, scope, promoted_at DESC, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS insights_daily (
     guild_id TEXT NOT NULL,
     day TEXT NOT NULL,
@@ -3889,6 +3908,181 @@ class Store:
                     (int(max_entries),),
                 )
 
+    def count_live_lessons(self) -> int:
+        """Count candidate + active lessons (retired rows are kept for rollback)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM lessons WHERE status IN ('candidate', 'active')"
+            ).fetchone()
+            return int(row["n"]) if row is not None else 0
+
+    def create_lesson(
+        self,
+        *,
+        lesson_id: str,
+        scope: str,
+        rule: str,
+        evidence: list[dict],
+        source_pr: str = "",
+        path_glob: str = "",
+        status: str = "candidate",
+        created_at: str = "",
+        version: int = 1,
+        max_live_rows: int = 200,
+    ) -> dict:
+        """Insert a candidate (or explicitly specified) lesson row with hard size/cap checks."""
+        clean_id = (lesson_id or "").strip()
+        clean_scope = (scope or "").strip().lower()
+        clean_rule = (rule or "").strip()
+        clean_status = (status or "candidate").strip().lower()
+        if not clean_id:
+            raise ValueError("lesson_id is required")
+        if clean_scope not in {"review", "support", "recheck", "planner"}:
+            raise ValueError(f"invalid lesson scope: {scope!r}")
+        if not clean_rule or len(clean_rule) > 300:
+            raise ValueError("lesson rule must be 1..300 characters")
+        if clean_status not in {"candidate", "active", "retired"}:
+            raise ValueError(f"invalid lesson status: {status!r}")
+        ts = (created_at or "").strip() or iso(datetime.now(UTC))
+        ev_json = json.dumps(list(evidence or ()), ensure_ascii=False)
+        with self._lock, self._conn:
+            if clean_status in {"candidate", "active"} and max_live_rows > 0:
+                existing = self._conn.execute(
+                    "SELECT status FROM lessons WHERE id = ?",
+                    (clean_id,),
+                ).fetchone()
+                is_new_live = existing is None or str(existing["status"]) not in {"candidate", "active"}
+                if is_new_live:
+                    count_row = self._conn.execute(
+                        "SELECT COUNT(*) AS n FROM lessons WHERE status IN ('candidate', 'active')"
+                    ).fetchone()
+                    live_count = int(count_row["n"]) if count_row is not None else 0
+                    if live_count >= max_live_rows:
+                        raise ValueError(f"lesson live cap reached ({max_live_rows})")
+            self._conn.execute(
+                """
+                INSERT INTO lessons (
+                    id, scope, path_glob, rule, evidence, source_pr, status,
+                    created_at, promoted_at, eval_baseline, eval_candidate, version,
+                    retired_at, retired_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?, '', '')
+                """,
+                (
+                    clean_id,
+                    clean_scope,
+                    (path_glob or "").strip(),
+                    clean_rule,
+                    ev_json,
+                    (source_pr or "").strip(),
+                    clean_status,
+                    ts,
+                    max(1, int(version)),
+                ),
+            )
+        return self.get_lesson(clean_id) or {}
+
+    def get_lesson(self, lesson_id: str) -> dict | None:
+        clean_id = (lesson_id or "").strip()
+        if not clean_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM lessons WHERE id = ?",
+                (clean_id,),
+            ).fetchone()
+            return _lesson_dict(row) if row is not None else None
+
+    def list_lessons(
+        self,
+        *,
+        status: str | None = None,
+        scope: str | None = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status.strip().lower())
+        if scope:
+            clauses.append("scope = ?")
+            params.append(scope.strip().lower())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            f"SELECT * FROM lessons {where} "
+            "ORDER BY CASE WHEN promoted_at != '' THEN promoted_at ELSE created_at END DESC, created_at DESC "
+            "LIMIT ?"
+        )
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+            return [_lesson_dict(row) for row in rows]
+
+    def promote_lesson(
+        self,
+        lesson_id: str,
+        *,
+        eval_baseline: dict | str,
+        eval_candidate: dict | str,
+        promoted_at: str = "",
+    ) -> dict | None:
+        clean_id = (lesson_id or "").strip()
+        if not clean_id:
+            return None
+        ts = (promoted_at or "").strip() or iso(datetime.now(UTC))
+        base_str = eval_baseline if isinstance(eval_baseline, str) else json.dumps(eval_baseline, ensure_ascii=False)
+        cand_str = eval_candidate if isinstance(eval_candidate, str) else json.dumps(eval_candidate, ensure_ascii=False)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE lessons
+                SET status = 'active',
+                    promoted_at = ?,
+                    eval_baseline = ?,
+                    eval_candidate = ?,
+                    version = version + 1,
+                    retired_at = '',
+                    retired_reason = ''
+                WHERE id = ?
+                """,
+                (ts, base_str, cand_str, clean_id),
+            )
+        return self.get_lesson(clean_id)
+
+    def retire_lesson(
+        self,
+        lesson_id: str,
+        *,
+        reason: str = "",
+        retired_at: str = "",
+    ) -> dict | None:
+        """Retire a lesson while keeping its row in SQLite for rollback and audit."""
+        clean_id = (lesson_id or "").strip()
+        if not clean_id:
+            return None
+        ts = (retired_at or "").strip() or iso(datetime.now(UTC))
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE lessons
+                SET status = 'retired',
+                    retired_at = ?,
+                    retired_reason = ?
+                WHERE id = ?
+                """,
+                (ts, (reason or "").strip()[:300], clean_id),
+            )
+        return self.get_lesson(clean_id)
+
+    def rollback_lesson(self, lesson_id: str, *, reason: str = "rollback") -> dict | None:
+        """Rollback an active lesson back to retired (or restore a retired lesson to candidate)."""
+        row = self.get_lesson(lesson_id)
+        if row is None:
+            return None
+        if row["status"] == "active":
+            return self.retire_lesson(lesson_id, reason=reason)
+        return row
+
     @staticmethod
     def _review_key(repository: str, number: int) -> None:
         if not _REPO.fullmatch(repository) or not isinstance(number, int) or number <= 0:
@@ -3923,6 +4117,30 @@ def normalize_claim_name(raw: object) -> str:
             continue
         raise ValueError("Claim name has unsupported characters")
     return text
+
+
+def _lesson_dict(row: sqlite3.Row) -> dict:
+    raw_ev = row["evidence"]
+    try:
+        evidence = json.loads(raw_ev) if raw_ev else []
+    except json.JSONDecodeError:
+        evidence = []
+    return {
+        "id": row["id"],
+        "scope": row["scope"],
+        "path_glob": row["path_glob"],
+        "rule": row["rule"],
+        "evidence": evidence if isinstance(evidence, list) else [],
+        "source_pr": row["source_pr"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "promoted_at": row["promoted_at"],
+        "eval_baseline": row["eval_baseline"],
+        "eval_candidate": row["eval_candidate"],
+        "version": int(row["version"] or 1),
+        "retired_at": row["retired_at"],
+        "retired_reason": row["retired_reason"],
+    }
 
 
 def _pull_dict(row: sqlite3.Row) -> dict:

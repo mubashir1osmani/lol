@@ -15,8 +15,8 @@ read-only GitHub PR activity:
 * No human comments or contributor follow-up yet -> ``pending`` (not labelled)
 
 Bot comments (including Aria's own and other review/CI bots) are ignored. Cases carry
-``[source: outcome-auto ...]`` and reuse ``oc-<pr>-<outcome>`` IDs in the Lens dataset
-``aria-pr-review-cases``. Delivery reuses the durable SQLite ``feedback_queue`` +
+``[source: outcome-auto ...]`` and reuse ``oc-<pr>-<outcome>`` IDs in the separate Lens training dataset
+``aria-train`` (never mutating the pinned eval dataset ``aria-pr-review-cases``). Delivery reuses the durable SQLite ``feedback_queue`` +
 ``flush_feedback_queue`` path, so Lens outages never lose a case.
 """
 
