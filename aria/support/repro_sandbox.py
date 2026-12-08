@@ -470,7 +470,7 @@ def _read_proc_tree_rss_mb(root_pid: int) -> float:
     return total
 
 
-def _make_preexec_limits(*, cpu_seconds: int, memory_mb: int) -> Any:
+def _make_preexec_limits(*, cpu_seconds: int, memory_mb: int, fsize_mb: int = 32) -> Any:
     def _apply() -> None:
         os.setsid()
         if resource is None:
@@ -480,9 +480,10 @@ def _make_preexec_limits(*, cpu_seconds: int, memory_mb: int) -> Any:
             resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
         except (OSError, ValueError):
             pass
-        # Cap file writes (32 MiB) and open descriptors (256).
+        # Cap file writes (default 32 MiB for user scripts; larger only for pip install) and open descriptors (256).
+        fsize_bytes = max(1, int(fsize_mb)) * 1024 * 1024
         try:
-            resource.setrlimit(resource.RLIMIT_FSIZE, (32 * 1024 * 1024, 32 * 1024 * 1024))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (fsize_bytes, fsize_bytes))
         except (OSError, ValueError):
             pass
         try:
@@ -524,6 +525,7 @@ def _run_bounded_subprocess(
     timeout_seconds: float,
     memory_limit_mb: int,
     cpu_seconds: int,
+    fsize_mb: int = 32,
 ) -> tuple[int | None, str, str, float, bool, bool]:
     """Execute one bounded child command.
 
@@ -536,7 +538,11 @@ def _run_bounded_subprocess(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        preexec_fn=_make_preexec_limits(cpu_seconds=cpu_seconds, memory_mb=memory_limit_mb),
+        preexec_fn=_make_preexec_limits(
+            cpu_seconds=cpu_seconds,
+            memory_mb=memory_limit_mb,
+            fsize_mb=fsize_mb,
+        ),
     )
 
     peak_rss = [0.0]
@@ -711,6 +717,7 @@ def _prepare_subprocess_python(
         timeout_seconds=max(30.0, timeout_seconds),
         memory_limit_mb=max(memory_limit_mb, 384),
         cpu_seconds=60,
+        fsize_mb=512,
     )
     if rc != 0 or timed_out or oom:
         return sys.executable, installed or requested_version, f"pip install {pkg_spec} failed: {err[:240]}"
