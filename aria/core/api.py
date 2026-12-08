@@ -716,6 +716,13 @@ def github_get_json(
         max_retry_delay=max_retry_delay,
     )
     if status != 200:
+        snippet = ""
+        if body:
+            raw_text = body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else str(body)
+            snippet = " ".join(raw_text.split())[:300]
+        if snippet:
+            logging.warning("GitHub GET %s returned HTTP %s: %s", urlsplit(url).path, status, snippet)
+            raise RuntimeError(f"GitHub returned HTTP {status}: {snippet}")
         raise RuntimeError(f"GitHub returned HTTP {status}")
     if pace:
         wait_for_github_budget(headers)

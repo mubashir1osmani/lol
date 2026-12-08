@@ -501,37 +501,39 @@ class FailOpenAndCacheTests(unittest.TestCase):
             return _FakeHTTPResponse(payload)
 
         cache = ReviewExampleCache(ttl_seconds=3600.0, clock=lambda: now[0])
-        first = cache.get(
-            lens_url="https://lens-f7cz.onrender.com/",
-            admin_token="tok-abc",
-            opener=fake_opener,
-        )
-        self.assertGreater(len(first), 0)
-        self.assertEqual(len(seen_requests), 1)
-        self.assertEqual(
-            seen_requests[0][0],
-            f"https://lens-f7cz.onrender.com/lens/admin/datasets/{DEFAULT_DATASET_ID}",
-        )
-        self.assertEqual(seen_requests[0][1], "Bearer tok-abc")
+        train_ds_id = "train-dataset-1111"
+        with mock.patch.dict(os.environ, {"LENS_TRAIN_DATASET_ID": train_ds_id}):
+            first = cache.get(
+                lens_url="https://lens-f7cz.onrender.com/",
+                admin_token="tok-abc",
+                opener=fake_opener,
+            )
+            self.assertGreater(len(first), 0)
+            self.assertEqual(len(seen_requests), 1)
+            self.assertEqual(
+                seen_requests[0][0],
+                f"https://lens-f7cz.onrender.com/lens/admin/datasets/{train_ds_id}",
+            )
+            self.assertEqual(seen_requests[0][1], "Bearer tok-abc")
 
-        # Within 1h TTL -> served from memory cache without another HTTP call.
-        now[0] += 1800.0
-        second = cache.get(
-            lens_url="https://lens-f7cz.onrender.com/",
-            admin_token="tok-abc",
-            opener=fake_opener,
-        )
-        self.assertEqual(second, first)
-        self.assertEqual(len(seen_requests), 1)
+            # Within 1h TTL -> served from memory cache without another HTTP call.
+            now[0] += 1800.0
+            second = cache.get(
+                lens_url="https://lens-f7cz.onrender.com/",
+                admin_token="tok-abc",
+                opener=fake_opener,
+            )
+            self.assertEqual(second, first)
+            self.assertEqual(len(seen_requests), 1)
 
-        # Past 1h TTL -> refreshes latest revision.
-        now[0] += 1801.0
-        cache.get(
-            lens_url="https://lens-f7cz.onrender.com/",
-            admin_token="tok-abc",
-            opener=fake_opener,
-        )
-        self.assertEqual(len(seen_requests), 2)
+            # Past 1h TTL -> refreshes latest revision.
+            now[0] += 1801.0
+            cache.get(
+                lens_url="https://lens-f7cz.onrender.com/",
+                admin_token="tok-abc",
+                opener=fake_opener,
+            )
+            self.assertEqual(len(seen_requests), 2)
 
     def test_404_on_dataset_id_falls_back_to_name_lookup(self) -> None:
         dataset = _sample_lens_dataset()
@@ -540,10 +542,10 @@ class FailOpenAndCacheTests(unittest.TestCase):
 
         def fake_opener(req, timeout=None):
             calls.append(req.full_url)
-            if req.full_url.endswith(f"/lens/admin/datasets/{DEFAULT_DATASET_ID}"):
+            if req.full_url.endswith("/lens/admin/datasets/stale-train-id"):
                 raise HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b"not found"))
             if req.full_url.endswith("/lens/admin/datasets"):
-                return _FakeHTTPResponse(json.dumps([{"id": "new-uuid-999", "name": "aria-pr-review-cases", "revision": 11}]))
+                return _FakeHTTPResponse(json.dumps([{"id": "new-uuid-999", "name": "aria-train", "revision": 11}]))
             if req.full_url.endswith("/lens/admin/datasets/new-uuid-999"):
                 return _FakeHTTPResponse(json.dumps(dataset))
             raise AssertionError(f"Unexpected URL: {req.full_url}")
@@ -552,6 +554,8 @@ class FailOpenAndCacheTests(unittest.TestCase):
             loaded = fetch_lens_dataset(
                 lens_url="https://lens-f7cz.onrender.com",
                 admin_token="tok-abc",
+                dataset_id="stale-train-id",
+                dataset_name="aria-train",
                 opener=fake_opener,
             )
         self.assertIsNotNone(loaded)
@@ -679,7 +683,7 @@ class PromptInjectionAcrossPathsTests(unittest.TestCase):
                 evaluate_recheck_llm(
                     cfg,
                     repository="BerriAI/litellm",
-                    number=50200,
+                    number=50201,
                     base_sha=SHA_1,
                     head_sha=SHA_2,
                     raised_issues=[
@@ -715,7 +719,7 @@ class PromptInjectionAcrossPathsTests(unittest.TestCase):
 
                 plan = ReviewPlan(
                     intent="review",
-                    pr_numbers=(50200,),
+                    pr_numbers=(50201,),
                     specific_asks=(),
                     should_act=True,
                     reason="explicit",
@@ -727,7 +731,7 @@ class PromptInjectionAcrossPathsTests(unittest.TestCase):
                     plan,
                     [
                         PRReviewOutcome(
-                            number=50200,
+                            number=50201,
                             status="reviewed",
                             title="feat(proxy): add summarize endpoint",
                             verdict="needs work",
@@ -754,7 +758,7 @@ class PromptInjectionAcrossPathsTests(unittest.TestCase):
                     review_agent.run_review_session(
                         cfg,
                         store,
-                        50200,
+                        50201,
                         THREAD_ID,
                         mode="followup",
                         history="someone: why is calling litellm.acompletion directly in summarize_endpoints.py a bug?",
@@ -769,9 +773,9 @@ class PromptInjectionAcrossPathsTests(unittest.TestCase):
                     pass
 
                 fake_sdk_mod = SimpleNamespace(RunHooks=_BaseHooks)
-                ctx = review_agent.ReviewContext(config=cfg, store=store, number=50200, thread_id=THREAD_ID, mode="review")
+                ctx = review_agent.ReviewContext(config=cfg, store=store, number=50201, thread_id=THREAD_ID, mode="review")
                 ctx.snapshot = Snapshot(
-                    number=50200,
+                    number=50201,
                     title="feat(proxy): add summarize helper endpoint",
                     head_sha=SHA_1,
                     draft=False,
