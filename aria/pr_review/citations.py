@@ -292,11 +292,15 @@ def render_finding_bullet(item: dict) -> str:
     text = str(item.get("text") or "").strip().rstrip()
     if item.get("maintainer_call") and "maintainer" not in text.lower():
         text = f"{text.rstrip('.')}, but I'd let a maintainer make the call."
-    link = item.get("link")
-    if link:
-        return f"- {link} {text}"
     path = str(item.get("path") or "").strip()
     line = item.get("line")
+    link = item.get("link")
+    if link:
+        if path and isinstance(line, int) and line > 0:
+            return f"- [{path}:{line}]({link}) {text}"
+        if path:
+            return f"- [{path}]({link}) {text}"
+        return f"- {link} {text}"
     if path and isinstance(line, int) and line > 0:
         # Only reachable when there was no diff to validate against (no link possible).
         return f"- {path}:{line}: {text}"
@@ -306,13 +310,19 @@ def render_finding_bullet(item: dict) -> str:
 
 
 def _actionable_other(items) -> list[str]:
-    """Non-code bullets a contributor can act on (e.g. stray .md files, draft, merge conflicts, failing CI)."""
+    """Non-code bullets a contributor can act on (e.g. stray .md files, draft, failing CI).
+
+    Merge conflicts and unresolved bot threads are status notes only, never fix bullets.
+    """
     from aria.pr_review.reviews import _is_actions_approval_bullet, _is_internal_status_bullet, is_reviewer_note_text
 
     out: list[str] = []
     for raw in items or ():
         text = str(raw or "").strip()
         if not text or _is_actions_approval_bullet(text) or _is_internal_status_bullet(text) or is_reviewer_note_text(text):
+            continue
+        low = text.lower()
+        if "merge conflict" in low or "unresolved" in low:
             continue
         if _BOT_STATUS_RE.search(text):
             continue
@@ -347,36 +357,70 @@ def _has_code_grounded_findings(reply: dict) -> bool:
     return False
 
 
+def _checked_files_prefix(checked_files: list[str]) -> str:
+    """Short clause naming 1-2 files actually read by the reviewer for looks-good replies."""
+    from aria.pr_review.reviews import _is_test_path
+
+    clean = [str(p).strip() for p in (checked_files or ()) if str(p).strip()]
+    if not clean:
+        return ""
+    non_test = [p for p in clean if not _is_test_path(p)]
+    chosen = (non_test or clean)[:2]
+    names = [f"`{p.rsplit('/', 1)[-1]}`" for p in chosen]
+    if len(names) == 1:
+        return f"I checked {names[0]} and "
+    return f"I checked {names[0]} and {names[1]} and "
+
+
 def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
     """Contributor-facing reply that always matches the verdict.
 
     - looks good + complete review + no findings -> approval
     - code-cited findings -> thank-you, lead-in, one linked bullet per finding (+ secondary CI/gate notes)
     - code_verdict looks good + red CI/waiting bots -> "The code looks fine; ..." + CI/bot status note
-    - partial coverage -> findings on what was read, or a neutral line naming the
-      files it focused on; never budget/limit talk, never "read it by hand"
+    - partial coverage / incomplete -> neutral line handing off for a human pass; never "looks good"
     """
-    from aria.pr_review.reviews import VERDICT_LOOKS_GOOD, normalize_verdict, render_review
+    from aria.pr_review.reviews import (
+        VERDICT_LOOKS_GOOD,
+        _format_looks_good_status_reply,
+        normalize_verdict,
+        render_review,
+    )
 
-    verdict = normalize_verdict(reply.get("verdict")) or ""
+    raw_verdict = str(reply.get("verdict") or "").strip().lower()
+    verdict = "incomplete" if raw_verdict == "incomplete" else (normalize_verdict(raw_verdict) or "")
     code_verdict = normalize_verdict(reply.get("code_verdict")) or ""
     findings = [f for f in reply.get("findings") or () if isinstance(f, dict) and f.get("text")]
     gate_reasons = [str(r) for r in reply.get("gate_reasons") or () if str(r).strip()]
     status_notes = [str(n) for n in reply.get("status_notes") or () if str(n).strip()]
-    incomplete = bool(reply.get("review_incomplete"))
+    incomplete = bool(reply.get("review_incomplete")) or verdict == "incomplete"
     reviewed_files = [str(p) for p in reply.get("reviewed_files") or () if str(p).strip()]
+    checked_files = [str(p) for p in reply.get("checked") or () if str(p).strip()]
     other = [str(b) for b in reply.get("other_bullets") or () if str(b).strip()]
+    all_notes = status_notes or gate_reasons
+    merged = any("already merged" in n.lower() for n in (status_notes + gate_reasons))
 
     gate_actionable = _actionable_other(gate_reasons)
     if findings:
-        lines = ["Thank you for the PR! " + REVIEW_LEAD_IN, ""]
-        lines += [render_finding_bullet(f) for f in findings[:6]]
-        lines += [f"- {b}" for b in _actionable_other(other + gate_actionable) if b not in "\n".join(lines)][:4]
+        bullet_lines = [render_finding_bullet(f) for f in findings[:6]]
+        extra_bullets = [f"- {b}" for b in _actionable_other(other + gate_actionable) if b not in "\n".join(bullet_lines)][:4]
+        all_bullets = bullet_lines + extra_bullets
+        if merged:
+            lines = ["Thank you for the PR! This one's already merged, so these would need a follow-up PR:", ""]
+            lines += all_bullets
+            return "\n".join(lines)
+        lead_in = (
+            "Here's one thing I'd want this PR to do better:"
+            if len(all_bullets) == 1
+            else "Here are a couple things I'd want this PR to do better:"
+        )
+        lines = [f"Thank you for the PR! {lead_in}", ""]
+        lines += all_bullets
         return "\n".join(lines) + "\n\nHappy to take another look once these are in!"
 
     if incomplete:
-        files = _code_list(reviewed_files)
-        waiting = _waiting_on(status_notes or gate_reasons)
+        files = _code_list(reviewed_files or checked_files)
+        waiting = _waiting_on(all_notes)
         if files and waiting:
             return (
                 f"Thank you for the PR! I focused on {files}, and this still needs another look "
@@ -401,22 +445,18 @@ def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
         if verdict == VERDICT_LOOKS_GOOD or not APPROVAL_PHRASES_RE.search(rendered):
             return rendered
 
+    checked_prefix = _checked_files_prefix(checked_files)
     if verdict == VERDICT_LOOKS_GOOD and not gate_reasons and not status_notes:
+        if checked_prefix:
+            return f"Thank you for the PR! {checked_prefix}everything looks good on my end, happy to pass this along to a maintainer."
         return APPROVAL_TEXT
 
     if verdict == VERDICT_LOOKS_GOOD:
-        notes_source = status_notes or gate_reasons
-        if notes_source:
-            from aria.pr_review.reviews import _format_status_notes_clause
-
-            notes_clause = _format_status_notes_clause(notes_source)
-            return (
-                f"Thank you for the PR! The code looks good to me. "
-                f"It's still waiting on {notes_clause} before a maintainer can take it."
-            )
-        return APPROVAL_TEXT
+        return _format_looks_good_status_reply(all_notes, checked_prefix=checked_prefix)
 
     if code_verdict == VERDICT_LOOKS_GOOD:
+        if merged:
+            return _format_looks_good_status_reply(all_notes, checked_prefix=checked_prefix)
         if gate_actionable:
             bullets = "\n".join(f"- {b}" for b in gate_actionable[:4])
             text = (
@@ -427,10 +467,10 @@ def render_verdict_reply(reply: dict, *, legacy_bullets=None) -> str:
             if waiting:
                 text += f"\n\nIt's also waiting on {waiting}."
             return text
-        waiting = _waiting_on(status_notes or gate_reasons)
+        waiting = _waiting_on(all_notes)
         if waiting:
-            return f"Thank you for the PR! The code looks fine; it's waiting on {waiting} before a maintainer can take it."
-        return APPROVAL_TEXT
+            return f"Thank you for the PR! The code looks fine; it's still waiting on {waiting} before a maintainer can take it."
+        return "Thank you for the PR! The code looks fine."
 
     if any("draft" in r.lower() for r in gate_reasons):
         return "Thank you for the PR! It's still a draft, so let me know when it's ready for a full review."
@@ -453,7 +493,7 @@ def reply_matches_verdict(text: str, reply: dict) -> tuple[bool, str]:
         return False, "talks about review limits or hands files to a maintainer"
     verdict = normalize_verdict(reply.get("verdict")) or ""
     code_verdict = normalize_verdict(reply.get("code_verdict")) or ""
-    incomplete = bool(reply.get("review_incomplete"))
+    incomplete = bool(reply.get("review_incomplete")) or str(reply.get("verdict") or "").strip().lower() == "incomplete"
     has_code_findings = _has_code_grounded_findings(reply)
     has_status_notes = bool(reply.get("status_notes") or reply.get("gate_reasons"))
     approved = verdict == VERDICT_LOOKS_GOOD and not incomplete and not reply.get("findings") and not has_status_notes
@@ -492,6 +532,8 @@ def reply_matches_verdict(text: str, reply: dict) -> tuple[bool, str]:
         if not link and item.get("path") and str(item.get("path")) not in body:
             return False, f"dropped finding for {item.get('path')}"
     for other_bullet in reply.get("other_bullets") or ():
+        if reply.get("is_staff_author"):
+            continue
         md_path = _extract_md_path_from_bullet(str(other_bullet or ""))
         if md_path and md_path != ".md":
             filename = md_path.rsplit("/", 1)[-1]

@@ -59,6 +59,7 @@ class Snapshot:
     mergeable_state: str | None
     author_login: str
     author_id: int
+    author_association: str = ""
     base_sha: str = ""
     reviews: list = field(default_factory=list)
     comments: list = field(default_factory=list)
@@ -292,14 +293,44 @@ def _diff(repository: str, number: int, token: str | None) -> str:
     return text
 
 
-def gather_snapshot(repository: str, number: int, token: str | None) -> Snapshot:
+def _resolve_pinned_head_sha(repository: str, number: int, pinned_head_sha: str, token: str | None) -> str:
+    """Verify ``pinned_head_sha`` is in PR ``number``'s commit list and return its full 40-char SHA."""
+    candidate = (pinned_head_sha or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{7,40}", candidate):
+        raise ValueError(f"Invalid pinned head_sha: {pinned_head_sha!r}")
+    commits = _pages(f"{GITHUB_API}/repos/{repository}/pulls/{number}/commits", token, "commits")
+    matches = [
+        str(c.get("sha") or "").strip().lower()
+        for c in commits
+        if isinstance(c, dict) and str(c.get("sha") or "").strip().lower().startswith(candidate)
+    ]
+    if not matches:
+        raise ValueError(f"Pinned head_sha {pinned_head_sha!r} is not in PR #{number} commit list")
+    if len(matches) > 1:
+        exact = [m for m in matches if m == candidate]
+        if len(exact) == 1:
+            return exact[0]
+        raise ValueError(f"Pinned head_sha {pinned_head_sha!r} is ambiguous in PR #{number} commit list")
+    return matches[0]
+
+
+def gather_snapshot(
+    repository: str,
+    number: int,
+    token: str | None,
+    *,
+    pinned_head_sha: str | None = None,
+) -> Snapshot:
     """Fetch the pull request, bot reviews, CI, Actions runs, and clean-merge state. Reads only."""
     pull = _pull(repository, number, token)
     user = pull.get("user") if isinstance(pull.get("user"), dict) else {}
     login = user.get("login") if isinstance(user.get("login"), str) else ""
     author_id = user.get("id") if isinstance(user.get("id"), int) else 0
+    author_association = pull.get("author_association") if isinstance(pull.get("author_association"), str) else ""
     head = pull.get("head") if isinstance(pull.get("head"), dict) else {}
     sha = head.get("sha") if isinstance(head.get("sha"), str) else ""
+    if pinned_head_sha:
+        sha = _resolve_pinned_head_sha(repository, number, pinned_head_sha, token)
     base = pull.get("base") if isinstance(pull.get("base"), dict) else {}
     base_sha = base.get("sha") if isinstance(base.get("sha"), str) else ""
     title = pull.get("title") if isinstance(pull.get("title"), str) else ""
@@ -319,6 +350,7 @@ def gather_snapshot(repository: str, number: int, token: str | None) -> Snapshot
         mergeable_state=mergeable_state,
         author_login=login,
         author_id=author_id,
+        author_association=author_association,
         base_sha=base_sha if re.fullmatch(r"[0-9a-f]{40}", base_sha) else "",
         body=body,
     )

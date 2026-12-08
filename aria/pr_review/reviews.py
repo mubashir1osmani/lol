@@ -5,7 +5,9 @@ Nothing here approves, merges, or comments on GitHub.
 """
 
 import json
+import os
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -977,9 +979,52 @@ def scan_patch_router_bypass_signals(path: str, patch: str, *, max_per_file: int
     return signals
 
 
-def analyze_pr_files(files: list[dict]) -> dict:
+_STAFF_AUTHOR_ASSOCIATIONS = frozenset({"MEMBER", "OWNER", "COLLABORATOR"})
+
+
+def is_staff_pr_author(
+    author_login: str = "",
+    author_association: str = "",
+    *,
+    repository: str = "BerriAI/litellm",
+    maintainer_logins: Iterable[str] | None = None,
+) -> bool:
+    """True when the PR author is BerriAI staff or a repo maintainer/collaborator."""
+    login = (author_login or "").strip()
+    assoc = (author_association or "").strip().upper()
+    if assoc in _STAFF_AUTHOR_ASSOCIATIONS:
+        return True
+    if not login:
+        return False
+    org = repository.split("/", 1)[0].strip() if "/" in (repository or "") else "BerriAI"
+    from aria.engagement.weekly import _org_staff_login
+
+    if _org_staff_login(login, org or "BerriAI"):
+        return True
+    if maintainer_logins is None:
+        raw_env = os.environ.get("MAINTAINER_GITHUB_LOGINS", "")
+        maintainers = {item.strip().lower() for item in raw_env.split(",") if item.strip()}
+    else:
+        maintainers = {str(item).strip().lower() for item in maintainer_logins if str(item).strip()}
+    return login.lower() in maintainers
+
+
+def analyze_pr_files(
+    files: list[dict],
+    *,
+    author_login: str = "",
+    author_association: str = "",
+    repository: str = "BerriAI/litellm",
+    maintainer_logins: Iterable[str] | None = None,
+) -> dict:
     """Run deterministic standards checks and collect review signals on PR files."""
-    md_findings = scan_md_files(files)
+    staff_author = is_staff_pr_author(
+        author_login,
+        author_association,
+        repository=repository,
+        maintainer_logins=maintainer_logins,
+    )
+    md_findings = [] if staff_author else scan_md_files(files)
     inline_import_findings: list[dict] = []
     added_comments: list[dict] = []
     hot_path_regex_signals: list[dict] = []
@@ -1041,6 +1086,7 @@ def analyze_pr_files(files: list[dict]) -> dict:
         "new_provider_dirs": new_provider_dirs,
         "touches_openai_like_providers_json": touches_openai_like_providers_json,
         "missing_tests": bool(missing_test_findings),
+        "is_staff_author": staff_author,
     }
 
 
@@ -1510,6 +1556,7 @@ def verify_findings(
     pr_template_kept_lines: tuple[str, ...] = (),
     strict_word_count: bool = False,
     enforce_truncate: bool = False,
+    is_staff_author: bool = False,
 ) -> dict:
     """Deterministic verifier (RUBRIC §4d) run in submit_verdict before resolve_verdict.
 
@@ -1549,11 +1596,16 @@ def verify_findings(
         combined_text = text_field or _combine_reason_and_suggestion(reason_field, suggestion_field)
         evidence = item.get("evidence") if isinstance(item.get("evidence"), dict) else {}
         quote_text = str(evidence.get("quote") or "").strip()
-        rule_text = str(evidence.get("rule") or "").strip()
+        rule_text = " ".join(
+            part for part in (str(evidence.get("rule") or "").strip(), str(item.get("rule") or "").strip()) if part
+        )
         lint_delta_ev = evidence.get("lint_delta")
 
-        # House rule: .md file findings are never filtered out by never-flag or evidence checks.
+        # House rule: .md file findings apply to contributor PRs only (never BerriAI staff PRs).
         if _is_md_house_rule_item(item):
+            if is_staff_author:
+                dropped.append({"index": idx, "path": path, "reason": "no-.md house rule applies to contributor PRs only"})
+                continue
             normalized_md = dict(item)
             if normalize_severity(normalized_md.get("severity")) is None:
                 normalized_md["severity"] = SEVERITY_BLOCKER
@@ -1576,6 +1628,12 @@ def verify_findings(
 
         if "plc0415" in combined_text.lower() or "plc0415" in rule_text.lower():
             dropped.append({"index": idx, "path": path, "reason": "never-flag: PLC0415 is not run in litellm CI"})
+            continue
+
+        if re.search(r"\bLIT\d{3}\b", f"{rule_text} {combined_text}") and (
+            _is_test_path(path) or not path.startswith("litellm/")
+        ):
+            dropped.append({"index": idx, "path": path, "reason": "never-flag: LIT### rules apply only to non-test litellm/ source files"})
             continue
 
         if _NEVER_FLAG_INLINE_IMPORT_RE.search(combined_text):
@@ -1614,6 +1672,14 @@ def verify_findings(
         for code in cited_codes:
             if code == "PLC0415":
                 dropped.append({"index": idx, "path": path, "reason": "never-flag: PLC0415 is not run in litellm CI"})
+                lint_rejected = True
+                break
+            if code.startswith("LIT") and (_is_test_path(path) or (path and not path.startswith("litellm/"))):
+                dropped.append({
+                    "index": idx,
+                    "path": path,
+                    "reason": f"never-flag: {code} type-discipline rules only gate litellm/ production files, not tests/ or other paths",
+                })
                 lint_rejected = True
                 break
             delta = _parse_lint_delta_value(lint_delta_ev, code)
@@ -1935,14 +2001,12 @@ def is_actionable_summary_item(text: str) -> bool:
 
 
 def _is_blocking_gate_reason(reason: str) -> bool:
-    """True when a gate reason is a content blocker (unresolved bot finding or merge conflict)."""
-    low = (reason or "").strip().lower()
-    if not low:
-        return False
-    if "merge conflicts" in low or "merge conflict" in low:
-        return True
-    if "unresolved" in low:
-        return True
+    """True when a gate reason is a content blocker.
+
+    Merge conflicts and unresolved bot threads are status notes only; Aria only
+    raises a bot finding as a blocker after verifying it as its own code finding.
+    """
+    del reason
     return False
 
 
@@ -2099,15 +2163,32 @@ def _format_md_list(md_paths: list[str]) -> str:
 
 
 def _format_status_notes_clause(status_notes: list[str] | tuple[str, ...]) -> str:
-    """Turn status-only gate notes into a concise, plain-text waiting clause (no bold markdown)."""
+    """Turn status-only gate notes into a concise, plain-text waiting clause (no bold markdown).
+
+    Returns ``""`` when no actionable waiting items remain (e.g. only ``already merged``).
+    """
     parts: list[str] = []
     ci_added = False
+    conflict_added = False
+    unresolved_added = False
     bot_names: list[str] = []
     for raw in status_notes or ():
         cleaned = clean_review_text(str(raw), limit=160).replace("**", "").strip().rstrip(".")
         if not cleaned:
             continue
         low = cleaned.lower()
+        if "already merged" in low or "pr is closed" in low or "couldn't read review-thread" in low:
+            continue
+        if "merge conflict" in low:
+            if not conflict_added:
+                parts.append("a rebase onto the latest main")
+                conflict_added = True
+            continue
+        if "unresolved" in low:
+            if not unresolved_added:
+                parts.append("unresolved bot review threads")
+                unresolved_added = True
+            continue
         if low.startswith(("ci ", "github actions", "no github actions", "couldn't read ci")):
             if not ci_added:
                 if "failing" in low:
@@ -2124,17 +2205,48 @@ def _format_status_notes_clause(status_notes: list[str] | tuple[str, ...]) -> st
             if short and short not in bot_names:
                 bot_names.append(short)
             continue
-        if "already merged" in low or "pr is closed" in low or "couldn't read review-thread" in low:
-            continue
         if cleaned not in parts:
             parts.append(cleaned)
     if bot_names:
         parts.append(("bot reviews from " + " and ".join(bot_names)) if len(bot_names) <= 2 else "bot reviews")
     if not parts:
-        return "the remaining checks"
+        return ""
     if len(parts) == 1:
         return parts[0]
     return ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def _format_looks_good_status_reply(status_notes: list[str] | tuple[str, ...], *, checked_prefix: str = "") -> str:
+    """Format a looks-good reply that accounts for merged state, rebase notes, or waiting checks."""
+    merged = any("already merged" in str(n).lower() for n in (status_notes or ()))
+    if merged:
+        if checked_prefix:
+            return f"Thank you for the PR! {checked_prefix}the code looks good to me, and it's already merged."
+        return "Thank you for the PR! The code looks good to me, and it's already merged."
+    notes_clause = _format_status_notes_clause(status_notes)
+    if not notes_clause:
+        if checked_prefix:
+            return f"Thank you for the PR! {checked_prefix}everything looks good on my end, happy to pass this along to a maintainer."
+        return "Thank you for the PR! Everything looks good on my end, happy to pass this along to a maintainer."
+    if notes_clause == "a rebase onto the latest main":
+        if checked_prefix:
+            return (
+                f"Thank you for the PR! {checked_prefix}the code looks good to me, "
+                "though it needs a rebase onto the latest main before a maintainer can take it."
+            )
+        return (
+            "Thank you for the PR! The code looks good to me, "
+            "though it needs a rebase onto the latest main before a maintainer can take it."
+        )
+    if checked_prefix:
+        return (
+            f"Thank you for the PR! {checked_prefix}the code looks good to me. "
+            f"It's still waiting on {notes_clause} before a maintainer can take it."
+        )
+    return (
+        f"Thank you for the PR! The code looks good to me. "
+        f"It's still waiting on {notes_clause} before a maintainer can take it."
+    )
 
 
 def render_review(
@@ -2199,18 +2311,15 @@ def render_review(
             praise_note = None
 
     praise_prefix = f" {praise_note}" if praise_note else ""
+    merged = any("already merged" in n.lower() for n in clean_status_notes)
 
     if not md_paths and not other_bullets:
         if is_non_approved:
             if had_status_bullet:
-                return "Thank you for the PR! It's waiting on the remaining checks before a maintainer can take it."
+                return "Thank you for the PR! This still needs some updates before a maintainer can take it."
             return "Thank you for the PR! This still needs some updates before a maintainer can take it."
-        if clean_status_notes:
-            notes_clause = _format_status_notes_clause(clean_status_notes)
-            return (
-                f"Thank you for the PR! The code looks good to me. "
-                f"It's still waiting on {notes_clause} before a maintainer can take it."
-            )
+        if merged or clean_status_notes:
+            return _format_looks_good_status_reply(clean_status_notes)
         if praise_note:
             if "looks good" in praise_note.lower():
                 return f"Thank you for the PR!{praise_prefix} Happy to pass this along to a maintainer."
@@ -2219,11 +2328,24 @@ def render_review(
 
     if md_paths and not other_bullets:
         md_names = _format_md_list(md_paths)
+        if merged:
+            return (
+                f"Thank you for the PR! This one's already merged, so these would need a follow-up PR:\n\n"
+                f"- Remove unnecessary .md files{md_names}, since we generally keep markdown changes out of contributor PRs."
+            )
         return (
             f"Thank you for the PR!{praise_prefix} It looks like you have some .md files{md_names} which seem unnecessary, "
             "since we generally keep markdown changes out of contributor PRs. I'd remove those before we merge.\n\n"
             "Happy to take another look once that's cleaned up!"
         )
+
+    if merged:
+        all_followups = list(other_bullets)
+        if md_paths:
+            md_names = _format_md_list(md_paths)
+            all_followups.insert(0, f"Remove unnecessary .md files{md_names} in a follow-up PR.")
+        bullet_block = "\n".join(f"- {b}" for b in all_followups)
+        return f"Thank you for the PR! This one's already merged, so these would need a follow-up PR:\n\n{bullet_block}"
 
     if md_paths:
         md_names = _format_md_list(md_paths)

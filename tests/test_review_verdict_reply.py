@@ -232,8 +232,8 @@ class VerdictAwareRenderingTests(unittest.TestCase):
         link = pr_diff_link(REPO, 50839, "litellm/proxy/config_loader.py", 21)
         self.assertEqual(
             text,
-            "Thank you for the PR! Here are some things that can be done differently:\n\n"
-            f"- {link} These env variables are unnecessary, the loader already reads LITELLM_* settings.\n"
+            "Thank you for the PR! Here are a couple things I'd want this PR to do better:\n\n"
+            f"- [litellm/proxy/config_loader.py:21]({link}) These env variables are unnecessary, the loader already reads LITELLM_* settings.\n"
             "- I'd argue the deploy/ folder should not be changed in this PR, but I'd let a maintainer make the call.\n\n"
             "Happy to take another look once these are in!",
         )
@@ -487,8 +487,8 @@ class ProductionFailureTraceRegressions(unittest.TestCase):
         return ctx
 
     def test_56004_lit006_finding_kept_with_suppression_rule_quote_or_paraphrase(self) -> None:
-        """PR #56004: verified LIT006 0 -> 3 finding must not be dropped when rule quotes # cast-ok or paraphrases."""
-        test_path = "tests/unit/compression/test_compress.py"
+        """Verified LIT006 0 -> 3 finding under litellm/ must not be dropped when rule quotes # cast-ok or paraphrases."""
+        test_path = "litellm/compression/compress.py"
         patch = (
             "@@ -270,3 +270,7 @@ def test_compress_payload():\n"
             "     payload = build()\n"
@@ -744,9 +744,7 @@ class EmptyReviewPreventionAndPerPRBudgetTests(unittest.TestCase):
             ),
         ):
             first = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_NEEDS_WORK, "findings": []}))
-            self.assertTrue(first["resubmit_required"])
-            second = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_NEEDS_WORK, "findings": []}))
-        self.assertEqual(second["verdict"], VERDICT_NEEDS_WORK)
+        self.assertEqual(first["verdict"], VERDICT_NEEDS_WORK)
         self.assertTrue(ctx.verdict_posted)
         self.assertEqual(len(ctx.verdict_findings), 1)
         self.assertEqual(len(posted), 1)
