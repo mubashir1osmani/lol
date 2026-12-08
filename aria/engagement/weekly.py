@@ -27,7 +27,10 @@ from aria.core.api import (
 from aria.core.api import fetch_recent_messages as _real_fetch_recent_messages
 from aria.core.api import github_get_json as _real_github_get_json
 from aria.core.config import is_discord_id
-from aria.engagement.coauthors import expand_rows_with_coauthors_with_status
+from aria.engagement.coauthors import (
+    expand_rows_with_coauthors_with_status,
+    is_bot_or_automation_login,
+)
 from aria.engagement.matcher import MatchDetail, MatchDiagnostics, match_community_contributors_with_diagnostics
 from aria.core.routing import FAST_MODEL
 from aria.core.schedule import UTC, iso, parse_time
@@ -315,8 +318,9 @@ def weekly_is_due(now: datetime, weekday: int, hhmm: str, timezone: str, last_ke
 def _bot_login(login: str, user_type: str) -> bool:
     if (user_type or "").lower() == "bot":
         return True
-    lowered = (login or "").lower()
-    return lowered.endswith(("[bot]", "-bot"))
+    if not (login or "").strip():
+        return False
+    return is_bot_or_automation_login(login, user_type)
 
 
 def _org_staff_login(login: str, org: str | None) -> bool:

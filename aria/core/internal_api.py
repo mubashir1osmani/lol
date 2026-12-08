@@ -918,6 +918,35 @@ def dispatch_internal_request(
                 channel_resolver=channel_resolver,
             )
 
+        if path == "/internal/roles/export":
+            if verb != "GET":
+                return 405, {"error": "method not allowed"}
+            from aria.engagement.roles_sync import (
+                VALID_EXPORT_ROLE_FILTERS,
+                export_contributor_roles_csv,
+            )
+
+            repo = _validate_repository(
+                _single_query_param(query, "repo"),
+                default=default_repository,
+            )
+            raw_role = (_single_query_param(query, "role") or "oss_champion").strip().lower()
+            if raw_role not in VALID_EXPORT_ROLE_FILTERS:
+                raise ValueError(f"role must be one of {sorted(VALID_EXPORT_ROLE_FILTERS)}")
+            csv_text, summary, rows = export_contributor_roles_csv(store, repo, role_key=raw_role)
+            champ = summary["by_role"].get("oss_champion", {"total": 0, "in_discord": 0})
+            return 200, {
+                "repository": repo,
+                "role_filter": raw_role,
+                "count": len(rows),
+                "champions": int(champ["total"]),
+                "in_discord": int(champ["in_discord"]),
+                "summary": summary,
+                "windows_done": store.backfill_windows_done_count(repo),
+                "rows": rows,
+                "csv": csv_text,
+            }
+
         if path == "/internal/pr-queue":
             if verb != "GET":
                 return 405, {"error": "method not allowed"}
