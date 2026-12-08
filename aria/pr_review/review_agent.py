@@ -44,6 +44,7 @@ from aria.pr_review.reviews import (
     files_from_unified_diff,
     findings_missing_suggestions,
     is_reviewer_note_text,
+    is_staff_pr_author,
     normalize_verdict,
     load_review_standards,
     plain,
@@ -416,6 +417,9 @@ class AgentResult:
     snapshot: object = None
     files: list = field(default_factory=list)
     reply: dict | None = None
+    checked: list = field(default_factory=list)
+    plan: dict | None = None
+    incomplete: bool = False
 
 
 def _attr(obj, key):
@@ -828,6 +832,13 @@ class ReviewContext:
     risk_map: dict | None = None
     seen_tool_calls: set = field(default_factory=set)
     prefetched_diff_paths: list = field(default_factory=list)
+    called_tools: set = field(default_factory=set)
+    model_read_paths: set = field(default_factory=set)
+    prefetch_active: bool = False
+    coverage_retry_used: bool = False
+    budget_forced_submit: bool = False
+    pinned_head_sha: str | None = None
+    lessons_block: str = ""
     noted_findings: list = field(default_factory=list)
     last_input_items: list = field(default_factory=list)
     forced_final_turn: bool = False
@@ -866,12 +877,39 @@ def _json(payload: dict, limit: int | None = None) -> str:
 
 def _snapshot(ctx: ReviewContext):
     if ctx.snapshot is None:
-        ctx.snapshot = gather_snapshot(ctx.config.github_repository, ctx.number, ctx.config.effective_github_token)
+        if ctx.pinned_head_sha:
+            ctx.snapshot = gather_snapshot(
+                ctx.config.github_repository,
+                ctx.number,
+                ctx.config.effective_github_token,
+                pinned_head_sha=ctx.pinned_head_sha,
+            )
+        else:
+            ctx.snapshot = gather_snapshot(
+                ctx.config.github_repository,
+                ctx.number,
+                ctx.config.effective_github_token,
+            )
     return ctx.snapshot
 
 
 def _files(ctx: ReviewContext) -> list:
     if ctx.files is None:
+        if ctx.pinned_head_sha:
+            pull = _snapshot(ctx)
+            base_sha = str(getattr(pull, "base_sha", "") or "").strip()
+            head_sha = str(getattr(pull, "head_sha", "") or ctx.pinned_head_sha).strip()
+            if base_sha and head_sha:
+                payload = github_get_json(
+                    f"{GITHUB_API}/repos/{ctx.config.github_repository}/compare/{base_sha}...{head_sha}",
+                    ctx.config.effective_github_token,
+                    pace=True,
+                )
+                compare_files = payload.get("files") if isinstance(payload, dict) else None
+                if not isinstance(compare_files, list):
+                    raise RuntimeError("GitHub returned an unexpected compare files response")
+                ctx.files = [item for item in compare_files if isinstance(item, dict)]
+                return ctx.files
         payload = github_get_json(
             f"{GITHUB_API}/repos/{ctx.config.github_repository}/pulls/{ctx.number}/files?per_page=100",
             ctx.config.effective_github_token,
@@ -1080,6 +1118,8 @@ def _with_citable_lines(ctx: ReviewContext, path: str, payload: dict) -> dict:
     if not isinstance(payload, dict) or "error" in payload:
         return payload
     ctx.read_diff_paths.add(path)
+    if not ctx.prefetch_active:
+        ctx.model_read_paths.add(path)
     if payload.get("skipped"):
         return payload
     patch = ""
@@ -1101,18 +1141,46 @@ def tool_read_file(ctx: ReviewContext, args: dict) -> str:
         return _json({"error": "ref must be head or base"})
     cache_key = (path, ref_name)
     if cache_key in ctx.file_contents_cache:
+        if not ctx.prefetch_active:
+            ctx.model_read_paths.add(path)
         return _json(ctx.file_contents_cache[cache_key])
     text, err = _raw_file_text(ctx, path, ref_name)
     if text is None:
         if err == "(file is too large or not text)":
             result = {"path": path, "ref": ref_name, "text": err}
             ctx.file_contents_cache[cache_key] = result
+            if not ctx.prefetch_active:
+                ctx.model_read_paths.add(path)
             return _json(result)
         return _json({"error": err or "GitHub did not return a file"})
     shown = text[:MAX_READ_FILE_CHARS]
     result = {"path": path, "ref": ref_name, "truncated": len(text) > len(shown), "text": shown}
     ctx.file_contents_cache[cache_key] = result
+    if not ctx.prefetch_active:
+        ctx.model_read_paths.add(path)
     return _json(result)
+
+
+_SEARCH_SCOPE_WARNED = False
+_AUTH_SEARCH_STATUS_RE = re.compile(r"\b(?:401|403|422)\b")
+
+
+def _search_code_with_fallback(url: str, token: str | None, *, accept: str | None = None):
+    """Run GitHub code search; on 401/403/422 with a token, retry once unauthenticated."""
+    global _SEARCH_SCOPE_WARNED
+    try:
+        return _github_get_with_accept(url, token, accept=accept)
+    except Exception as error:
+        if not token or not _AUTH_SEARCH_STATUS_RE.search(str(error)):
+            raise
+        payload = _github_get_with_accept(url, None, accept=accept)
+        if not _SEARCH_SCOPE_WARNED:
+            _SEARCH_SCOPE_WARNED = True
+            logging.warning(
+                "token_search_scope_problem: GitHub search failed with token (%s) and succeeded without auth",
+                error,
+            )
+        return payload
 
 
 def tool_search_code(ctx: ReviewContext, args: dict) -> str:
@@ -1126,7 +1194,10 @@ def tool_search_code(ctx: ReviewContext, args: dict) -> str:
     if cleaned in ctx.search_cache:
         return _json(ctx.search_cache[cleaned])
     params = urlencode({"q": f"repo:{ctx.config.github_repository} {cleaned}", "per_page": 8})
-    payload = github_get_json(f"{GITHUB_API}/search/code?{params}", ctx.config.effective_github_token, pace=True)
+    payload = _search_code_with_fallback(
+        f"{GITHUB_API}/search/code?{params}",
+        ctx.config.effective_github_token,
+    )
     items = payload.get("items") if isinstance(payload, dict) else None
     hits = []
     for item in items or []:
@@ -1461,7 +1532,7 @@ def tool_find_callers(ctx: ReviewContext, args: dict) -> str:
         return _json(result)
 
     params = urlencode({"q": f"repo:{ctx.config.github_repository} {short}", "per_page": 20})
-    payload = _github_get_with_accept(
+    payload = _search_code_with_fallback(
         f"{GITHUB_API}/search/code?{params}",
         ctx.config.effective_github_token,
         accept="application/vnd.github.text-match+json",
@@ -1593,7 +1664,9 @@ def tool_lint_delta(ctx: ReviewContext, args: dict) -> str:
             dst[k] = dst.get(k, 0) + v
 
     is_test = _is_test_path(path)
-    scripts = [("check_type_discipline", "litellm/scripts/check_type_discipline.py")]
+    scripts: list[tuple[str, str]] = []
+    if not is_test and path.startswith("litellm/"):
+        scripts.append(("check_type_discipline", "litellm/scripts/check_type_discipline.py"))
     if is_test:
         scripts.append(("check_test_quality", "litellm/scripts/check_test_quality.py"))
 
@@ -1918,7 +1991,16 @@ def tool_review_bundle(ctx: ReviewContext, _args: dict) -> str:
             "skip_by_default": finfo["skip_by_default"],
         })
     summary_overview = pr_summary(listed) if listed else {}
-    signals = analyze_pr_files(listed) if listed else {}
+    signals = (
+        analyze_pr_files(
+            listed,
+            author_login=getattr(pull, "author_login", "") or "",
+            author_association=getattr(pull, "author_association", "") or "",
+            maintainer_logins=getattr(ctx.config, "maintainer_github_logins", ()) or (),
+        )
+        if listed
+        else {}
+    )
     body = getattr(pull, "body", "") or ""
     if ctx.risk_map is None:
         ctx.risk_map = plan_pr_risk_map(
@@ -2143,10 +2225,106 @@ def tool_note_finding(ctx: ReviewContext, args: dict) -> str:
     return _json({"noted": True, "count": len(ctx.noted_findings)})
 
 
+def _model_read_paths(ctx: ReviewContext) -> set[str]:
+    """Paths read by the model itself (excluding deterministic prefetch-only reads)."""
+    prefetched = set(ctx.prefetched_diff_paths or ())
+    return set(ctx.model_read_paths or ()) | (set(ctx.read_diff_paths or ()) - prefetched)
+
+
+def _checked_files(ctx: ReviewContext) -> list[str]:
+    """Files actually inspected during this session (tool log, never model text)."""
+    model_reads = _model_read_paths(ctx)
+    if model_reads:
+        return sorted(model_reads)
+    return sorted(set(ctx.read_diff_paths or ()))
+
+
+def _missing_coverage_checks(ctx: ReviewContext, files_for_checks: list | None) -> list[str]:
+    """Return required risk-map checks or changed source files not yet inspected by the model."""
+    from aria.pr_review.reviews import _is_test_path
+
+    missing: list[str] = []
+    model_reads = _model_read_paths(ctx)
+    called = set(ctx.called_tools or ())
+
+    changed_source: list[str] = []
+    for item in files_for_checks or ():
+        if not isinstance(item, dict):
+            continue
+        fname = str(item.get("filename") or item.get("path") or "").strip()
+        if not fname:
+            continue
+        if _is_generated_or_lock_path(fname) or _is_test_path(fname):
+            continue
+        if fname.lower().endswith((".md", ".txt", ".rst", ".png", ".jpg", ".svg")):
+            continue
+        changed_source.append(fname)
+
+    if changed_source and not any(path in model_reads for path in changed_source):
+        sample = ", ".join(changed_source[:3])
+        missing.append(f"read at least one changed source file ({sample})")
+
+    risk_map = ctx.risk_map if isinstance(ctx.risk_map, dict) else {}
+    raw_checks = risk_map.get("checks_required") or ()
+    for raw in raw_checks:
+        check = str(raw or "").strip()
+        if not check:
+            continue
+        low = check.lower()
+        satisfied = False
+        if check in called:
+            satisfied = True
+        elif "caller" in low or "find_callers" in low:
+            satisfied = bool({"find_callers", "search_code"} & called)
+        elif "lint_delta" in low or "lint" in low or "type_discipline" in low:
+            satisfied = "lint_delta" in called
+        elif "sibling" in low:
+            satisfied = "sibling_layout" in called
+        elif "repo_rules" in low or "rule" in low:
+            satisfied = "repo_rules" in called
+        elif "issue" in low:
+            satisfied = "get_issue" in called
+        elif "ci" in low or "check_run" in low or "workflow" in low:
+            satisfied = bool({"get_ci", "review_bundle"} & called)
+        elif "bot" in low:
+            satisfied = bool({"list_bot_reviews", "review_bundle"} & called)
+        elif "/" in check:
+            satisfied = check in model_reads
+        elif any(tok in low for tok in ("read", "diff", "hunk", "symbol", "source", "test")):
+            satisfied = bool(model_reads)
+        else:
+            # Generic check descriptions require at least one non-prefetch model read or search tool.
+            satisfied = bool(model_reads) or bool(called - {"review_bundle", "submit_verdict", "note_finding"})
+        if not satisfied and check not in missing:
+            missing.append(check)
+
+    return missing
+
+
+def _compute_code_verdict(
+    *,
+    requested_verdict: str | None,
+    kept_findings: list,
+    deterministic_findings: list,
+) -> str:
+    """Code-only verdict consistent with kept + deterministic blockers (excluding CI/bot status notes)."""
+    req = normalize_verdict(requested_verdict) or VERDICT_LOOKS_GOOD
+    if req == VERDICT_BELOW_STANDARDS:
+        return VERDICT_BELOW_STANDARDS
+    if kept_findings or deterministic_findings or req == VERDICT_NEEDS_WORK:
+        return VERDICT_NEEDS_WORK
+    return VERDICT_LOOKS_GOOD
+
+
 def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
     if ctx.verdict_posted:
         return _json({"error": "verdict already posted"})
     pull = _snapshot(ctx)
+    is_staff = is_staff_pr_author(
+        author_login=getattr(pull, "author_login", "") or "",
+        author_association=getattr(pull, "author_association", "") or "",
+        maintainer_logins=getattr(ctx.config, "maintainer_github_logins", ()) or (),
+    )
     gate = assess_gate(
         bots=tuple(ctx.config.review_bot_logins),
         head_sha=pull.head_sha,
@@ -2166,7 +2344,7 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
     )
     requested_verdict = args.get("verdict")
     findings = _extract_findings(args)
-    if ctx.forced_final_turn and ctx.noted_findings:
+    if ctx.noted_findings:
         findings = _merge_noted_findings(findings, ctx.noted_findings)
         if findings and requested_verdict == VERDICT_LOOKS_GOOD:
             requested_verdict = VERDICT_NEEDS_WORK
@@ -2197,6 +2375,7 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         pr_template_kept_lines=tuple(getattr(pull, "pr_template_kept_lines", ()) or ()),
         strict_word_count=uses_rubric_text,
         enforce_truncate=ctx.verdict_resubmits >= 1,
+        is_staff_author=is_staff,
     )
     if verified["dropped"]:
         logging.info(
@@ -2237,7 +2416,16 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
     )
     have_patches = any(isinstance(f, dict) and isinstance(f.get("patch"), str) and f.get("patch") for f in files_for_checks or ())
     code_findings = sorted(cited.cited + cited.uncited, key=lambda f: int(f.get("index", 0)))
-    deterministic = analyze_pr_files(files_for_checks)["deterministic_findings"] if files_for_checks else []
+    deterministic = (
+        analyze_pr_files(
+            files_for_checks,
+            author_login=getattr(pull, "author_login", "") or "",
+            author_association=getattr(pull, "author_association", "") or "",
+            maintainer_logins=getattr(ctx.config, "maintainer_github_logins", ()) or (),
+        )["deterministic_findings"]
+        if files_for_checks
+        else []
+    )
     md_deterministic = [
         d for d in deterministic
         if isinstance(d, dict)
@@ -2291,6 +2479,7 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
             pr_template_kept_lines=tuple(getattr(pull, "pr_template_kept_lines", ()) or ()),
             strict_word_count=False,
             enforce_truncate=True,
+            is_staff_author=is_staff,
         )
         recovered_kept = list(recovered_verified["kept"])
         recovered_cited = cite_findings(
@@ -2331,6 +2520,35 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         else:
             praise_line = extract_praise_sentence(raw_summary) or ""
 
+    checked = _checked_files(ctx)
+    missing_coverage = _missing_coverage_checks(ctx, files_for_checks)
+
+    # R7: Coverage guard before accepting a zero-finding looks_good verdict (bounce back once).
+    if (
+        normalize_verdict(requested_verdict) == VERDICT_LOOKS_GOOD
+        and not kept_findings
+        and not deterministic
+        and not summary_items
+        and not ctx.forced_final_turn
+        and not ctx.budget_forced_submit
+        and not ctx.budget_exceeded
+        and not ctx.coverage_retry_used
+        and missing_coverage
+    ):
+        ctx.coverage_retry_used = True
+        logging.info(
+            "Review #%s coverage guard bounced zero-finding looks_good; missing=%s",
+            ctx.number, missing_coverage,
+        )
+        return _json({
+            "error": (
+                "coverage check incomplete before submitting a zero-finding looks good verdict: "
+                "complete the missing checks first, or resubmit submit_verdict if you still find no issues."
+            ),
+            "missing_checks": missing_coverage,
+            "checked": checked,
+        })
+
     if have_patches and unjustified_needs_work and not reviewer_notes:
         from aria.pr_review.citations import reviewed_files_from
 
@@ -2347,6 +2565,8 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
             "reviewer_notes": incomplete_notes,
             "review_incomplete": True,
             "reviewed_files": reviewed_files_from(files_for_checks, read_paths=ctx.read_diff_paths),
+            "checked": checked,
+            "is_staff_author": is_staff,
             "praise": "",
         }
         ctx.verdict_reply = incomplete_reply
@@ -2368,8 +2588,11 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         )
         return _json({
             "verdict": incomplete_verdict,
+            "code_verdict": incomplete_verdict,
             "ready": False,
             "review_incomplete": True,
+            "incomplete": True,
+            "checked": checked,
             "reasons": list(gate.reasons),
             "reviewer_notes": incomplete_notes,
             "dropped": verified["dropped"],
@@ -2388,6 +2611,14 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
     ):
         effective_requested = VERDICT_LOOKS_GOOD
 
+    budget_forced_incomplete = (
+        (ctx.budget_forced_submit or ctx.budget_exceeded or (ctx.budget_degraded and ctx.forced_final_turn))
+        and not kept_findings
+        and not deterministic
+        and not summary_items
+        and bool(missing_coverage or ctx.budget_exceeded)
+    )
+
     verdict, ready, bullets = resolve_verdict(
         gate,
         requested_verdict=effective_requested,
@@ -2395,13 +2626,32 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         deterministic_findings=deterministic,
         summary_items=summary_items,
     )
+    code_verdict = _compute_code_verdict(
+        requested_verdict=effective_requested,
+        kept_findings=kept_findings,
+        deterministic_findings=deterministic,
+    )
     status_notes = collect_status_notes(gate, summary_items)
     if not getattr(ctx.config, "eval_ignore_live_gate", False) and status_notes:
         ready = False
+
+    if budget_forced_incomplete:
+        verdict = "incomplete"
+        code_verdict = "incomplete"
+        ready = False
+        ctx.verdict_incomplete = True
+        note = "review incomplete: budget limit forced early submit before all checks finished"
+        if note not in reviewer_notes:
+            reviewer_notes.append(note)
+        logging.warning(
+            "Review #%s budget-forced submit with zero findings and incomplete coverage; marking incomplete instead of looks good",
+            ctx.number,
+        )
+
     reply = _build_verdict_reply(
         ctx,
         verdict=verdict,
-        code_verdict=normalize_verdict(effective_requested) or "",
+        code_verdict=code_verdict,
         code_findings=code_findings if have_patches else [],
         kept_findings=kept_findings,
         bullets=bullets,
@@ -2410,10 +2660,14 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         reviewer_notes=reviewer_notes,
         praise=praise_line,
         files_for_checks=files_for_checks,
+        checked_files=checked,
+        is_staff_author=is_staff,
+        force_incomplete=budget_forced_incomplete,
     )
     if reply.get("review_incomplete"):
         # Partial coverage is never handed to a maintainer as ready.
         ready = False
+        ctx.verdict_incomplete = True
     from aria.pr_review.citations import render_verdict_reply
 
     body = render_verdict_reply(reply)
@@ -2453,7 +2707,9 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         {
             "pr.number": int(ctx.number),
             "review.verdict": verdict,
+            "review.code_verdict": code_verdict,
             "review.ready": bool(ready),
+            "review.incomplete": bool(reply.get("review_incomplete")),
             "review.findings_count": len(kept_findings),
             "review.reviewer_notes_count": len(reviewer_notes),
             "review.dropped_count": len(verified["dropped"]),
@@ -2462,8 +2718,10 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
     )
     return _json({
         "verdict": verdict,
-        "code_verdict": verdict,
+        "code_verdict": code_verdict,
         "ready": ready,
+        "incomplete": bool(reply.get("review_incomplete")),
+        "checked": checked,
         "reasons": list(bullets),
         "status_notes": list(status_notes),
         "reviewer_notes": list(reviewer_notes),
@@ -2485,6 +2743,9 @@ def _build_verdict_reply(
     reviewer_notes: list,
     praise: str,
     files_for_checks,
+    checked_files: list | None = None,
+    is_staff_author: bool = False,
+    force_incomplete: bool = False,
 ) -> dict:
     """Structured, contributor-safe reply data that rendering and compose both honor."""
     from aria.pr_review.citations import is_gate_status, review_incomplete_from, reviewed_files_from
@@ -2511,9 +2772,13 @@ def _build_verdict_reply(
         for b in bullets or ()
         if str(b).lower() not in finding_bullets and str(b).lower() not in gate_set and not is_gate_status(str(b))
     ]
-    incomplete = review_incomplete_from(reviewer_notes, budget_exceeded=bool(ctx.budget_exceeded)) or (
-        bool(ctx.forced_final_turn) and not code_findings and verdict != VERDICT_LOOKS_GOOD
+    incomplete = (
+        bool(force_incomplete)
+        or verdict == "incomplete"
+        or review_incomplete_from(reviewer_notes, budget_exceeded=bool(ctx.budget_exceeded))
+        or (bool(ctx.forced_final_turn) and not code_findings and verdict != VERDICT_LOOKS_GOOD)
     )
+    checked = list(checked_files) if checked_files is not None else _checked_files(ctx)
     return {
         "repository": ctx.config.github_repository,
         "number": int(ctx.number),
@@ -2529,6 +2794,8 @@ def _build_verdict_reply(
         "reviewer_notes": list(reviewer_notes),
         "review_incomplete": bool(incomplete),
         "reviewed_files": reviewed_files_from(files_for_checks, read_paths=ctx.read_diff_paths) if incomplete else [],
+        "checked": checked,
+        "is_staff_author": bool(is_staff_author),
         "praise": praise,
     }
 
@@ -2631,6 +2898,12 @@ def _execute_tool_unwrapped(ctx: ReviewContext, name: str, arguments: dict) -> s
                     return out
             try:
                 out = handler(ctx, normalized_args)
+                if not ctx.prefetch_active:
+                    ctx.called_tools.add(name)
+                    if name in {"read_file_diff", "pr_hunks", "read_file", "symbol"}:
+                        read_path = normalized_args.get("path")
+                        if isinstance(read_path, str) and read_path.strip() and '"error"' not in out:
+                            ctx.model_read_paths.add(read_path.strip())
                 if name in _READ_ONLY_DEDUPE_TOOLS:
                     ctx.seen_tool_calls.add(dedupe_key)
                 span.set_output(out[:4000] if isinstance(out, str) else out)
@@ -3023,29 +3296,33 @@ def _prefetch_review_context(ctx: ReviewContext, *, max_chars: int = PREFETCH_DI
         logging.warning("Review prefetch could not list files for #%s: %s", ctx.number, error)
         return ""
     sections: list[str] = []
+    ctx.prefetch_active = True
     try:
-        sections.append("review_bundle (already called):\n" + execute_tool(ctx, "review_bundle", {}))
-    except Exception as error:
-        logging.warning("Review prefetch review_bundle failed for #%s: %s", ctx.number, error)
-    ranked = sorted(
-        (f for f in files if isinstance(f, dict) and isinstance(f.get("filename"), str)),
-        key=lambda f: (_is_generated_or_lock_path(f["filename"]), -int(f.get("changes") or 0)),
-    )
-    used = 0
-    skipped: list[str] = []
-    for entry in ranked:
-        path = entry["filename"]
-        if _is_generated_or_lock_path(path):
-            skipped.append(path)
-            continue
-        out = execute_tool(ctx, "read_file_diff", {"path": path})
-        if used and used + len(out) > max_chars:
-            skipped.append(path)
-            continue
-        out = out[: max(2000, max_chars - used)]
-        used += len(out)
-        ctx.prefetched_diff_paths.append(path)
-        sections.append(f"read_file_diff {path} (already called):\n{out}")
+        try:
+            sections.append("review_bundle (already called):\n" + execute_tool(ctx, "review_bundle", {}))
+        except Exception as error:
+            logging.warning("Review prefetch review_bundle failed for #%s: %s", ctx.number, error)
+        ranked = sorted(
+            (f for f in files if isinstance(f, dict) and isinstance(f.get("filename"), str)),
+            key=lambda f: (_is_generated_or_lock_path(f["filename"]), -int(f.get("changes") or 0)),
+        )
+        used = 0
+        skipped: list[str] = []
+        for entry in ranked:
+            path = entry["filename"]
+            if _is_generated_or_lock_path(path):
+                skipped.append(path)
+                continue
+            out = execute_tool(ctx, "read_file_diff", {"path": path})
+            if used and used + len(out) > max_chars:
+                skipped.append(path)
+                continue
+            out = out[: max(2000, max_chars - used)]
+            used += len(out)
+            ctx.prefetched_diff_paths.append(path)
+            sections.append(f"read_file_diff {path} (already called):\n{out}")
+    finally:
+        ctx.prefetch_active = False
     # The model did not make these calls itself; let an explicit re-read return real content.
     ctx.seen_tool_calls -= {key for key in set(ctx.seen_tool_calls) if key[0] in {"review_bundle", "read_file_diff"}}
     if not sections:
@@ -3138,6 +3415,8 @@ def _build_session_examples_block(
     thread_text = "\n".join(
         part for part in (history or ctx.thread_history, " ".join(specific_asks or ctx.specific_asks)) if part
     ).strip()
+    repo = str(getattr(ctx.config, "github_repository", "") or "").strip()
+    exclude_pr = (repo, int(ctx.number)) if repo and ctx.number else None
     return build_few_shot_prompt(
         ExampleQuery(
             kind=kind,
@@ -3145,6 +3424,7 @@ def _build_session_examples_block(
             file_paths=tuple(file_paths[:30]),
             diff_hunks="\n".join(hunk_parts)[:3000],
             thread_text=thread_text[:2000],
+            exclude_pr=exclude_pr,
         )
     )
 
@@ -3264,6 +3544,7 @@ def _usage_hooks(
                 # The model ignored the cost notice: the next turn may only call submit_verdict.
                 # (Set here, not in on_llm_start, so the SDK uses it for the very next call.)
                 ctx.forced_final_turn = True
+                ctx.budget_forced_submit = True
                 ctx.verdict_resubmits = max(ctx.verdict_resubmits, 1)
                 _force_agent_submit_only(sdk, agent)
                 try:
@@ -3285,6 +3566,7 @@ def _usage_hooks(
                 # notice rides on this turn's tool results so the cache prefix survives.
                 self._cost_wrap_up = True
                 self._cost_notice_sent = True
+                ctx.budget_forced_submit = True
                 digest = _format_noted_findings_digest(ctx.noted_findings)
                 ctx.pending_tool_notice = _COST_WRAP_UP_NOTICE + (f"\n\n{digest}" if digest else "")
                 ctx.budget_degraded = True
@@ -3664,9 +3946,26 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
             submit_only = [t for t in tools_list if getattr(t, "name", "") == "submit_verdict"]
             if submit_only:
                 tools_list = submit_only
+        instructions = build_system_prompt(kg_enabled=kg_on)
+        if not ctx.lessons_block and ctx.store is not None:
+            from aria.pr_review.lesson_distiller import build_lessons_prompt
+
+            lesson_paths = [
+                str(f.get("filename") or "")
+                for f in (ctx.files or ())
+                if isinstance(f, dict) and f.get("filename")
+            ]
+            ctx.lessons_block = build_lessons_prompt(
+                ctx.store,
+                "review",
+                lesson_paths,
+                exclude_pr=(repo, int(ctx.number)),
+            )
+        if ctx.lessons_block:
+            instructions = f"{instructions}\n\n{ctx.lessons_block}"
         agent_kwargs: dict = {
             "name": "litellm-review",
-            "instructions": build_system_prompt(kg_enabled=kg_on),
+            "instructions": instructions,
             "tools": tools_list,
             "model": sdk.LitellmModel(model=model_name),
             "model_settings": model_settings,
@@ -3834,13 +4133,14 @@ def _submit_on_what_was_read(ctx: ReviewContext) -> bool:
     """Last-resort verdict from the diffs already read, so a hard stop still yields a review.
 
     No extra model call: noted findings become the verdict (needs work), otherwise the
-    review is marked partial and the reply names the files it focused on.
+    review is marked incomplete and asks for a human pass rather than posting looks good.
     """
     if ctx.verdict_posted or getattr(ctx, "mode", "review") != "review":
         return bool(ctx.verdict_posted)
     if not (ctx.noted_findings or ctx.read_diff_paths):
         return False
     ctx.forced_final_turn = True
+    ctx.budget_forced_submit = True
     ctx.verdict_resubmits = max(ctx.verdict_resubmits, 1)
     try:
         if ctx.noted_findings:
@@ -3913,6 +4213,7 @@ def run_review_session(
     specific_asks: tuple[str, ...] | list[str] = (),
     total_prs_in_plan: int = 1,
     user_id: str | None = None,
+    head_sha: str | None = None,
 ) -> AgentResult:
     """Run the agent for one review or one follow-up question."""
     from contextlib import nullcontext
@@ -3937,6 +4238,7 @@ def run_review_session(
         specific_asks=tuple(specific_asks or ()),
         budget_usd=float(getattr(config, "review_max_cost_usd", 1.0) or 0.0),
         thread_history=history or "",
+        pinned_head_sha=(head_sha or "").strip() or None,
     )
     task = (
         f"Review pull request #{number} in {config.github_repository}. "
@@ -4021,6 +4323,9 @@ def run_review_session(
                 result.findings = list(ctx.verdict_findings)
                 result.bullets = list(ctx.verdict_bullets)
                 result.reply = dict(ctx.verdict_reply) if ctx.verdict_reply else None
+                result.checked = _checked_files(ctx)
+                result.plan = dict(ctx.risk_map) if isinstance(ctx.risk_map, dict) else None
+                result.incomplete = bool(ctx.verdict_incomplete or (ctx.verdict_reply or {}).get("review_incomplete"))
                 result.posted_message_ids = list(ctx.posted_ids)
                 result.posted_body = ctx.verdict_posted_body
                 result.snapshot = ctx.snapshot

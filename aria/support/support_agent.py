@@ -105,7 +105,7 @@ Voice and style (strict):
   - No emojis and no em-dashes.
 - Never invent config keys, YAML fields, env vars, CLI flags, endpoints, or version numbers.
 - Ground every technical claim in the provided LiteLLM Knowledge Base excerpts, verified GitHub issue/release lookup results, or an actual `run_support_repro` execution result, and cite only verified `docs.litellm.ai` or GitHub issue/PR/release URLs returned by the tools.
-- For crashes, ImportError/ModuleNotFoundError, version-specific regressions, or errors not covered by the docs (or when sandbox repro cannot install the version), call `search_github_issues` and `get_release_notes` to check for known issues, fixes, and workarounds before falling back to `flag_maintainer`.
+- For crashes, ImportError/ModuleNotFoundError, version-specific regressions, "is X fixed" questions, or errors not covered by the docs (or when sandbox repro cannot install the version), call `search_github_issues`, `get_releases_since` (for releases newer than the user's version, including RCs), and `get_release_notes` to check for known issues, fixes, and workarounds before falling back to `flag_maintainer`.
 - When the user reports a concrete error, stack trace, or config bug and `run_support_repro` is available, run a minimal mock-only Python repro against `MOCK_SERVER_URL` (never real provider keys or real provider URLs) before answering. Compose `mock_config` routes for the reported failure modes (status codes, tool-call ID formats/lengths, missing params) and test a candidate fix in the same sandbox via `fix_script` (for example a pre-call hook or custom logger rewriting tool call IDs to short stable hashes consistently across assistant `tool_calls` and `tool` messages with a reversible map).
 - When `run_support_repro` ran, state plainly whether the error reproduced and whether the candidate fix worked, and include a short working code/config snippet when verified. If it could not reproduce, say so plainly and use `flag_maintainer` if it still needs maintainer attention. Never claim you reproduced an error or verified a fix unless `run_support_repro` actually ran and confirmed it.
 - If the message is asking for a PR review or re-review (for example, contains a GitHub pull request link with a review request), return action "silent" immediately.
@@ -136,6 +136,10 @@ TOOLS = (
     {
         "name": "get_release_notes",
         "description": "Read-only lookup of recent LiteLLM GitHub release notes for breaking changes and fixes.",
+    },
+    {
+        "name": "get_releases_since",
+        "description": "Read-only lookup of LiteLLM GitHub releases (including RCs/prereleases) at or newer than a reported version, ranked by keyword hits.",
     },
     {
         "name": "run_support_repro",
@@ -555,6 +559,13 @@ def _extract_closing_pr_number(text: str) -> int | None:
         return None
 
 
+_SUPPORT_SEARCH_SCOPE_WARNED = False
+_SUPPORT_AUTH_ERR_RE = re.compile(r"\b(?:401|403|422)\b")
+_SEMVER_TAG_RE = re.compile(
+    r"(?i)(?:^|[^0-9])v?(\d+)\.(\d+)\.(\d+)(?:[-._]?(?:(stable)|(rc|beta|alpha|dev|nightly|pre)[._-]?(\d*)))?"
+)
+
+
 def search_github_issues(
     query: str,
     *,
@@ -564,6 +575,7 @@ def search_github_issues(
     get_json=None,
 ) -> list[dict]:
     """Read-only search of GitHub issues/PRs on ``repository`` for support grounding."""
+    global _SUPPORT_SEARCH_SCOPE_WARNED
     clean_query = re.sub(r"\s+", " ", (query or "").strip())[:160]
     if not clean_query:
         return []
@@ -572,11 +584,26 @@ def search_github_issues(
     fetcher = get_json or github_get_json
     encoded = quote(f"repo:{repo} {clean_query}", safe="")
     url = f"{GITHUB_API}/search/issues?q={encoded}&per_page={cap}"
+    effective_token = token
     try:
-        payload = fetcher(url, token, timeout=10.0)
+        payload = fetcher(url, effective_token, timeout=10.0)
     except Exception as err:
-        logging.warning("Support GitHub issue search failed for %s: %s", repo, err)
-        return []
+        if effective_token and _SUPPORT_AUTH_ERR_RE.search(str(err)):
+            try:
+                payload = fetcher(url, None, timeout=10.0)
+                effective_token = None
+                if not _SUPPORT_SEARCH_SCOPE_WARNED:
+                    _SUPPORT_SEARCH_SCOPE_WARNED = True
+                    logging.warning(
+                        "token_search_scope_problem: Support GitHub issue search failed with token (%s) and succeeded without auth",
+                        err,
+                    )
+            except Exception as retry_err:
+                logging.warning("Support GitHub issue search failed for %s: %s", repo, retry_err)
+                return []
+        else:
+            logging.warning("Support GitHub issue search failed for %s: %s", repo, err)
+            return []
     items = payload.get("items") if isinstance(payload, dict) else None
     if not isinstance(items, list):
         return []
@@ -603,7 +630,7 @@ def search_github_issues(
         if idx < 2 and number > 0 and int(raw_item.get("comments") or 0) > 0:
             comments_url = f"{GITHUB_API}/repos/{repo}/issues/{number}/comments?per_page=10"
             try:
-                comments = fetcher(comments_url, token, timeout=8.0)
+                comments = fetcher(comments_url, effective_token, timeout=8.0)
             except Exception as err:
                 logging.warning("Support GitHub comments fetch failed for %s#%s: %s", repo, number, err)
                 comments = None
@@ -636,6 +663,124 @@ def search_github_issues(
             "closing_pr": closing_pr,
         })
     return results
+
+
+def _parse_release_semver(tag: str) -> tuple[int, int, int, int, int] | None:
+    """Parse LiteLLM release tags (e.g. v1.83.0-stable, v1.83.1-rc.2) into a comparable tuple."""
+    match = _SEMVER_TAG_RE.search(str(tag or "").strip())
+    if not match:
+        return None
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    is_stable = bool(match.group(4))
+    pre_kind = (match.group(5) or "").lower()
+    pre_num = int(match.group(6)) if (match.group(6) or "").isdigit() else 0
+    if pre_kind and not is_stable:
+        pre_rank = {"dev": 0, "nightly": 1, "alpha": 2, "beta": 3, "pre": 4, "rc": 5}.get(pre_kind, 4)
+        return (major, minor, patch, pre_rank, pre_num)
+    # Plain vX.Y.Z or vX.Y.Z-stable sorts above prereleases of the same X.Y.Z.
+    return (major, minor, patch, 10, pre_num)
+
+
+def _extract_release_excerpt(body: str, keywords: list[str], *, max_chars: int = 600) -> str:
+    clean = redact(discord_safe(str(body or ""))).strip()
+    if not clean:
+        return ""
+    if not keywords or len(clean) <= max_chars:
+        return clean[:max_chars].strip()
+    low = clean.lower()
+    matching_lines = [
+        line.strip()
+        for line in clean.splitlines()
+        if line.strip() and any(kw in line.lower() for kw in keywords)
+    ]
+    if matching_lines:
+        joined = "\n".join(matching_lines)
+        if len(joined) <= max_chars:
+            return joined
+        return joined[:max_chars].rstrip()
+    first_pos = min((low.find(kw) for kw in keywords if low.find(kw) >= 0), default=-1)
+    if first_pos < 0:
+        return clean[:max_chars].strip()
+    start = max(0, first_pos - 120)
+    return clean[start : start + max_chars].strip()
+
+
+def get_releases_since(
+    version: str,
+    keywords: str | list[str] | tuple[str, ...] = "",
+    *,
+    repository: str = "BerriAI/litellm",
+    token: str | None = None,
+    max_pages: int = 2,
+    limit: int = 3,
+    get_json=None,
+) -> list[dict]:
+    """S2: Fetch GitHub releases (including prereleases/RCs) >= ``version`` and rank by keyword hits."""
+    repo = (repository or "BerriAI/litellm").strip().strip("/")
+    cap = max(1, min(int(limit), 5))
+    pages = max(1, min(int(max_pages), 2))
+    fetcher = get_json or github_get_json
+    min_ver = _parse_release_semver(version)
+
+    if isinstance(keywords, str):
+        raw_kws = [tok.lower() for tok in re.findall(r"[A-Za-z0-9_./-]{2,}", keywords)]
+    else:
+        raw_kws = [str(k).strip().lower() for k in (keywords or ()) if str(k).strip()]
+    kw_list = list(dict.fromkeys(k for k in raw_kws if k not in _STOPWORDS))[:12]
+
+    all_releases: list[dict] = []
+    for page in range(1, pages + 1):
+        url = f"{GITHUB_API}/repos/{repo}/releases?per_page=50&page={page}"
+        try:
+            payload = fetcher(url, token, timeout=10.0)
+        except Exception as err:
+            logging.warning("Support get_releases_since failed on page %s for %s: %s", page, repo, err)
+            break
+        if not isinstance(payload, list) or not payload:
+            break
+        all_releases.extend(item for item in payload if isinstance(item, dict))
+        if len(payload) < 50:
+            break
+
+    ranked: list[tuple[int, tuple[int, int, int, int, int], str, dict]] = []
+    for raw_rel in all_releases:
+        if raw_rel.get("draft"):
+            continue
+        tag = redact(discord_safe(str(raw_rel.get("tag_name") or "")))[:80].strip()
+        if not tag:
+            continue
+        parsed_ver = _parse_release_semver(tag)
+        if min_ver is not None:
+            if parsed_ver is None or parsed_ver < min_ver:
+                continue
+        name = redact(discord_safe(str(raw_rel.get("name") or "")))[:160].strip()
+        body = str(raw_rel.get("body") or "")
+        haystack = f"{tag}\n{name}\n{body}".lower()
+        hits = sum(1 for kw in kw_list if kw in haystack)
+        published_at = str(raw_rel.get("published_at") or raw_rel.get("created_at") or "")[:40]
+        html_url = str(raw_rel.get("html_url") or "").strip()
+        if html_url and not is_allowed_github_support_url(html_url, repo):
+            html_url = ""
+        excerpt = _extract_release_excerpt(body, kw_list, max_chars=600)
+        entry = {
+            "tag": tag,
+            "name": name,
+            "date": published_at[:10],
+            "published_at": published_at,
+            "prerelease": bool(raw_rel.get("prerelease")),
+            "url": html_url,
+            "excerpt": excerpt,
+            "keyword_hits": hits,
+        }
+        ranked.append((hits, parsed_ver or (0, 0, 0, 0, 0), published_at, entry))
+
+    if kw_list:
+        matched = [row for row in ranked if row[0] > 0]
+        pool = matched if matched else ranked
+    else:
+        pool = ranked
+    pool.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return [item[3] for item in pool[:cap]]
 
 
 def get_release_notes(
@@ -1525,6 +1670,7 @@ def answer_support_question(
     repro_runner=None,
     github_issue_search_fn=None,
     release_notes_fn=None,
+    releases_since_fn=None,
     poster=None,
     bypass_cooldown: bool = False,
     fetch_pages: bool = True,
@@ -1566,6 +1712,7 @@ def answer_support_question(
             repro_runner=repro_runner,
             github_issue_search_fn=github_issue_search_fn,
             release_notes_fn=release_notes_fn,
+            releases_since_fn=releases_since_fn,
             poster=poster,
             bypass_cooldown=bypass_cooldown,
             fetch_pages=fetch_pages,
@@ -1593,6 +1740,7 @@ def _run_support_question(
     repro_runner=None,
     github_issue_search_fn=None,
     release_notes_fn=None,
+    releases_since_fn=None,
     poster=None,
     bypass_cooldown: bool = False,
     fetch_pages: bool = True,
@@ -1791,6 +1939,12 @@ def _run_support_question(
                 return [dict(item) for item in (raw_res or ()) if isinstance(item, dict)][:limit]
             return get_release_notes(repository=repo, token=gh_token, limit=limit)
 
+        def _do_releases_since(version: str, keywords: str = "", *, limit: int = 3) -> list[dict]:
+            if releases_since_fn is not None:
+                raw_res = releases_since_fn(version, keywords, repository=repo, limit=limit)
+                return [dict(item) for item in (raw_res or ()) if isinstance(item, dict)][:limit]
+            return get_releases_since(version, keywords, repository=repo, token=gh_token, limit=limit)
+
         preseeded_github_issues: list[dict] = []
         has_explicit_version = bool(reported_litellm_version and reported_litellm_version.lower() != "latest")
         should_preseed_github = bool(has_explicit_version or _CRASH_ERROR_RE.search(safe_question))
@@ -1869,6 +2023,7 @@ def _run_support_question(
         _SUPPORT_REPRO_TOOL_NAME = "run_support_repro"
         _SUPPORT_GH_SEARCH_TOOL_NAME = "search_github_issues"
         _SUPPORT_RELEASES_TOOL_NAME = "get_release_notes"
+        _SUPPORT_RELEASES_SINCE_TOOL_NAME = "get_releases_since"
         support_tools: list[dict] = [
             {
                 "type": "function",
@@ -2022,6 +2177,56 @@ def _run_support_question(
             return {"count": len(rels), "releases": rels}
 
         support_lookup_handlers[_SUPPORT_RELEASES_TOOL_NAME] = _get_release_notes_tool
+
+        support_tools.insert(
+            0,
+            {
+                "type": "function",
+                "name": _SUPPORT_RELEASES_SINCE_TOOL_NAME,
+                "description": (
+                    "Read-only lookup of LiteLLM GitHub releases (including prereleases/RCs) at or newer than "
+                    "a reported version, ranked by keyword hits. Use for 'is X fixed yet' or version questions."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "version": {
+                            "type": "string",
+                            "description": "User's reported LiteLLM version (e.g. '1.83.0' or 'v1.83.0').",
+                        },
+                        "keywords": {
+                            "type": "string",
+                            "description": "Optional keywords to rank matching release note excerpts.",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum releases to return (1-3, default 3).",
+                        },
+                    },
+                    "required": ["version"],
+                    "additionalProperties": False,
+                },
+            },
+        )
+
+        def _get_releases_since_tool(args: dict) -> dict:
+            ver = str(args.get("version") or reported_litellm_version or "").strip()
+            kws = str(args.get("keywords") or "").strip()
+            try:
+                lim = max(1, min(3, int(args.get("limit") or 3)))
+            except (TypeError, ValueError):
+                lim = 3
+            rels = _do_releases_since(ver, kws, limit=lim)
+            github_state["release_lookups"] += 1
+            if rels:
+                github_state["grounded"] = True
+                for rel in rels:
+                    clean_rel_url = normalize_support_url(str(rel.get("url") or ""), repo)
+                    if clean_rel_url:
+                        allowed_urls.add(clean_rel_url)
+            return {"version": ver, "keywords": kws, "count": len(rels), "releases": rels}
+
+        support_lookup_handlers[_SUPPORT_RELEASES_SINCE_TOOL_NAME] = _get_releases_since_tool
 
         if repro_offered:
             support_tools.insert(
@@ -2196,11 +2401,16 @@ def _run_support_question(
 
                 support_lookup_handlers[_SUPPORT_REPRO_TOOL_NAME] = _run_support_repro_tool
 
-            needs_extended_lookups = bool(repro_offered or should_preseed_github or not strong_hits)
+            needs_extended_lookups = bool(
+                repro_offered
+                or should_preseed_github
+                or not strong_hits
+                or re.search(r"(?i)\bv?\d+\.\d+\.\d+|\b(?:fixed|release|releases|changelog|version)\b", safe_question)
+            )
             lookup_rounds = (
                 (max_repro_runs if repro_offered else 0) + (1 if fetch_pages else 0) + 2
                 if needs_extended_lookups
-                else (1 if fetch_pages else 0)
+                else (1 if (fetch_pages or support_lookup_handlers) else 0)
             )
             with child_span(
                 "support_answer",
@@ -2231,9 +2441,16 @@ def _run_support_question(
                             },
                         )
                         metadata["decision_tier"] = route_tier
+                        support_instructions = PROMPT
+                        if store is not None:
+                            from aria.pr_review.lesson_distiller import build_lessons_prompt
+
+                            support_lessons = build_lessons_prompt(store, "support")
+                            if support_lessons:
+                                support_instructions = f"{support_instructions}\n\n{support_lessons}"
                         decision_dict, raw_text, resp_id, _call_id = run_responses_pipeline(
                             selected_model,
-                            instructions=PROMPT,
+                            instructions=support_instructions,
                             user_input=user_prompt,
                             tools=support_tools,
                             decision_tool_name=_SUPPORT_DECISION_TOOL_NAME,
@@ -2252,7 +2469,14 @@ def _run_support_question(
                         else:
                             raw = raw_text or ""
                     else:
-                        raw = complete(PROMPT, user_prompt)
+                        support_instructions = PROMPT
+                        if store is not None:
+                            from aria.pr_review.lesson_distiller import build_lessons_prompt
+
+                            support_lessons = build_lessons_prompt(store, "support")
+                            if support_lessons:
+                                support_instructions = f"{support_instructions}\n\n{support_lessons}"
+                        raw = complete(support_instructions, user_prompt)
                 except Exception as error:
                     logging.warning("Support agent LLM call failed: %s", error)
                     outcome = SupportOutcome(

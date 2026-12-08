@@ -329,6 +329,91 @@ def _recheck_model_route(config) -> ModelRoute:
     )
 
 
+_INLINE_IMPORT_LINE_RE = re.compile(r"^[ \t]+(?:import\s+[A-Za-z0-9_.,\s]+|from\s+[A-Za-z0-9_.]+?\s+import\s+)")
+
+
+def _function_has_inline_import(source: str, target_line: int | None) -> bool | None:
+    """Check via AST whether the enclosing function around ``target_line`` still has an inline import."""
+    import ast
+
+    if not source:
+        return None
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    enclosing = None
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            start = getattr(node, "lineno", 0)
+            end = getattr(node, "end_lineno", start)
+            if target_line is not None and start <= target_line <= end:
+                if enclosing is None or (end - start) < (
+                    getattr(enclosing, "end_lineno", end) - getattr(enclosing, "lineno", start)
+                ):
+                    enclosing = node
+    if enclosing is not None:
+        return any(isinstance(sub, (ast.Import, ast.ImportFrom)) for sub in ast.walk(enclosing))
+    if target_line is not None:
+        return False
+    # No line given: check if any function in the file still has an inline import.
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if any(isinstance(sub, (ast.Import, ast.ImportFrom)) for sub in ast.walk(node)):
+                return True
+    return False
+
+
+def _resolve_inline_import_issue(
+    issue: dict,
+    diff_context: dict | None,
+    *,
+    head_files: dict[str, str] | None = None,
+) -> dict:
+    """R9: Deterministically evaluate an inline-import issue and mark it as nit=True."""
+    enriched = dict(issue)
+    enriched["nit"] = True
+    path = str(issue.get("path") or "").strip()
+    raw_line = issue.get("line")
+    target_line = int(raw_line) if isinstance(raw_line, int) and raw_line > 0 else None
+
+    if head_files and path in head_files and isinstance(head_files[path], str):
+        has_inline = _function_has_inline_import(head_files[path], target_line)
+        if has_inline is False:
+            enriched["status"] = "resolved"
+            enriched["note"] = "inline import moved out of function"
+            return enriched
+        if has_inline is True:
+            enriched["status"] = "remaining"
+            enriched["note"] = "inline import still present in function (nit)"
+            return enriched
+
+    hunks = (diff_context or {}).get("hunks") if isinstance(diff_context, dict) else None
+    removed_inline = False
+    added_inline = False
+    for hunk in hunks or ():
+        if not isinstance(hunk, dict):
+            continue
+        if path and str(hunk.get("path") or "").strip() != path:
+            continue
+        diff_text = str(hunk.get("diff") or "")
+        for line in diff_text.splitlines():
+            if line.startswith("-") and not line.startswith("---"):
+                if _INLINE_IMPORT_LINE_RE.match(line[1:]):
+                    removed_inline = True
+            elif line.startswith("+") and not line.startswith("+++"):
+                if _INLINE_IMPORT_LINE_RE.match(line[1:]):
+                    added_inline = True
+
+    if removed_inline and not added_inline:
+        enriched["status"] = "resolved"
+        enriched["note"] = "inline import removed in updated diff"
+    else:
+        enriched["status"] = "remaining"
+        enriched["note"] = "inline import still present (nit)"
+    return enriched
+
+
 def evaluate_recheck_llm(
     config,
     *,
@@ -339,21 +424,59 @@ def evaluate_recheck_llm(
     raised_issues: list[dict],
     diff_context: dict,
     complete=None,
+    head_files: dict[str, str] | None = None,
+    store=None,
 ) -> dict | None:
-    """Run one cheap, prompt-cached LLM call to judge each raised issue against the new diff."""
-    raised_issues = [item for item in (raised_issues or []) if not is_inline_import_issue(item)]
-    if not raised_issues:
+    """Run one cheap, prompt-cached LLM call for non-inline issues and resolve inline-import issues deterministically."""
+    all_raised = [dict(item) for item in (raised_issues or []) if isinstance(item, dict)]
+    if not all_raised:
         return {"resolved": [], "remaining": [], "items": []}
+
+    ordered_ids: list[int] = []
+    inline_results: dict[int, dict] = {}
+    llm_issues: list[dict] = []
+    for idx, item in enumerate(all_raised, start=1):
+        raw_id = item.get("id")
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+            issue_id = raw_id
+        elif isinstance(raw_id, str) and raw_id.isdigit():
+            issue_id = int(raw_id)
+        else:
+            issue_id = idx
+        item["id"] = issue_id
+        ordered_ids.append(issue_id)
+        if is_inline_import_issue(item):
+            inline_results[issue_id] = _resolve_inline_import_issue(item, diff_context, head_files=head_files)
+        else:
+            llm_issues.append(item)
+
+    def _merge_results(llm_parsed: dict | None) -> dict | None:
+        if llm_issues and llm_parsed is None:
+            return None
+        by_id: dict[int, dict] = dict(inline_results)
+        for entry in (llm_parsed or {}).get("items") or ():
+            if isinstance(entry, dict) and entry.get("id") is not None:
+                by_id[int(entry["id"])] = entry
+        merged_items = [by_id[iid] for iid in ordered_ids if iid in by_id]
+        return {
+            "resolved": [item for item in merged_items if item.get("status") == "resolved"],
+            "remaining": [item for item in merged_items if item.get("status") != "resolved"],
+            "items": merged_items,
+        }
+
+    if not llm_issues:
+        return _merge_results({"resolved": [], "remaining": [], "items": []})
+
     payload = {
         "repository": repository,
         "pr_number": number,
         "reviewed_sha": base_sha[:7],
         "new_head_sha": head_sha[:7],
-        "raised_issues": raised_issues,
+        "raised_issues": llm_issues,
         "diff": diff_context,
     }
     recheck_paths: list[str] = []
-    for item in raised_issues:
+    for item in llm_issues:
         if isinstance(item, dict):
             p = str(item.get("path") or "").strip()
             if p and p not in recheck_paths:
@@ -375,7 +498,7 @@ def evaluate_recheck_llm(
                     diff_hunk_parts.append(f"{p}\n{diff_snippet}")
     issue_text = "\n".join(
         str(item.get("summary") or "")
-        for item in raised_issues
+        for item in llm_issues
         if isinstance(item, dict) and item.get("summary")
     )
     examples_block = build_few_shot_prompt(
@@ -384,6 +507,7 @@ def evaluate_recheck_llm(
             file_paths=tuple(recheck_paths[:20]),
             diff_hunks="\n".join(diff_hunk_parts)[:3000],
             thread_text=issue_text[:1000],
+            exclude_pr=(repository, int(number)) if repository and number else None,
         )
     )
     user_prompt = (
@@ -392,8 +516,20 @@ def evaluate_recheck_llm(
     )
     if examples_block:
         user_prompt = f"{examples_block}\n\n{user_prompt}"
+    system_prompt = _RECHECK_SYSTEM_PROMPT
+    if store is not None:
+        from aria.pr_review.lesson_distiller import build_lessons_prompt
+
+        lessons_block = build_lessons_prompt(
+            store,
+            "recheck",
+            recheck_paths,
+            exclude_pr=(repository, int(number)) if repository and number else None,
+        )
+        if lessons_block:
+            system_prompt = f"{system_prompt}\n\n{lessons_block}"
     messages = [
-        {"role": "system", "content": _RECHECK_SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
 
@@ -411,19 +547,19 @@ def evaluate_recheck_llm(
             "pr_number": number,
             "base_sha": base_sha[:7],
             "head_sha": head_sha[:7],
-            "raised_issue_count": len(raised_issues),
+            "raised_issue_count": len(all_raised),
         },
         attributes={
             "recheck.repository": repository,
             "recheck.pr_number": number,
             "recheck.base_sha": base_sha[:7],
             "recheck.head_sha": head_sha[:7],
-            "recheck.raised_issue_count": len(raised_issues),
+            "recheck.raised_issue_count": len(all_raised),
         },
     ) as span:
         if complete is not None:
             raw = complete(messages)
-            parsed = parse_recheck_response(str(raw or ""), raised_issues)
+            parsed = _merge_results(parse_recheck_response(str(raw or ""), llm_issues))
             if parsed is not None:
                 span.set_attributes({
                     "recheck.resolved_count": len(parsed["resolved"]),
@@ -479,7 +615,7 @@ def evaluate_recheck_llm(
                 max_tokens=500,
                 complete_fn=_call_model,
             )
-        parsed = parse_recheck_response(str(raw or ""), raised_issues)
+        parsed = _merge_results(parse_recheck_response(str(raw or ""), llm_issues))
         attrs: dict[str, object] = {
             "recheck.model": used_model,
             "recheck.fallback_used": bool(fallback_used),
@@ -541,7 +677,7 @@ def recheck_pr_issues(
 
         base_sha = _valid_sha(record.get("head_sha"))
         rechecked_sha = _valid_sha(record.get("rechecked_sha"))
-        raised_issues = [item for item in parse_raised_issues(record) if not is_inline_import_issue(item)]
+        raised_issues = parse_raised_issues(record)
         if not base_sha or not raised_issues:
             return {"ok": False, "skipped": "no_tracked_issues", "number": number}
 
@@ -644,6 +780,7 @@ def recheck_pr_issues(
                 raised_issues=raised_issues,
                 diff_context=diff_context,
                 complete=complete,
+                store=store,
             )
         except Exception as error:
             log.warning("PR #%s recheck LLM evaluation failed: %s", number, error)

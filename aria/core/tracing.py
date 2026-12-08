@@ -1198,12 +1198,17 @@ def _record_captured_trace_id(span) -> None:
 
 
 @contextmanager
-def capture_trace_id() -> Iterator[list[str]]:
-    """Capture 32-char hex OTel trace IDs started within this block (e.g. for Lens eval responses)."""
+def capture_trace_id(*, fresh: bool = False) -> Iterator[list[str]]:
+    """Capture 32-char hex OTel trace IDs started within this block (e.g. for Lens eval responses).
+
+    When ``fresh=True``, ignore any ambient trace context so each request records
+    only the trace ID(s) created inside this block.
+    """
     captured: list[str] = []
-    existing_trace_id, _ = current_trace_context()
-    if existing_trace_id:
-        captured.append(existing_trace_id)
+    if not fresh:
+        existing_trace_id, _ = current_trace_context()
+        if existing_trace_id:
+            captured.append(existing_trace_id)
     token = _CAPTURED_TRACE_IDS.set(captured)
     try:
         yield captured

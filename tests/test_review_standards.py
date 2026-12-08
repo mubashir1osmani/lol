@@ -875,6 +875,7 @@ class StrictRuleChecksTests(unittest.TestCase):
                 mock.patch("aria.pr_review.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}):
             bundle = json.loads(execute_tool(ctx, "review_bundle", {}))
             self.assertEqual(len(bundle["standards_signals"]["inline_imports"]), 2)
+            execute_tool(ctx, "read_file_diff", {"path": "litellm/llms/foo/chat/transformation.py"})
             res = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_LOOKS_GOOD, "findings": []}))
 
         self.assertEqual(res["verdict"], VERDICT_LOOKS_GOOD)

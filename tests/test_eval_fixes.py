@@ -206,20 +206,20 @@ class SectionA1VerdictGateSplitTests(unittest.TestCase):
                 ),
                 VERDICT_LOOKS_GOOD,
                 [],
-                VERDICT_NEEDS_WORK,
+                VERDICT_LOOKS_GOOD,
                 False,
-                1,
                 0,
+                1,
             ),
             (
                 "clean_code_merge_conflicts",
                 _assess(mergeable=False, mergeable_state="dirty"),
                 VERDICT_LOOKS_GOOD,
                 [],
-                VERDICT_NEEDS_WORK,
+                VERDICT_LOOKS_GOOD,
                 False,
-                1,
                 0,
+                1,
             ),
             (
                 "code_bug_green_gate",
@@ -453,7 +453,9 @@ class SectionA2VerifierAndScannerTests(unittest.TestCase):
             complete=fail_if_called,
         )
         self.assertFalse(called)
-        self.assertEqual(res["items"], [])
+        self.assertEqual(len(res["items"]), 1)
+        self.assertEqual(res["items"][0]["status"], "remaining")
+        self.assertTrue(res["items"][0]["nit"])
 
     def test_non_code_regex_only_demotes_unanchored_items(self) -> None:
         files = [

@@ -49,6 +49,10 @@ from aria.pr_review.review_examples import (
     DEFAULT_DATASET_ID,
     DEFAULT_DATASET_NAME,
     DEFAULT_HTTP_TIMEOUT_SECONDS,
+    DEFAULT_TRAIN_DATASET_ID,
+    DEFAULT_TRAIN_DATASET_NAME,
+    EVAL_DATASET_ID,
+    EVAL_DATASET_NAME,
     KIND_FOLLOWUP,
     KIND_PLANNER,
     KIND_PR_REVIEW,
@@ -213,17 +217,20 @@ def _resolve_lens_config(
     raw_token = os.environ.get("LENS_ADMIN_TOKEN", "") if admin_token is None else admin_token
     base_url = _valid_lens_base_url(raw_url)
     token = (raw_token or "").strip()
-    ds_id = (
-        os.environ.get("LENS_REVIEW_DATASET_ID", DEFAULT_DATASET_ID)
-        if dataset_id is None
-        else dataset_id
-    ).strip()
-    ds_name = (
-        os.environ.get("LENS_REVIEW_DATASET_NAME", DEFAULT_DATASET_NAME)
-        if dataset_name is None
-        else dataset_name
-    ).strip()
+    if dataset_id is None and dataset_name is None:
+        ds_id = os.environ.get("LENS_TRAIN_DATASET_ID", DEFAULT_TRAIN_DATASET_ID).strip()
+        ds_name = os.environ.get("LENS_TRAIN_DATASET_NAME", DEFAULT_TRAIN_DATASET_NAME).strip() or DEFAULT_TRAIN_DATASET_NAME
+    else:
+        ds_id = (dataset_id or "").strip()
+        ds_name = (dataset_name or "").strip()
     return base_url, token, ds_id, ds_name
+
+
+def _is_protected_eval_dataset(dataset_id: str, dataset_name: str) -> bool:
+    """True when the target matches the pinned Lens eval dataset (must never be mutated)."""
+    clean_id = (dataset_id or "").strip().lower()
+    clean_name = (dataset_name or "").strip().lower()
+    return (clean_id == EVAL_DATASET_ID.lower()) or (clean_name == EVAL_DATASET_NAME.lower())
 
 
 def is_lens_feedback_configured(
@@ -723,6 +730,14 @@ def write_cases_to_lens(
         log.debug("Lens feedback write skipped: LENS_URL or LENS_ADMIN_TOKEN unset")
         return LensWriteResult(ok=False, skipped=True, reason="unconfigured")
 
+    if _is_protected_eval_dataset(ds_id, ds_name):
+        log.error(
+            "Refusing to mutate pinned Lens eval dataset (%s / %s); configure LENS_TRAIN_DATASET_ID / LENS_TRAIN_DATASET_NAME instead",
+            ds_id,
+            ds_name,
+        )
+        return LensWriteResult(ok=False, skipped=True, reason="eval_dataset_protected")
+
     cases_to_add = [c for c in (new_cases or ()) if isinstance(c, dict)]
     if not cases_to_add:
         return LensWriteResult(ok=True, skipped=False, added=0, reason="empty")
@@ -738,6 +753,9 @@ def write_cases_to_lens(
                 timeout=timeout,
                 opener=opener,
             )
+            if _is_protected_eval_dataset(resolved_id, ds_name):
+                log.error("Refusing to mutate resolved pinned Lens eval dataset %s", resolved_id)
+                return LensWriteResult(ok=False, skipped=True, reason="eval_dataset_protected")
             merged_cases, added_count = merge_dataset_cases(
                 existing_cases,
                 cases_to_add,
@@ -1470,7 +1488,8 @@ def handle_reaction_feedback(
         if not allowed:
             return {"status": "ignored", "reason": "not_maintainer"}
 
-        if not is_lens_feedback_configured(lens_url=lens_url, admin_token=admin_token):
+        lens_configured = is_lens_feedback_configured(lens_url=lens_url, admin_token=admin_token)
+        if not lens_configured and polarity != "negative":
             return {"status": "skipped", "reason": "unconfigured"}
 
         target_msg = event.get("message") if isinstance(event.get("message"), dict) else None
@@ -1496,7 +1515,7 @@ def handle_reaction_feedback(
         fetch_msgs = recent_messages_fetcher or (
             lambda cid, tok, lim: fetch_recent_messages(cid, tok, limit=lim)
         )
-        if config.discord_token or recent_messages_fetcher is not None:
+        if (config.discord_token or recent_messages_fetcher is not None) and lens_configured:
             try:
                 recent_msgs = list(fetch_msgs(channel_id, config.discord_token, 15) or [])
             except Exception:
@@ -1505,6 +1524,8 @@ def handle_reaction_feedback(
         if polarity == "positive":
             expected_body = bot_content
         else:
+            from aria.pr_review.lesson_distiller import retire_contradicted_lessons
+
             expected_body = str(event.get("correction") or "").strip()
             if not expected_body:
                 # Look for an existing correction reply by this maintainer on/after the bot message.
@@ -1522,6 +1543,14 @@ def handle_reaction_feedback(
                     if candidate and (is_reply_to_target or is_after_target) and not is_thanks_or_ack(candidate):
                         expected_body = candidate
                         break
+            retire_contradicted_lessons(
+                store,
+                feedback_text=f"{bot_content}\n{expected_body}",
+                reason=f"contradicted by {maintainer_label} ❌ reaction on PR #{pr_number}",
+                now=moment,
+            )
+            if not lens_configured:
+                return {"status": "skipped", "reason": "unconfigured"}
             if not expected_body:
                 pending_val = json.dumps(
                     {
@@ -1977,10 +2006,10 @@ def capture_posted_review_trace(
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     opener: Callable[..., object] | None = None,
 ) -> dict[str, object]:
-    """Queue and flush a finished posted PR review trace to Lens ``aria-pr-review-cases``.
+    """Queue and flush a finished posted PR review trace to the Lens training dataset ``aria-train``.
 
     Requires a non-empty ``expected`` outcome before persisting or uploading so unlabelled
-    traces never land in the eval dataset without ground truth. Skips silently when Lens
+    traces never land in the training dataset without ground truth. Skips silently when Lens
     feedback is unconfigured and fails open on all errors.
     """
     if not is_lens_feedback_configured(lens_url=lens_url, admin_token=admin_token):

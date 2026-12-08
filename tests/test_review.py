@@ -213,9 +213,8 @@ class BotFilterAndVerdictTests(unittest.TestCase):
         rendered = render_status(gate, number=12, title="fix @everyone\nnow", url="https://github.com/BerriAI/litellm/pull/12", head_sha=HEAD)
         self.assertTrue(rendered.startswith("Thank you for the PR!"))
         self.assertFalse(rendered.lower().startswith(("needs work", "doesn't meet our standards", "rejected")))
-        bullet_lines = [line for line in rendered.splitlines() if line.startswith("- ")]
-        self.assertGreaterEqual(len(bullet_lines), 1)
-        self.assertLessEqual(len(bullet_lines), 5)
+        self.assertIn("rebase onto the latest main", rendered.lower())
+        self.assertIn("unresolved bot review threads", rendered.lower())
         self.assertNotIn("fix these before a maintainer looks:", rendered)
         self.assertNotIn("@everyone", rendered)
 
@@ -451,7 +450,11 @@ class DiscordPostTests(unittest.TestCase):
             "verdict": "looks good",
             "findings": [],
         }
-        sdk, calls = _fake_sdk(lambda context: tool_submit_verdict(context, verdict))
+        def _submit_after_setting_empty_files(context):
+            context.files = []
+            return tool_submit_verdict(context, verdict)
+
+        sdk, calls = _fake_sdk(_submit_after_setting_empty_files)
 
         with mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=self._snapshot()) as gather, \
                 mock.patch("aria.pr_review.review_agent._files", return_value=[]), \

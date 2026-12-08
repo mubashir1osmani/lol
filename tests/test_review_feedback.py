@@ -115,14 +115,17 @@ def _make_config(db_path: Path, **overrides) -> Config:
     return base
 
 
+TRAIN_DATASET_ID = "train-dataset-1111"
+
+
 class _FakeLensServer:
     """In-memory mock of Lens ``/lens/admin/datasets`` supporting GET, POST revisions, and conflicts."""
 
     def __init__(
         self,
         *,
-        dataset_id: str = DEFAULT_DATASET_ID,
-        dataset_name: str = "aria-pr-review-cases",
+        dataset_id: str = TRAIN_DATASET_ID,
+        dataset_name: str = "aria-train",
         revision: int = 10,
         cases: list[dict] | None = None,
     ) -> None:
@@ -417,7 +420,7 @@ class LensWriteConflictAndQueueTests(unittest.TestCase):
         post_calls = [r for r in server.requests if r[0] == "POST"]
         self.assertEqual(len(post_calls), 1)
         _method, url, body = post_calls[0]
-        self.assertEqual(url, f"{LENS_URL}/lens/admin/datasets/{DEFAULT_DATASET_ID}/revisions")
+        self.assertEqual(url, f"{LENS_URL}/lens/admin/datasets/{TRAIN_DATASET_ID}/revisions")
         assert body is not None
         self.assertEqual(body["base_revision"], 10)
         self.assertEqual(len(body["cases"]), 14)
@@ -595,7 +598,7 @@ class LensWriteConflictAndQueueTests(unittest.TestCase):
             lens_url=LENS_URL,
             admin_token=LENS_TOKEN,
             dataset_id="stale-id-404",
-            dataset_name="aria-pr-review-cases",
+            dataset_name="aria-train",
             opener=server.opener,
         )
         self.assertTrue(res.ok)

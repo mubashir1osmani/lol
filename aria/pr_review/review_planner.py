@@ -125,7 +125,8 @@ _COMPOSE_SYSTEM_PROMPT = (
     "For single-PR replies, NEVER add a `**PR #<number>**` header or any `**` bold markdown.\n"
     "- If unnecessary .md files were flagged, mention them gently in the opening sentence (e.g. "
     "'It looks like you have some .md files (`...`) which seem unnecessary...').\n"
-    "- Use a friendly lead-in ('Here are a couple things I'd want this PR to do better:') ONLY when there are "
+    "- Use a friendly lead-in that matches the bullet count ('Here is one thing I'd want this PR to do better:' for 1 bullet, "
+    "'Here are a couple things I'd want this PR to do better:' for 2+ bullets) ONLY when there are "
     "real actionable findings; keep at most 5 complete, concise bullets per PR, most important first. Never truncate "
     "a bullet mid-sentence or end with '...'. Use conversational first person ('I'd...'), preserve every `file:line` "
     "pointer and concrete fix, and ask a question when unsure instead of asserting.\n"
@@ -333,6 +334,7 @@ def plan_review_request(
     thread_pr_numbers: list[int] | tuple[int, ...] = (),
     thread_history: str = "",
     complete_fn=None,
+    store=None,
 ) -> ReviewPlan:
     """Step 1 under ``pr_review_agent``: parse message + thread context into a structured ``ReviewPlan``.
 
@@ -418,16 +420,30 @@ def plan_review_request(
                 "thread_history": discord_safe(thread_history)[:1500] if thread_history else "",
             }
             user_content = json.dumps(payload, ensure_ascii=False)
+            excluded_prs = tuple((repo, int(n)) for n in _dedupe_ints(list(all_extracted) + list(thread_prs)))
             examples_block = build_few_shot_prompt(
                 ExampleQuery(
                     kind=KIND_PLANNER,
                     thread_text=f"{text}\n{thread_history}".strip(),
+                    exclude_pr=excluded_prs[0] if excluded_prs else None,
+                    exclude_prs=excluded_prs,
                 )
             )
             if examples_block:
                 user_content = f"{examples_block}\n\nNow classify the following Discord message as raw JSON:\n{user_content}"
+            system_prompt = _PLAN_SYSTEM_PROMPT
+            if store is not None:
+                from aria.pr_review.lesson_distiller import build_lessons_prompt
+
+                lessons_block = build_lessons_prompt(
+                    store,
+                    "planner",
+                    exclude_pr=excluded_prs[0] if excluded_prs else None,
+                )
+                if lessons_block:
+                    system_prompt = f"{system_prompt}\n\n{lessons_block}"
             messages = [
-                {"role": "system", "content": _PLAN_SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ]
             try:
@@ -881,12 +897,51 @@ def split_review_chunks(text: str, *, limit: int = _SAFE_CHUNK_LIMIT) -> tuple[s
     return tuple(chunks)
 
 
+def _normalize_section_lead_in(section: str) -> str:
+    """R6: Keep the lead-in phrase singular for 1 finding bullet and plural for 2+ bullets."""
+    bullet_count = sum(1 for line in section.splitlines() if re.match(r"^\s*-\s+\S", line))
+    if bullet_count == 1:
+        section = re.sub(
+            r"(?i)\bHere\s+are\s+(?:a\s+couple|a\s+few|some)\s+(?:of\s+)?things\b",
+            "Here is one thing",
+            section,
+        )
+        section = re.sub(
+            r"(?i)\b(?:a\s+couple|a\s+few|some)\s+(?:of\s+)?things\s+(I'd\s+want)\b",
+            r"one thing \1",
+            section,
+        )
+    elif bullet_count >= 2:
+        section = re.sub(
+            r"(?i)\bHere(?:'s|\s+is)\s+one\s+thing\b",
+            "Here are a couple things",
+            section,
+        )
+        section = re.sub(
+            r"(?i)\bone\s+thing\s+(I'd\s+want)\b",
+            r"a couple things \1",
+            section,
+        )
+    return section
+
+
+def normalize_lead_in_count(text: str, *, multi_pr: bool = False) -> str:
+    """Normalize singular/plural finding lead-ins per PR section."""
+    if not text:
+        return text
+    if not multi_pr:
+        return _normalize_section_lead_in(text)
+    parts = re.split(r"(?m)(?=^\*\*PR #\d+\*\*\s*$)", text)
+    return "".join(_normalize_section_lead_in(part) for part in parts)
+
+
 def compose_consolidated_review(
     config,
     plan: ReviewPlan,
     outcomes: list[PRReviewOutcome],
     *,
     complete_fn=None,
+    store=None,
 ) -> ComposedReview:
     """Step 3 under ``pr_review_agent``: compose ONE consolidated Discord reply + self-check/edit pass.
 
@@ -968,6 +1023,8 @@ def compose_consolidated_review(
                         if fpath and fpath not in outcome_paths:
                             outcome_paths.append(fpath)
             user_content = json.dumps(edit_payload, ensure_ascii=False)
+            repo = getattr(config, "github_repository", "BerriAI/litellm")
+            excluded_prs = tuple((repo, int(n)) for n in ordered_nums)
             examples_block = build_few_shot_prompt(
                 ExampleQuery(
                     kind=KIND_PR_REVIEW,
@@ -975,12 +1032,26 @@ def compose_consolidated_review(
                     file_paths=tuple(outcome_paths[:20]),
                     diff_hunks=draft[:1500],
                     thread_text=plan.raw_text,
+                    exclude_pr=excluded_prs[0] if excluded_prs else None,
+                    exclude_prs=excluded_prs,
                 )
             )
             if examples_block:
                 user_content = f"{examples_block}\n\nNow edit the following PR review draft:\n{user_content}"
+            compose_system = _COMPOSE_SYSTEM_PROMPT
+            if store is not None:
+                from aria.pr_review.lesson_distiller import build_lessons_prompt
+
+                lessons_block = build_lessons_prompt(
+                    store,
+                    "planner",
+                    outcome_paths,
+                    exclude_pr=excluded_prs[0] if excluded_prs else None,
+                )
+                if lessons_block:
+                    compose_system = f"{compose_system}\n\n{lessons_block}"
             messages = [
-                {"role": "system", "content": _COMPOSE_SYSTEM_PROMPT},
+                {"role": "system", "content": compose_system},
                 {"role": "user", "content": user_content},
             ]
             try:
@@ -1073,6 +1144,7 @@ def compose_consolidated_review(
         else:
             final_text = _strip_single_pr_artifacts(scrub_ai_tells(draft), multi_pr=multi_pr)
 
+        final_text = normalize_lead_in_count(final_text, multi_pr=multi_pr)
         chunks = split_review_chunks(final_text)
         composed = ComposedReview(
             text=final_text,

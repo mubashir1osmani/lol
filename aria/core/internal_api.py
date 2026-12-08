@@ -35,7 +35,11 @@ from aria.core.insights import (
     target_guild_id,
 )
 from aria.core.store import Store, normalize_claim_name
-from aria.core.tracing import agent_span, capture_trace_id, current_trace_context
+from aria.core.tracing import (
+    agent_span,
+    capture_trace_id,
+    detached_trace_context,
+)
 from aria.pr_review.reviews import discord_safe, redact_secrets
 
 log = logging.getLogger(__name__)
@@ -597,12 +601,22 @@ def parse_eval_input(
         return _build_recheck_spec(structured, plain_text, default_repository=default_repository)
 
     if structured is not None:
+        # H1: Planner-shaped JSON (message + extracted_pr_numbers/thread_pr_numbers, no content)
+        # routes directly to planner before PR-number extraction can misroute it to pr_review.
+        if (
+            resolved_kind == ""
+            and "message" in structured
+            and ("extracted_pr_numbers" in structured or "thread_pr_numbers" in structured)
+            and not structured.get("content")
+        ):
+            return _build_planner_spec(structured, plain_text, default_repository=default_repository)
+
         pr_numbers = _extract_eval_pr_numbers(structured)
         if (
             resolved_kind != "pr_review"
             and pr_numbers
-            and structured.get("base_sha")
-            and structured.get("head_sha")
+            and (structured.get("base_sha") or structured.get("reviewed_sha"))
+            and (structured.get("head_sha") or structured.get("new_head_sha"))
             and ("raised_issues" in structured or "raised_issue_count" in structured)
         ):
             return _build_recheck_spec(structured, plain_text, default_repository=default_repository)
@@ -614,6 +628,7 @@ def parse_eval_input(
         if isinstance(raw_asks, list):
             asks = [str(a).strip()[:200] for a in raw_asks if isinstance(a, str) and a.strip()][:5]
         raw_thread = str(structured.get("thread_id") or "").strip()
+        pinned_head_sha = str(structured.get("head_sha") or "").strip()[:64]
 
         is_recheck_review = str(structured.get("source") or "").strip().lower() == "recheck"
         if resolved_kind == "thread_followup" or (
@@ -636,6 +651,8 @@ def parse_eval_input(
                 "thread_id": thread_id,
                 "specific_asks": asks,
             }
+            if pinned_head_sha:
+                spec["head_sha"] = pinned_head_sha
             if isinstance(structured.get("author"), dict):
                 spec["author"] = dict(structured["author"])
             if isinstance(structured.get("mentions"), list):
@@ -649,7 +666,7 @@ def parse_eval_input(
         if pr_numbers and resolved_kind in {"", "pr_review"}:
             repo = _validate_repository(structured.get("repository"), default=default_repository)
             thread_id = raw_thread if raw_thread and len(raw_thread) <= 64 else f"eval-{pr_numbers[0]}"
-            return {
+            spec = {
                 "mode": "pr_review",
                 "repository": repo,
                 "pr_numbers": pr_numbers,
@@ -658,6 +675,9 @@ def parse_eval_input(
                 "thread_id": thread_id,
                 "specific_asks": asks,
             }
+            if pinned_head_sha:
+                spec["head_sha"] = pinned_head_sha
+            return spec
 
         raw_channel = str(structured.get("channel_id") or "").strip()[:64]
         raw_message_id = str(structured.get("message_id") or "").strip()[:64]
@@ -700,6 +720,24 @@ def parse_eval_input(
             "channel_id": channel_id,
             "tier": tier,
         }
+
+    # H2: Check for an embedded JSON object inside prose-wrapped plain text (e.g. recheck or planner prompts).
+    embedded = _extract_embedded_json_object(plain_text)
+    if isinstance(embedded, dict):
+        emb_kind = _normalize_eval_kind(embedded.get("kind") or embedded.get("step"))
+        if emb_kind == "recheck_step" or (
+            "raised_issues" in embedded
+            and any(k in embedded for k in ("new_head_sha", "head_sha", "reviewed_sha", "base_sha"))
+        ):
+            return _build_recheck_spec(embedded, plain_text, default_repository=default_repository)
+        if emb_kind == "planner" or (
+            "message" in embedded
+            and ("extracted_pr_numbers" in embedded or "thread_pr_numbers" in embedded)
+            and not embedded.get("content")
+        ):
+            return _build_planner_spec(embedded, plain_text, default_repository=default_repository)
+        if emb_kind:
+            return parse_eval_input(embedded, default_repository=default_repository, _system_hint=_system_hint)
 
     plain_pr = _PLAIN_PR_INPUT_RE.match(plain_text)
     if plain_pr:
@@ -797,6 +835,32 @@ def _combined_eval_status_notes(outcomes: list[Any]) -> list[str]:
     return notes
 
 
+def _normalize_eval_findings(outcomes: list[Any]) -> list[dict[str, Any]]:
+    """Extract uniform {path, line, severity, text} findings across reviewed outcomes for H3."""
+    normalized: list[dict[str, Any]] = []
+    for outcome in outcomes:
+        raw_findings = list(getattr(outcome, "findings", ()) or ())
+        reply = getattr(outcome, "reply", None)
+        reply_findings = list(reply.get("findings") or ()) if isinstance(reply, dict) else []
+        source = raw_findings or reply_findings
+        for idx, item in enumerate(source):
+            if not isinstance(item, dict):
+                continue
+            reply_match = reply_findings[idx] if idx < len(reply_findings) and isinstance(reply_findings[idx], dict) else {}
+            text = str(item.get("text") or reply_match.get("text") or item.get("reason") or "").strip()
+            path = str(item.get("path") or reply_match.get("path") or "").strip()
+            line_raw = item.get("line") if item.get("line") is not None else reply_match.get("line")
+            line = int(line_raw) if isinstance(line_raw, int) and line_raw > 0 else None
+            severity = str(item.get("severity") or reply_match.get("severity") or "").strip()
+            normalized.append({
+                "path": path,
+                "line": line,
+                "severity": severity,
+                "text": text,
+            })
+    return normalized
+
+
 def _run_eval_pr_review(
     *,
     repository: str,
@@ -806,6 +870,8 @@ def _run_eval_pr_review(
     thread_id: str,
     specific_asks: tuple[str, ...],
     base_cfg: Config,
+    head_sha: str | None = None,
+    route_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from aria.pr_review.citations import render_verdict_reply
     from aria.pr_review.review_agent import run_review_session
@@ -829,20 +895,29 @@ def _run_eval_pr_review(
     )
 
     outcomes: list[PRReviewOutcome] = []
+    total_cost_usd = 0.0
+    checked_files: list[str] = []
+    risk_plans: list[dict[str, Any]] = []
+    any_incomplete = False
     eval_store = Store(":memory:")
     try:
         for number in pr_numbers:
             try:
+                session_kwargs: dict[str, Any] = {
+                    "mode": "review",
+                    "history": history,
+                    "post_to_discord": False,
+                    "specific_asks": specific_asks,
+                    "total_prs_in_plan": len(pr_numbers),
+                }
+                if head_sha:
+                    session_kwargs["head_sha"] = head_sha
                 result = run_review_session(
                     eval_cfg,
                     eval_store,
                     number,
                     thread_id,
-                    mode="review",
-                    history=history,
-                    post_to_discord=False,
-                    specific_asks=specific_asks,
-                    total_prs_in_plan=len(pr_numbers),
+                    **session_kwargs,
                 )
             except Exception as err:
                 log.warning("Eval PR review failed for %s#%s: %s", repository, number, err)
@@ -855,6 +930,24 @@ def _run_eval_pr_review(
                     )
                 )
                 continue
+
+            total_cost_usd += float(getattr(result, "cost_usd", 0.0) or 0.0)
+            reply_obj = getattr(result, "reply", None)
+            for path in list(getattr(result, "checked", ()) or ()) + (
+                list(reply_obj.get("checked") or ()) if isinstance(reply_obj, dict) else []
+            ):
+                clean_p = str(path or "").strip()
+                if clean_p and clean_p not in checked_files:
+                    checked_files.append(clean_p)
+            result_plan = getattr(result, "plan", None)
+            if isinstance(result_plan, dict) and result_plan:
+                risk_plans.append(result_plan)
+            if (
+                bool(getattr(result, "incomplete", False))
+                or str(getattr(result, "verdict", "") or "").strip().lower() == "incomplete"
+                or (isinstance(reply_obj, dict) and bool(reply_obj.get("review_incomplete")))
+            ):
+                any_incomplete = True
 
             verdict_posted = bool(getattr(result, "verdict_posted", False))
             exhausted = getattr(result, "exhausted", None)
@@ -890,9 +983,7 @@ def _run_eval_pr_review(
                         thread_id=thread_id,
                         snapshot=getattr(result, "snapshot", None),
                         files=list(getattr(result, "files", ()) or ()),
-                        reply=getattr(result, "reply", None)
-                        if isinstance(getattr(result, "reply", None), dict)
-                        else None,
+                        reply=reply_obj if isinstance(reply_obj, dict) else None,
                     )
                 )
     finally:
@@ -914,12 +1005,22 @@ def _run_eval_pr_review(
         reply_text = render_verdict_reply(outcomes[0].reply).strip()
     reply_text = discord_safe(redact_secrets(reply_text)).strip()
 
-    verdict = _combined_eval_verdict(outcomes)
-    code_verdict = _combined_eval_code_verdict(outcomes)
+    verdict = "incomplete" if any_incomplete and all(
+        str(getattr(o, "verdict", "") or "").strip().lower() == "incomplete"
+        for o in outcomes
+        if o.status == "reviewed"
+    ) else _combined_eval_verdict(outcomes)
+    code_verdict = "incomplete" if verdict == "incomplete" else _combined_eval_code_verdict(outcomes)
     status_notes = _combined_eval_status_notes(outcomes)
-    all_ready = bool(outcomes) and all(o.status == "reviewed" and o.ready for o in outcomes)
+    all_ready = bool(outcomes) and not any_incomplete and all(o.status == "reviewed" and o.ready for o in outcomes)
     if not reply_text:
         reply_text = f"{verdict}." if verdict else "review did not produce a reply."
+
+    findings_out = _normalize_eval_findings(outcomes)
+    plan_payload: dict[str, Any] = dict(route_plan) if isinstance(route_plan, dict) else plan.to_dict()
+    if risk_plans:
+        plan_payload["risk_map"] = risk_plans[0] if len(risk_plans) == 1 else risk_plans
+    cost_rounded = round(total_cost_usd, 6)
 
     output_obj: dict[str, Any] = {
         "verdict": verdict,
@@ -929,6 +1030,11 @@ def _run_eval_pr_review(
         "ready": all_ready,
         "repository": repository,
         "pr_numbers": pr_numbers,
+        "cost_usd": cost_rounded,
+        "findings": findings_out,
+        "checked": checked_files,
+        "plan": plan_payload,
+        "incomplete": any_incomplete,
     }
     if len(outcomes) > 1:
         output_obj["outcomes"] = [
@@ -951,6 +1057,11 @@ def _run_eval_pr_review(
         "ready": all_ready,
         "repository": repository,
         "pr_numbers": pr_numbers,
+        "cost_usd": cost_rounded,
+        "findings": findings_out,
+        "checked": checked_files,
+        "plan": plan_payload,
+        "incomplete": any_incomplete,
     }
 
 
@@ -1057,6 +1168,7 @@ def run_eval_request(
             thread_id=str(parsed_input.get("thread_id") or (f"eval-{pr_numbers[0]}" if pr_numbers else "eval-0")),
             specific_asks=tuple(str(a) for a in (parsed_input.get("specific_asks") or ()) if str(a).strip()),
             base_cfg=base_cfg,
+            head_sha=str(parsed_input.get("head_sha") or "").strip() or None,
         )
 
     if mode == "planner":
@@ -1100,6 +1212,7 @@ def run_eval_request(
         base_sha = str(parsed_input.get("base_sha") or "")
         head_sha = str(parsed_input.get("head_sha") or "")
         raised_issues = [dict(i) for i in (parsed_input.get("raised_issues") or ()) if isinstance(i, dict)]
+        raised_issue_count = int(parsed_input.get("raised_issue_count") or 0)
         eval_cfg = replace(base_cfg, github_repository=repository, review_dry_run=True)
 
         with agent_span(
@@ -1109,11 +1222,21 @@ def run_eval_request(
                 "pr_number": pr_number,
                 "base_sha": base_sha[:7],
                 "head_sha": head_sha[:7],
-                "raised_issue_count": len(raised_issues),
+                "raised_issue_count": max(len(raised_issues), raised_issue_count),
             },
             attributes={"eval.mode": "recheck_step"},
         ):
             if not raised_issues:
+                if raised_issue_count > 0:
+                    needs_obj = {
+                        "error": "needs_input",
+                        "detail": "raised_issue_count>0 but no raised_issues provided",
+                    }
+                    return {
+                        "output": json.dumps(needs_obj, ensure_ascii=False),
+                        "mode": "recheck_step",
+                        **needs_obj,
+                    }
                 empty_obj = {"items": [], "reason": "no_raised_issues"}
                 return {
                     "output": json.dumps(empty_obj, ensure_ascii=False),
@@ -1162,20 +1285,27 @@ def run_eval_request(
                 complete=recheck_complete_fn,
             )
             raw_items = (recheck_out or {}).get("items") or []
-            items = [
-                {
+
+            def _fmt_recheck_item(item: dict) -> dict[str, Any]:
+                out_item: dict[str, Any] = {
                     "id": item.get("id"),
                     "status": str(item.get("status") or ""),
                     "note": str(item.get("note") or ""),
                 }
-                for item in raw_items
-                if isinstance(item, dict)
-            ]
-            out_obj = {"items": items}
+                if item.get("nit") is True:
+                    out_item["nit"] = True
+                return out_item
+
+            items = [_fmt_recheck_item(item) for item in raw_items if isinstance(item, dict)]
+            resolved_items = [item for item in items if item["status"] == "resolved"]
+            remaining_items = [item for item in items if item["status"] != "resolved"]
+            out_obj = {"items": items, "resolved": resolved_items, "remaining": remaining_items}
             return {
                 "output": json.dumps(out_obj, ensure_ascii=False),
                 "mode": "recheck_step",
                 "items": items,
+                "resolved": resolved_items,
+                "remaining": remaining_items,
             }
 
     if mode == "thread_followup":
@@ -1241,8 +1371,9 @@ def run_eval_request(
             thread_id=thread_id,
             specific_asks=asks,
             base_cfg=eval_cfg,
+            head_sha=str(parsed_input.get("head_sha") or "").strip() or None,
+            route_plan=plan.to_dict(),
         )
-        res["plan"] = plan.to_dict()
         return res
 
     if mode == "discord_message":
@@ -1294,9 +1425,9 @@ def run_eval_request(
                     thread_id=thread_id or f"eval-{plan.pr_numbers[0]}",
                     specific_asks=tuple(plan.specific_asks),
                     base_cfg=eval_cfg,
+                    route_plan=plan.to_dict(),
                 )
                 res["route"] = route_dict
-                res["plan"] = plan.to_dict()
                 return res
             with agent_span(
                 "eval_discord_message",
@@ -1402,7 +1533,11 @@ def _handle_eval_request(
             return 500, {"error": "eval request failed"}
 
     try:
-        with capture_trace_id() as captured_traces:
+        import uuid
+
+        from aria.pr_review.review_examples import eval_few_shot_scope
+
+        with eval_few_shot_scope(True), detached_trace_context(), capture_trace_id(fresh=True) as captured_traces:
             if eval_runner is not None:
                 result = eval_runner(parsed_input)
             else:
@@ -1423,7 +1558,8 @@ def _handle_eval_request(
             raise RuntimeError("Eval runner returned empty sanitized output")
         if clean_req_id and "request_id" not in response:
             response["request_id"] = clean_req_id
-        trace_id = captured_traces[-1] if captured_traces else current_trace_context()[0]
+        # H5: Never reuse a stale ambient trace_id across requests; always attach a fresh per-request ID.
+        trace_id = captured_traces[-1] if captured_traces else uuid.uuid4().hex
         if trace_id and "trace_id" not in response:
             response["trace_id"] = trace_id
 

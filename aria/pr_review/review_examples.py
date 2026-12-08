@@ -1,6 +1,7 @@
 """Runtime few-shot example retrieval from a Lens labelled review dataset.
 
-Fetches the latest revision of the Lens dataset (default ``aria-pr-review-cases``,
+Fetches the latest revision of the Lens training dataset (default ``aria-train``,
+kept strictly separate from the pinned eval dataset ``aria-pr-review-cases``)
 ID ``3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc``) via ``/lens/admin/datasets/...``,
 caches parsed cases in memory with a 1-hour TTL, and fails open (logging a
 warning and returning no examples) whenever Lens env vars are missing or Lens
@@ -13,6 +14,7 @@ prompt injection.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import math
@@ -20,7 +22,8 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
@@ -36,13 +39,48 @@ KIND_FOLLOWUP = "followup"
 KIND_PLANNER = "planner"
 VALID_KINDS = frozenset({KIND_PR_REVIEW, KIND_RECHECK, KIND_FOLLOWUP, KIND_PLANNER})
 
-DEFAULT_DATASET_NAME = "aria-pr-review-cases"
-DEFAULT_DATASET_ID = "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc"
+EVAL_DATASET_NAME = "aria-pr-review-cases"
+EVAL_DATASET_ID = "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc"
+DEFAULT_TRAIN_DATASET_NAME = "aria-train"
+DEFAULT_TRAIN_DATASET_ID = ""
+# Retained for backward compatibility with callers inspecting the pinned eval dataset constants.
+DEFAULT_DATASET_NAME = EVAL_DATASET_NAME
+DEFAULT_DATASET_ID = EVAL_DATASET_ID
 DEFAULT_CACHE_TTL_SECONDS = 3600.0
 DEFAULT_FAILURE_TTL_SECONDS = 60.0
 DEFAULT_HTTP_TIMEOUT_SECONDS = 8.0
 DEFAULT_MAX_EXAMPLES = 3
 DEFAULT_TOKEN_BUDGET = 1500
+
+_EVAL_FEW_SHOT_DISABLED: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
+    "aria_eval_few_shot_disabled", default=None,
+)
+_CASE_PR_ID_RE = re.compile(r"^(?:oc|fb|tr)-([1-9][0-9]*)-", re.IGNORECASE)
+_TEXT_PR_REF_RE = re.compile(
+    r"(?i)(?:github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)"
+    r"|([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)"
+    r"|\b(?:pr|pull\s+request)\s*#?([1-9][0-9]*)\b"
+    r"|\bpull/([1-9][0-9]*)\b)"
+)
+
+
+@contextmanager
+def eval_few_shot_scope(disabled: bool = True) -> Iterator[None]:
+    """Context manager to disable (or re-enable) few-shot retrieval during eval requests."""
+    tok = _EVAL_FEW_SHOT_DISABLED.set(bool(disabled))
+    try:
+        yield
+    finally:
+        _EVAL_FEW_SHOT_DISABLED.reset(tok)
+
+
+def few_shot_disabled() -> bool:
+    """True when few-shot retrieval is disabled via ``EVAL_DISABLE_FEW_SHOT`` or eval context."""
+    env_val = os.environ.get("EVAL_DISABLE_FEW_SHOT")
+    if env_val is not None and env_val.strip() != "":
+        return env_val.strip().lower() in {"1", "true", "yes", "on"}
+    ctx_val = _EVAL_FEW_SHOT_DISABLED.get()
+    return bool(ctx_val) if ctx_val is not None else False
 
 # Cases Aria writes itself from PR comment/review outcomes and review-quality defects.
 # Header: ``[source: outcome-auto <date> label=<label> outcome=<outcome>]``.
@@ -113,6 +151,8 @@ class ReviewExample:
     tokens: frozenset[str] = frozenset()
     path_tokens: frozenset[str] = frozenset()
     label: str = ""
+    pr_numbers: frozenset[int] = frozenset()
+    repositories: frozenset[str] = frozenset()
 
     @property
     def weight(self) -> float:
@@ -135,6 +175,9 @@ class ExampleQuery:
     file_paths: tuple[str, ...] = ()
     diff_hunks: str = ""
     thread_text: str = ""
+    exclude_pr: tuple[str, int] | None = None
+    exclude_prs: tuple[tuple[str, int], ...] = ()
+    exclude_case_ids: frozenset[str] = frozenset()
 
 
 def estimate_tokens(text: str) -> int:
@@ -474,6 +517,113 @@ def _summarize_input(
     return _clip_clean(_sanitize_text(summary), max_chars)
 
 
+def _extract_case_prs(
+    raw: dict,
+    *,
+    case_id: str,
+    input_text: str,
+    structured: object,
+) -> tuple[frozenset[int], frozenset[str]]:
+    """Extract PR numbers and repositories referenced by a dataset case for leakage exclusion."""
+    nums: set[int] = set()
+    repos: set[str] = set()
+
+    def _add_int(val: object) -> None:
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            nums.add(val)
+        elif isinstance(val, str) and val.strip().isdigit() and int(val.strip()) > 0:
+            nums.add(int(val.strip()))
+
+    def _add_repo(val: object) -> None:
+        if isinstance(val, str) and "/" in val.strip():
+            repos.add(val.strip().lower())
+
+    m_id = _CASE_PR_ID_RE.match(case_id or "")
+    if m_id:
+        nums.add(int(m_id.group(1)))
+
+    for container in (raw, raw.get("metadata"), structured):
+        if not isinstance(container, dict):
+            continue
+        for key in ("pr_number", "number", "pr"):
+            _add_int(container.get(key))
+        for list_key in ("pr_numbers", "extracted_pr_numbers", "thread_pr_numbers"):
+            vals = container.get(list_key)
+            if isinstance(vals, list):
+                for item in vals:
+                    _add_int(item)
+        for repo_key in ("repository", "repo"):
+            _add_repo(container.get(repo_key))
+
+    for match in _TEXT_PR_REF_RE.finditer(f"{case_id}\n{input_text or ''}"):
+        g1, g2, g3, g4, g5, g6 = match.groups()
+        if g1 and g2:
+            repos.add(g1.lower())
+            nums.add(int(g2))
+        elif g3 and g4:
+            repos.add(g3.lower())
+            nums.add(int(g4))
+        elif g5:
+            nums.add(int(g5))
+        elif g6:
+            nums.add(int(g6))
+
+    return frozenset(nums), frozenset(repos)
+
+
+def _example_matches_excluded_pr(ex: ReviewExample, excluded: tuple[tuple[str, int], ...]) -> bool:
+    if not excluded:
+        return False
+    ex_nums = set(ex.pr_numbers)
+    ex_repos = {r.lower() for r in ex.repositories}
+    if not ex_nums:
+        # Fallback for hand-constructed ReviewExample objects in tests.
+        m_id = _CASE_PR_ID_RE.match(ex.case_id or "")
+        if m_id:
+            ex_nums.add(int(m_id.group(1)))
+        for match in _TEXT_PR_REF_RE.finditer(f"{ex.case_id}\n{ex.input_text}\n{ex.input_summary}"):
+            g1, g2, g3, g4, g5, g6 = match.groups()
+            if g1 and g2:
+                ex_repos.add(g1.lower())
+                ex_nums.add(int(g2))
+            elif g3 and g4:
+                ex_repos.add(g3.lower())
+                ex_nums.add(int(g4))
+            elif g5:
+                ex_nums.add(int(g5))
+            elif g6:
+                ex_nums.add(int(g6))
+    for repo, pr_num in excluded:
+        if pr_num not in ex_nums:
+            continue
+        clean_repo = (repo or "").strip().lower()
+        if not clean_repo or not ex_repos or clean_repo in ex_repos:
+            return True
+    return False
+
+
+def _resolve_train_dataset_target(
+    dataset_id: str | None = None,
+    dataset_name: str | None = None,
+) -> tuple[str, str]:
+    """Resolve the training/few-shot dataset target (separate from the pinned eval dataset)."""
+    if dataset_id is not None or dataset_name is not None:
+        return (dataset_id or "").strip(), (dataset_name or "").strip()
+    train_id = os.environ.get("LENS_TRAIN_DATASET_ID", "").strip()
+    train_name = os.environ.get("LENS_TRAIN_DATASET_NAME", "").strip()
+    if train_id or train_name:
+        if train_id.lower() != EVAL_DATASET_ID.lower() and train_name.lower() != EVAL_DATASET_NAME.lower():
+            return train_id, train_name or DEFAULT_TRAIN_DATASET_NAME
+    # Honor explicit legacy override only if operator set it to a non-eval dataset.
+    legacy_id = os.environ.get("LENS_REVIEW_DATASET_ID", "").strip()
+    legacy_name = os.environ.get("LENS_REVIEW_DATASET_NAME", "").strip()
+    if (legacy_id or legacy_name) and (
+        legacy_id.lower() != EVAL_DATASET_ID.lower() and legacy_name.lower() != EVAL_DATASET_NAME.lower()
+    ):
+        return legacy_id, legacy_name
+    return DEFAULT_TRAIN_DATASET_ID, DEFAULT_TRAIN_DATASET_NAME
+
+
 def parse_dataset_cases(payload: object) -> tuple[ReviewExample, ...]:
     """Parse a Lens dataset response (or list of cases) into normalized ``ReviewExample`` records."""
     if isinstance(payload, dict):
@@ -512,6 +662,12 @@ def parse_dataset_cases(payload: object) -> tuple[ReviewExample, ...]:
         tokens = frozenset(_tokenize_text(f"{clean_input}\n{' '.join(file_paths)}"))
         path_tokens = frozenset(_tokenize_paths(file_paths))
         case_id = str(raw.get("id") or f"case-{idx}")
+        pr_numbers, repositories = _extract_case_prs(
+            raw,
+            case_id=case_id,
+            input_text=clean_input,
+            structured=structured,
+        )
         examples.append(
             ReviewExample(
                 case_id=case_id,
@@ -523,6 +679,8 @@ def parse_dataset_cases(payload: object) -> tuple[ReviewExample, ...]:
                 tokens=tokens,
                 path_tokens=path_tokens,
                 label=outcome_label_from_header(source_header),
+                pr_numbers=pr_numbers,
+                repositories=repositories,
             )
         )
     return tuple(examples)
@@ -587,16 +745,7 @@ def fetch_lens_dataset(
         )
         return None
 
-    ds_id = (
-        os.environ.get("LENS_REVIEW_DATASET_ID", DEFAULT_DATASET_ID)
-        if dataset_id is None
-        else dataset_id
-    ).strip()
-    ds_name = (
-        os.environ.get("LENS_REVIEW_DATASET_NAME", DEFAULT_DATASET_NAME)
-        if dataset_name is None
-        else dataset_name
-    ).strip()
+    ds_id, ds_name = _resolve_train_dataset_target(dataset_id, dataset_name)
 
     try:
         payload: object | None = None
@@ -686,16 +835,7 @@ class ReviewExampleCache:
     ) -> tuple[ReviewExample, ...]:
         raw_url = (os.environ.get("LENS_URL", "") if lens_url is None else lens_url).strip().rstrip("/")
         raw_token = (os.environ.get("LENS_ADMIN_TOKEN", "") if admin_token is None else admin_token).strip()
-        ds_id = (
-            os.environ.get("LENS_REVIEW_DATASET_ID", DEFAULT_DATASET_ID)
-            if dataset_id is None
-            else dataset_id
-        ).strip()
-        ds_name = (
-            os.environ.get("LENS_REVIEW_DATASET_NAME", DEFAULT_DATASET_NAME)
-            if dataset_name is None
-            else dataset_name
-        ).strip()
+        ds_id, ds_name = _resolve_train_dataset_target(dataset_id, dataset_name)
 
         if fetcher is None and (not raw_url or not raw_token):
             log.warning(
@@ -765,14 +905,41 @@ def select_similar_examples(
     query: ExampleQuery,
     *,
     max_examples: int = DEFAULT_MAX_EXAMPLES,
+    exclude_pr: tuple[str, int] | None = None,
+    exclude_case_ids: Iterable[str] = (),
 ) -> list[ReviewExample]:
-    """Select up to ``max_examples`` most similar cases of the same kind via IDF-weighted token/path overlap."""
+    """Select up to ``max_examples`` most similar cases of the same kind via IDF-weighted token/path overlap.
+
+    H7: Excludes any case matching ``exclude_pr`` (or ``query.exclude_pr`` / ``query.exclude_prs``)
+    or ``exclude_case_ids`` so eval answers never leak into few-shot prompts.
+    """
     limit = max(0, int(max_examples))
     if limit <= 0:
         return []
 
+    excluded_prs_list: list[tuple[str, int]] = []
+    for pair in (exclude_pr, query.exclude_pr, *(query.exclude_prs or ())):
+        if isinstance(pair, tuple) and len(pair) == 2:
+            repo_val, num_val = pair
+            try:
+                num_int = int(num_val)
+            except (TypeError, ValueError):
+                continue
+            if num_int > 0:
+                excluded_prs_list.append((str(repo_val or "").strip(), num_int))
+    excluded_prs = tuple(excluded_prs_list)
+    excluded_ids = {str(cid).strip() for cid in (exclude_case_ids or ()) if str(cid).strip()} | {
+        str(cid).strip() for cid in (query.exclude_case_ids or ()) if str(cid).strip()
+    }
+
     target_kind = _normalize_kind(query.kind) or query.kind
-    candidates = [ex for ex in examples if ex.kind == target_kind]
+    candidates = [
+        ex
+        for ex in examples
+        if ex.kind == target_kind
+        and ex.case_id not in excluded_ids
+        and not _example_matches_excluded_pr(ex, excluded_prs)
+    ]
     if not candidates:
         return []
     if len(candidates) <= limit:
@@ -904,8 +1071,12 @@ def build_few_shot_prompt(
     dataset_name: str | None = None,
     fetcher: Callable[..., tuple[ReviewExample, ...] | None] | None = None,
     opener: Callable[..., object] | None = None,
+    exclude_pr: tuple[str, int] | None = None,
+    exclude_case_ids: Iterable[str] = (),
 ) -> str:
     """Fetch (cached), select top similar cases of the same kind, and format within ``max_tokens``."""
+    if few_shot_disabled():
+        return ""
     if examples is None:
         active_cache = cache or _DEFAULT_CACHE
         loaded = active_cache.get(
@@ -920,7 +1091,13 @@ def build_few_shot_prompt(
         loaded = tuple(examples)
     if not loaded:
         return ""
-    selected = select_similar_examples(loaded, query, max_examples=max_examples)
+    selected = select_similar_examples(
+        loaded,
+        query,
+        max_examples=max_examples,
+        exclude_pr=exclude_pr,
+        exclude_case_ids=exclude_case_ids,
+    )
     if not selected:
         return ""
     return format_few_shot_examples(selected, max_tokens=max_tokens)
