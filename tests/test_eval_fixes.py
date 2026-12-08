@@ -362,7 +362,8 @@ class SectionA1VerdictGateSplitTests(unittest.TestCase):
         self.assertFalse(out["ready"])
         self.assertTrue(out["status_notes"])
         self.assertTrue(ctx.verdict_posted)
-        self.assertIn("code looks good to me", ctx.verdict_posted_body.lower())
+        self.assertIn("code looks good", ctx.verdict_posted_body.lower())
+        self.assertIn("ci approval", ctx.verdict_posted_body.lower())
         self.assertNotIn("everything looks good on my end", ctx.verdict_posted_body.lower())
         self.assertNotIn("**", ctx.verdict_posted_body)
 
