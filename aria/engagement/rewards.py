@@ -13,6 +13,7 @@ from aria.core.api import (
     remove_member_role,
 )
 from aria.core.config import Config
+from aria.engagement.coauthors import is_bot_or_automation_login
 from aria.engagement.present import announcement_text, invite_comment
 from aria.engagement.roles import ROLE_KEYS, DEFAULT_ROLE_NAMES, MergedPull, earned_role_keys
 from aria.core.schedule import UTC, iso, parse_time
@@ -25,7 +26,12 @@ _ROLE_ORDER = {key: index for index, key in enumerate(ROLE_KEYS)}
 
 def _is_bot(user: dict) -> bool:
     login = user.get("login") if isinstance(user, dict) else ""
-    return bool(user.get("type") == "Bot" or (isinstance(login, str) and login.endswith("[bot]")))
+    user_type = str(user.get("type") or "") if isinstance(user, dict) else ""
+    if user_type.lower() == "bot":
+        return True
+    if not isinstance(login, str) or not login.strip():
+        return False
+    return is_bot_or_automation_login(login, user_type)
 
 
 def _label_names(pull: dict) -> list[str]:
@@ -223,10 +229,20 @@ def apply_roles(
             level=logging.WARNING,
         )
         return []
-    rows = store.pulls_for_author(config.github_repository, github_user_id)
+    if isinstance(github_user_id, int) and github_user_id > 0:
+        rows = store.pulls_for_author(
+            config.github_repository,
+            github_user_id,
+            github_login=github_login,
+        )
+    elif github_login:
+        rows = store.pulls_for_author_login(config.github_repository, github_login)
+    else:
+        rows = []
     effective_count = lifetime_merged_count
     if effective_count is None and rows:
-        cached = store.get_author_merged_count(config.github_repository, rows[-1]["github_login"])
+        lookup_login = github_login or rows[-1]["github_login"]
+        cached = store.get_author_merged_count(config.github_repository, lookup_login)
         if cached is not None:
             effective_count = int(cached["total_count"])
     earned = earned_role_keys(_models(rows), lifetime_merged_count=effective_count)

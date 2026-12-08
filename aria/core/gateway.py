@@ -1074,6 +1074,7 @@ _DEFERRED_COMMAND_EPHEMERAL = {
     "merged-this-week": True,
     "my-prs": True,
     "roles-backfill": True,
+    "roles-export": True,
     "links-backfill": True,
     "aria-feedback": True,
 }
@@ -1152,6 +1153,18 @@ def _bind_command_tree(discord, client, config: Config, store: Store | None):
 
     if config.contributor_roles_enabled:
         for spec in role_slash_commands(config):
+            if spec["name"] == "roles-export":
+                async def roles_export(
+                    interaction,
+                    role: Literal["oss_champion", "all", "contributor", "agent_builder", "provider_wizard"] | None = None,
+                ):
+                    await _dispatch_command(discord, interaction, config, store, client=client)
+
+                described_export = app.describe(role="Role filter (defaults to oss_champion)")(roles_export)
+                restricted_export = app.default_permissions(manage_messages=True)(described_export)
+                add(spec, restricted_export)
+                continue
+
             async def callback(interaction):
                 await _dispatch_command(discord, interaction, config, store, client=client)
 

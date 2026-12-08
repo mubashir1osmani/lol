@@ -29,6 +29,73 @@ COAUTHOR_RATE_LIMIT_MAX_RETRIES = 4
 COAUTHOR_RATE_LIMIT_BASE_DELAY = 2.0
 COAUTHOR_RATE_LIMIT_MAX_DELAY = 60.0
 
+# Known AI coding agents and automation accounts whose GitHub user type is "User"
+# without a "[bot]" / "-bot" suffix. Matched by exact lowercased login only so
+# human handles containing "ai" or "agent" (e.g. ryanh-ai, oss-agent-shin) are never excluded.
+AI_AND_AUTOMATION_LOGINS: frozenset[str] = frozenset({
+    "allcontributors",
+    "claude",
+    "codecov",
+    "coderabbitai",
+    "copilot",
+    "copilot-swe-agent",
+    "cursoragent",
+    "dependabot",
+    "dependabot-preview",
+    "devin-ai-integration",
+    "ellipsis-dev",
+    "gemini-code-assist",
+    "github-actions",
+    "github-copilot",
+    "greptile-apps",
+    "linear-app",
+    "mend-bolt-for-github",
+    "mergify",
+    "netlify",
+    "pre-commit-ci",
+    "renovate",
+    "snyk-bot",
+    "sourcery-ai",
+    "sweep-ai",
+    "vercel",
+    "web-flow",
+})
+
+AI_AND_AUTOMATION_EMAILS: frozenset[str] = frozenset({
+    "action@github.com",
+    "claude@anthropic.com",
+    "copilot@github.com",
+    "cursoragent@cursor.com",
+    "github-actions@github.com",
+    "noreply@anthropic.com",
+    "noreply@github.com",
+})
+
+
+def is_bot_or_automation_login(login: str, user_type: str = "") -> bool:
+    """True when ``login``/``user_type`` belongs to a GitHub bot or AI coding agent account."""
+    if (user_type or "").lower() == "bot":
+        return True
+    lowered = (login or "").strip().lower()
+    if not lowered:
+        return True
+    if lowered.endswith(("[bot]", "-bot")) or "[bot]" in lowered:
+        return True
+    return lowered in AI_AND_AUTOMATION_LOGINS
+
+
+def is_automation_email(email: str) -> bool:
+    """True when a commit/trailer email belongs to a known AI agent or automation identity."""
+    normalized = (email or "").strip().casefold()
+    if not normalized:
+        return False
+    if normalized in AI_AND_AUTOMATION_EMAILS or "[bot]@" in normalized:
+        return True
+    login, _uid = login_from_noreply_email(normalized)
+    if login and is_bot_or_automation_login(login):
+        return True
+    return False
+
 Getter = Callable[..., Any]
 GraphQLCaller = Callable[..., Any]
 
@@ -350,10 +417,7 @@ def login_from_noreply_email(email: str) -> tuple[str | None, int | None]:
 
 
 def _is_bot_login(login: str, user_type: str = "") -> bool:
-    if (user_type or "").lower() == "bot":
-        return True
-    lowered = (login or "").lower()
-    return (not lowered) or lowered.endswith(("[bot]", "-bot")) or "[bot]" in lowered
+    return is_bot_or_automation_login(login, user_type)
 
 
 def _valid_login(login: str | None) -> str | None:
@@ -613,6 +677,8 @@ def _resolve_trailers(
     for _name, email in trailers:
         if deadline is not None and time.monotonic() >= deadline:
             break
+        if is_automation_email(email):
+            continue
         person = _resolve_trailer(
             email,
             email_users=email_users,
