@@ -1011,7 +1011,8 @@ class LiveEvalAndForcedFinalTurnTests(unittest.TestCase):
             self.assertTrue(res_a.verdict_posted)
             self.assertEqual(res_a.verdict, VERDICT_NEEDS_WORK)
             self.assertEqual(seen_final["tools"], ["submit_verdict"])
-            self.assertEqual(seen_final["tool_choice"], "submit_verdict")
+            # Opus models use tool_choice="auto" with tools=[submit_verdict] to avoid UnsupportedParamsError.
+            self.assertEqual(seen_final["tool_choice"], "auto")
             self.assertEqual(seen_final["last_item"]["content"], _FINAL_TURN_SUBMIT_NOTICE)
             self.assertGreaterEqual(seen_final["resubmits"], 1)
 
@@ -1047,7 +1048,7 @@ class LiveEvalAndForcedFinalTurnTests(unittest.TestCase):
             self.assertEqual(len(run_calls), 2)
             self.assertEqual(run_calls[1]["max_turns"], 1)
             self.assertEqual(run_calls[1]["tools"], ["submit_verdict"])
-            self.assertEqual(run_calls[1]["tool_choice"], "submit_verdict")
+            self.assertEqual(run_calls[1]["tool_choice"], "auto")
             self.assertIn(_FINAL_TURN_SUBMIT_NOTICE, run_calls[1]["prompt"])
 
     def test_rubric_tuning_covers_sdk_without_proxy_bug_and_hot_path_regex_cost(self) -> None:

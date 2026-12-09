@@ -522,7 +522,9 @@ class Round3SectionAFixesTests(unittest.TestCase):
             recheck_complete_fn=lambda _msgs: (_ for _ in ()).throw(AssertionError("deterministic items should not call LLM")),
         )
         out_obj = json.loads(res["output"])
-        self.assertEqual(set(out_obj.keys()), {"items"})
+        self.assertEqual(set(out_obj.keys()), {"items", "resolved_count", "remaining_count"})
+        self.assertEqual(out_obj["resolved_count"], 1)
+        self.assertEqual(out_obj["remaining_count"], 1)
         self.assertEqual(out_obj["items"][0]["id"], 1)
         self.assertEqual(out_obj["items"][0]["status"], "remaining")
         self.assertEqual(out_obj["items"][0]["note"], "veria-ai hasn't reviewed head 1cdeb5e yet")

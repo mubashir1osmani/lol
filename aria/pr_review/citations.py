@@ -18,8 +18,12 @@ SIDE_RIGHT = "RIGHT"
 SIDE_LEFT = "LEFT"
 
 _INCOMPLETE_NOTE_RE = re.compile(
-    r"(?i)\b(?:cut\s+short|not\s+a\s+full\s+review|ran\s+out\s+of\s+(?:steps|budget|time)|"
-    r"step\s+and\s+cost\s+limit|cost\s+limit|budget\s+(?:limit|cap)|incomplete\s+review|did\s+not\s+read\s+the\s+diffs?)\b"
+    r"(?i)(?:\b(?:cut\s+short|not\s+a\s+full\s+review|ran\s+out\s+of\s+(?:steps|budget|time)|"
+    r"step\s+and\s+cost\s+limit|cost\s+limit|budget\s+(?:limit|cap)|incomplete\s+review|did\s+not\s+read\s+the\s+diffs?)\b|"
+    r"\bunread_hunks:)"
+)
+_FIRST_PERSON_TRACE_RE = re.compile(
+    r"(?i)\bI\s+(?:traced|checked|read|inspected|verified)\s+`?([A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|jsx|json|ya?ml|toml|sql|prisma|sh|go|rs))`?"
 )
 _FILE_IN_TEXT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:py|ts|tsx|js|jsx|json|ya?ml|toml|sql|prisma|sh|go|rs)\b")
 _BOT_STATUS_RE = re.compile(r"(?i)^([^\s:]+)\[bot\]\s+has\s+not\s+(?:reviewed|re-reviewed)")
@@ -176,6 +180,7 @@ def cite_findings(findings, *, repository: str, number: int, diff_files, strict:
             "text": text,
             "maintainer_call": maintainer_call,
             "severity": item.get("severity"),
+            "kind": item.get("kind"),
         }
         if path and line is not None and path in index:
             right, left = index[path]
@@ -479,6 +484,39 @@ def append_missing_findings(text: str, reply: dict) -> str:
     return f"{updated.rstrip()}\n\n" + "\n".join(missing)
 
 
+def _has_verdict_driving_findings(reply: dict) -> bool:
+    """True when ``reply`` carries at least one verdict-driving finding (bug/blocker) or actionable other bullet."""
+    from aria.pr_review.reviews import is_verdict_driving_finding
+
+    for item in reply.get("findings") or ():
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or item.get("reason") or "").strip()
+        if text and not is_gate_status(text) and is_verdict_driving_finding(item):
+            return True
+    for bullet in reply.get("other_bullets") or ():
+        text = str(bullet or "").strip()
+        if text and not is_gate_status(text):
+            return True
+    return False
+
+
+def _reply_pr_lifecycle(reply: dict, combined_notes: list[str]) -> tuple[bool, bool, bool]:
+    """Return ``(merged, closed_unmerged, is_draft)`` from structured fields first, then status notes."""
+    pr_state = str(reply.get("pr_state") or "").strip().lower()
+    merged = (
+        bool(reply.get("merged"))
+        or pr_state == "merged"
+        or any("already merged" in n.lower() for n in combined_notes)
+    )
+    closed = (not merged) and (
+        pr_state == "closed_unmerged"
+        or any("pr is closed" in n.lower() or "already closed" in n.lower() for n in combined_notes)
+    )
+    is_draft = any("draft" in n.lower() for n in combined_notes)
+    return merged, closed, is_draft
+
+
 def render_minimal_neutral_reply(reply: dict) -> str:
     """Minimal neutral last-resort fallback when no usable model draft is available.
 
@@ -504,9 +542,8 @@ def render_minimal_neutral_reply(reply: dict) -> str:
     other = [str(b) for b in reply.get("other_bullets") or () if str(b).strip()]
     all_notes = status_notes or gate_reasons
     combined_notes = status_notes + gate_reasons
-    merged = any("already merged" in n.lower() for n in combined_notes)
-    closed = (not merged) and any("pr is closed" in n.lower() or "already closed" in n.lower() for n in combined_notes)
-    is_draft = any("draft" in n.lower() for n in combined_notes)
+    merged, closed, is_draft = _reply_pr_lifecycle(reply, combined_notes)
+    has_blocking = _has_verdict_driving_findings(reply)
 
     gate_actionable = [
         b for b in _actionable_other(gate_reasons)
@@ -516,6 +553,19 @@ def render_minimal_neutral_reply(reply: dict) -> str:
         bullet_lines = [render_finding_bullet(f) for f in findings[:6]]
         extra_bullets = [f"- {b}" for b in _actionable_other(other + gate_actionable) if b not in "\n".join(bullet_lines)][:4]
         all_bullets = bullet_lines + extra_bullets
+        if verdict == VERDICT_LOOKS_GOOD and not incomplete and not has_blocking and not extra_bullets:
+            note_label = "one optional note" if len(all_bullets) == 1 else "a couple optional notes"
+            if merged:
+                header = f"Thanks for the PR. The changes look good (noting this PR is already merged); {note_label}:"
+            elif closed:
+                header = f"Thanks for the PR. The changes look good (noting this PR is closed); {note_label}:"
+            elif all_notes:
+                waiting = _waiting_on(all_notes)
+                wait_clause = f" (still waiting on {waiting})" if waiting else ""
+                header = f"Thanks for the PR. The code looks good{wait_clause}; {note_label}:"
+            else:
+                header = f"Thanks for the PR. The changes look good; {note_label}:"
+            return "\n".join([header, "", *all_bullets])
         if merged:
             header = "Thanks for the PR. Since this PR is already merged, please consider these in a follow-up PR:"
         elif closed:
@@ -644,6 +694,9 @@ def reply_matches_verdict(
         VERDICT_LOOKS_GOOD,
         VERDICT_NEEDS_WORK,
         _HARSH_MD_RE,
+        _MERGE_CONFLICT_CLAIM_RE,
+        _MERGED_CLOSED_MISSTATE_RE,
+        _NEEDS_WORK_PRAISE_RE,
         _extract_md_path_from_bullet,
         check_contributor_prose_rules,
         normalize_verdict,
@@ -656,22 +709,21 @@ def reply_matches_verdict(
     code_verdict = normalize_verdict(reply.get("code_verdict")) or ""
     incomplete = bool(reply.get("review_incomplete")) or str(reply.get("verdict") or "").strip().lower() == "incomplete"
     has_code_findings = _has_code_grounded_findings(reply)
+    has_blocking_findings = _has_verdict_driving_findings(reply)
     combined_notes = [str(n) for n in (list(reply.get("status_notes") or ()) + list(reply.get("gate_reasons") or ())) if str(n).strip()]
     has_status_notes = bool(combined_notes)
-    merged = any("already merged" in n.lower() for n in combined_notes)
-    closed = (not merged) and any("pr is closed" in n.lower() or "already closed" in n.lower() for n in combined_notes)
-    is_draft = any("draft" in n.lower() for n in combined_notes)
-    approved = verdict == VERDICT_LOOKS_GOOD and not incomplete and not reply.get("findings") and not has_status_notes
+    merged, closed, is_draft = _reply_pr_lifecycle(reply, combined_notes)
+    approved = verdict == VERDICT_LOOKS_GOOD and not incomplete and not has_blocking_findings and not has_status_notes
     looks_good_with_status = (
         verdict == VERDICT_LOOKS_GOOD
         and not incomplete
-        and not reply.get("findings")
+        and not has_blocking_findings
         and has_status_notes
     )
     code_clean_gate_only = (
         code_verdict == VERDICT_LOOKS_GOOD
         and not incomplete
-        and not has_code_findings
+        and not has_blocking_findings
         and has_status_notes
     )
     if approved:
@@ -682,6 +734,8 @@ def reply_matches_verdict(
     else:
         if APPROVAL_PHRASES_RE.search(body):
             return False, "approval tone on a non-approved verdict"
+        if _NEEDS_WORK_PRAISE_RE.search(body):
+            return False, "includes praise next to a needs-work verdict"
         if (
             verdict in {VERDICT_NEEDS_WORK, VERDICT_BELOW_STANDARDS}
             and not incomplete
@@ -697,10 +751,33 @@ def reply_matches_verdict(
 
     if merged and not re.search(r"(?i)\b(?:merged|follow[- ]?up)\b", body):
         return False, "dropped merged status note"
+    if merged and _MERGED_CLOSED_MISSTATE_RE.search(body):
+        return False, "describes an already-merged PR as closed"
+    if merged and _MERGE_CONFLICT_CLAIM_RE.search(body):
+        return False, "claims merge conflicts on an already-merged PR"
+    if closed and not merged and _MERGE_CONFLICT_CLAIM_RE.search(body):
+        return False, "claims merge conflicts on a closed PR"
     if closed and not re.search(r"(?i)\bclosed\b", body):
         return False, "dropped closed status note"
     if is_draft and not merged and not closed and not reply.get("findings") and not reply.get("other_bullets") and not re.search(r"(?i)\bdraft\b", body):
         return False, "dropped draft status note"
+
+    known_read = {
+        str(p).strip()
+        for p in (list(reply.get("checked") or ()) + list(reply.get("reviewed_files") or ()))
+        if str(p).strip()
+    }
+    if known_read:
+        allowed_paths = set(known_read)
+        for item in reply.get("findings") or ():
+            if isinstance(item, dict) and item.get("path"):
+                allowed_paths.add(str(item["path"]).strip())
+        allowed_basenames = {p.rsplit("/", 1)[-1] for p in allowed_paths}
+        for match in _FIRST_PERSON_TRACE_RE.finditer(body):
+            claimed = match.group(1).strip()
+            claimed_base = claimed.rsplit("/", 1)[-1]
+            if claimed not in allowed_paths and claimed_base not in allowed_basenames:
+                return False, f"claims to have checked unread file {claimed}"
 
     for item in reply.get("findings") or ():
         if not isinstance(item, dict):

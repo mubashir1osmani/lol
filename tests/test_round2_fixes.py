@@ -841,14 +841,12 @@ class SupportFixesS1ToS2Tests(unittest.TestCase):
         scope_warns = [m for m in logs.output if "token_search_scope_problem" in m]
         self.assertEqual(len(scope_warns), 1)
 
-        review_agent._REVIEW_TOKEN_SEARCH_SCOPE_WARNED = False
+        review_agent._SEARCH_SCOPE_WARNED = False
         code_tokens: list[str | None] = []
 
         def fake_review_get(_url: str, token: str | None, **_kw: object) -> dict:
             code_tokens.append(token)
-            if token:
-                raise RuntimeError("GitHub HTTP 422: Validation Failed")
-            return {"items": [{"path": "litellm/router.py"}]}
+            raise RuntimeError("GitHub HTTP 401: Requires authentication")
 
         ctx = review_agent.ReviewContext(
             config=self.cfg,
@@ -859,8 +857,11 @@ class SupportFixesS1ToS2Tests(unittest.TestCase):
         )
         with mock.patch.object(review_agent, "github_get_json", side_effect=fake_review_get):
             res = json.loads(review_agent.tool_search_code(ctx, {"query": "Router"}))
-        self.assertEqual(code_tokens, ["ghp_test_token", None])
-        self.assertEqual(res["hits"], [{"path": "litellm/router.py"}])
+        # /search/code always requires auth: never retry unauthenticated, return structured unavailable.
+        self.assertEqual(code_tokens, ["ghp_test_token"])
+        self.assertFalse(res.get("available"))
+        self.assertEqual(res.get("error_code"), "search_code_unavailable")
+        self.assertEqual(res["hits"], [])
 
     # S2: get_releases_since covers prereleases/RCs, filters by version, ranks by keywords
     def test_s2_get_releases_since_includes_prereleases_and_ranks_by_keywords(self) -> None:

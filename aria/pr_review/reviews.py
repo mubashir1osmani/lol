@@ -31,6 +31,7 @@ SEVERITY_NIT = "nit"
 VALID_SEVERITIES = (SEVERITY_BLOCKER, SEVERITY_BUG, SEVERITY_SUGGESTION, SEVERITY_NIT)
 KIND_DEFECT = "defect"
 KIND_REVIEWER_NOTE = "reviewer_note"
+KIND_MAINTAINER_QUESTION = "maintainer_question"
 SEVERITY_RANK = {
     SEVERITY_BLOCKER: 0,
     SEVERITY_BUG: 1,
@@ -1009,6 +1010,43 @@ def is_staff_pr_author(
     return login.lower() in maintainers
 
 
+_CONCURRENCY_FANOUT_RE = re.compile(
+    r"\b(?:asyncio\.gather|asyncio\.create_task|ThreadPoolExecutor|ProcessPoolExecutor|concurrent\.futures)\b"
+)
+_CONCURRENCY_BOUND_RE = re.compile(
+    r"\b(?:Semaphore|BoundedSemaphore|max_workers|limit_per_host|chunk_size|batch_size)\b"
+)
+
+
+def scan_patch_concurrency_signals(path: str, patch: str, *, max_signals: int = 8) -> list[dict]:
+    """Detect added unbounded async/thread fan-out calls without a visible concurrency bound."""
+    if not path or not patch or _is_test_path(path):
+        return []
+    if _CONCURRENCY_BOUND_RE.search(patch):
+        return []
+    signals: list[dict] = []
+    new_line = 0
+    for raw_line in patch.splitlines():
+        if raw_line.startswith("@@ "):
+            m = _HUNK_HEADER_RE.match(raw_line)
+            if m:
+                new_line = int(m.group(1))
+            continue
+        if raw_line.startswith("+") and not raw_line.startswith("+++"):
+            code = raw_line[1:]
+            stripped = code.strip()
+            if stripped and not stripped.startswith("#") and _CONCURRENCY_FANOUT_RE.search(stripped):
+                signals.append({"path": path, "line": new_line, "snippet": stripped[:160]})
+                if len(signals) >= max_signals:
+                    break
+            new_line += 1
+        elif raw_line.startswith("-") and not raw_line.startswith("---"):
+            continue
+        else:
+            new_line += 1
+    return signals
+
+
 def analyze_pr_files(
     files: list[dict],
     *,
@@ -1031,6 +1069,7 @@ def analyze_pr_files(
     team_auth_signals: list[dict] = []
     sdk_router_signals: list[dict] = []
     router_bypass_signals: list[dict] = []
+    concurrency_signals: list[dict] = []
     shared_paths_touched: list[str] = []
     new_provider_dirs: list[str] = []
     touches_openai_like_providers_json = False
@@ -1060,6 +1099,8 @@ def analyze_pr_files(
                 sdk_router_signals.extend(scan_patch_sdk_router_signals(path, patch))
             if len(router_bypass_signals) < 8:
                 router_bypass_signals.extend(scan_patch_router_bypass_signals(path, patch))
+            if len(concurrency_signals) < 8:
+                concurrency_signals.extend(scan_patch_concurrency_signals(path, patch))
             if len(added_comments) < 10:
                 remaining = 10 - len(added_comments)
                 added_comments.extend(scan_patch_added_comments(path, patch, max_per_file=min(5, remaining)))
@@ -1081,6 +1122,7 @@ def analyze_pr_files(
         "team_auth_signals": team_auth_signals[:8],
         "sdk_router_signals": sdk_router_signals[:8],
         "router_bypass_signals": router_bypass_signals[:8],
+        "concurrency_signals": concurrency_signals[:8],
         "added_comments": added_comments,
         "shared_paths_touched": shared_paths_touched,
         "new_provider_dirs": new_provider_dirs,
@@ -1230,6 +1272,9 @@ def deterministic_risk_map(title: str, files: list[dict], body: str = "") -> dic
 
         if _SDK_PROXY_HINT_RE.search(patch) and not path.startswith("litellm/proxy/"):
             _add(checks, "sdk_without_proxy")
+
+        if scan_patch_concurrency_signals(path, patch, max_signals=1):
+            _add(checks, "concurrency_bound")
 
         module_stem = Path(path).stem
         for raw_line in patch.splitlines():
@@ -1757,6 +1802,13 @@ def verify_findings(
             and re.search(r"(?i)\b(?:none|sdk|without\s+(?:the\s+)?proxy|standalone|breaks?|fails?|raises?)\b", combined_text)
         ):
             normalized_item["severity"] = SEVERITY_BUG
+        # Rubric calibration: unbounded asyncio.gather / create_task fan-out is a bug, not a suggestion.
+        if (
+            severity == SEVERITY_SUGGESTION
+            and re.search(r"(?i)\b(?:asyncio\.gather|create_task|unbounded\s+(?:concurrency|fan[- ]?out|parallel|tasks?))\b", combined_text)
+            and re.search(r"(?i)\b(?:semaphore|unbounded|rate[- ]?limit|memory|oom|exhaust|overload|bound(?:ed)?|flood)\b", combined_text)
+        ):
+            normalized_item["severity"] = SEVERITY_BUG
         if text_field and strict_word_count:
             words = text_field.split()
             if len(words) < FINDING_MIN_WORDS or len(words) > FINDING_MAX_WORDS:
@@ -1772,10 +1824,11 @@ def verify_findings(
 
         kept_raw.append((idx, normalized_item))
 
-    # 7. Rank: blocker > bug > suggestion > nit, root_cause first within level.
+    # 7. Rank: blocker > bug > suggestion > nit, root_cause first within level,
+    # then blast-radius tie-breakers (runtime behavior > style/minor, core > prod > tests).
     # Place non-.md code blockers ahead of .md house-rule blockers so the top
     # finding highlights the primary code bug while never dropping .md findings.
-    def _sort_key(pair: tuple[int, dict]) -> tuple[int, int, int, int]:
+    def _sort_key(pair: tuple[int, dict]) -> tuple[int, int, int, int, int, int]:
         orig_idx, entry = pair
         sev = normalize_severity(entry.get("severity"))
         is_md = _is_md_house_rule_item(entry)
@@ -1786,7 +1839,8 @@ def verify_findings(
             rank = SEVERITY_RANK[sev]
         else:
             rank = 0 if is_rc else 1
-        return (rank, 1 if is_md else 0, 0 if is_rc else 1, orig_idx)
+        style_tier, path_tier = _finding_blast_radius_rank(entry)
+        return (rank, 1 if is_md else 0, 0 if is_rc else 1, style_tier, path_tier, orig_idx)
 
     kept_sorted = [entry for _, entry in sorted(kept_raw, key=_sort_key)]
     blocker_count = sum(
@@ -2050,6 +2104,53 @@ def collect_status_notes(
     return tuple(notes)
 
 
+_MINOR_STYLE_FINDING_RE = re.compile(
+    r"(?i)\b(?:duplicate\s+(?:comprehension|expression|loop)|type:\s*ignore|pyright:\s*ignore|"
+    r"naming|docstring|formatting|cosmetic|readability|verbose|minor\s+clean-?up)\b"
+)
+
+
+def is_verdict_driving_finding(item: object) -> bool:
+    """True when a finding represents a concrete defect (bug/blocker) that should drive needs work.
+
+    Optional items (``severity`` in ``{"suggestion", "nit"}`` or ``kind`` in
+    ``{"reviewer_note", "maintainer_question"}``) are advisory only and never flip
+    a clean PR to ``needs work``. Maintainer .md house-rule findings are always
+    verdict-driving regardless of the model's severity tag.
+    """
+    if isinstance(item, dict):
+        if _is_md_house_rule_item(item):
+            return True
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind in {KIND_REVIEWER_NOTE, KIND_MAINTAINER_QUESTION}:
+            return False
+        sev = normalize_severity(item.get("severity"))
+        if sev in {SEVERITY_SUGGESTION, SEVERITY_NIT}:
+            return False
+        return True
+    if isinstance(item, str):
+        return bool(item.strip())
+    return False
+
+
+def _finding_blast_radius_rank(item: object) -> tuple[int, int]:
+    """Deterministic tie-breaker within equal severity: (style_tier, test_tier).
+
+    Lower is higher priority:
+    - style_tier: 0 for runtime/correctness defects, 1 for style/type-ignore/duplicate-comprehension items.
+    - test_tier: 0 for production source code, 1 for tests/docs.
+    """
+    if not isinstance(item, dict):
+        return (0, 0)
+    path = str(item.get("path") or item.get("file") or "").strip()
+    text = " ".join(
+        str(item.get(k) or "") for k in ("text", "reason", "message", "issue", "suggestion", "fix")
+    )
+    style_tier = 1 if _MINOR_STYLE_FINDING_RE.search(text) else 0
+    test_tier = 1 if (not path or _is_test_path(path) or path.lower().endswith((".md", ".rst", ".txt"))) else 0
+    return (style_tier, test_tier)
+
+
 def resolve_verdict(
     gate: "Gate",
     *,
@@ -2061,35 +2162,35 @@ def resolve_verdict(
 ) -> tuple[str, bool, tuple[str, ...]]:
     """Combine the deterministic PR gate, deterministic diff checks, and agent review.
 
-    Returns ``(verdict, ready, bullets)``. Verdict reflects code + content blockers:
-    - Any blocker finding (or explicit ``doesn't meet our standards``) -> ``doesn't meet our standards``.
-    - Any bug/suggestion finding, blocking deterministic check, or content-blocking gate
-      reason (merge conflicts / unresolved bot findings) -> ``needs work``.
-    - Otherwise -> ``looks good``, with ``ready = bool(gate.ready)`` so status-only gate
-      reasons (pending/failing CI without cited code defects, waiting bots, draft, etc.)
+    Returns ``(verdict, ready, bullets)``. Verdict reflects concrete defects + content blockers:
+    - Any blocker finding (or explicit ``doesn't meet our standards`` backed by a defect/blocker)
+      -> ``doesn't meet our standards``.
+    - Any verdict-driving defect (bug/blocker), blocking deterministic check, or content-blocking
+      gate reason -> ``needs work``.
+    - Otherwise (including when all kept findings are optional suggestions, nits, or maintainer
+      questions) -> ``looks good``, with ``ready = bool(gate.ready)`` so status-only gate reasons
       never flip the headline verdict to ``needs work`` while still preventing maintainer pings.
     """
     requested = normalize_verdict(requested_verdict)
     raw_items = list(findings or ())
 
     has_blocker = any(
-        isinstance(item, dict) and normalize_severity(item.get("severity")) == SEVERITY_BLOCKER
+        isinstance(item, dict)
+        and is_verdict_driving_finding(item)
+        and normalize_severity(item.get("severity")) == SEVERITY_BLOCKER
         for item in raw_items
     )
-    has_non_nit_finding = any(
-        (isinstance(item, dict) and normalize_severity(item.get("severity")) != SEVERITY_NIT)
-        or (isinstance(item, str) and bool(item.strip()))
-        for item in raw_items
-    )
+    has_verdict_driving_finding = any(is_verdict_driving_finding(item) for item in raw_items)
 
-    def _item_sort_key(pair: tuple[int, object]) -> tuple[int, int, int]:
+    def _item_sort_key(pair: tuple[int, object]) -> tuple[int, int, int, int, int]:
         orig_idx, item = pair
         if isinstance(item, dict):
             sev = normalize_severity(item.get("severity"))
             is_rc = _is_root_cause_finding(item)
             rank = SEVERITY_RANK[sev] if sev is not None else (0 if is_rc else 1)
-            return (rank, 0 if is_rc else 1, orig_idx)
-        return (1, 1, orig_idx)
+            style_tier, path_tier = _finding_blast_radius_rank(item)
+            return (rank, 0 if is_rc else 1, style_tier, path_tier, orig_idx)
+        return (1, 1, 0, 1, orig_idx)
 
     ordered_items = [item for _, item in sorted(enumerate(raw_items), key=_item_sort_key)]
     agent_bullets: list[str] = []
@@ -2097,7 +2198,9 @@ def resolve_verdict(
     nit_bullets = 0
     blocker_count = sum(
         1 for item in ordered_items
-        if isinstance(item, dict) and normalize_severity(item.get("severity")) == SEVERITY_BLOCKER
+        if isinstance(item, dict)
+        and is_verdict_driving_finding(item)
+        and normalize_severity(item.get("severity")) == SEVERITY_BLOCKER
     )
     for item in ordered_items:
         sev = normalize_severity(item.get("severity")) if isinstance(item, dict) else None
@@ -2132,7 +2235,10 @@ def resolve_verdict(
             seen.add(key)
             gate_bullets.append(bullet)
 
-    if has_blocker or requested == VERDICT_BELOW_STANDARDS:
+    if has_blocker or (
+        requested == VERDICT_BELOW_STANDARDS
+        and (has_verdict_driving_finding or det_bullets or gate_bullets)
+    ):
         combined = agent_bullets + det_bullets + gate_bullets
         bullets = combined[:max_bullets]
         for b in det_bullets:
@@ -2140,7 +2246,7 @@ def resolve_verdict(
                 bullets.append(b)
         return VERDICT_BELOW_STANDARDS, False, tuple(bullets)
 
-    if gate_bullets or has_non_nit_finding or det_bullets or requested == VERDICT_NEEDS_WORK:
+    if gate_bullets or has_verdict_driving_finding or det_bullets:
         combined = agent_bullets + det_bullets + gate_bullets
         bullets = combined[:max_bullets]
         for b in det_bullets:
@@ -2148,7 +2254,7 @@ def resolve_verdict(
                 bullets.append(b)
         return VERDICT_NEEDS_WORK, False, tuple(bullets)
 
-    return VERDICT_LOOKS_GOOD, bool(gate.ready), ()
+    return VERDICT_LOOKS_GOOD, bool(gate.ready), tuple(agent_bullets[:max_bullets])
 
 
 BANNED_STOCK_PHRASES_RE = re.compile(
@@ -2217,6 +2323,34 @@ _INTERNAL_STATUS_TEXT_RE = re.compile(
 )
 _CI_APPROVAL_PROMISE_RE = re.compile(
     r"(?i)\b(?:i(?:'ll|\u2019ll|\s+will)|happy\s+to|let\s+me)\s+approve\s+(?:the\s+)?(?:ci|github\s+actions|workflows?)\b"
+)
+_UNVERIFIED_CHECK_LEAK_RE = re.compile(
+    r"(?i)\b(?:"
+    r"i\s+(?:didn['\u2019]t|did\s+not|couldn['\u2019]t|could\s+not|haven['\u2019]t|have\s+not)\s+"
+    r"(?:check|verify|confirm|inspect|read|review|trace|run|test)\b"
+    r"|i\s+was(?:n['\u2019]t|\s+not)\s+able\s+to\s+(?:check|verify|confirm|inspect|read|trace)\b"
+    r")"
+)
+_MERGED_CLOSED_MISSTATE_RE = re.compile(
+    r"(?i)(?:"
+    r"shows?\s+as\s+closed\s+on\s+my\s+side"
+    r"|if\s+it\s+was\s+merged\s+through\s+another\s+branch"
+    r"|this\s+pr\s+(?:is|shows\s+as|appears)\s+closed\b"
+    r"|\bit['\u2019]?s\s+already\s+closed\b"
+    r"|\bclosed\s+without\s+being\s+merged\b"
+    r"|\bclosed\s+unmerged\b"
+    r"|\bif\s+you\s+reopen\s+it\b"
+    r")"
+)
+_MERGE_CONFLICT_CLAIM_RE = re.compile(
+    r"(?i)\b(?:merge\s+conflicts?|rebase\s+onto\s+(?:the\s+)?latest\s+main|conflicts?\s+with\s+main)\b"
+)
+_NEEDS_WORK_PRAISE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"(?:nice|great|good|solid|clean|strong)\s+(?:regression\s+guard|guard|change|fix|catch|work|addition|clean-?up|pr|test\s+coverage)"
+    r"|(?:the\s+)?change\s+is\s+(?:small|clean|focused|well[- ]scoped|tight)(?:\s+and\s+(?:focused|clean|small|well[- ]scoped))?"
+    r"|well[- ]structured\s+(?:change|fix|pr)"
+    r")\b"
 )
 _HARSH_MD_RE = re.compile(
     r"(?:\b(?:FORBIDDEN|BANNED|PROHIBITED|VIOLATION|DO\s+NOT\s+ADD|MUST\s+DELETE)\b"
@@ -2313,6 +2447,8 @@ def check_contributor_prose_rules(
         return False, "contains bot-speak"
     if _INTERNAL_STATUS_TEXT_RE.search(body):
         return False, "contains internal status or tool-failure line"
+    if _UNVERIFIED_CHECK_LEAK_RE.search(body):
+        return False, "leaks unverified check caveat"
     if _CI_APPROVAL_PROMISE_RE.search(body):
         return False, "promises to approve CI workflows"
     if not multi_pr and "**" in body:
@@ -2487,10 +2623,18 @@ def _validate_review_draft(
         return None, "harsh wording on .md house rule"
     if is_non_approved and APPROVAL_PHRASES_RE.search(repaired):
         return None, "approval tone on a non-approved verdict"
+    if is_non_approved and _NEEDS_WORK_PRAISE_RE.search(repaired):
+        return None, "includes praise next to a needs-work verdict"
     if not is_non_approved and has_status_notes and _FULL_APPROVAL_RE.search(repaired):
         return None, "full approval tone while status notes remain"
     if merged and not re.search(r"(?i)\b(?:merged|follow[- ]?up)\b", repaired):
         return None, "dropped merged status note"
+    if merged and _MERGED_CLOSED_MISSTATE_RE.search(repaired):
+        return None, "describes an already-merged PR as closed"
+    if merged and _MERGE_CONFLICT_CLAIM_RE.search(repaired):
+        return None, "claims merge conflicts on an already-merged PR"
+    if closed and not merged and _MERGE_CONFLICT_CLAIM_RE.search(repaired):
+        return None, "claims merge conflicts on a closed PR"
     if closed and not re.search(r"(?i)\bclosed\b", repaired):
         return None, "dropped closed status note"
     if is_draft_pr and not other_bullets and not md_paths and not re.search(r"(?i)\bdraft\b", repaired):
@@ -2556,7 +2700,7 @@ def render_review(
     if is_non_approved and praise_note:
         from aria.pr_review.citations import APPROVAL_PHRASES_RE
 
-        if APPROVAL_PHRASES_RE.search(praise_note):
+        if APPROVAL_PHRASES_RE.search(praise_note) or _NEEDS_WORK_PRAISE_RE.search(praise_note):
             praise_note = None
 
     merged = any("already merged" in n.lower() for n in clean_status_notes)
