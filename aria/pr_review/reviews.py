@@ -1040,14 +1040,42 @@ _ARITH_BUDGET_VAR_RE = re.compile(
     r"budget_usd|spend_usd|cost_usd|quota|charge|truncate_tokens?|compress_tokens?|max_chars?|max_length|char_budget)\b"
 )
 _ARITH_OP_RE = re.compile(r"(?:[+\-*/]=|\bmin\s*\(|\bmax\s*\(|[-+*/]\s*[A-Za-z0-9_])")
-_TRUNCATION_SLICE_RE = re.compile(r"(?:\[:\s*[^\]]+\]|\btruncat\w*\s*\()")
+_TEXT_TRUNCATION_CALL_RE = re.compile(r"(?i)\btruncat\w*\s*\(")
+_STRING_SLICE_TARGET_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:text|str|string|body|content|payload|raw|raw_text|raw_json|json_str|json_text|"
+    r"serialized|output|rendered|snippet|preview|chunk|block|fenced|markdown|md|html|xml|"
+    r"yaml|prompt|buffer|buf)\w*\s*\[:\s*[^\]]+\]|"
+    r"(?:json\.dumps|str|repr)\s*\([^)]*\)\s*\[:\s*[^\]]+\]|"
+    r"\[:\s*(?:max_chars?|max_len(?:gth)?|char_limit|char_budget|limit_chars?|truncate_\w+)\b"
+    r")"
+)
 _STRUCTURED_FORMAT_RE = re.compile(
     r"(?i)(?:```|\bjson(?:\.loads|\.dumps)?\b|\bfenc(?:e|ed)\b|\bmarkdown\b|\byaml\b|\bxml\b|\bhtml\b|\bserializ\w*\b)"
 )
+_STRING_LITERAL_LINE_RE = re.compile(r"""^(?:[rubRUB]{0,2})?(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*[,)+]?$""")
 _MASK_ROUND_TRIP_SIGNAL_RE = re.compile(
     r"(?i)(?:\*{3,}|\b(?:mask(?:ed|ing|_sensitive)?|unmask\w*|is_masked|redact(?:ed|ing)?|"
     r"obfuscat\w*|scrub\w*|preserve_secret\w*|keep_existing|_kept_value|_without_masked)\b)"
 )
+
+
+def _skip_docstring_or_string_line(stripped: str, in_docstring: str | None) -> tuple[bool, str | None]:
+    """Track triple-quoted docstrings and identify standalone string-literal lines to skip."""
+    if in_docstring is not None:
+        if in_docstring in stripped:
+            return True, None
+        return True, in_docstring
+    for delim in ('"""', "'''"):
+        m = re.match(rf"^(?:[rubRUB]{{0,2}})?{re.escape(delim)}", stripped)
+        if m:
+            rest = stripped[m.end():]
+            if delim in rest:
+                return True, None
+            return True, delim
+    if _STRING_LITERAL_LINE_RE.match(stripped):
+        return True, None
+    return False, None
 
 
 def scan_patch_arithmetic_budget_signals(path: str, patch: str, *, max_signals: int = 8) -> list[dict]:
@@ -1057,36 +1085,46 @@ def scan_patch_arithmetic_budget_signals(path: str, patch: str, *, max_signals: 
     has_structured_ctx = bool(_STRUCTURED_FORMAT_RE.search(patch))
     signals: list[dict] = []
     new_line = 0
+    in_docstring: str | None = None
     for raw_line in patch.splitlines():
         if raw_line.startswith("@@ "):
             m = _HUNK_HEADER_RE.match(raw_line)
             if m:
                 new_line = int(m.group(1))
+            in_docstring = None
             continue
         if raw_line.startswith("+") and not raw_line.startswith("+++"):
             code = raw_line[1:]
             stripped = code.strip()
             if stripped and not stripped.startswith("#"):
-                if _ARITH_BUDGET_VAR_RE.search(stripped) and _ARITH_OP_RE.search(stripped):
-                    signals.append({
-                        "path": path,
-                        "line": new_line,
-                        "kind": "budget_arithmetic",
-                        "snippet": stripped[:160],
-                    })
-                elif has_structured_ctx and _TRUNCATION_SLICE_RE.search(stripped):
-                    signals.append({
-                        "path": path,
-                        "line": new_line,
-                        "kind": "structured_truncation",
-                        "snippet": stripped[:160],
-                    })
-                if len(signals) >= max_signals:
-                    break
+                skip_lit, in_docstring = _skip_docstring_or_string_line(stripped, in_docstring)
+                if not skip_lit:
+                    if _ARITH_BUDGET_VAR_RE.search(stripped) and _ARITH_OP_RE.search(stripped):
+                        signals.append({
+                            "path": path,
+                            "line": new_line,
+                            "kind": "budget_arithmetic",
+                            "snippet": stripped[:160],
+                        })
+                    elif has_structured_ctx and (
+                        _STRING_SLICE_TARGET_RE.search(stripped) or _TEXT_TRUNCATION_CALL_RE.search(stripped)
+                    ):
+                        signals.append({
+                            "path": path,
+                            "line": new_line,
+                            "kind": "structured_truncation",
+                            "snippet": stripped[:160],
+                        })
+                    if len(signals) >= max_signals:
+                        break
             new_line += 1
         elif raw_line.startswith("-") and not raw_line.startswith("---"):
             continue
         else:
+            code = raw_line[1:] if raw_line.startswith(" ") else raw_line
+            stripped = code.strip()
+            if stripped and not stripped.startswith("#"):
+                _skip, in_docstring = _skip_docstring_or_string_line(stripped, in_docstring)
             new_line += 1
     return signals
 
@@ -2250,15 +2288,13 @@ _MINOR_STYLE_FAILURE_MODE_RE = re.compile(
     r"(?i)\b(?:readability|readable|style|cosmetic|naming|rename|formatting|docstring|"
     r"slower|micro[- ]?optimiz\w*|minor[-_ ]?overhead|small[-_ ]?overhead|overhead|"
     r"clean[- ]?up|cleaner|verbose|verbosity|typing|type\s+hints?|type\s+annotations?|"
-    r"mypy|pyright|lint|nit|maintainab\w*|refactor\w*|ergonomic\w*|idiomatic|boilerplate|"
+    r"mypy|pyright|lint|nit|maintain(?:ab\w*)?|refactor\w*|ergonomic\w*|idiomatic|boilerplate|"
     r"duplicat\w*|perf(?:ormance)?\s+nit|extra\s+(?:work|allocation|loop|copy))\b"
 )
-_CONCRETE_RUNTIME_FAILURE_RE = re.compile(
-    r"(?i)(?:"
+_CONCRETE_RUNTIME_FAILURE_BASE = (
     r"\b(?:crash(?:es|ed|ing)?|exception|raise[sd]?|panic|abort|segfault|oom|out\s+of\s+memory|"
     r"keyerror|valueerror|typeerror|attributeerror|indexerror|runtimeerror|nameerror|"
     r"zerodivisionerror|importerror|unboundlocalerror|validationerror)\b|"
-    r"(?<!mypy\s)(?<!lint\s)(?<!pyright\s)(?<!ruff\s)(?<!style\s)(?<!type[- ]check\s)\berror\b|"
     r"\b(?:401|403|404|429|500|502|503|504|"
     r"auth(?:entication|orization)?\s+(?:fail\w*|bypass\w*|disabled|broken)|"
     r"bypass(?:es|ed|ing)?|unauthoriz\w*|leak(?:s|ed|ing)?|expos(?:es?|ed|ing)|"
@@ -2270,7 +2306,16 @@ _CONCRETE_RUNTIME_FAILURE_RE = re.compile(
     r"los(?:e[sd]?|t|ing)\s+\w+|drop(?:s|ped|ping)?|silent(?:ly)?\s+(?:fail|drop|skip|ignor)|"
     r"skip(?:s|ped|ping)\s+\w+|double\s+(?:spend|charg|bill|count)|mismatch|misrout\w*|"
     r"fail(?:s|ed|ure|ing)?|break(?:s|ing)?|broke|at\s+runtime|runtime)\b"
-    r")"
+)
+_CONCRETE_RUNTIME_FAILURE_RE = re.compile(
+    r"(?i)(?:"
+    + _CONCRETE_RUNTIME_FAILURE_BASE
+    + r"|(?<!mypy\s)(?<!lint\s)(?<!pyright\s)(?<!ruff\s)(?<!style\s)(?<!type[- ]check\s)\berror\b)"
+)
+_CONCRETE_RUNTIME_TEXT_FAILURE_RE = re.compile(
+    r"(?i)(?:"
+    + _CONCRETE_RUNTIME_FAILURE_BASE
+    + r"|\b(?:runtime|http|internal|server|auth|parse|syntax|database|connection|network)\s+error\b)"
 )
 _OPEN_DESIGN_QUESTION_RE = re.compile(
     r"(?i)(?:^\s*(?:optional(?!\s*\[)|nit|minor|question|is\s+it\s+intentional|was\s+it\s+intentional|"
@@ -2305,7 +2350,7 @@ def _is_style_only_finding(item: dict) -> bool:
     problem_text = _finding_problem_text(item)
     if not problem_text:
         return False
-    if _CONCRETE_RUNTIME_FAILURE_RE.search(problem_text):
+    if _CONCRETE_RUNTIME_TEXT_FAILURE_RE.search(problem_text):
         return False
     return bool(_MINOR_STYLE_FINDING_RE.search(problem_text))
 

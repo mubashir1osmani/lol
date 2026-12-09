@@ -2719,11 +2719,64 @@ def _ranked_changed_source_files(files_for_checks: list | None) -> list[str]:
     return [fname for _chg, _idx, fname in candidates]
 
 
-_ARITHMETIC_BUDGET_RE = re.compile(
-    r"(?i)\b(?:max_tokens?|token_budget|token_count|current_tokens?|truncated_tokens?|budget_usd|spend_usd|cost_usd|quota|charge|truncate_tokens?|compress_tokens?)\b"
-)
-_ARITHMETIC_OP_RE = re.compile(r"(?:[+\-*/]=|\bmin\s*\(|\bmax\s*\(|[-+*/]\s*[A-Za-z0-9_])")
 _DEFAULT_INVERSE_HINTS = ("update", "restore", "unmask", "decode", "_kept_value", "_without_masked")
+_SKEPTIC_HUNK_HEADER_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@")
+_SKEPTIC_FILE_LINE_RE = re.compile(
+    r"`?([A-Za-z0-9_./-]+\.[A-Za-z0-9_]+)`?(?::|\s+line\s+)(\d+)\b"
+)
+
+
+def _changed_added_lines_by_file(files_for_checks: list | None) -> dict[str, set[int]]:
+    """Return 1-based RIGHT-side line numbers actually added/modified ('+' lines) per PR file."""
+    changed: dict[str, set[int]] = {}
+    for item in files_for_checks or ():
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("filename") or item.get("path") or "").strip()
+        patch = str(item.get("patch") or "")
+        if not path or not patch:
+            continue
+        lines = changed.setdefault(path, set())
+        new_ln = 0
+        in_hunk = False
+        for raw in patch.splitlines():
+            hm = _SKEPTIC_HUNK_HEADER_RE.match(raw)
+            if hm:
+                new_ln = int(hm.group(1))
+                in_hunk = True
+                continue
+            if not in_hunk or raw.startswith(("+++", "---", "\\")):
+                continue
+            if raw.startswith("+"):
+                lines.add(new_ln)
+                new_ln += 1
+            elif raw.startswith("-"):
+                continue
+            else:
+                new_ln += 1
+    return changed
+
+
+def _skeptic_concern_targets_changed_line(concern: str, files_for_checks: list | None) -> bool:
+    """True only when the skeptic concern cites a file:line that was added/modified in the PR diff."""
+    if not concern or not files_for_checks:
+        return False
+    changed_by_file = _changed_added_lines_by_file(files_for_checks)
+    if not changed_by_file:
+        return False
+    for match in _SKEPTIC_FILE_LINE_RE.finditer(concern):
+        cited_path = match.group(1).strip().lstrip("./")
+        try:
+            line_num = int(match.group(2))
+        except ValueError:
+            continue
+        if line_num <= 0:
+            continue
+        for pr_path, added_lines in changed_by_file.items():
+            norm_pr = pr_path.strip().lstrip("./")
+            if (norm_pr == cited_path or norm_pr.endswith("/" + cited_path)) and line_num in added_lines:
+                return True
+    return False
 
 
 def _has_arithmetic_or_budget_diff(files_for_checks: list | None) -> bool:
@@ -2739,14 +2792,6 @@ def _has_arithmetic_or_budget_diff(files_for_checks: list | None) -> bool:
         patch = str(item.get("patch") or "")
         if scan_patch_arithmetic_budget_signals(path, patch, max_signals=1):
             return True
-        for raw_line in patch.splitlines():
-            if not raw_line.startswith("+") or raw_line.startswith("+++"):
-                continue
-            code = raw_line[1:].strip()
-            if not code or code.startswith("#"):
-                continue
-            if _ARITHMETIC_BUDGET_RE.search(code) and _ARITHMETIC_OP_RE.search(code):
-                return True
     return False
 
 
@@ -2985,8 +3030,9 @@ def _run_skeptic_pass(
                 "write-back/merge -> storage, and check whether masked placeholders overwrite real secrets.\n"
                 "4. Concurrency / auth / fallback paths: check unbounded asyncio.gather fan-out, None/sentinel IDs, "
                 "and dropped fallback metadata.\n"
-                "If a concrete input violates an invariant, return file:line, the concrete input, the step-by-step "
-                "derived trace, and the broken invariant. If every trace holds, say NONE."
+                "If a concrete input violates an invariant on a line changed by this PR, return file:line "
+                "(a changed '+' line from the diff), the concrete input, the step-by-step derived trace, "
+                "and the broken invariant. If every trace holds, say NONE."
             ),
         },
         {
@@ -3514,7 +3560,7 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
     ):
         ctx.skeptic_pass_used = True
         skeptic_concern = _run_skeptic_pass(ctx, files_for_checks, head_files)
-        if skeptic_concern:
+        if skeptic_concern and _skeptic_concern_targets_changed_line(skeptic_concern, files_for_checks):
             logging.info(
                 "Review #%s skeptic pass re-opened clean verdict with concern: %s",
                 ctx.number, skeptic_concern[:200],
@@ -3523,13 +3569,16 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
                 "resubmit_required": True,
                 "skeptic_concern": skeptic_concern,
                 "note": (
-                    "Skeptic check raised a concrete counterexample on this PR. Re-derive the step-by-step "
-                    "arithmetic or read-to-write data flow against the actual code (do not rationalize it away "
-                    "from the PR description): if the concrete input violates the invariant, cite it as a finding "
-                    "with kind='defect' and failure_mode; only resubmit looks good if you can concretely disprove "
-                    "the trace from the code."
+                    "A second-opinion check flagged a potential concern on a changed line. "
+                    "Inspect the cited line in the diff: cite it as a finding with kind='defect' and failure_mode "
+                    "only if you confirm it against a changed line with a concrete input; otherwise resubmit looks good."
                 ),
             })
+        if skeptic_concern:
+            logging.info(
+                "Review #%s skeptic pass ignored: concern did not cite a line changed in the PR diff (%s)",
+                ctx.number, skeptic_concern[:200],
+            )
 
     verdict, ready, bullets = resolve_verdict(
         gate,

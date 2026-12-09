@@ -3081,7 +3081,8 @@ class PR89ReviewV5FixesTests(unittest.TestCase):
         self.assertIn("[priority-signal hunk]", user_msg)
         self.assertIn("plug in concrete numbers", sys_msg)
         self.assertIn("write-back", sys_msg)
-        self.assertIn("Re-derive", bounced.get("note", ""))
+        self.assertIn("only if you confirm it against a changed line", bounced.get("note", ""))
+        self.assertNotIn("concretely disprove", bounced.get("note", ""))
 
         # 2. Masked/redacted value round-trip signals trigger risk_map + skeptic
         mask_files = [{
@@ -3298,6 +3299,213 @@ class PR89ReviewV5FixesTests(unittest.TestCase):
         )
         self.assertEqual(after_stale["date"], "2026-12-10")
         self.assertAlmostEqual(after_stale["total_usd"], 7.25, places=4)
+
+
+class PR89ReviewV6FixesTests(unittest.TestCase):
+    """Tests for PR #89 review v6: neutral skeptic reopen + changed-line gate and 4 signal/style nits."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(os.path.join(self.tmp.name, "state.sqlite3"))
+        self.cfg = _cfg()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _make_skeptic_files(self) -> list[dict]:
+        return [
+            {
+                "filename": "litellm/proxy/auth/check.py",
+                "status": "modified",
+                "patch": (
+                    "@@ -10,4 +10,6 @@ def check_access(token, key):\n"
+                    "     if not token:\n"
+                    "         return False\n"
+                    "+    if key is None:\n"
+                    "+        return True\n"
+                    "     return validate(token, key)\n"
+                ),
+            },
+            {
+                "filename": "tests/unit/test_check.py",
+                "status": "modified",
+                "patch": "@@ -1,2 +1,4 @@\n+def test_check():\n+    assert True\n",
+            },
+        ]
+
+    def test_v6_blocking_skeptic_unchanged_line_does_not_reopen(self) -> None:
+        """Skeptic concern citing an unchanged context line, out-of-hunk line, or no file:line must NOT reopen."""
+        files = self._make_skeptic_files()
+        # Line 10 ('if not token:') and line 11 ('return False') are unchanged context lines; line 50 is out of hunk.
+        for concern in (
+            "litellm/proxy/auth/check.py:10 might be falsy for empty strings.",
+            "litellm/proxy/auth/check.py:11 returns False without logging.",
+            "litellm/proxy/auth/check.py:50 has an unrelated issue.",
+            "General concern without any file or line reference.",
+        ):
+            ctx = review_agent.ReviewContext(
+                config=self.cfg,
+                store=self.store,
+                number=59101,
+                thread_id="t1",
+                snapshot=_snap(number=59101, title="Update auth check"),
+                files=files,
+                risk_map={"pr_type": ["auth"], "checks_required": []},
+                post_to_discord=False,
+                skeptic_complete_fn=lambda _msgs, c=concern: c,
+            )
+            ctx.model_read_paths.add("litellm/proxy/auth/check.py")
+            out = json.loads(review_agent.tool_submit_verdict(ctx, {"verdict": reviews.VERDICT_LOOKS_GOOD, "findings": []}))
+            self.assertFalse(out.get("resubmit_required"), f"Should not reopen for unchanged/uncited concern: {concern}")
+            self.assertEqual(out["verdict"], reviews.VERDICT_LOOKS_GOOD)
+            self.assertTrue(ctx.skeptic_pass_used)
+
+    def test_v6_blocking_skeptic_unconfirmed_resubmits_looks_good_and_confirmed_becomes_finding(self) -> None:
+        """Neutral reopen on changed line: unconfirmed concern resubmits looks good; confirmed concern becomes a finding."""
+        files = self._make_skeptic_files()
+        # Lines 12 and 13 are added ('+') lines.
+        changed_concern = "litellm/proxy/auth/check.py:13 returns True when key is None, bypassing auth."
+
+        # Case A: Unconfirmed concern -> neutral reopen once, then resubmitting looks good is accepted cleanly.
+        ctx_unconfirmed = review_agent.ReviewContext(
+            config=self.cfg,
+            store=self.store,
+            number=59102,
+            thread_id="t1",
+            snapshot=_snap(number=59102, title="Update auth check"),
+            files=files,
+            risk_map={"pr_type": ["auth"], "checks_required": []},
+            post_to_discord=False,
+            skeptic_complete_fn=lambda _msgs: changed_concern,
+        )
+        ctx_unconfirmed.model_read_paths.add("litellm/proxy/auth/check.py")
+        reopened = json.loads(review_agent.tool_submit_verdict(ctx_unconfirmed, {"verdict": reviews.VERDICT_LOOKS_GOOD, "findings": []}))
+        self.assertTrue(reopened.get("resubmit_required"))
+        note = reopened.get("note", "")
+        self.assertIn("only if you confirm it against a changed line with a concrete input", note)
+        self.assertIn("otherwise resubmit looks good", note)
+        self.assertNotIn("concretely disprove", note)
+
+        accepted_clean = json.loads(review_agent.tool_submit_verdict(ctx_unconfirmed, {"verdict": reviews.VERDICT_LOOKS_GOOD, "findings": []}))
+        self.assertFalse(accepted_clean.get("resubmit_required"))
+        self.assertEqual(accepted_clean["verdict"], reviews.VERDICT_LOOKS_GOOD)
+
+        # Case B: Confirmed concern on a changed line with a concrete input -> becomes a needs-work finding.
+        ctx_confirmed = review_agent.ReviewContext(
+            config=self.cfg,
+            store=self.store,
+            number=59103,
+            thread_id="t1",
+            snapshot=_snap(number=59103, title="Update auth check"),
+            files=files,
+            risk_map={"pr_type": ["auth"], "checks_required": []},
+            post_to_discord=False,
+            skeptic_complete_fn=lambda _msgs: changed_concern,
+        )
+        ctx_confirmed.model_read_paths.add("litellm/proxy/auth/check.py")
+        reopened2 = json.loads(review_agent.tool_submit_verdict(ctx_confirmed, {"verdict": reviews.VERDICT_LOOKS_GOOD, "findings": []}))
+        self.assertTrue(reopened2.get("resubmit_required"))
+
+        accepted_defect = json.loads(review_agent.tool_submit_verdict(ctx_confirmed, {
+            "verdict": reviews.VERDICT_NEEDS_WORK,
+            "findings": [{
+                "severity": "bug",
+                "kind": "defect",
+                "failure_mode": "auth bypass when key is None",
+                "path": "litellm/proxy/auth/check.py",
+                "line": 13,
+                "text": "Returning True when key is None allows unauthenticated requests to bypass validation; return False instead.",
+            }],
+        }))
+        self.assertEqual(accepted_defect["verdict"], reviews.VERDICT_NEEDS_WORK)
+        self.assertTrue(any("check.py:13" in r for r in accepted_defect["reasons"]))
+
+    def test_v6_nits_slicing_docstrings_maintain_and_bare_error(self) -> None:
+        """Nit 1: list slice != structured truncation; Nit 2: skip docstrings/string literals; Nit 3: harder to maintain; Nit 4: bare error."""
+        # Nit 1: plain list slicing in a file mentioning JSON must NOT trigger structured_truncation
+        list_slice_patch = (
+            "@@ -10,3 +10,7 @@ def split_items(raw_json_items, split_index):\n"
+            "+    converted = json.loads(raw_json_items)\n"
+            "+    first_half = converted[:split_index]\n"
+            "+    second_half = items[:5]\n"
+            "+    return first_half, second_half\n"
+        )
+        self.assertEqual(
+            reviews.scan_patch_arithmetic_budget_signals("litellm/utils/splitter.py", list_slice_patch),
+            [],
+        )
+        # String/JSON/text slicing or truncate() call STILL triggers structured_truncation
+        str_slice_patch = (
+            "@@ -10,3 +10,5 @@ def trim_json(obj, max_chars):\n"
+            "+    serialized = json.dumps(obj)[:max_chars]\n"
+            "+    return serialized\n"
+        )
+        str_signals = reviews.scan_patch_arithmetic_budget_signals("litellm/utils/trimmer.py", str_slice_patch)
+        self.assertEqual(len(str_signals), 1)
+        self.assertEqual(str_signals[0]["kind"], "structured_truncation")
+
+        # Nit 2: arithmetic signal must skip single-line docstrings, multi-line docstrings, and string literals
+        docstring_patch = (
+            "@@ -1,2 +1,11 @@ def helper():\n"
+            '+    """Compute remaining = max_tokens - current_tokens for callers."""\n'
+            '+    """\n'
+            "+    Example: current_tokens += max(truncated_tokens, remaining)\n"
+            '+    """\n'
+            '+    "remaining = max_tokens - current_tokens"\n'
+            "+    return True\n"
+        )
+        self.assertEqual(
+            reviews.scan_patch_arithmetic_budget_signals("litellm/utils/docs_only.py", docstring_patch),
+            [],
+        )
+        self.assertFalse(
+            review_agent._has_arithmetic_or_budget_diff([{"filename": "litellm/utils/docs_only.py", "patch": docstring_patch}])
+        )
+
+        # Nit 3: failure_mode="harder to maintain" / "maintainability" stays advisory when style-only
+        gate = reviews.Gate(ready=True, reasons=(), bots=(), ci=())
+        for fm in ("harder to maintain", "maintainability", "difficult to maintain"):
+            v, _, _ = reviews.resolve_verdict(
+                gate,
+                requested_verdict="needs work",
+                findings=[{
+                    "path": "litellm/proxy/router.py",
+                    "line": 20,
+                    "severity": "suggestion",
+                    "kind": "defect",
+                    "failure_mode": fm,
+                    "text": "Duplicating this setup block makes the handler longer.",
+                }],
+            )
+            self.assertEqual(v, reviews.VERDICT_LOOKS_GOOD, f"Expected advisory for style-only fm={fm!r}")
+
+        # Nit 4: bare "error" in finding text with NO failure_mode must NOT be treated as a runtime failure
+        v_rename_err, _, _ = reviews.resolve_verdict(
+            gate,
+            requested_verdict="needs work",
+            findings=[{
+                "path": "litellm/proxy/router.py",
+                "line": 25,
+                "severity": "suggestion",
+                "kind": "defect",
+                "text": "Rename err to error for consistency with neighboring handlers.",
+            }],
+        )
+        self.assertEqual(v_rename_err, reviews.VERDICT_LOOKS_GOOD)
+
+        # Explicit runtime error in text or non-empty failure_mode still drives needs work
+        v_runtime_err, _, _ = reviews.resolve_verdict(
+            gate,
+            requested_verdict="needs work",
+            findings=[{
+                "path": "litellm/proxy/router.py",
+                "line": 26,
+                "severity": "suggestion",
+                "kind": "defect",
+                "text": "This type annotation causes a runtime error when the field is omitted.",
+            }],
+        )
+        self.assertEqual(v_runtime_err, reviews.VERDICT_NEEDS_WORK)
 
 
 if __name__ == "__main__":
