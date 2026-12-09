@@ -2997,6 +2997,93 @@ def _extract_skeptic_snippets(
     return snippets
 
 
+_SKEPTIC_LABEL_PREFIX_RE = re.compile(
+    r"(?i)^(?:final\s+)?(?:verdict|answer|result|conclusion|findings?|assessment|status|output)\s*[:\-–—]\s*"
+)
+_SKEPTIC_INLINE_NONE_VERDICT_RE = re.compile(
+    r"(?i)\b(?:final\s+)?(?:verdict|answer|result|conclusion|findings?|assessment|status)\s*[:\-–—]\s*none(?:\b|[.!])"
+)
+_SKEPTIC_NO_CONCERN_SUBSTANCE_RE = re.compile(
+    r"(?i)(?:"
+    r"\bno\s+(?:concrete\s+|real\s+|blocking\s+|actionable\s+)?(?:issues?|bugs?|defects?|concerns?|counterexamples?|violations?|broken\s+invariants?|problems?|findings?)\b"
+    r"|\b(?:every|all)\s+(?:traces?|invariants?|checks?|paths?|bounds?)\s+holds?\b"
+    r"|\bno\s+invariants?\s+(?:is|are|were)?\s*(?:broken|violated)\b"
+    r"|\b(?:nothing|none\s+of\s+the\s+(?:traces?|invariants?|checks?))\s+(?:is|are)?\s*(?:broken|violated|wrong)\b"
+    r"|\b(?:cannot|can'?t|could\s+not|unable\s+to)\s+(?:derive|find|construct|produce|trigger|reproduce)\s+(?:a|any)\s+(?:concrete\s+)?(?:counterexample|bug|issue|defect|violation|broken\s+invariant)\b"
+    r"|\bdoes\s+not\s+(?:violate|break)\s+any\s+(?:invariant|bound|contract)\b"
+    r"|\bclean\s+verdict\s+holds\b"
+    r")"
+)
+_SKEPTIC_PIVOT_TO_BUG_RE = re.compile(
+    r"(?i)\b(?:however|but|except|yet|though)\b[^\n]{0,200}\b(?:breaks?|violates?|overshoots?|underflows?|under-?counts?|overwrites?|leaks?|fails?|raises?|throws?|crashes?|corrupts?|drops?|bypasses?|unbounded|broken\s+invariant)\b"
+)
+_SKEPTIC_STRUCTURED_VIOLATION_RE = re.compile(
+    r"(?i)\b(?:broken\s+invariant|counterexample)\s*:\s*(?!none\b|n/?a\b|no\s+)"
+)
+
+
+def _strip_skeptic_markdown_and_labels(text: str) -> str:
+    """Strip markdown formatting and leading verdict/answer labels from a skeptic reply line or block."""
+    cleaned = re.sub(r"```[A-Za-z0-9_-]*", " ", str(text or ""))
+    lines: list[str] = []
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        line = re.sub(r"^(?:[>#]+\s*)+", "", line)
+        line = re.sub(r"^[-*•]+\s+", "", line)
+        line = line.replace("*", "").replace("_", "").replace("`", "").replace("~", "")
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            lines.append(line)
+    joined = " ".join(lines).strip()
+    for _ in range(3):
+        next_val = _SKEPTIC_LABEL_PREFIX_RE.sub("", joined).strip()
+        if next_val == joined:
+            break
+        joined = next_val
+    return joined
+
+
+def _is_skeptic_no_concern(raw: str) -> bool:
+    """True when a skeptic reply means NONE / no concrete issue even with markdown or labels."""
+    safe = redact(discord_safe(str(raw or ""))).strip()
+    if not safe:
+        return True
+
+    normalized = _strip_skeptic_markdown_and_labels(safe)
+    if not normalized:
+        return True
+
+    if re.match(r"(?i)^none(?:\b|[.!:\s,;—–\-]|$)", normalized):
+        return True
+    if re.match(
+        r"(?i)^(?:final\s+)?(?:verdict|answer|result|conclusion|findings?|assessment|status|output)\s+none(?:\b|[.!:\s,;—–\-]|$)",
+        normalized,
+    ):
+        return True
+
+    stripped_lines = [
+        _strip_skeptic_markdown_and_labels(line)
+        for line in safe.splitlines()
+        if line.strip()
+    ]
+    non_empty_lines = [line for line in stripped_lines if line]
+    if non_empty_lines:
+        last_line = non_empty_lines[-1]
+        if re.match(r"(?i)^none(?:\b|[.!:\s,;—–\-]|$)", last_line):
+            return True
+
+    if _SKEPTIC_INLINE_NONE_VERDICT_RE.search(normalized):
+        return True
+
+    if (
+        _SKEPTIC_NO_CONCERN_SUBSTANCE_RE.search(normalized)
+        and not _SKEPTIC_PIVOT_TO_BUG_RE.search(normalized)
+        and not _SKEPTIC_STRUCTURED_VIOLATION_RE.search(normalized)
+    ):
+        return True
+    return False
+
+
 def _run_skeptic_pass(
     ctx: ReviewContext,
     files_for_checks: list | None,
@@ -3032,7 +3119,7 @@ def _run_skeptic_pass(
                 "and dropped fallback metadata.\n"
                 "If a concrete input violates an invariant on a line changed by this PR, return file:line "
                 "(a changed '+' line from the diff), the concrete input, the step-by-step derived trace, "
-                "and the broken invariant. If every trace holds, say NONE."
+                "and the broken invariant. If every trace holds, respond with plain text NONE only (no markdown, no explanation)."
             ),
         },
         {
@@ -3067,8 +3154,10 @@ def _run_skeptic_pass(
         logging.warning("Review #%s skeptic pass failed (failing open): %s", ctx.number, error)
         return None
 
+    if _is_skeptic_no_concern(raw):
+        return None
     cleaned = " ".join(redact(discord_safe(raw)).split()).strip()
-    if not cleaned or re.match(r"(?i)^none(?:\b|[.!:\s]|$)", cleaned):
+    if not cleaned:
         return None
     return cleaned[:700]
 
@@ -5076,7 +5165,10 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
                 tools_list = submit_only
         instructions = build_system_prompt(kg_enabled=kg_on)
         if not ctx.lessons_block and ctx.store is not None:
-            from aria.pr_review.lesson_distiller import build_lessons_prompt
+            from aria.pr_review.lesson_distiller import (
+                build_lessons_prompt,
+                record_injected_lessons_for_pr,
+            )
 
             lesson_paths = [
                 str(f.get("filename") or "")
@@ -5089,6 +5181,16 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
                 lesson_paths,
                 exclude_pr=(repo, int(ctx.number)),
             )
+            if ctx.lessons_block and ctx.post_to_discord:
+                try:
+                    record_injected_lessons_for_pr(
+                        ctx.store,
+                        repo,
+                        int(ctx.number),
+                        ctx.lessons_block,
+                    )
+                except Exception as err:
+                    logging.debug("Could not record injected lessons for PR #%s: %s", ctx.number, err)
         if ctx.lessons_block:
             instructions = f"{instructions}\n\n{ctx.lessons_block}"
         agent_kwargs: dict = {
@@ -5452,6 +5554,9 @@ def run_review_session(
         if active_cost_tracker() is None
         else nullcontext(active_cost_tracker())
     )
+    captured_trace_id = ""
+    captured_session_id = f"{AGENT_PR_REVIEW}:{config.github_repository}#{number}"
+    result: AgentResult | None = None
     with outer_cm as outer_span:
         with cost_cm as cost_tracker:
             with child_span(
@@ -5460,8 +5565,14 @@ def run_review_session(
                 input_value=input_payload,
                 attributes=span_attrs,
             ) as span:
-                from aria.core.tracing import capture_otel_context
+                from aria.core.tracing import capture_otel_context, current_session_id, current_trace_context
                 ctx.otel_context = capture_otel_context()
+                tid, _ = current_trace_context()
+                if tid:
+                    captured_trace_id = tid
+                active_sid = current_session_id()
+                if active_sid:
+                    captured_session_id = active_sid
                 try:
                     result = _run_sdk_session(ctx, task, config)
                 except RuntimeError as error:
@@ -5570,7 +5681,35 @@ def run_review_session(
                         if cost_tracker is not None and cost_tracker.llm_calls > 0:
                             compact_attrs.update(cost_tracker.span_attributes())
                         target_agent.set_attributes(compact_attrs)
-                return result
+    if (
+        result is not None
+        and mode == "review"
+        and ctx.post_to_discord
+        and result.verdict_posted
+    ):
+        try:
+            from aria.pr_review.trace_judge import launch_trace_judge_background
+
+            launch_trace_judge_background(
+                config,
+                store,
+                repository=config.github_repository,
+                pr_number=int(number),
+                trace_id=captured_trace_id,
+                session_id=captured_session_id,
+                mode="review",
+                pr_title=result.pr_title,
+                verdict=result.verdict,
+                findings=result.findings,
+                bullets=result.bullets,
+                reply_text=result.posted_body or result.text,
+                files=result.files,
+                post_to_discord=bool(ctx.post_to_discord),
+                review_dry_run=bool(getattr(config, "review_dry_run", False)),
+            )
+        except Exception as err:
+            logging.warning("Could not schedule per-review trace judge for #%s: %s", number, err)
+    return result
 
 
 def history_text(messages: list[dict]) -> str:

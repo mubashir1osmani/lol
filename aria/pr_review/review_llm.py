@@ -590,6 +590,7 @@ def complete_litellm(
     temperature: float = 0.2,
     max_tokens: int = 700,
     enable_prompt_caching: bool = True,
+    meta_out: dict | None = None,
 ) -> str:
     """One ``litellm.completion`` call. Provider keys come from the process environment."""
     try:
@@ -617,9 +618,9 @@ def complete_litellm(
         kwargs["metadata"] = metadata
     attach_litellm_parent_span(kwargs, metadata=metadata)
     response = litellm.completion(**kwargs)
+    toks = extract_usage_tokens(response)
     tracker = active_cost_tracker()
     if tracker is not None:
-        toks = extract_usage_tokens(response)
         tracker.record_call(
             model,
             input_tokens=toks["input_tokens"],
@@ -633,9 +634,16 @@ def complete_litellm(
         choices = response.get("choices")
     if not choices:
         raise RuntimeError("litellm returned an empty review")
-    message = getattr(choices[0], "message", None)
-    if message is None and isinstance(choices[0], dict):
-        message = choices[0].get("message") or {}
+    first_choice = choices[0]
+    finish_reason = getattr(first_choice, "finish_reason", None)
+    if finish_reason is None and isinstance(first_choice, dict):
+        finish_reason = first_choice.get("finish_reason")
+    if isinstance(meta_out, dict):
+        meta_out["finish_reason"] = str(finish_reason or "").strip().lower()
+        meta_out["output_tokens"] = int(toks.get("output_tokens") or 0)
+    message = getattr(first_choice, "message", None)
+    if message is None and isinstance(first_choice, dict):
+        message = first_choice.get("message") or {}
     content = getattr(message, "content", None)
     if content is None and isinstance(message, dict):
         content = message.get("content")
