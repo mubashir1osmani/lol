@@ -531,12 +531,16 @@ def complete_with_tools(
     )
     resolved_choice: str | dict = "auto"
     if isinstance(tool_choice, dict):
-        resolved_choice = tool_choice
+        resolved_choice = tool_choice if _supports_forced_tool_choice(model) else "auto"
     elif isinstance(tool_choice, str) and tool_choice.strip():
-        if tool_choice in {"auto", "required", "none"}:
+        if tool_choice in {"auto", "none"}:
             resolved_choice = tool_choice
-        else:
+        elif tool_choice == "required":
+            resolved_choice = "required" if _supports_forced_tool_choice(model) else "auto"
+        elif _supports_forced_tool_choice(model):
             resolved_choice = {"type": "function", "function": {"name": tool_choice}}
+        else:
+            resolved_choice = "auto"
     kwargs: dict = {
         "model": model,
         "messages": prepared_messages,
@@ -1352,9 +1356,15 @@ def _git_grep_search_paths(mirror_path: str, sha: str, query: str, *, limit: int
     tokens = [tok for tok in re.split(r"\s+", (query or "").strip()) if tok and not tok.startswith("-")]
     if not tokens:
         return None
+    cmd = ["git", "-C", mirror_path, "grep", "-l", "-F"]
+    if len(tokens) > 1:
+        cmd.append("--all-match")
+    for tok in tokens[:6]:
+        cmd.extend(["-e", tok])
+    cmd.append(sha)
     try:
         proc = subprocess.run(
-            ["git", "-C", mirror_path, "grep", "-l", "-F", tokens[0], sha],
+            cmd,
             capture_output=True,
             text=True,
             timeout=6,
@@ -1372,6 +1382,45 @@ def _git_grep_search_paths(mirror_path: str, sha: str, query: str, *, limit: int
             hits.append({"path": path})
             if len(hits) >= limit:
                 break
+    return hits
+
+
+def _search_pr_files_and_cache(ctx: ReviewContext, query: str, *, limit: int = 8) -> list[dict]:
+    """Local fallback search across the PR's changed patches and cached file contents."""
+    tokens = [tok.lower() for tok in re.split(r"\s+", (query or "").strip()) if tok and not tok.startswith("-")]
+    if not tokens:
+        return []
+    hits: list[dict] = []
+    seen: set[str] = set()
+
+    def _matches(text: str) -> bool:
+        low = text.lower()
+        return all(tok in low for tok in tokens)
+
+    for item in ctx.files or ():
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("filename") or item.get("path") or "").strip()
+        if not path or path in seen:
+            continue
+        patch = str(item.get("patch") or "")
+        head_text, _ = ctx.raw_file_cache.get((path, "head"), (None, None))
+        base_text, _ = ctx.raw_file_cache.get((path, "base"), (None, None))
+        haystack = "\n".join(part for part in (path, patch, head_text or "", base_text or "") if part)
+        if _matches(haystack):
+            seen.add(path)
+            hits.append({"path": path})
+            if len(hits) >= limit:
+                return hits
+
+    for (path, _ref), (text, _err) in (ctx.raw_file_cache or {}).items():
+        if not path or path in seen or not isinstance(text, str):
+            continue
+        if _matches(f"{path}\n{text}"):
+            seen.add(path)
+            hits.append({"path": path})
+            if len(hits) >= limit:
+                return hits
     return hits
 
 
@@ -1401,12 +1450,20 @@ def tool_search_code(ctx: ReviewContext, args: dict) -> str:
         ctx.config.effective_github_token,
     )
     if err is not None or payload is None:
-        result = {
-            "available": False,
-            "error_code": "search_code_unavailable",
-            "reason": err or "GitHub code search unavailable",
-            "hits": [],
-        }
+        local_hits = _search_pr_files_and_cache(ctx, cleaned, limit=8)
+        if local_hits:
+            result = {
+                "available": True,
+                "source": "pr_files_fallback",
+                "scope": "pr_files_only",
+                "hits": local_hits,
+            }
+        else:
+            result = {
+                "available": False,
+                "error_code": "search_code_unavailable",
+                "hits": [],
+            }
         ctx.search_cache[cleaned] = result
         return _json(result)
     items = payload.get("items") if isinstance(payload, dict) else None
@@ -1756,30 +1813,44 @@ def tool_find_callers(ctx: ReviewContext, args: dict) -> str:
         fallback_callers: list[dict] = []
         fallback_tests: list[str] = []
         sym_re = re.compile(rf"\b{re.escape(short)}\b")
-        for item in _files(ctx) or ():
+        seen_fallback: set[str] = set()
+        for item in ctx.files or ():
             if not isinstance(item, dict):
                 continue
             fpath = str(item.get("filename") or item.get("path") or "").strip()
             patch = str(item.get("patch") or "")
-            if not fpath or not sym_re.search(patch):
+            text, _ = ctx.raw_file_cache.get((fpath, ref_name), (None, None))
+            if not fpath or fpath in seen_fallback:
                 continue
+            if not sym_re.search(patch) and not (isinstance(text, str) and sym_re.search(text)):
+                continue
+            seen_fallback.add(fpath)
+            if _is_test_path(fpath):
+                fallback_tests.append(fpath)
+            elif isinstance(text, str):
+                fallback_callers.append(
+                    extract_call_sites_and_counterparts(text, fpath, short, max_sites=5, max_counterparts=6)
+                )
+            else:
+                fallback_callers.append({"path": fpath})
+        for (fpath, _cref), (text, _err) in (ctx.raw_file_cache or {}).items():
+            if not fpath or fpath in seen_fallback or not isinstance(text, str):
+                continue
+            if not sym_re.search(text):
+                continue
+            seen_fallback.add(fpath)
             if _is_test_path(fpath):
                 fallback_tests.append(fpath)
             else:
-                text, _ = ctx.raw_file_cache.get((fpath, ref_name), (None, None))
-                if isinstance(text, str):
-                    fallback_callers.append(
-                        extract_call_sites_and_counterparts(text, fpath, short, max_sites=5, max_counterparts=6)
-                    )
-                else:
-                    fallback_callers.append({"path": fpath})
+                fallback_callers.append(
+                    extract_call_sites_and_counterparts(text, fpath, short, max_sites=5, max_counterparts=6)
+                )
         result = {
             "symbol": short,
             "ref": ref_name,
             "source": "pr_diff_fallback",
-            "available": False,
+            "available": bool(fallback_callers or fallback_tests),
             "error_code": "search_code_unavailable",
-            "reason": search_err or "GitHub code search unavailable",
             "total_matches": len(fallback_callers) + len(fallback_tests),
             "prod_caller_count": len(fallback_callers),
             "test_caller_count": len(fallback_tests),
@@ -2585,9 +2656,9 @@ def _ranked_changed_source_files(files_for_checks: list | None) -> list[str]:
 
 
 _ARITHMETIC_BUDGET_RE = re.compile(
-    r"(?i)\b(?:max_tokens?|token_budget|token_count|budget|remaining|limit|offset|quota|charge|spend|cost|truncate|trim|slice|compress)\b"
+    r"(?i)\b(?:max_tokens?|token_budget|token_count|current_tokens?|truncated_tokens?|budget_usd|spend_usd|cost_usd|quota|charge|truncate_tokens?|compress_tokens?)\b"
 )
-_ARITHMETIC_OP_RE = re.compile(r"(?:[+\-*/]=|[<>]=|\bmin\s*\(|\bmax\s*\(|\blen\s*\(|[-+*/]\s*[A-Za-z0-9_])")
+_ARITHMETIC_OP_RE = re.compile(r"(?:[+\-*/]=|\bmin\s*\(|\bmax\s*\(|[-+*/]\s*[A-Za-z0-9_])")
 _DEFAULT_INVERSE_HINTS = ("update", "restore", "unmask", "decode", "_kept_value", "_without_masked")
 
 
@@ -2664,8 +2735,6 @@ def _missing_coverage_checks(ctx: ReviewContext, files_for_checks: list | None) 
         elif low == "round_trip":
             satisfied = bool(
                 any(hint in sym for sym in inspected_syms for hint in inverse_hints)
-                or ("symbol" in called and bool(inspected_syms))
-                or ("find_callers" in called and bool(inspected_syms))
             )
         elif "caller" in low or "find_callers" in low:
             satisfied = bool({"find_callers", "search_code"} & called)
@@ -3728,9 +3797,10 @@ def run_agent_loop(
         ):
             messages.append({"role": "user", "content": _FINAL_TURN_SUBMIT_NOTICE})
         completion = None
+        allow_forced_choice = is_final_turn and supports_tool_choice and _supports_forced_tool_choice(current_model)
         for attempt in range(3):
             try:
-                if is_final_turn and supports_tool_choice:
+                if allow_forced_choice:
                     completion = complete(
                         current_model,
                         messages,
@@ -3744,6 +3814,14 @@ def run_agent_loop(
             except Exception as error:
                 if "not installed" in str(error):
                     raise
+                if allow_forced_choice and _is_unsupported_params_error(error):
+                    logging.warning(
+                        "Review model %s rejected forced tool_choice on final turn (%s); retrying same model with auto",
+                        current_model,
+                        error,
+                    )
+                    allow_forced_choice = False
+                    continue
                 if _is_context_error(error) and shrink_tool_outputs(messages, 2000 // (attempt + 1)):
                     logging.warning("Review context was too large; truncated tool output and retrying")
                     continue
@@ -4052,16 +4130,12 @@ def _is_unsupported_params_error(error: BaseException) -> bool:
 
 
 def effective_review_budget_usd(base_budget_usd: float, *, changed_files: int = 0) -> float:
-    """Scale the USD review budget on large PRs (>10 changed files) while keeping small/medium PRs at base cap.
-
-    Explicitly small caps (<$1.00, e.g. unit-test overrides) and zero/unlimited caps are preserved as-is.
-    """
+    """Return the per-PR USD review budget cap without scaling above the configured limit."""
+    del changed_files
     base = float(base_budget_usd or 0.0)
     if base <= 0.0:
         return 0.0
-    if changed_files <= 10 or base < 1.0:
-        return base
-    return round(min(2.5, base + 0.04 * int(changed_files)), 2)
+    return base
 
 
 def _force_agent_submit_only(sdk, agent, *, model_name: str = "") -> None:
@@ -4613,26 +4687,11 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
     ctx.dedupe_repeated_tool_outputs = True
     ctx.strict_rubric_verifier = True
     base_budget = float(getattr(config, "review_max_cost_usd", 1.0) or 0.0)
-    ctx.budget_usd = base_budget
+    ctx.budget_usd = effective_review_budget_usd(base_budget)
     if (getattr(ctx, "mode", mode) or mode) == "review" and not ctx.prefetched_diff_paths:
         prefetched = _prefetch_review_context(ctx)
         if prefetched:
             prompt = f"{prompt}\n\n{prefetched}"
-    scaled_budget = effective_review_budget_usd(base_budget, changed_files=len(ctx.files or ()))
-    if scaled_budget != ctx.budget_usd:
-        ctx.budget_usd = scaled_budget
-        from aria.pr_review.review_llm import active_cost_tracker
-
-        tracker = active_cost_tracker()
-        if tracker is not None and tracker.budget_usd > 0 and abs(tracker.budget_usd - base_budget) < 1e-6:
-            tracker.budget_usd = scaled_budget
-        logging.info(
-            "Review #%s scaled budget to $%.2f for %d changed files (base $%.2f)",
-            ctx.number,
-            scaled_budget,
-            len(ctx.files or ()),
-            base_budget,
-        )
     if (getattr(ctx, "mode", mode) or mode) == "review" and not ctx.examples_in_prompt:
         # Examples need the PR files, which prefetch just loaded: put them in the first
         # message so they are part of the cached prefix instead of a per-call tail.

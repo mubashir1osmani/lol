@@ -554,17 +554,10 @@ def render_minimal_neutral_reply(reply: dict) -> str:
         extra_bullets = [f"- {b}" for b in _actionable_other(other + gate_actionable) if b not in "\n".join(bullet_lines)][:4]
         all_bullets = bullet_lines + extra_bullets
         if verdict == VERDICT_LOOKS_GOOD and not incomplete and not has_blocking and not extra_bullets:
-            note_label = "one optional note" if len(all_bullets) == 1 else "a couple optional notes"
-            if merged:
-                header = f"Thanks for the PR. The changes look good (noting this PR is already merged); {note_label}:"
-            elif closed:
-                header = f"Thanks for the PR. The changes look good (noting this PR is closed); {note_label}:"
-            elif all_notes:
-                waiting = _waiting_on(all_notes)
-                wait_clause = f" (still waiting on {waiting})" if waiting else ""
-                header = f"Thanks for the PR. The code looks good{wait_clause}; {note_label}:"
+            if merged or closed or all_notes:
+                header = _format_looks_good_status_reply(all_notes, checked_prefix=_checked_files_prefix(checked_files))
             else:
-                header = f"Thanks for the PR. The changes look good; {note_label}:"
+                header = "Thanks for the PR. The changes look good."
             return "\n".join([header, "", *all_bullets])
         if merged:
             header = "Thanks for the PR. Since this PR is already merged, please consider these in a follow-up PR:"
@@ -744,7 +737,10 @@ def reply_matches_verdict(
             return False, "needs-work reply has no code-grounded findings"
 
     prose_ok, prose_problem = check_contributor_prose_rules(
-        body, multi_pr=multi_pr, check_thank_you=check_thank_you,
+        body,
+        multi_pr=multi_pr,
+        check_thank_you=check_thank_you,
+        allow_partial_disclosure=incomplete,
     )
     if not prose_ok:
         return False, prose_problem

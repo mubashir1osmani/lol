@@ -1165,7 +1165,7 @@ def extract_pr_template_kept_lines(template_text: str) -> tuple[str, ...]:
 
 
 _ROUND_TRIP_HINT_RE = re.compile(
-    r"(?i)\b(mask|unmask|redact|sanitize|scrub|serializ|deserializ|encod|decod|encrypt|decrypt|secret|credential)\w*\b"
+    r"(?i)\b(?:mask(?:ed|ing|_sensitive)?|unmask\w*|get_masked\w*|deserializ\w*|decrypt\w*|encrypt\w*|round[-_ ]?trip\w*)\b"
 )
 _LIFETIME_HINT_RE = re.compile(
     r"(?i)\b(evict|aclose|close\s*\(|get_httpx_client|httphandler|asynchttphandler|client\s*=|session|connection_pool|keepalive)\b"
@@ -1802,11 +1802,10 @@ def verify_findings(
             and re.search(r"(?i)\b(?:none|sdk|without\s+(?:the\s+)?proxy|standalone|breaks?|fails?|raises?)\b", combined_text)
         ):
             normalized_item["severity"] = SEVERITY_BUG
-        # Rubric calibration: unbounded asyncio.gather / create_task fan-out is a bug, not a suggestion.
-        if (
+        elif (
             severity == SEVERITY_SUGGESTION
-            and re.search(r"(?i)\b(?:asyncio\.gather|create_task|unbounded\s+(?:concurrency|fan[- ]?out|parallel|tasks?))\b", combined_text)
-            and re.search(r"(?i)\b(?:semaphore|unbounded|rate[- ]?limit|memory|oom|exhaust|overload|bound(?:ed)?|flood)\b", combined_text)
+            and str(normalized_item.get("kind") or "").strip().lower() not in {KIND_REVIEWER_NOTE, KIND_MAINTAINER_QUESTION}
+            and _describes_behavioral_defect(normalized_item)
         ):
             normalized_item["severity"] = SEVERITY_BUG
         if text_field and strict_word_count:
@@ -2108,25 +2107,73 @@ _MINOR_STYLE_FINDING_RE = re.compile(
     r"(?i)\b(?:duplicate\s+(?:comprehension|expression|loop)|type:\s*ignore|pyright:\s*ignore|"
     r"naming|docstring|formatting|cosmetic|readability|verbose|minor\s+clean-?up)\b"
 )
+_OPTIONAL_DESIGN_QUESTION_RE = re.compile(
+    r"(?i)(?:^\s*(?:optional|nit|minor|question)\b[:\s-]|"
+    r"\b(?:is\s+it\s+intentional|worth\s+confirming\s+whether|design\s+question|maintainer\s+question)\b)"
+)
+_BEHAVIORAL_DEFECT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"overwrites?|clobbers?|corrupts?|data\s+loss|"
+    r"silently\s+(?:ignores?|drops?|skips?|falls?\s+back|overwrites?|swallows?|truncates?)|"
+    r"drops?\s+(?:the\s+)?(?:\w+\s+){0,2}(?:message|turn|prompt|field|value|data|cost|header|parameter|event|chunk|response|user|request)|"
+    r"wrong\s+(?:value|result|status|field|type|user|prompt|key|order|target|endpoint|header)|"
+    r"stale\s+(?:state|data|value|cache|reference|client|session|connection)|"
+    r"crash(?:es|ing)?|unhandled\s+exception|deadlock|infinite\s+loop|race\s+condition|"
+    r"memory\s+leak|resource\s+leak|file\s+descriptor\s+leak|connection\s+leak|"
+    r"exhaust(?:s|ing|ion)?|starv(?:es?|ing|ation)|oom\b|out\s+of\s+memory|"
+    r"unbounded\s+(?:concurrency|growth|fan[- ]?out|requests?|tasks?|parallel\w*|memory|queue|retries?|connections?)|"
+    r"without\s+(?:a\s+)?(?:concurrency\s+)?(?:bound|limit|cap|semaphore)|"
+    r"breaks?\s+(?:backwards?|compatibility|callers?|sdk|auth|routing|streaming|existing)|"
+    r"bypasses?\s+(?:auth|authentication|authorization|validation|check|guard|limit|budget|rate)|"
+    r"leaks?\s+(?:secrets?|tokens?|credentials?|keys?|pii|connections?|clients?)|"
+    r"never\s+(?:runs?|executes?|closes?|fires?|terminates?|matches?|restores?)|"
+    r"always\s+(?:returns?|fails?|throws?|skips?|evaluates?\s+to)"
+    r")\b"
+)
+
+
+def _describes_behavioral_defect(item: dict) -> bool:
+    """True when a production-code finding describes a concrete runtime/behavioural defect."""
+    path = str(item.get("path") or item.get("file") or "").strip()
+    if path and _is_test_path(path):
+        return False
+    if bool(item.get("maintainer_call")):
+        return False
+    text = " ".join(
+        str(item.get(k) or "") for k in ("text", "reason", "message", "issue", "suggestion", "fix")
+    ).strip()
+    if not text:
+        return False
+    if _MINOR_STYLE_FINDING_RE.search(text) and not _BEHAVIORAL_DEFECT_RE.search(text):
+        return False
+    if _OPTIONAL_DESIGN_QUESTION_RE.search(text) and not _BEHAVIORAL_DEFECT_RE.search(text):
+        return False
+    return bool(_BEHAVIORAL_DEFECT_RE.search(text))
 
 
 def is_verdict_driving_finding(item: object) -> bool:
     """True when a finding represents a concrete defect (bug/blocker) that should drive needs work.
 
-    Optional items (``severity`` in ``{"suggestion", "nit"}`` or ``kind`` in
-    ``{"reviewer_note", "maintainer_question"}``) are advisory only and never flip
-    a clean PR to ``needs work``. Maintainer .md house-rule findings are always
-    verdict-driving regardless of the model's severity tag.
+    Maintainer .md house-rule findings and explicit ``blocker`` / ``bug`` findings are
+    always verdict-driving (even if tagged with an advisory ``kind``). Optional
+    ``nit`` items and advisory ``reviewer_note`` / ``maintainer_question`` items without
+    ``blocker``/``bug`` severity never flip a clean PR to ``needs work``. A
+    ``suggestion``-rated finding stays advisory unless it describes a concrete
+    runtime/behavioural defect on production code.
     """
     if isinstance(item, dict):
         if _is_md_house_rule_item(item):
             return True
+        sev = normalize_severity(item.get("severity"))
+        if sev in {SEVERITY_BLOCKER, SEVERITY_BUG}:
+            return True
         kind = str(item.get("kind") or "").strip().lower()
         if kind in {KIND_REVIEWER_NOTE, KIND_MAINTAINER_QUESTION}:
             return False
-        sev = normalize_severity(item.get("severity"))
-        if sev in {SEVERITY_SUGGESTION, SEVERITY_NIT}:
+        if sev == SEVERITY_NIT:
             return False
+        if sev == SEVERITY_SUGGESTION:
+            return _describes_behavioral_defect(item)
         return True
     if isinstance(item, str):
         return bool(item.strip())
@@ -2332,15 +2379,12 @@ _UNVERIFIED_CHECK_LEAK_RE = re.compile(
     r")"
 )
 _MERGED_CLOSED_MISSTATE_RE = re.compile(
-    r"(?i)(?:"
-    r"shows?\s+as\s+closed\s+on\s+my\s+side"
-    r"|if\s+it\s+was\s+merged\s+through\s+another\s+branch"
-    r"|this\s+pr\s+(?:is|shows\s+as|appears)\s+closed\b"
-    r"|\bit['\u2019]?s\s+already\s+closed\b"
-    r"|\bclosed\s+without\s+being\s+merged\b"
-    r"|\bclosed\s+unmerged\b"
-    r"|\bif\s+you\s+reopen\s+it\b"
-    r")"
+    r"(?i)\b(?:"
+    r"(?:(?:this|the)\s+pr|\bpr|pull\s+request|it['\u2019]?s|this\s+one)\s+(?:is\s+|already\s+|shows?\s+as\s+|appears?\s+(?:to\s+be\s+)?)closed"
+    r"|closed\s+without\s+(?:being\s+)?merged"
+    r"|closed\s+unmerged"
+    r"|reopen\s+(?:it|this\s+pr|the\s+pr)"
+    r")\b"
 )
 _MERGE_CONFLICT_CLAIM_RE = re.compile(
     r"(?i)\b(?:merge\s+conflicts?|rebase\s+onto\s+(?:the\s+)?latest\s+main|conflicts?\s+with\s+main)\b"
@@ -2432,6 +2476,7 @@ def check_contributor_prose_rules(
     *,
     multi_pr: bool = False,
     check_thank_you: bool = True,
+    allow_partial_disclosure: bool = False,
 ) -> tuple[bool, str]:
     """Validate contributor-facing prose rules without imposing any fixed wording template."""
     body = (text or "").strip()
@@ -2447,7 +2492,7 @@ def check_contributor_prose_rules(
         return False, "contains bot-speak"
     if _INTERNAL_STATUS_TEXT_RE.search(body):
         return False, "contains internal status or tool-failure line"
-    if _UNVERIFIED_CHECK_LEAK_RE.search(body):
+    if not allow_partial_disclosure and _UNVERIFIED_CHECK_LEAK_RE.search(body):
         return False, "leaks unverified check caveat"
     if _CI_APPROVAL_PROMISE_RE.search(body):
         return False, "promises to approve CI workflows"

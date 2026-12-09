@@ -935,7 +935,7 @@ class LiveEvalAndForcedFinalTurnTests(unittest.TestCase):
         self.assertEqual(res.steps, 3)
         self.assertEqual(calls[0]["tool_choice"], None)
         self.assertGreater(len(calls[0]["tool_names"]), 1)
-        self.assertEqual(calls[2]["tool_choice"], "submit_verdict")
+        self.assertIsNone(calls[2]["tool_choice"])
         self.assertEqual(calls[2]["tool_names"], ["submit_verdict"])
         self.assertEqual(calls[2]["last_user"], _FINAL_TURN_SUBMIT_NOTICE)
         self.assertEqual(executed[-1][0], "submit_verdict")
