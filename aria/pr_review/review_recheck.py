@@ -66,8 +66,9 @@ _RECHECK_SYSTEM_PROMPT = (
     "- remaining: the diff does not address the issue, only partially fixes it, or does not touch the relevant code.\n"
     "Be conservative: only mark an issue resolved when the diff clearly shows the fix.\n"
     "Return ONE raw JSON object and nothing else — NO markdown code fences (no ```json or ```) and no surrounding prose:\n"
-    '{"items": [{"id": 1, "status": "resolved" | "remaining", "note": "brief plain reason (<= 120 chars)"}]}\n'
-    "Style for notes: plain, direct, concise, constructive, no emojis, no em-dashes, no praise."
+    '{"items": [{"id": 1, "status": "resolved" | "remaining", "note": "brief specific reason naming the file/symbol/import (<= 120 chars)"}]}\n'
+    "Style for notes: specific to each item (name the exact symbol, import, or file changed/unchanged; never repeat identical generic boilerplate across items), "
+    "plain, direct, concise, constructive, no emojis, no em-dashes, no praise."
 )
 
 
@@ -384,6 +385,22 @@ def _function_has_inline_import(source: str, target_line: int | None) -> bool | 
     return False
 
 
+_INLINE_IMPORT_STMT_RE = re.compile(r"(?:from\s+[.\w]+\s+import\s+[A-Za-z0-9_,\s*]+|import\s+[A-Za-z0-9_.,\s]+)")
+
+
+def _extract_inline_import_label(issue: dict, removed_lines: list[str]) -> str:
+    """Extract a concise, item-specific import statement label from hunk lines or the issue summary."""
+    for raw in removed_lines:
+        clean = " ".join(raw.strip().split())
+        if clean:
+            return clean[:60]
+    summary = str(issue.get("summary") or issue.get("text") or "")
+    m = _INLINE_IMPORT_STMT_RE.search(summary)
+    if m:
+        return " ".join(m.group(0).strip().split())[:60]
+    return ""
+
+
 def _resolve_inline_import_issue(
     issue: dict,
     diff_context: dict | None,
@@ -394,22 +411,13 @@ def _resolve_inline_import_issue(
     enriched = dict(issue)
     enriched["nit"] = True
     path = str(issue.get("path") or "").strip()
+    basename = path.rsplit("/", 1)[-1] if path else ""
     raw_line = issue.get("line")
     target_line = int(raw_line) if isinstance(raw_line, int) and raw_line > 0 else None
-
-    if head_files and path in head_files and isinstance(head_files[path], str):
-        has_inline = _function_has_inline_import(head_files[path], target_line)
-        if has_inline is False:
-            enriched["status"] = "resolved"
-            enriched["note"] = "inline import moved out of function"
-            return enriched
-        if has_inline is True:
-            enriched["status"] = "remaining"
-            enriched["note"] = "inline import still present in function (nit)"
-            return enriched
+    loc_suffix = f" in {basename}:{target_line}" if (basename and target_line) else (f" in {basename}" if basename else "")
 
     hunks = (diff_context or {}).get("hunks") if isinstance(diff_context, dict) else None
-    removed_inline = False
+    removed_inline_lines: list[str] = []
     added_inline = False
     for hunk in hunks or ():
         if not isinstance(hunk, dict):
@@ -420,17 +428,31 @@ def _resolve_inline_import_issue(
         for line in diff_text.splitlines():
             if line.startswith("-") and not line.startswith("---"):
                 if _INLINE_IMPORT_LINE_RE.match(line[1:]):
-                    removed_inline = True
+                    removed_inline_lines.append(line[1:].strip())
             elif line.startswith("+") and not line.startswith("+++"):
                 if _INLINE_IMPORT_LINE_RE.match(line[1:]):
                     added_inline = True
 
-    if removed_inline and not added_inline:
+    import_label = _extract_inline_import_label(issue, removed_inline_lines)
+    subject = f"`{import_label}`" if import_label else "inline import"
+
+    if head_files and path in head_files and isinstance(head_files[path], str):
+        has_inline = _function_has_inline_import(head_files[path], target_line)
+        if has_inline is False:
+            enriched["status"] = "resolved"
+            enriched["note"] = f"moved {subject} out of function{loc_suffix}"[:120]
+            return enriched
+        if has_inline is True:
+            enriched["status"] = "remaining"
+            enriched["note"] = f"{subject} still inside function{loc_suffix} (nit)"[:120]
+            return enriched
+
+    if removed_inline_lines and not added_inline:
         enriched["status"] = "resolved"
-        enriched["note"] = "inline import removed in updated diff"
+        enriched["note"] = f"removed inline {subject}{loc_suffix}"[:120]
     else:
         enriched["status"] = "remaining"
-        enriched["note"] = "inline import still present (nit)"
+        enriched["note"] = f"{subject} still present{loc_suffix} (nit)"[:120]
     return enriched
 
 
@@ -441,9 +463,21 @@ _KNOWN_REVIEW_BOT_NAMES = (
     "cubic-dev-ai",
     "cursor",
 )
+_BOT_SHORT_ALIASES = {
+    "veria": "veria-ai",
+    "veria-ai": "veria-ai",
+    "bugbot": "cursor",
+    "cursor": "cursor",
+    "greptile": "greptile-apps",
+    "greptile-apps": "greptile-apps",
+    "coderabbit": "coderabbitai",
+    "coderabbitai": "coderabbitai",
+    "cubic": "cubic-dev-ai",
+    "cubic-dev-ai": "cubic-dev-ai",
+}
 _BOT_GATE_ISSUE_RE = re.compile(
     r"(?i)(?:"
-    r"\b(?:veria-ai|coderabbitai|greptile-apps|cubic-dev-ai)\b"
+    r"\b(?:veria(?:-ai)?|coderabbit(?:ai)?|greptile(?:-apps)?|cubic(?:-dev-ai)?|bugbot)\b"
     r"|[a-z0-9_-]+\[bot\]"
     r"|\bbot\s+(?:re-?)?reviews?\b"
     r"|\b(?:re-?review(?:ed)?|hasn['’]t\s+reviewed|has\s+not\s+(?:re-?)?reviewed)\b"
@@ -451,7 +485,7 @@ _BOT_GATE_ISSUE_RE = re.compile(
     r")"
 )
 _EXPLICIT_BOT_TOKEN_RE = re.compile(
-    r"(?i)\b(veria-ai(?:\[bot\])?|coderabbitai(?:\[bot\])?|greptile-apps(?:\[bot\])?|cubic-dev-ai(?:\[bot\])?|[a-z0-9][a-z0-9_-]*\[bot\])"
+    r"(?i)\b(veria(?:-ai)?(?:\[bot\])?|coderabbit(?:ai)?(?:\[bot\])?|greptile(?:-apps)?(?:\[bot\])?|cubic(?:-dev-ai)?(?:\[bot\])?|bugbot|[a-z0-9][a-z0-9_-]*\[bot\])"
 )
 
 
@@ -460,27 +494,41 @@ def is_bot_review_gate_issue(issue: dict, *, bot_logins: tuple[str, ...] = ()) -
     if not isinstance(issue, dict):
         return None
     path = str(issue.get("path") or "").strip()
-    summary = str(issue.get("summary") or issue.get("text") or "").strip()
+    summary = " ".join(
+        str(issue.get(k) or "").strip()
+        for k in ("summary", "text", "reason", "description", "message")
+        if str(issue.get(k) or "").strip()
+    ).strip()
     if not summary:
         return None
-    # A raised item pointing at a specific source code file+line is a code finding, not a bot-review gate.
-    if path and isinstance(issue.get("line"), int) and issue.get("line", 0) > 0:
-        return None
     low = summary.lower()
+    has_bot_gate_phrase = bool(_BOT_GATE_ISSUE_RE.search(summary))
+    # A raised item pointing at a specific source code file+line is a code finding,
+    # unless it explicitly describes a bot-review / merge-gate check.
+    if path and isinstance(issue.get("line"), int) and issue.get("line", 0) > 0:
+        if not (
+            has_bot_gate_phrase
+            and re.search(
+                r"(?i)\b(?:hasn['’]t\s+reviewed|has\s+not\s+(?:re-?)?reviewed|re-?review|merge\s+gate|bot\s+review)\b",
+                summary,
+            )
+        ):
+            return None
     for login in bot_logins or ():
         clean_login = str(login or "").strip()
         if not clean_login:
             continue
         base = clean_login.lower().removesuffix("[bot]")
         if base and base in low:
-            return base
+            return _BOT_SHORT_ALIASES.get(base, base)
     m = _EXPLICIT_BOT_TOKEN_RE.search(summary)
     if m:
-        return m.group(1).lower().removesuffix("[bot]")
-    if not path and _BOT_GATE_ISSUE_RE.search(summary):
-        for known in _KNOWN_REVIEW_BOT_NAMES:
-            if known in low:
-                return known
+        token = m.group(1).lower().removesuffix("[bot]")
+        return _BOT_SHORT_ALIASES.get(token, token)
+    if not path and has_bot_gate_phrase:
+        for alias, canonical in _BOT_SHORT_ALIASES.items():
+            if re.search(rf"(?i)\b{re.escape(alias)}\b", low):
+                return canonical
         return ""
     return None
 

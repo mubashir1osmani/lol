@@ -693,34 +693,42 @@ class AgentsSdkTests(unittest.TestCase):
                 ))
             return SimpleNamespace(final_output="verdict posted")
 
-        wide, _calls = self._run(
-            replace(
-                config,
-                review_usage_cap=1_000_000,
-                review_timeout_seconds=0,
-                review_max_steps=0,
-                review_max_cost_usd=0.0,
-            ),
+        with mock.patch("aria.pr_review.review_llm.estimate_cost_usd", return_value=0.0):
+            wide, _calls = self._run(
+                replace(
+                    config,
+                    review_usage_cap=1_000_000,
+                    review_timeout_seconds=0,
+                    review_max_steps=0,
+                    review_max_cost_usd=0.0,
+                ),
+                recounted_input,
+            )
+            self.assertIsNone(wide.exhausted)
+            self.assertIn("verdict posted", wide.text)
+            self.assertEqual(wide.output_tokens, 320)
+            self.assertGreater(wide.input_tokens, 1_000_000)
+
+            async def unlimited_output(calls, hooks):
+                await hooks.on_llm_end(None, None, SimpleNamespace(
+                    usage=SimpleNamespace(input_tokens=2_000_000, output_tokens=50_000, total_tokens=2_050_000),
+                    output=[SimpleNamespace(type="function_call")],
+                ))
+                return SimpleNamespace(final_output="still going")
+
+            open_cap, _calls = self._run(
+                replace(config, review_usage_cap=0, review_timeout_seconds=0, review_max_cost_usd=0.0),
+                unlimited_output,
+            )
+            self.assertIsNone(open_cap.exhausted)
+            self.assertIn("still going", open_cap.text)
+
+        # Even when review_max_cost_usd=0.0, the effective review budget is clamped to $1.00 (never unlimited).
+        clamped_cost, _calls = self._run(
+            replace(config, review_usage_cap=0, review_timeout_seconds=0, review_max_cost_usd=0.0),
             recounted_input,
         )
-        self.assertIsNone(wide.exhausted)
-        self.assertIn("verdict posted", wide.text)
-        self.assertEqual(wide.output_tokens, 320)
-        self.assertGreater(wide.input_tokens, 1_000_000)
-
-        async def unlimited_output(calls, hooks):
-            await hooks.on_llm_end(None, None, SimpleNamespace(
-                usage=SimpleNamespace(input_tokens=2_000_000, output_tokens=50_000, total_tokens=2_050_000),
-                output=[SimpleNamespace(type="function_call")],
-            ))
-            return SimpleNamespace(final_output="still going")
-
-        open_cap, _calls = self._run(
-            replace(config, review_usage_cap=0, review_timeout_seconds=0, review_max_cost_usd=0.0),
-            unlimited_output,
-        )
-        self.assertIsNone(open_cap.exhausted)
-        self.assertIn("still going", open_cap.text)
+        self.assertEqual(clamped_cost.exhausted, "cost")
 
         async def slow(calls, hooks):
             await asyncio.sleep(30)

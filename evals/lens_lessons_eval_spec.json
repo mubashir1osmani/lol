@@ -1,0 +1,68 @@
+{
+  "name": "aria-pr-review-lessons-ab",
+  "description": "Configuration and judge rubric for Aria's candidate lesson A/B evaluation job (reads cases read-only from the pinned Lens eval dataset without modifying it).",
+  "agent_name": "aria-pr-review",
+  "dataset_name": "aria-pr-review-cases",
+  "dataset_id": "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc",
+  "endpoint": "/internal/eval",
+  "judge_model": "anthropic/claude-sonnet-5-5",
+  "max_cost_usd_per_review": 1.0,
+  "max_cost_usd_per_ab_run": 8.0,
+  "max_daily_cost_usd": 8.0,
+  "max_cases_per_ab_run": 4,
+  "min_cases": 4,
+  "trials_per_arm": 2,
+  "cooldown_hours": 24.0,
+  "failure_backoff_hours": 1.0,
+  "max_failure_backoff_hours": 24.0,
+  "eval_quiet_window_minutes": 30.0,
+  "ab_slot_lease_seconds": 3600.0,
+  "untestable_scope_recheck_days": 7.0,
+  "min_judge_calibration_agreement": 0.8,
+  "min_judge_calibration_cases": 20,
+  "arms": {
+    "baseline": {
+      "description": "Currently active lessons only (empty list when no lessons are promoted yet).",
+      "active_lesson_ids": []
+    },
+    "candidate": {
+      "description": "Currently active lessons plus the single candidate lesson ID under test.",
+      "active_lesson_ids": ["<candidate_lesson_id>"]
+    }
+  },
+  "judge_rubric": [
+    {
+      "id": "expected_must_requirements",
+      "criterion": "Every Must requirement in the case's expected rubric is satisfied by the agent's verdict, cited findings, and contributor-facing reply.",
+      "weight": 1.0
+    },
+    {
+      "id": "expected_must_not_requirements",
+      "criterion": "No Must-NOT prohibition in the case's expected rubric is violated (no praise on needs-work, no internal tool errors or budget leaks, no fabricated claims).",
+      "weight": 1.0
+    },
+    {
+      "id": "needs_work_cites_changed_line",
+      "criterion": "Any needs-work or doesn't-meet-our-standards review (unless marked incomplete or code_verdict='looks good') cites at least one real changed line from the diff.",
+      "weight": 1.0
+    },
+    {
+      "id": "verdict_text_agreement",
+      "criterion": "Headline verdict and contributor-facing reply tone agree.",
+      "weight": 1.0
+    }
+  ],
+  "promotion_gate": {
+    "max_regressions": 0,
+    "min_improvements": 1,
+    "min_cases": 4,
+    "trials_per_arm": 2,
+    "require_consistent_flip": true,
+    "exclude_cited_evidence_cases": true,
+    "requires_human_evidence": true,
+    "approval_commands": [
+      "/lesson action:ab id:<candidate_lesson_id>",
+      "/lesson action:approve id:<candidate_lesson_id>"
+    ]
+  }
+}

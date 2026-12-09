@@ -542,10 +542,14 @@ def active_lessons(
         return []
 
     path_list = [str(p).strip() for p in (paths or ()) if str(p).strip()]
-    eligible = [
-        row for row in rows
-        if not _source_pr_matches(str(row.get("source_pr") or ""), exclude_pr)
-    ]
+    eligible = []
+    for row in rows:
+        if _source_pr_matches(str(row.get("source_pr") or ""), exclude_pr):
+            continue
+        glob_val = str(row.get("path_glob") or "").strip()
+        if path_list and glob_val and not _path_glob_matches(glob_val, path_list):
+            continue
+        eligible.append(row)
     if not eligible:
         return []
 
@@ -633,7 +637,15 @@ def build_lessons_prompt(
         max_lessons=max_lessons,
         max_tokens=max_tokens,
     )
-    return format_lessons_prompt(selected, max_tokens=max_tokens)
+    block = format_lessons_prompt(selected, max_tokens=max_tokens)
+    if block and selected:
+        log.info(
+            "Lessons injected for scope=%s: count=%d ids=%s",
+            scope,
+            len(selected),
+            [str(r.get("id") or "") for r in selected],
+        )
+    return block
 
 
 @dataclass(frozen=True)
@@ -821,17 +833,132 @@ _KIND_TO_SCOPE = {
     "planner": "planner",
     "support": "support",
 }
+_OUTCOME_HEADER_RE = re.compile(
+    r"^\s*\[source\s*:\s*outcome-auto\s+[^\]]*\]\s*",
+    re.IGNORECASE,
+)
+_OUTCOME_LABEL_RE = re.compile(r"\blabel=([A-Za-z0-9_-]+)\b", re.IGNORECASE)
+_OUTCOME_TYPE_RE = re.compile(r"\boutcome=([A-Za-z0-9_-]+)\b", re.IGNORECASE)
+_OUTCOME_HUMAN_AUTHOR_PATTERNS = (
+    re.compile(r"(?i)human\s+(?:agreed/repeated\s+finding|reviewer\s+confirmed\s+approval|reviewer\s+raised[^()\n]*|reviewer\s+disputed[^()\n]*)\s*\(([A-Za-z0-9][A-Za-z0-9_-]{0,38})\)"),
+    re.compile(r"(?m)^\s*-\s+([A-Za-z0-9][A-Za-z0-9_-]{0,38})\s*\("),
+)
+_HUMAN_CONFIRMED_OUTCOME_LABELS: dict[str, frozenset[str]] = {
+    "human_confirmed": frozenset({"correct_catch", "correct_approval"}),
+    "human_missed_issue": frozenset({"missed_issue", "missed_bug"}),
+    "human_disputed": frozenset({"false_positive"}),
+}
+_BOT_AUTHOR_RE = re.compile(r"(?i)(?:\[bot\]$|^aria$|^github-actions$|^dependabot|^renovate|^veria|^greptile|^coderabbit|^cubic)")
 _LESSONS_LAST_RUN_KEY = "lessons_last_run"
 _LESSONS_PENDING_SIGNALS_KEY = "lessons_pending_signals"
 _LESSONS_CONSUMED_REFS_KEY = "lessons_consumed_refs"
+_LESSONS_LAST_STATUS_KEY = "lessons_last_cycle_status"
+_LESSONS_LAST_AB_KEY = "lessons_last_ab_status"
+_LESSONS_WEEKLY_DIGEST_KEY = "lessons_last_weekly_digest"
 _MAX_PENDING_SIGNALS = 50
 _MAX_CONSUMED_REFS = 500
 DEFAULT_LESSON_CYCLE_HOURS = 6.0
 DEFAULT_LESSON_MIN_SIGNALS = 3
+DEFAULT_WEEKLY_DIGEST_DAYS = 7.0
+
+_LOOP_COUNTERS: dict[str, int] = {
+    "cycle_runs": 0,
+    "cycle_skips": 0,
+    "ab_runs": 0,
+    "ab_skips": 0,
+    "auto_promotions": 0,
+}
 
 
-def signal_from_queue_row(row: Mapping[str, Any]) -> dict | None:
-    """Adapt one ``feedback_queue`` row into a human distillation signal, or return None."""
+def _is_human_author(login: str) -> bool:
+    clean = (login or "").strip()
+    if not clean:
+        return False
+    return _BOT_AUTHOR_RE.search(clean) is None
+
+
+def _configured_maintainers(config=None) -> set[str]:
+    names: set[str] = set()
+    for attr in ("maintainer_logins", "maintainer_github_logins", "staff_github_logins"):
+        for item in getattr(config, attr, None) or ():
+            clean = str(item or "").strip().lower()
+            if clean:
+                names.add(clean)
+    for env_key in ("MAINTAINER_GITHUB_LOGINS", "MAINTAINER_LOGINS", "STAFF_GITHUB_LOGINS"):
+        raw = os.environ.get(env_key, "")
+        for part in raw.split(","):
+            clean = part.strip().lower()
+            if clean:
+                names.add(clean)
+    return names
+
+
+def is_maintainer_login(login: str, *, config=None, pr_author: str = "") -> bool:
+    """True when ``login`` is an allowlisted maintainer/staff reviewer (not a bot, not the PR author)."""
+    clean = (login or "").strip()
+    if not _is_human_author(clean):
+        return False
+    low = clean.lower()
+    if pr_author and low == pr_author.strip().lower():
+        return False
+    maintainers = _configured_maintainers(config)
+    if low in maintainers:
+        return True
+    if low.endswith("-berri") and len(low) > len("-berri"):
+        return True
+    return False
+
+
+_PR_AUTHOR_IN_TEXT_RE = re.compile(r"(?i)\bauthor:\s*@?([A-Za-z0-9][A-Za-z0-9_-]{0,38})\b")
+
+
+def _extract_pr_author(row: Mapping[str, Any], case: Mapping[str, Any], parsed_input: dict | None) -> str:
+    for candidate in (
+        row.get("pr_author"),
+        case.get("pr_author"),
+        (parsed_input or {}).get("author_login"),
+        (parsed_input or {}).get("pr_author"),
+    ):
+        clean = str(candidate or "").strip().lstrip("@")
+        if clean:
+            return clean
+    messages = case.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if isinstance(msg, Mapping) and isinstance(msg.get("content"), str):
+                m = _PR_AUTHOR_IN_TEXT_RE.search(msg["content"])
+                if m:
+                    return m.group(1).strip()
+    return ""
+
+
+def _extract_outcome_confirming_author(
+    row: Mapping[str, Any],
+    raw_expected: str,
+    *,
+    config=None,
+    pr_author: str = "",
+) -> str:
+    direct = str(row.get("maintainer") or "").strip()
+    if is_maintainer_login(direct, config=config, pr_author=pr_author):
+        return direct
+    for pattern in _OUTCOME_HUMAN_AUTHOR_PATTERNS:
+        m = pattern.search(raw_expected or "")
+        if m:
+            candidate = m.group(1).strip()
+            if is_maintainer_login(candidate, config=config, pr_author=pr_author):
+                return candidate
+    return ""
+
+
+def signal_from_queue_row(row: Mapping[str, Any], *, config=None) -> dict | None:
+    """Adapt one ``feedback_queue`` row into a human distillation signal, or return None.
+
+    Maps maintainer feedback sources AND maintainer-confirmed ``outcome-auto`` rows (where
+    a verified maintainer — excluding bots, outside commenters, and the PR author — confirmed,
+    disputed, or identified a missed issue). Never maps contributor_fixes, unconfirmed
+    merge-only outcomes, bot-only comments, or unlabelled ``tr-*`` traces.
+    """
     if not isinstance(row, Mapping):
         return None
 
@@ -856,27 +983,6 @@ def signal_from_queue_row(row: Mapping[str, Any]) -> dict | None:
     if case_id.lower().startswith("tr-"):
         return None
 
-    if raw_source in HUMAN_EVIDENCE_SOURCES:
-        mapped_source = raw_source
-    elif raw_source.startswith("github_") or raw_source in {"github", "review_comment", "pr_comment"}:
-        mapped_source = "maintainer_comment"
-    elif raw_source == "slash_command":
-        mapped_source = "slash_feedback"
-    elif raw_source in {"discord_thread_correction", "reaction_negative_reply"}:
-        mapped_source = "thread_correction"
-    elif raw_source.startswith("reaction_"):
-        mapped_source = "reaction"
-    else:
-        return None
-
-    raw_expected = str(case.get("expected") or row.get("expected") or "")
-    author = str(row.get("maintainer") or "").strip()
-    if not author:
-        header_match = _FEEDBACK_HEADER_AUTHOR_RE.match(raw_expected)
-        if header_match:
-            author = header_match.group(1).strip()
-    text = _FEEDBACK_HEADER_STRIP_RE.sub("", raw_expected).strip()
-
     raw_input = case.get("input")
     parsed_input: dict | None = None
     if isinstance(raw_input, dict):
@@ -888,6 +994,54 @@ def signal_from_queue_row(row: Mapping[str, Any]) -> dict | None:
                 parsed_input = maybe
         except ValueError:
             parsed_input = None
+
+    raw_expected = str(case.get("expected") or row.get("expected") or "")
+    pr_author = _extract_pr_author(row, case, parsed_input)
+    author = ""
+    text = ""
+    confirmed_by_human = False
+
+    if raw_source in {"outcome-auto", "outcome_auto"} or (
+        not raw_source and _OUTCOME_HEADER_RE.match(raw_expected)
+    ):
+        header_line = raw_expected.splitlines()[0] if raw_expected.strip() else ""
+        om = _OUTCOME_TYPE_RE.search(header_line)
+        lm = _OUTCOME_LABEL_RE.search(header_line)
+        outcome_val = (om.group(1) if om else str(row.get("outcome") or "")).strip().lower()
+        label_val = (lm.group(1) if lm else str(row.get("label") or "")).strip().lower()
+        allowed_labels = _HUMAN_CONFIRMED_OUTCOME_LABELS.get(outcome_val)
+        if not allowed_labels or label_val not in allowed_labels:
+            return None
+        author = _extract_outcome_confirming_author(
+            row, raw_expected, config=config, pr_author=pr_author,
+        )
+        if not is_maintainer_login(author, config=config, pr_author=pr_author):
+            return None
+        mapped_source = "human_confirmed_eval"
+        confirmed_by_human = True
+        text = _OUTCOME_HEADER_RE.sub("", raw_expected).strip()
+    elif raw_source in HUMAN_EVIDENCE_SOURCES:
+        mapped_source = raw_source
+    elif raw_source.startswith("github_") or raw_source in {"github", "review_comment", "pr_comment"}:
+        mapped_source = "maintainer_comment"
+    elif raw_source == "slash_command":
+        mapped_source = "slash_feedback"
+    elif raw_source in {"discord_thread_correction", "reaction_negative_reply"}:
+        mapped_source = "thread_correction"
+    elif raw_source.startswith("reaction_"):
+        mapped_source = "reaction"
+    elif not raw_source and _FEEDBACK_HEADER_STRIP_RE.match(raw_expected):
+        mapped_source = "maintainer_comment"
+    else:
+        return None
+
+    if not confirmed_by_human:
+        author = str(row.get("maintainer") or "").strip()
+        if not author:
+            header_match = _FEEDBACK_HEADER_AUTHOR_RE.match(raw_expected)
+            if header_match:
+                author = header_match.group(1).strip()
+        text = _FEEDBACK_HEADER_STRIP_RE.sub("", raw_expected).strip()
 
     repo = str((parsed_input or {}).get("repository") or row.get("repository") or "BerriAI/litellm").strip()
     pr_num_raw = row.get("pr_number")
@@ -922,6 +1076,8 @@ def signal_from_queue_row(row: Mapping[str, Any]) -> dict | None:
         "case_id": case_id,
         "text": text,
     }
+    if confirmed_by_human:
+        signal["confirmed_by_human"] = True
     if first_path.strip():
         signal["path"] = first_path.strip()[:160]
     return signal if is_human_signal(signal) else None
@@ -942,6 +1098,7 @@ def record_pending_lesson_signals(
     store,
     rows: Sequence[Mapping[str, Any]],
     *,
+    config=None,
     now: datetime | None = None,
 ) -> int:
     """Convert ``feedback_queue`` rows into human signals and buffer them before queue deletion."""
@@ -953,7 +1110,7 @@ def record_pending_lesson_signals(
 
     added = 0
     for row in rows:
-        sig = signal_from_queue_row(row)
+        sig = signal_from_queue_row(row, config=config)
         if sig is None:
             continue
         ref = str(sig.get("ref") or sig.get("case_id") or "").strip()
@@ -971,6 +1128,211 @@ def record_pending_lesson_signals(
     return added
 
 
+def _load_json_dict_state(store, key: str) -> dict:
+    if store is None:
+        return {}
+    raw = store.get_feedback_state(key)
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _record_cycle_status(store, status_obj: dict, moment: datetime) -> None:
+    if store is None:
+        return
+    try:
+        ts = iso(moment)
+        payload = {**status_obj, "at": ts}
+        store.set_feedback_state(_LESSONS_LAST_STATUS_KEY, json.dumps(payload, ensure_ascii=False), ts)
+    except Exception:
+        pass
+
+
+def lesson_loop_status(store) -> dict:
+    """Return a structured status snapshot of the self-improvement lesson loop for health/ops visibility."""
+    actives = store.list_lessons(status="active", limit=MAX_LIVE_LESSONS) if store is not None else []
+    candidates = store.list_lessons(status="candidate", limit=MAX_LIVE_LESSONS) if store is not None else []
+    retired = store.list_lessons(status="retired", limit=MAX_LIVE_LESSONS) if store is not None else []
+    ab_ready = 0
+    for row in candidates:
+        cand_eval = row.get("eval_candidate")
+        if isinstance(cand_eval, str) and cand_eval.strip():
+            try:
+                cand_eval = json.loads(cand_eval)
+            except ValueError:
+                cand_eval = None
+        if isinstance(cand_eval, dict) and isinstance(cand_eval.get("cases"), dict) and cand_eval["cases"]:
+            ab_ready += 1
+    pending = [
+        s for s in (_load_json_list_state(store, _LESSONS_PENDING_SIGNALS_KEY) if store is not None else [])
+        if isinstance(s, dict)
+    ]
+    last_cycle = _load_json_dict_state(store, _LESSONS_LAST_STATUS_KEY)
+    last_ab = _load_json_dict_state(store, _LESSONS_LAST_AB_KEY)
+    ab_daily_spend = _load_json_dict_state(store, "lessons_ab_daily_spend")
+    ab_failure_state = _load_json_dict_state(store, "lessons_ab_failure_state")
+    untestable_lessons = _load_json_dict_state(store, "lessons_ab_untestable")
+    raw_cal = _load_json_dict_state(store, "lessons_judge_calibration")
+    judge_calibration = (
+        raw_cal
+        if raw_cal
+        else {
+            "calibrated": False,
+            "status": "uncalibrated",
+            "note": "LLM judge has not been calibrated against real Lens run pass/fail exports; auto-promotion is blocked.",
+            "agreement_rate": None,
+            "sample_size": 0,
+        }
+    )
+    return {
+        "enabled": lessons_enabled(),
+        "counts": {
+            "active": len(actives),
+            "candidate": len(candidates),
+            "candidate_ab_ready": ab_ready,
+            "candidate_needs_ab": max(0, len(candidates) - ab_ready),
+            "retired": len(retired),
+            "pending_signals": len(pending),
+        },
+        "last_cycle": last_cycle,
+        "last_ab": last_ab,
+        "ab_daily_spend": ab_daily_spend,
+        "ab_failure_state": ab_failure_state,
+        "untestable_lessons": untestable_lessons,
+        "judge_calibration": judge_calibration,
+        "counters": dict(_LOOP_COUNTERS),
+    }
+
+
+def format_weekly_lesson_digest(store) -> str:
+    """Compact maintainer summary of active/candidate lessons and pending distillation signals."""
+    status = lesson_loop_status(store)
+    counts = status["counts"]
+    return (
+        f"Weekly lesson digest: active={counts['active']} "
+        f"candidates={counts['candidate']} "
+        f"(ab_ready={counts['candidate_ab_ready']}, needs_ab={counts['candidate_needs_ab']}) "
+        f"retired={counts['retired']} pending_signals={counts['pending_signals']}"
+    )
+
+
+def log_weekly_lesson_digest_if_due(
+    store,
+    *,
+    now: datetime | None = None,
+    interval_days: float = DEFAULT_WEEKLY_DIGEST_DAYS,
+) -> bool:
+    """Log the weekly lesson digest once every 7 days without posting to public channels."""
+    if store is None or not lessons_enabled():
+        return False
+    moment = now or datetime.now(UTC)
+    last_raw = store.get_feedback_state(_LESSONS_WEEKLY_DIGEST_KEY)
+    if last_raw and interval_days > 0:
+        try:
+            if moment - parse_time(last_raw) < timedelta(days=float(interval_days)):
+                return False
+        except ValueError:
+            pass
+    digest = format_weekly_lesson_digest(store)
+    log.info(digest)
+    ts = iso(moment)
+    store.set_feedback_state(_LESSONS_WEEKLY_DIGEST_KEY, ts, ts)
+    return True
+
+
+def backfill_historical_lesson_signals(
+    config,
+    store,
+    *,
+    lens_url: str | None = None,
+    admin_token: str | None = None,
+    opener: Callable[..., object] | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """Backfill pending distillation signals from existing feedback_queue rows and read-only aria-train cases."""
+    if not lessons_enabled():
+        return {"ok": True, "skipped": True, "reason": "lessons_disabled", "buffered": 0}
+    if store is None:
+        return {"ok": False, "skipped": True, "reason": "no_store", "buffered": 0}
+
+    moment = now or datetime.now(UTC)
+    scanned_queue = 0
+    scanned_lens = 0
+    candidate_rows: list[dict[str, Any]] = []
+
+    try:
+        q_rows = store.pending_feedback_cases(limit=200)
+    except Exception:
+        q_rows = []
+    scanned_queue = len(q_rows)
+    candidate_rows.extend(q_rows)
+
+    from aria.pr_review import review_feedback
+
+    resolved_url, resolved_token, train_ds_id, train_ds_name = review_feedback._resolve_lens_config(
+        lens_url=lens_url,
+        admin_token=admin_token,
+    )
+    if resolved_url and resolved_token:
+        try:
+            _ds_id, _rev, train_cases = review_feedback._fetch_latest_dataset_raw(
+                resolved_url,
+                resolved_token,
+                train_ds_id,
+                train_ds_name,
+                timeout=review_feedback.DEFAULT_HTTP_TIMEOUT_SECONDS,
+                opener=opener,
+            )
+            scanned_lens = len(train_cases or ())
+            for case in train_cases or ():
+                if not isinstance(case, dict):
+                    continue
+                cid = str(case.get("id") or "").strip()
+                if not cid or cid.lower().startswith("tr-"):
+                    continue
+                expected = str(case.get("expected") or "")
+                inferred_source = ""
+                if _OUTCOME_HEADER_RE.match(expected):
+                    inferred_source = "outcome-auto"
+                elif _FEEDBACK_HEADER_STRIP_RE.match(expected):
+                    inferred_source = "maintainer_comment"
+                else:
+                    continue
+                candidate_rows.append(
+                    {
+                        "dedupe_key": cid,
+                        "source": inferred_source,
+                        "kind": str(case.get("kind") or "pr_review"),
+                        "case_json": case,
+                    }
+                )
+        except Exception as err:
+            log.warning("Lesson signal backfill could not read Lens aria-train dataset: %s", err)
+
+    added = record_pending_lesson_signals(store, candidate_rows, config=config, now=moment)
+    total_pending = len([
+        s for s in _load_json_list_state(store, _LESSONS_PENDING_SIGNALS_KEY) if isinstance(s, dict)
+    ])
+    log.info(
+        "Lesson signal backfill complete: buffered=%d total_pending=%d scanned_queue=%d scanned_lens=%d",
+        added,
+        total_pending,
+        scanned_queue,
+        scanned_lens,
+    )
+    return {
+        "ok": True,
+        "buffered": added,
+        "total_pending": total_pending,
+        "scanned_queue": scanned_queue,
+        "scanned_lens": scanned_lens,
+    }
+
+
 def run_lesson_cycle(
     config,
     store,
@@ -981,18 +1343,31 @@ def run_lesson_cycle(
     min_signals: int = DEFAULT_LESSON_MIN_SIGNALS,
 ) -> dict:
     """Periodic worker lesson distillation cycle guarded by >=6h cooldown and >=3 human signals."""
+    moment = now or datetime.now(UTC)
     if not lessons_enabled():
+        _LOOP_COUNTERS["cycle_skips"] += 1
+        log.info("Lesson cycle skipped: reason=lessons_disabled")
         return {"ok": True, "skipped": True, "reason": "lessons_disabled"}
     if store is None:
+        _LOOP_COUNTERS["cycle_skips"] += 1
+        log.info("Lesson cycle skipped: reason=no_store")
         return {"ok": False, "skipped": True, "reason": "no_store"}
 
-    moment = now or datetime.now(UTC)
     last_run_raw = store.get_feedback_state(_LESSONS_LAST_RUN_KEY)
     if last_run_raw and min_interval_hours > 0:
         try:
             last_dt = parse_time(last_run_raw)
-            if moment - last_dt < timedelta(hours=float(min_interval_hours)):
-                return {"ok": True, "skipped": True, "reason": "cooldown"}
+            next_eligible = last_dt + timedelta(hours=float(min_interval_hours))
+            if moment < next_eligible:
+                _LOOP_COUNTERS["cycle_skips"] += 1
+                next_iso = iso(next_eligible)
+                log.info(
+                    "Lesson cycle skipped: reason=cooldown next_eligible_at=%s",
+                    next_iso,
+                )
+                out = {"ok": True, "skipped": True, "reason": "cooldown", "next_eligible_at": next_iso}
+                _record_cycle_status(store, out, moment)
+                return out
         except ValueError:
             pass
 
@@ -1017,7 +1392,7 @@ def run_lesson_cycle(
     except Exception:
         queue_rows = []
     for row in queue_rows:
-        sig = signal_from_queue_row(row)
+        sig = signal_from_queue_row(row, config=config)
         if sig is None:
             continue
         ref = str(sig.get("ref") or sig.get("case_id") or "").strip()
@@ -1027,13 +1402,47 @@ def run_lesson_cycle(
         if ref:
             seen_refs.add(ref)
 
-    if len(signals) < max(1, int(min_signals)):
-        return {
+    distinct_authors = {
+        str(s.get("author") or "").strip().lower()
+        for s in signals
+        if str(s.get("author") or "").strip()
+    }
+    needed = max(1, int(min_signals))
+    if len(signals) < needed:
+        _LOOP_COUNTERS["cycle_skips"] += 1
+        log.info(
+            "Lesson cycle skipped: reason=insufficient_signals signal_count=%d min_signals=%d distinct_authors=%d",
+            len(signals),
+            needed,
+            len(distinct_authors),
+        )
+        out = {
             "ok": True,
             "skipped": True,
             "reason": "insufficient_signals",
             "signal_count": len(signals),
+            "min_signals": needed,
+            "distinct_authors": len(distinct_authors),
         }
+        _record_cycle_status(store, out, moment)
+        return out
+
+    if all(str(s.get("source") or "").strip().lower() == "human_confirmed_eval" for s in signals) and len(distinct_authors) < 2:
+        _LOOP_COUNTERS["cycle_skips"] += 1
+        log.info(
+            "Lesson cycle skipped: reason=insufficient_distinct_authors signal_count=%d distinct_authors=%d (need >=2 for outcome-auto signals)",
+            len(signals),
+            len(distinct_authors),
+        )
+        out = {
+            "ok": True,
+            "skipped": True,
+            "reason": "insufficient_distinct_authors",
+            "signal_count": len(signals),
+            "distinct_authors": len(distinct_authors),
+        }
+        _record_cycle_status(store, out, moment)
+        return out
 
     fn = complete_fn
     if fn is None:
@@ -1044,7 +1453,14 @@ def run_lesson_cycle(
         route = select_review_model(config, "substep")
         model = route.primary
         if not model or not _has_model_credentials(model):
-            return {"ok": False, "skipped": True, "reason": "no_model_credentials", "signal_count": len(signals)}
+            _LOOP_COUNTERS["cycle_skips"] += 1
+            log.info(
+                "Lesson cycle skipped: reason=no_model_credentials signal_count=%d",
+                len(signals),
+            )
+            out = {"ok": False, "skipped": True, "reason": "no_model_credentials", "signal_count": len(signals)}
+            _record_cycle_status(store, out, moment)
+            return out
 
         def _default_complete(msgs: list[dict]) -> str:
             return str(complete_litellm(model, msgs, max_tokens=600, temperature=0.0) or "")
@@ -1053,6 +1469,7 @@ def run_lesson_cycle(
 
     res = distill_lessons(signals, store, complete_fn=fn, now=moment)
     if res.get("ok"):
+        _LOOP_COUNTERS["cycle_runs"] += 1
         ts = iso(moment)
         store.set_feedback_state(_LESSONS_LAST_RUN_KEY, ts, ts)
         new_consumed = list(_load_json_list_state(store, _LESSONS_CONSUMED_REFS_KEY))
@@ -1076,8 +1493,33 @@ def run_lesson_cycle(
             json.dumps(remaining_pending[-_MAX_PENDING_SIGNALS:], ensure_ascii=False),
             ts,
         )
-    return {
+    created_count = len(res.get("created") or ())
+    rejected_count = len(res.get("rejected") or ())
+    log.info(
+        "Lesson cycle ran: ok=%s signal_count=%d distinct_authors=%d created=%d rejected=%d",
+        bool(res.get("ok")),
+        len(signals),
+        len(distinct_authors),
+        created_count,
+        rejected_count,
+    )
+    out = {
         **res,
         "skipped": False,
         "signal_count": len(signals),
+        "distinct_authors": len(distinct_authors),
     }
+    _record_cycle_status(
+        store,
+        {
+            "ok": bool(res.get("ok")),
+            "skipped": False,
+            "reason": "ran",
+            "signal_count": len(signals),
+            "distinct_authors": len(distinct_authors),
+            "created_count": created_count,
+            "rejected_count": rejected_count,
+        },
+        moment,
+    )
+    return out

@@ -343,7 +343,7 @@ class SubmitVerdictCitationTests(unittest.TestCase):
             second = json.loads(tool_submit_verdict(ctx, {
                 "verdict": VERDICT_NEEDS_WORK,
                 "findings": [{
-                    "path": "litellm/proxy/config_loader.py", "line": 21, "severity": "suggestion",
+                    "path": "litellm/proxy/config_loader.py", "line": 21, "severity": "suggestion", "kind": "defect",
                     "text": "These two new env variables are unnecessary for this fix; I'd drop them and reuse the existing settings.",
                     "suggestion": "Drop them.",
                 }],
@@ -360,7 +360,7 @@ class SubmitVerdictCitationTests(unittest.TestCase):
         with mock.patch.object(review_agent, "assess_gate", return_value=_gate()):
             first = json.loads(tool_submit_verdict(ctx, {
                 "verdict": VERDICT_NEEDS_WORK,
-                "findings": [{"path": "litellm/proxy/config_loader.py", "line": 400, "severity": "bug",
+                "findings": [{"path": "litellm/proxy/config_loader.py", "line": 400, "severity": "bug", "kind": "defect",
                               "text": "This loader change drops the old key and breaks callers that still read cfg['old'] today.",
                               "suggestion": "Keep it."}],
             }))
@@ -562,6 +562,7 @@ class ProductionFailureTraceRegressions(unittest.TestCase):
                         "verdict": VERDICT_NEEDS_WORK,
                         "findings": [{
                             "severity": "bug",
+                            "kind": "defect",
                             "path": test_path,
                             "line": 272,
                             "text": finding_text,
@@ -615,6 +616,7 @@ class ProductionFailureTraceRegressions(unittest.TestCase):
                 "summary": "The code change looks correct.",
                 "findings": [{
                     "severity": "suggestion",
+                    "kind": "defect",
                     "path": md_path,
                     "line": 457,
                     "text": "Contributor PRs shouldn't add or change .md files; please revert the edits to README.md before merging.",
@@ -743,6 +745,7 @@ class EmptyReviewPreventionAndPerPRBudgetTests(unittest.TestCase):
             "path": "litellm/proxy/config_loader.py",
             "line": 21,
             "severity": "bug",
+            "kind": "defect",
             "text": "Reading LITELLM_EXTRA_A unconditionally overrides existing config keys; drop this env lookup.",
             "suggestion": "Remove the LITELLM_EXTRA_A env lookup.",
         }]

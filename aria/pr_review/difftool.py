@@ -537,13 +537,115 @@ def _collapse_hunk_body(
     return out, ws_collapsed, del_collapsed
 
 
+_HUNK_RANGE_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$")
+
+
+def _hunk_new_line_range(header: str, body: list[str]) -> tuple[int, int]:
+    """Return inclusive ``(start_line, end_line)`` in the new file for a unified diff hunk."""
+    m = _HUNK_RANGE_RE.match(header or "")
+    if not m:
+        return (1, max(1, len(body)))
+    start = int(m.group(3))
+    count_str = m.group(4)
+    if count_str is not None:
+        count = int(count_str)
+    else:
+        count = sum(1 for ln in body if not ln.startswith("-") and not ln.startswith("\\"))
+    end = start + max(count, 1) - 1
+    return (start, max(start, end))
+
+
+def _slice_hunk_by_new_lines(
+    header: str,
+    body: list[str],
+    lo: int,
+    hi: int,
+) -> tuple[str, list[str], tuple[int, int]] | None:
+    """Slice a hunk's lines to those intersecting new-file line range ``[lo, hi]``."""
+    m = _HUNK_RANGE_RE.match(header or "")
+    if not m:
+        return (header, body, (1, max(1, len(body))))
+    old_ln = int(m.group(1))
+    new_ln = int(m.group(3))
+    suffix = m.group(5) or ""
+
+    sliced: list[str] = []
+    first_old: int | None = None
+    first_new: int | None = None
+    last_new: int | None = None
+    old_count = 0
+    new_count = 0
+
+    for ln in body:
+        if ln.startswith("\\"):
+            if sliced:
+                sliced.append(ln)
+            continue
+        if ln.startswith("-"):
+            if lo <= new_ln <= hi:
+                if first_old is None:
+                    first_old = old_ln
+                    first_new = new_ln
+                sliced.append(ln)
+                old_count += 1
+            old_ln += 1
+        elif ln.startswith("+"):
+            if lo <= new_ln <= hi:
+                if first_old is None:
+                    first_old = old_ln
+                    first_new = new_ln
+                sliced.append(ln)
+                new_count += 1
+                last_new = new_ln
+            new_ln += 1
+        else:
+            if lo <= new_ln <= hi:
+                if first_old is None:
+                    first_old = old_ln
+                    first_new = new_ln
+                sliced.append(ln)
+                old_count += 1
+                new_count += 1
+                last_new = new_ln
+            old_ln += 1
+            new_ln += 1
+
+    if not sliced or first_new is None:
+        return None
+    start_o = first_old if first_old is not None else int(m.group(1))
+    end_n = last_new if last_new is not None else first_new
+    new_header = f"@@ -{start_o},{old_count} +{first_new},{new_count} @@{suffix}"
+    return (new_header, sliced, (first_new, max(first_new, end_n)))
+
+
+def _last_new_line_in_rendered_hunk(rendered_lines: list[str], fallback_start: int) -> int:
+    """Compute the last new-file line number covered by a clipped rendered hunk."""
+    if not rendered_lines:
+        return fallback_start - 1
+    m = _HUNK_RANGE_RE.match(rendered_lines[0])
+    new_ln = int(m.group(3)) if m else fallback_start
+    last_seen = new_ln - 1
+    for ln in rendered_lines[1:]:
+        if ln.startswith(("...", "\\", "-")):
+            continue
+        last_seen = new_ln
+        new_ln += 1
+    return last_seen
+
+
 def compact_unified_patch(
     patch: str,
     *,
     context: int = DEFAULT_HUNK_CONTEXT,
     max_chars: int = DEFAULT_MAX_FILE_CHARS,
+    start_line: int | None = None,
+    end_line: int | None = None,
 ) -> dict[str, Any]:
-    """Trim context, collapse whitespace-only edits & large deletions, and cap output size."""
+    """Trim context, collapse whitespace-only edits & large deletions, and cap output size.
+
+    When ``start_line`` / ``end_line`` are provided, returns only hunks (or hunk slices)
+    overlapping that new-file line range so callers can fetch truncated regions cleanly.
+    """
     ctx_lines = max(0, min(5, int(context)))
     raw = patch or ""
     if not raw.strip():
@@ -551,6 +653,9 @@ def compact_unified_patch(
             "diff": "(no patch text)",
             "hunks_total": 0,
             "hunks_shown": 0,
+            "omitted_hunks": 0,
+            "shown_line_ranges": [],
+            "omitted_line_ranges": [],
             "whitespace_collapsed": 0,
             "deletions_collapsed": 0,
             "truncated": False,
@@ -571,25 +676,42 @@ def compact_unified_patch(
     if current_header or current_body:
         hunks.append((current_header, current_body))
 
-    rendered_hunks: list[str] = []
+    range_filtered = start_line is not None or end_line is not None
+    lo = max(1, int(start_line)) if start_line is not None else 1
+    hi = max(lo, int(end_line)) if end_line is not None else 10**9
+
+    rendered_hunks: list[tuple[str, tuple[int, int]]] = []
     total_ws = 0
     total_del = 0
     for header, body in hunks:
-        compact_lines, ws_c, del_c = _collapse_hunk_body(body, context=ctx_lines)
+        h_range = _hunk_new_line_range(header, body)
+        use_header, use_body, use_range = header, body, h_range
+        if range_filtered:
+            if h_range[1] < lo or h_range[0] > hi:
+                continue
+            if h_range[0] < lo or h_range[1] > hi:
+                sliced = _slice_hunk_by_new_lines(header, body, lo, hi)
+                if sliced is None:
+                    continue
+                use_header, use_body, use_range = sliced
+        compact_lines, ws_c, del_c = _collapse_hunk_body(use_body, context=ctx_lines)
         total_ws += ws_c
         total_del += del_c
         if not compact_lines:
             continue
-        if header:
-            rendered_hunks.append(header + "\n" + "\n".join(compact_lines))
+        if use_header:
+            rendered_hunks.append((use_header + "\n" + "\n".join(compact_lines), use_range))
         else:
-            rendered_hunks.append("\n".join(compact_lines))
+            rendered_hunks.append(("\n".join(compact_lines), use_range))
 
     if not rendered_hunks:
         return {
-            "diff": "(whitespace-only or empty diff)",
+            "diff": "(no hunks in requested line range)" if range_filtered else "(whitespace-only or empty diff)",
             "hunks_total": len(hunks),
             "hunks_shown": 0,
+            "omitted_hunks": 0,
+            "shown_line_ranges": [],
+            "omitted_line_ranges": [],
             "whitespace_collapsed": total_ws,
             "deletions_collapsed": total_del,
             "truncated": False,
@@ -597,12 +719,16 @@ def compact_unified_patch(
 
     cap = max(400, int(max_chars))
     kept: list[str] = []
+    shown_ranges: list[list[int]] = []
+    omitted_ranges: list[list[int]] = []
     used = 0
     truncated = False
-    for hunk_text in rendered_hunks:
+    clipped_first = False
+    for idx, (hunk_text, h_range) in enumerate(rendered_hunks):
         sep = 1 if kept else 0
         if used + sep + len(hunk_text) <= cap - 100:
             kept.append(hunk_text)
+            shown_ranges.append([h_range[0], h_range[1]])
             used += sep + len(hunk_text)
         else:
             # If the very first hunk exceeds cap, clip it cleanly at line boundaries.
@@ -616,18 +742,44 @@ def compact_unified_patch(
                     c_used += len(ln) + 1
                 if clipped_lines:
                     kept.append("\n".join(clipped_lines))
+                    clipped_first = True
+                    last_shown = _last_new_line_in_rendered_hunk(clipped_lines, h_range[0])
+                    if last_shown >= h_range[0]:
+                        shown_ranges.append([h_range[0], min(last_shown, h_range[1])])
+                    if last_shown < h_range[1]:
+                        omitted_ranges.append([max(h_range[0], last_shown + 1), h_range[1]])
+                else:
+                    omitted_ranges.append([h_range[0], h_range[1]])
+                for _, rem_range in rendered_hunks[idx + 1 :]:
+                    omitted_ranges.append([rem_range[0], rem_range[1]])
+            else:
+                for _, rem_range in rendered_hunks[idx:]:
+                    omitted_ranges.append([rem_range[0], rem_range[1]])
             truncated = True
             break
 
+    omitted_count = 0
+    if truncated:
+        omitted_count = max(len(omitted_ranges), len(rendered_hunks) - len(kept) + (1 if clipped_first else 0))
+
     diff_text = "\n".join(kept)
     if truncated:
-        omitted = max(0, len(rendered_hunks) - len(kept))
-        diff_text += f"\n... (truncated at {cap} chars; {omitted} more hunk(s) omitted)"
+        ranges_hint = ", ".join(f"{r[0]}-{r[1]}" for r in omitted_ranges[:6])
+        if ranges_hint:
+            diff_text += (
+                f"\n... (truncated at {cap} chars; {omitted_count} omitted region(s) at lines {ranges_hint}; "
+                "call pr_hunks with start_line/end_line to read remaining hunks)"
+            )
+        else:
+            diff_text += f"\n... (truncated at {cap} chars; {omitted_count} more hunk(s) omitted)"
 
     return {
         "diff": diff_text,
         "hunks_total": len(hunks),
         "hunks_shown": len(kept),
+        "omitted_hunks": omitted_count,
+        "shown_line_ranges": shown_ranges,
+        "omitted_line_ranges": omitted_ranges,
         "whitespace_collapsed": total_ws,
         "deletions_collapsed": total_del,
         "truncated": truncated,
@@ -641,6 +793,8 @@ def pr_hunks(
     context: int = DEFAULT_HUNK_CONTEXT,
     max_chars: int = DEFAULT_MAX_FILE_CHARS,
     include_skipped: bool = False,
+    start_line: int | None = None,
+    end_line: int | None = None,
 ) -> dict[str, Any]:
     """Return minimal, noise-stripped changed hunks for one file in the PR."""
     target = (path or "").strip()
@@ -671,8 +825,14 @@ def pr_hunks(
             "diff": f"(skipped {info['category']} file: +{add}/-{rem}; pass include_skipped=true only if needed)",
         }
 
-    compacted = compact_unified_patch(patch, context=context, max_chars=max_chars)
-    return {
+    compacted = compact_unified_patch(
+        patch,
+        context=context,
+        max_chars=max_chars,
+        start_line=start_line,
+        end_line=end_line,
+    )
+    out = {
         "path": target,
         "status": status,
         "category": info["category"],
@@ -687,6 +847,11 @@ def pr_hunks(
         "truncated": compacted["truncated"],
         "diff": compacted["diff"],
     }
+    if compacted["truncated"] or start_line is not None or end_line is not None:
+        out["omitted_hunks"] = compacted["omitted_hunks"]
+        out["shown_line_ranges"] = compacted["shown_line_ranges"]
+        out["omitted_line_ranges"] = compacted["omitted_line_ranges"]
+    return out
 
 
 def _format_numbered_lines(lines: list[str], start_lineno: int, *, max_chars: int) -> tuple[str, bool]:

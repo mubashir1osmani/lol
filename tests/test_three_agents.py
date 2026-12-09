@@ -1272,11 +1272,15 @@ class LensObservabilityParityTests(unittest.TestCase):
                         "verdict": "needs_changes",
                         "findings": [
                             {
+                                "kind": "defect",
+                                "severity": "bug",
                                 "issue": "missing unit test in tests/test_router.py",
                                 "suggestion": "add a pytest case covering fallback retry exhaustion in tests/test_router.py",
                                 "file": "tests/test_router.py",
                             },
                             {
+                                "kind": "defect",
+                                "severity": "bug",
                                 "issue": "unused import in proxy_server.py",
                                 "suggestion": "remove the unused os import at top of litellm/proxy/proxy_server.py",
                                 "file": "litellm/proxy/proxy_server.py",

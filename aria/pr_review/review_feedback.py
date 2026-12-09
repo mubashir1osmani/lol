@@ -134,6 +134,16 @@ FEEDBACK_SLASH_COMMANDS = [
                     {"name": "planner", "value": KIND_PLANNER},
                 ],
             },
+            {
+                "type": 3,
+                "name": "action",
+                "description": "submit (default) or backfill (import historical maintainer signals for lessons)",
+                "required": False,
+                "choices": [
+                    {"name": "submit", "value": "submit"},
+                    {"name": "backfill", "value": "backfill"},
+                ],
+            },
         ],
     },
 ]
@@ -897,6 +907,7 @@ def flush_feedback_queue(
     store: Store,
     *,
     limit: int = 50,
+    config=None,
     lens_url: str | None = None,
     admin_token: str | None = None,
     dataset_id: str | None = None,
@@ -959,7 +970,7 @@ def flush_feedback_queue(
         try:
             from aria.pr_review.lesson_distiller import record_pending_lesson_signals
 
-            record_pending_lesson_signals(store, valid_rows)
+            record_pending_lesson_signals(store, valid_rows, config=config)
         except Exception as err:
             log.warning("Could not buffer lesson signals before queue cleanup (%s)", _redact_live_env_secrets(str(err)))
         try:
@@ -1394,7 +1405,25 @@ def handle_feedback_command(
         return _ephemeral_reply("only maintainers can submit aria feedback.")
 
     options = _interaction_options(payload)
+    action_raw = str(options.get("action") or "").strip().lower()
     verdict_raw = str(options.get("verdict") or "").strip().lower()
+    if action_raw == "backfill" or verdict_raw == "backfill":
+        from aria.pr_review.lesson_distiller import backfill_historical_lesson_signals
+
+        bf = backfill_historical_lesson_signals(
+            config,
+            store,
+            lens_url=lens_url,
+            admin_token=admin_token,
+            opener=opener,
+            now=now,
+        )
+        if bf.get("skipped"):
+            return _ephemeral_reply(f"lesson signal backfill skipped: {bf.get('reason')}.")
+        return _ephemeral_reply(
+            f"backfilled {bf['buffered']} human signal(s) into the lesson queue "
+            f"(total pending: {bf['total_pending']}; scanned queue={bf['scanned_queue']}, lens={bf['scanned_lens']})."
+        )
     correction_text = str(options.get("correction") or "").strip()
     kind_raw = str(options.get("kind") or KIND_PR_REVIEW).strip()
     kind = _normalize_kind(kind_raw) or KIND_PR_REVIEW

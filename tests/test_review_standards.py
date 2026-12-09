@@ -450,7 +450,7 @@ class OutputFormatTests(unittest.TestCase):
             rejected = json.loads(tool_submit_verdict(ctx, {
                 "verdict": VERDICT_BELOW_STANDARDS,
                 "findings": [
-                    {"path": "litellm/main.py", "line": 12, "reason": "adds provider branch in main.py"},
+                    {"kind": "defect", "path": "litellm/main.py", "line": 12, "reason": "adds provider branch in main.py"},
                 ],
             }))
             self.assertIn("error", rejected)
@@ -462,6 +462,7 @@ class OutputFormatTests(unittest.TestCase):
                 "verdict": VERDICT_BELOW_STANDARDS,
                 "findings": [
                     {
+                        "kind": "defect",
                         "path": "litellm/main.py",
                         "line": 12,
                         "reason": "adds provider branch in main.py",
@@ -539,6 +540,8 @@ def _inspect_fixture_against_standards(ctx: ReviewContext) -> None:
             "with plain dict assignment."
         ),
     })
+    for item in findings:
+        item.setdefault("kind", "defect")
     tool_submit_verdict(ctx, {
         "verdict": VERDICT_BELOW_STANDARDS if len(findings) >= 2 else VERDICT_LOOKS_GOOD,
         "findings": findings,
@@ -1109,6 +1112,8 @@ class RootCauseAnalysisTests(unittest.TestCase):
                         "GoogleAIStudioGeminiConfig.transform_response."
                     ),
                 })
+            for item in findings:
+                item.setdefault("kind", "defect")
             tool_submit_verdict(ctx, {
                 "verdict": VERDICT_BELOW_STANDARDS,
                 "findings": findings,

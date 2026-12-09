@@ -30,7 +30,10 @@ SEVERITY_SUGGESTION = "suggestion"
 SEVERITY_NIT = "nit"
 VALID_SEVERITIES = (SEVERITY_BLOCKER, SEVERITY_BUG, SEVERITY_SUGGESTION, SEVERITY_NIT)
 KIND_DEFECT = "defect"
+KIND_ADVISORY = "advisory"
 KIND_REVIEWER_NOTE = "reviewer_note"
+KIND_MAINTAINER_QUESTION = "maintainer_question"
+VALID_KINDS = (KIND_DEFECT, KIND_ADVISORY, KIND_REVIEWER_NOTE, KIND_MAINTAINER_QUESTION)
 SEVERITY_RANK = {
     SEVERITY_BLOCKER: 0,
     SEVERITY_BUG: 1,
@@ -287,6 +290,23 @@ def normalize_severity(value: object) -> str | None:
     if cleaned in {"low", "minor", "style"}:
         return SEVERITY_NIT
     return None
+
+
+def findings_missing_kind(findings: list | tuple | None) -> list[int]:
+    """Return 0-based indices of dict findings missing a valid structured ``kind``.
+
+    Deterministic house-rule findings (``rule == 'no_md_files'``) are exempt.
+    """
+    missing: list[int] = []
+    for index, item in enumerate(findings or ()):
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("rule") or "").strip().lower() == "no_md_files":
+            continue
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind not in VALID_KINDS:
+            missing.append(index)
+    return missing
 
 
 def findings_missing_suggestions(verdict: object, findings: list | tuple | None) -> list[int]:
@@ -1009,6 +1029,162 @@ def is_staff_pr_author(
     return login.lower() in maintainers
 
 
+_CONCURRENCY_FANOUT_RE = re.compile(
+    r"\b(?:asyncio\.gather|asyncio\.create_task|ThreadPoolExecutor|ProcessPoolExecutor|concurrent\.futures)\b"
+)
+_CONCURRENCY_BOUND_RE = re.compile(
+    r"\b(?:Semaphore|BoundedSemaphore|max_workers|limit_per_host|chunk_size|batch_size)\b"
+)
+_ARITH_BUDGET_VAR_RE = re.compile(
+    r"(?i)\b(?:max_tokens?|token_budget|token_count|current_tokens?|truncated_tokens?|remaining_tokens?|remaining|"
+    r"budget_usd|spend_usd|cost_usd|quota|charge|truncate_tokens?|compress_tokens?|max_chars?|max_length|char_budget)\b"
+)
+_ARITH_OP_RE = re.compile(r"(?:[+\-*/]=|\bmin\s*\(|\bmax\s*\(|[-+*/]\s*[A-Za-z0-9_])")
+_TEXT_TRUNCATION_CALL_RE = re.compile(r"(?i)\btruncat\w*\s*\(")
+_STRING_SLICE_TARGET_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:text|str|string|body|content|payload|raw|raw_text|raw_json|json_str|json_text|"
+    r"serialized|output|rendered|snippet|preview|chunk|block|fenced|markdown|md|html|xml|"
+    r"yaml|prompt|buffer|buf)\w*\s*\[:\s*[^\]]+\]|"
+    r"(?:json\.dumps|str|repr)\s*\([^)]*\)\s*\[:\s*[^\]]+\]|"
+    r"\[:\s*(?:max_chars?|max_len(?:gth)?|char_limit|char_budget|limit_chars?|truncate_\w+)\b"
+    r")"
+)
+_STRUCTURED_FORMAT_RE = re.compile(
+    r"(?i)(?:```|\bjson(?:\.loads|\.dumps)?\b|\bfenc(?:e|ed)\b|\bmarkdown\b|\byaml\b|\bxml\b|\bhtml\b|\bserializ\w*\b)"
+)
+_STRING_LITERAL_LINE_RE = re.compile(r"""^(?:[rubRUB]{0,2})?(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*[,)+]?$""")
+_MASK_ROUND_TRIP_SIGNAL_RE = re.compile(
+    r"(?i)(?:\*{3,}|\b(?:mask(?:ed|ing|_sensitive)?|unmask\w*|is_masked|redact(?:ed|ing)?|"
+    r"obfuscat\w*|scrub\w*|preserve_secret\w*|keep_existing|_kept_value|_without_masked)\b)"
+)
+
+
+def _skip_docstring_or_string_line(stripped: str, in_docstring: str | None) -> tuple[bool, str | None]:
+    """Track triple-quoted docstrings and identify standalone string-literal lines to skip."""
+    if in_docstring is not None:
+        if in_docstring in stripped:
+            return True, None
+        return True, in_docstring
+    for delim in ('"""', "'''"):
+        m = re.match(rf"^(?:[rubRUB]{{0,2}})?{re.escape(delim)}", stripped)
+        if m:
+            rest = stripped[m.end():]
+            if delim in rest:
+                return True, None
+            return True, delim
+    if _STRING_LITERAL_LINE_RE.match(stripped):
+        return True, None
+    return False, None
+
+
+def scan_patch_arithmetic_budget_signals(path: str, patch: str, *, max_signals: int = 8) -> list[dict]:
+    """Detect added budget/token/limit arithmetic or structured-text truncation in non-test patches."""
+    if not path or not patch or _is_test_path(path):
+        return []
+    has_structured_ctx = bool(_STRUCTURED_FORMAT_RE.search(patch))
+    signals: list[dict] = []
+    new_line = 0
+    in_docstring: str | None = None
+    for raw_line in patch.splitlines():
+        if raw_line.startswith("@@ "):
+            m = _HUNK_HEADER_RE.match(raw_line)
+            if m:
+                new_line = int(m.group(1))
+            in_docstring = None
+            continue
+        if raw_line.startswith("+") and not raw_line.startswith("+++"):
+            code = raw_line[1:]
+            stripped = code.strip()
+            if stripped and not stripped.startswith("#"):
+                skip_lit, in_docstring = _skip_docstring_or_string_line(stripped, in_docstring)
+                if not skip_lit:
+                    if _ARITH_BUDGET_VAR_RE.search(stripped) and _ARITH_OP_RE.search(stripped):
+                        signals.append({
+                            "path": path,
+                            "line": new_line,
+                            "kind": "budget_arithmetic",
+                            "snippet": stripped[:160],
+                        })
+                    elif has_structured_ctx and (
+                        _STRING_SLICE_TARGET_RE.search(stripped) or _TEXT_TRUNCATION_CALL_RE.search(stripped)
+                    ):
+                        signals.append({
+                            "path": path,
+                            "line": new_line,
+                            "kind": "structured_truncation",
+                            "snippet": stripped[:160],
+                        })
+                    if len(signals) >= max_signals:
+                        break
+            new_line += 1
+        elif raw_line.startswith("-") and not raw_line.startswith("---"):
+            continue
+        else:
+            code = raw_line[1:] if raw_line.startswith(" ") else raw_line
+            stripped = code.strip()
+            if stripped and not stripped.startswith("#"):
+                _skip, in_docstring = _skip_docstring_or_string_line(stripped, in_docstring)
+            new_line += 1
+    return signals
+
+
+def scan_patch_round_trip_mask_signals(path: str, patch: str, *, max_signals: int = 8) -> list[dict]:
+    """Detect added masking/redaction/secret-preservation lines that need read-then-write round-trip tracing."""
+    if not path or not patch or _is_test_path(path):
+        return []
+    signals: list[dict] = []
+    new_line = 0
+    for raw_line in patch.splitlines():
+        if raw_line.startswith("@@ "):
+            m = _HUNK_HEADER_RE.match(raw_line)
+            if m:
+                new_line = int(m.group(1))
+            continue
+        if raw_line.startswith("+") and not raw_line.startswith("+++"):
+            code = raw_line[1:]
+            stripped = code.strip()
+            if stripped and not stripped.startswith("#") and _MASK_ROUND_TRIP_SIGNAL_RE.search(stripped):
+                signals.append({"path": path, "line": new_line, "snippet": stripped[:160]})
+                if len(signals) >= max_signals:
+                    break
+            new_line += 1
+        elif raw_line.startswith("-") and not raw_line.startswith("---"):
+            continue
+        else:
+            new_line += 1
+    return signals
+
+
+def scan_patch_concurrency_signals(path: str, patch: str, *, max_signals: int = 8) -> list[dict]:
+    """Detect added unbounded async/thread fan-out calls without a visible concurrency bound."""
+    if not path or not patch or _is_test_path(path):
+        return []
+    if _CONCURRENCY_BOUND_RE.search(patch):
+        return []
+    signals: list[dict] = []
+    new_line = 0
+    for raw_line in patch.splitlines():
+        if raw_line.startswith("@@ "):
+            m = _HUNK_HEADER_RE.match(raw_line)
+            if m:
+                new_line = int(m.group(1))
+            continue
+        if raw_line.startswith("+") and not raw_line.startswith("+++"):
+            code = raw_line[1:]
+            stripped = code.strip()
+            if stripped and not stripped.startswith("#") and _CONCURRENCY_FANOUT_RE.search(stripped):
+                signals.append({"path": path, "line": new_line, "snippet": stripped[:160]})
+                if len(signals) >= max_signals:
+                    break
+            new_line += 1
+        elif raw_line.startswith("-") and not raw_line.startswith("---"):
+            continue
+        else:
+            new_line += 1
+    return signals
+
+
 def analyze_pr_files(
     files: list[dict],
     *,
@@ -1031,6 +1207,9 @@ def analyze_pr_files(
     team_auth_signals: list[dict] = []
     sdk_router_signals: list[dict] = []
     router_bypass_signals: list[dict] = []
+    concurrency_signals: list[dict] = []
+    arithmetic_budget_signals: list[dict] = []
+    round_trip_mask_signals: list[dict] = []
     shared_paths_touched: list[str] = []
     new_provider_dirs: list[str] = []
     touches_openai_like_providers_json = False
@@ -1060,6 +1239,12 @@ def analyze_pr_files(
                 sdk_router_signals.extend(scan_patch_sdk_router_signals(path, patch))
             if len(router_bypass_signals) < 8:
                 router_bypass_signals.extend(scan_patch_router_bypass_signals(path, patch))
+            if len(concurrency_signals) < 8:
+                concurrency_signals.extend(scan_patch_concurrency_signals(path, patch))
+            if len(arithmetic_budget_signals) < 8:
+                arithmetic_budget_signals.extend(scan_patch_arithmetic_budget_signals(path, patch))
+            if len(round_trip_mask_signals) < 8:
+                round_trip_mask_signals.extend(scan_patch_round_trip_mask_signals(path, patch))
             if len(added_comments) < 10:
                 remaining = 10 - len(added_comments)
                 added_comments.extend(scan_patch_added_comments(path, patch, max_per_file=min(5, remaining)))
@@ -1081,6 +1266,9 @@ def analyze_pr_files(
         "team_auth_signals": team_auth_signals[:8],
         "sdk_router_signals": sdk_router_signals[:8],
         "router_bypass_signals": router_bypass_signals[:8],
+        "concurrency_signals": concurrency_signals[:8],
+        "arithmetic_budget_signals": arithmetic_budget_signals[:8],
+        "round_trip_mask_signals": round_trip_mask_signals[:8],
         "added_comments": added_comments,
         "shared_paths_touched": shared_paths_touched,
         "new_provider_dirs": new_provider_dirs,
@@ -1123,7 +1311,7 @@ def extract_pr_template_kept_lines(template_text: str) -> tuple[str, ...]:
 
 
 _ROUND_TRIP_HINT_RE = re.compile(
-    r"(?i)\b(mask|unmask|redact|sanitize|scrub|serializ|deserializ|encod|decod|encrypt|decrypt|secret|credential)\w*\b"
+    r"(?i)\b(?:mask(?:ed|ing|_sensitive)?|unmask\w*|get_masked\w*|is_masked|redact(?:ed|ing)?|obfuscat\w*|scrub\w*|deserializ\w*|decrypt\w*|encrypt\w*|round[-_ ]?trip\w*)\b"
 )
 _LIFETIME_HINT_RE = re.compile(
     r"(?i)\b(evict|aclose|close\s*\(|get_httpx_client|httphandler|asynchttphandler|client\s*=|session|connection_pool|keepalive)\b"
@@ -1223,13 +1411,19 @@ def deterministic_risk_map(title: str, files: list[dict], body: str = "") -> dic
         if _HOT_PATH_RE.search(path):
             _add(checks, "hot_path")
 
-        if _ROUND_TRIP_HINT_RE.search(path) or _ROUND_TRIP_HINT_RE.search(patch):
+        if _ROUND_TRIP_HINT_RE.search(path) or _ROUND_TRIP_HINT_RE.search(patch) or scan_patch_round_trip_mask_signals(path, patch, max_signals=1):
             _add(checks, "round_trip")
             for hint in ("update", "restore", "unmask", "decode", "_kept_value"):
                 _add(inverse_hints, hint, limit=8)
 
         if _SDK_PROXY_HINT_RE.search(patch) and not path.startswith("litellm/proxy/"):
             _add(checks, "sdk_without_proxy")
+
+        if scan_patch_concurrency_signals(path, patch, max_signals=1):
+            _add(checks, "concurrency_bound")
+
+        if scan_patch_arithmetic_budget_signals(path, patch, max_signals=1):
+            _add(checks, "budget_arithmetic")
 
         module_stem = Path(path).stem
         for raw_line in patch.splitlines():
@@ -1271,6 +1465,7 @@ def merge_risk_maps(base_map: dict, llm_map: dict | None) -> dict:
     valid_checks = {
         "shared_helper", "round_trip", "provider_layout", "lifetime",
         "auth_identities", "sdk_without_proxy", "hot_path", "live_proof_in_body",
+        "concurrency_bound", "budget_arithmetic",
     }
     for key, allowed, cap in (
         ("pr_type", valid_types, 8),
@@ -1557,6 +1752,7 @@ def verify_findings(
     strict_word_count: bool = False,
     enforce_truncate: bool = False,
     is_staff_author: bool = False,
+    primary_paths: Iterable[str] | None = None,
 ) -> dict:
     """Deterministic verifier (RUBRIC §4d) run in submit_verdict before resolve_verdict.
 
@@ -1750,11 +1946,26 @@ def verify_findings(
             normalized_item["text"] = text_field
         elif reason_field and item.get("reason"):
             normalized_item["reason"] = reason_field
+        kind_val = str(normalized_item.get("kind") or "").strip().lower()
+        if kind_val in VALID_KINDS:
+            normalized_item["kind"] = kind_val
+        elif kind_val:
+            normalized_item.pop("kind", None)
+        failure_mode_val = str(normalized_item.get("failure_mode") or "").strip()
+        if failure_mode_val:
+            normalized_item["failure_mode"] = failure_mode_val[:120]
+        elif "failure_mode" in normalized_item:
+            normalized_item.pop("failure_mode", None)
         # Rubric calibration: breaking standalone SDK callers when llm_router is None is a bug, not a suggestion.
         if (
             severity == SEVERITY_SUGGESTION
             and re.search(r"(?i)\bllm_router\b", combined_text)
             and re.search(r"(?i)\b(?:none|sdk|without\s+(?:the\s+)?proxy|standalone|breaks?|fails?|raises?)\b", combined_text)
+        ):
+            normalized_item["severity"] = SEVERITY_BUG
+        elif (
+            severity == SEVERITY_SUGGESTION
+            and is_verdict_driving_finding(normalized_item)
         ):
             normalized_item["severity"] = SEVERITY_BUG
         if text_field and strict_word_count:
@@ -1772,21 +1983,38 @@ def verify_findings(
 
         kept_raw.append((idx, normalized_item))
 
-    # 7. Rank: blocker > bug > suggestion > nit, root_cause first within level.
-    # Place non-.md code blockers ahead of .md house-rule blockers so the top
-    # finding highlights the primary code bug while never dropping .md findings.
-    def _sort_key(pair: tuple[int, dict]) -> tuple[int, int, int, int]:
+    # 7. Deterministic rank: verdict-driving first, blocker > bug > suggestion > nit,
+    # defect+failure_mode > defect > advisory, non-.md code blockers ahead of .md house-rule blockers,
+    # root_cause first, runtime behavior > style/minor, core/primary-by-diff-size > prod > tests/docs.
+    ordered_primary: tuple[str, ...] = tuple(
+        str(p or "").strip() for p in (primary_paths or ()) if str(p or "").strip()
+    )
+    if not ordered_primary and diff_files:
+        ranked_src: list[tuple[int, str]] = []
+        for entry in diff_files:
+            if not isinstance(entry, dict):
+                continue
+            p = str(entry.get("filename") or entry.get("path") or "").strip()
+            if not p or _is_test_path(p) or p.lower().endswith((".md", ".mdx", ".rst", ".txt")):
+                continue
+            chg = entry.get("changes")
+            if not isinstance(chg, int) or isinstance(chg, bool):
+                adds = int(entry.get("additions") or 0)
+                dels = int(entry.get("deletions") or 0)
+                chg = adds + dels
+                if chg == 0 and isinstance(entry.get("patch"), str):
+                    chg = sum(
+                        1 for ln in entry["patch"].splitlines()
+                        if (ln.startswith("+") and not ln.startswith("+++"))
+                        or (ln.startswith("-") and not ln.startswith("---"))
+                    )
+            ranked_src.append((int(chg), p))
+        ranked_src.sort(key=lambda pair: (-pair[0], pair[1]))
+        ordered_primary = tuple(p for _, p in ranked_src[:3])
+
+    def _sort_key(pair: tuple[int, dict]) -> tuple:
         orig_idx, entry = pair
-        sev = normalize_severity(entry.get("severity"))
-        is_md = _is_md_house_rule_item(entry)
-        is_rc = _is_root_cause_finding(entry)
-        if is_md:
-            rank = SEVERITY_RANK[SEVERITY_BLOCKER]
-        elif sev is not None:
-            rank = SEVERITY_RANK[sev]
-        else:
-            rank = 0 if is_rc else 1
-        return (rank, 1 if is_md else 0, 0 if is_rc else 1, orig_idx)
+        return finding_rank_key(entry, primary_paths=ordered_primary, orig_idx=orig_idx)
 
     kept_sorted = [entry for _, entry in sorted(kept_raw, key=_sort_key)]
     blocker_count = sum(
@@ -2050,6 +2278,228 @@ def collect_status_notes(
     return tuple(notes)
 
 
+_MINOR_STYLE_FINDING_RE = re.compile(
+    r"(?i)\b(?:duplicate\s+(?:comprehension|expression|loop)|type:\s*ignore|pyright:\s*ignore|"
+    r"type\s+hints?|type\s+annotations?|mypy|pyright|"
+    r"naming|rename|renaming|docstring|formatting|cosmetic|readability|verbose|"
+    r"minor\s+clean-?up|style\s+(?:nit|only|preference)|micro-?optimiz\w*|slightly\s+slower)\b"
+)
+_MINOR_STYLE_FAILURE_MODE_RE = re.compile(
+    r"(?i)\b(?:readability|readable|style|cosmetic|naming|rename|formatting|docstring|"
+    r"slower|micro[- ]?optimiz\w*|minor[-_ ]?overhead|small[-_ ]?overhead|overhead|"
+    r"clean[- ]?up|cleaner|verbose|verbosity|typing|type\s+hints?|type\s+annotations?|"
+    r"mypy|pyright|lint|nit|maintain(?:ab\w*)?|refactor\w*|ergonomic\w*|idiomatic|boilerplate|"
+    r"duplicat\w*|perf(?:ormance)?\s+nit|extra\s+(?:work|allocation|loop|copy))\b"
+)
+_CONCRETE_RUNTIME_FAILURE_BASE = (
+    r"\b(?:crash(?:es|ed|ing)?|exception|raise[sd]?|panic|abort|segfault|oom|out\s+of\s+memory|"
+    r"keyerror|valueerror|typeerror|attributeerror|indexerror|runtimeerror|nameerror|"
+    r"zerodivisionerror|importerror|unboundlocalerror|validationerror)\b|"
+    r"\b(?:401|403|404|429|500|502|503|504|"
+    r"auth(?:entication|orization)?\s+(?:fail\w*|bypass\w*|disabled|broken)|"
+    r"bypass(?:es|ed|ing)?|unauthoriz\w*|leak(?:s|ed|ing)?|expos(?:es?|ed|ing)|"
+    r"secret|credential|vulnerab\w*|inject\w*|ssrf|xss|csrf|dos|"
+    r"exhaust(?:s|ed|ing|ion)?|rate[- ]limit\w*)\b|"
+    r"\b(?:time\s*out|timed?\s*out|timeout|hang(?:s|ing)?|deadlock\w*|infinite\s+loop|"
+    r"outage|downtime|unavailable|disabled|broken|unusable|unbounded|starv\w*)\b|"
+    r"\b(?:wrong|incorrect|invalid|corrupt(?:s|ed|ing|ion)?|overwrit(?:es?|ing|ten)|data\s+loss|"
+    r"los(?:e[sd]?|t|ing)\s+\w+|drop(?:s|ped|ping)?|silent(?:ly)?\s+(?:fail|drop|skip|ignor)|"
+    r"skip(?:s|ped|ping)\s+\w+|double\s+(?:spend|charg|bill|count)|mismatch|misrout\w*|"
+    r"fail(?:s|ed|ure|ing)?|break(?:s|ing)?|broke|at\s+runtime|runtime)\b"
+)
+_CONCRETE_RUNTIME_FAILURE_RE = re.compile(
+    r"(?i)(?:"
+    + _CONCRETE_RUNTIME_FAILURE_BASE
+    + r"|(?<!mypy\s)(?<!lint\s)(?<!pyright\s)(?<!ruff\s)(?<!style\s)(?<!type[- ]check\s)\berror\b)"
+)
+_CONCRETE_RUNTIME_TEXT_FAILURE_RE = re.compile(
+    r"(?i)(?:"
+    + _CONCRETE_RUNTIME_FAILURE_BASE
+    + r"|\b(?:runtime|http|internal|server|auth|parse|syntax|database|connection|network)\s+error\b)"
+)
+_OPEN_DESIGN_QUESTION_RE = re.compile(
+    r"(?i)(?:^\s*(?:optional(?!\s*\[)|nit|minor|question|is\s+it\s+intentional|was\s+it\s+intentional|"
+    r"worth\s+confirming\s+whether|just\s+checking\s+whether|design\s+question|maintainer\s+question)\b|"
+    r"^\s*(?:should\s+we|do\s+we\s+want\s+to|would\s+you\s+prefer|could\s+we)\b[^.!]*\?\s*$|"
+    r"\b(?:is\s+it\s+intentional\s+that|worth\s+confirming\s+whether|design\s+question|maintainer\s+question)\b)"
+)
+
+
+def _is_style_only_failure_mode(failure_mode: str) -> bool:
+    """True when ``failure_mode`` describes only style/micro-perf with nothing that breaks at runtime."""
+    fm = (failure_mode or "").strip()
+    if not fm:
+        return False
+    if _CONCRETE_RUNTIME_FAILURE_RE.search(fm):
+        return False
+    return bool(_MINOR_STYLE_FAILURE_MODE_RE.search(fm))
+
+
+def _is_style_only_finding(item: dict) -> bool:
+    """True when a finding is style/typing/micro-perf only rather than a concrete runtime defect.
+
+    When ``failure_mode`` is provided, only ``failure_mode`` is checked for style-only status
+    (so style words like 'renaming', 'formatting', 'verbose', or 'type: ignore' in the problem
+    text never veto an explicit defect with a concrete runtime failure mode). When
+    ``failure_mode`` is empty, the problem text is checked unless it names a concrete runtime
+    failure.
+    """
+    failure_mode = str(item.get("failure_mode") or "").strip()
+    if failure_mode:
+        return _is_style_only_failure_mode(failure_mode)
+    problem_text = _finding_problem_text(item)
+    if not problem_text:
+        return False
+    if _CONCRETE_RUNTIME_TEXT_FAILURE_RE.search(problem_text):
+        return False
+    return bool(_MINOR_STYLE_FINDING_RE.search(problem_text))
+
+
+def _is_doc_or_test_path(path: str) -> bool:
+    cleaned = (path or "").strip()
+    if not cleaned:
+        return False
+    low = cleaned.lower()
+    return _is_test_path(cleaned) or low.startswith(("docs/", ".github/")) or low.endswith((".md", ".mdx", ".rst", ".txt"))
+
+
+def _finding_problem_text(item: dict) -> str:
+    """Return ONLY the finding's own problem description (never scanning suggested-fix fields)."""
+    return " ".join(
+        str(item.get(k) or "") for k in ("text", "reason", "message", "issue")
+    ).strip()
+
+
+def _is_blocking_md_house_rule(item: dict) -> bool:
+    rule = str(item.get("rule") or "").strip().lower()
+    if rule == "no_md_files":
+        return True
+    path = str(item.get("path") or item.get("file") or "").strip().lower()
+    text = _finding_problem_text(item).lower()
+    if "no .md files" in text or (".md" in text and any(w in text for w in ("revert", "remove", "shouldn't", "should not"))):
+        return True
+    return path.endswith(".md") and not path.startswith("docs/")
+
+
+def is_verdict_driving_finding(item: object) -> bool:
+    """Decide deterministically whether a finding drives ``needs work`` from structured fields.
+
+    Classification uses the reviewing model's structured ``kind`` (``defect`` vs ``advisory`` /
+    ``maintainer_question`` / ``reviewer_note``), optional ``failure_mode``, and ``severity``:
+    - Maintainer ``.md`` house-rule items and explicit ``blocker`` / ``bug`` findings always
+      drive ``needs work``.
+    - Explicit ``nit`` severity, ``maintainer_call=True``, advisory kinds (``advisory``,
+      ``reviewer_note``, ``maintainer_question``), and docs/test-only notes stay advisory.
+    - A ``suggestion`` (or missing-severity item) on production code drives ``needs work`` ONLY
+      when explicitly classified as ``kind="defect"`` and not style-only:
+      - Open design questions stay advisory unless ``failure_mode`` is set.
+      - When ``failure_mode`` is non-empty, style words in the problem text never veto the defect;
+        ``failure_mode`` itself is treated as style-only only when it names nothing that breaks at
+        runtime (no error, crash, leak, wrong result, auth failure, timeout, or data loss).
+      - When ``failure_mode`` is empty, the style check applies to the problem text (unless it
+        explicitly describes a concrete runtime failure).
+    - If ``kind`` is missing on a ``suggestion`` or missing-severity finding, falls back
+      conservatively to advisory (never promotes on missing fields, including on docs/test paths).
+    """
+    if isinstance(item, dict):
+        if _is_blocking_md_house_rule(item):
+            return True
+        sev = normalize_severity(item.get("severity"))
+        if sev in {SEVERITY_BLOCKER, SEVERITY_BUG}:
+            return True
+        if sev == SEVERITY_NIT:
+            return False
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind in {KIND_ADVISORY, KIND_REVIEWER_NOTE, KIND_MAINTAINER_QUESTION}:
+            return False
+        if bool(item.get("maintainer_call")):
+            return False
+        if sev in {SEVERITY_SUGGESTION, None}:
+            if kind != KIND_DEFECT:
+                return False
+            path = str(item.get("path") or item.get("file") or "").strip()
+            if _is_doc_or_test_path(path):
+                return False
+            problem_text = _finding_problem_text(item)
+            failure_mode = str(item.get("failure_mode") or "").strip()
+            if not failure_mode and problem_text and _OPEN_DESIGN_QUESTION_RE.search(problem_text):
+                return False
+            if _is_style_only_finding(item):
+                return False
+            return True
+        return False
+    if isinstance(item, str):
+        return bool(item.strip())
+    return False
+
+
+def _finding_blast_radius_rank(
+    item: object,
+    *,
+    primary_paths: Iterable[str] | None = None,
+) -> tuple[int, int]:
+    """Deterministic tie-breaker within equal severity: (style_tier, blast_tier).
+
+    Lower is higher priority:
+    - style_tier: 0 for runtime/correctness defects, 1 for style-only/type-nit/micro-perf items.
+    - blast_tier: 0 for primary changed source files or shared core paths (or any prod source
+      file when primary_paths is not supplied), 1 for secondary prod source files outside
+      primary_paths, 2 for tests/docs/unscoped items.
+    """
+    if not isinstance(item, dict):
+        return (0, 2)
+    path = str(item.get("path") or item.get("file") or "").strip()
+    style_tier = 1 if _is_style_only_finding(item) else 0
+    if not path or _is_doc_or_test_path(path):
+        return (style_tier, 2)
+    primary_set = {str(p or "").strip() for p in (primary_paths or ()) if str(p or "").strip()}
+    if not primary_set or path in primary_set or _is_shared_core_path(path):
+        return (style_tier, 0)
+    return (style_tier, 1)
+
+
+def finding_rank_key(
+    item: object,
+    *,
+    primary_paths: Iterable[str] | None = None,
+    orig_idx: int = 0,
+) -> tuple:
+    """Unified deterministic ranking key for trial-to-trial stable top-finding selection."""
+    if not isinstance(item, dict):
+        return (1, 1, 2, 0, 1, 0, 10, orig_idx)
+    verdict_driving = is_verdict_driving_finding(item)
+    sev = normalize_severity(item.get("severity"))
+    is_md = _is_md_house_rule_item(item)
+    is_rc = _is_root_cause_finding(item)
+    if is_md:
+        sev_rank = SEVERITY_RANK[SEVERITY_BLOCKER]
+    elif sev is not None:
+        sev_rank = SEVERITY_RANK[sev]
+    else:
+        sev_rank = 0 if is_rc else 1
+    kind = str(item.get("kind") or "").strip().lower()
+    failure_mode = str(item.get("failure_mode") or "").strip()
+    if kind == KIND_DEFECT and failure_mode and not _is_style_only_failure_mode(failure_mode):
+        kind_rank = 0
+    elif kind == KIND_DEFECT:
+        kind_rank = 1
+    elif kind in {KIND_ADVISORY, KIND_MAINTAINER_QUESTION, KIND_REVIEWER_NOTE}:
+        kind_rank = 3
+    else:
+        kind_rank = 2
+    style_tier, blast_tier = _finding_blast_radius_rank(item, primary_paths=primary_paths)
+    return (
+        0 if verdict_driving else 1,
+        sev_rank,
+        kind_rank,
+        1 if is_md else 0,
+        0 if is_rc else 1,
+        style_tier,
+        blast_tier,
+        orig_idx,
+    )
+
+
 def resolve_verdict(
     gate: "Gate",
     *,
@@ -2058,38 +2508,34 @@ def resolve_verdict(
     deterministic_findings: list | tuple | None = None,
     summary_items: list[str] | tuple[str, ...] = (),
     max_bullets: int = MAX_REVIEW_BULLETS,
+    primary_paths: Iterable[str] | None = None,
 ) -> tuple[str, bool, tuple[str, ...]]:
     """Combine the deterministic PR gate, deterministic diff checks, and agent review.
 
-    Returns ``(verdict, ready, bullets)``. Verdict reflects code + content blockers:
-    - Any blocker finding (or explicit ``doesn't meet our standards``) -> ``doesn't meet our standards``.
-    - Any bug/suggestion finding, blocking deterministic check, or content-blocking gate
-      reason (merge conflicts / unresolved bot findings) -> ``needs work``.
-    - Otherwise -> ``looks good``, with ``ready = bool(gate.ready)`` so status-only gate
-      reasons (pending/failing CI without cited code defects, waiting bots, draft, etc.)
+    Returns ``(verdict, ready, bullets)``. Verdict reflects concrete defects + content blockers:
+    - Any blocker finding (or explicit ``doesn't meet our standards`` backed by a defect/blocker)
+      -> ``doesn't meet our standards``.
+    - Any verdict-driving defect (bug/blocker), blocking deterministic check, or content-blocking
+      gate reason -> ``needs work``.
+    - Otherwise (including when all kept findings are optional suggestions, nits, or maintainer
+      questions) -> ``looks good``, with ``ready = bool(gate.ready)`` so status-only gate reasons
       never flip the headline verdict to ``needs work`` while still preventing maintainer pings.
     """
     requested = normalize_verdict(requested_verdict)
     raw_items = list(findings or ())
+    ordered_primary = tuple(str(p or "").strip() for p in (primary_paths or ()) if str(p or "").strip())
 
     has_blocker = any(
-        isinstance(item, dict) and normalize_severity(item.get("severity")) == SEVERITY_BLOCKER
+        isinstance(item, dict)
+        and is_verdict_driving_finding(item)
+        and normalize_severity(item.get("severity")) == SEVERITY_BLOCKER
         for item in raw_items
     )
-    has_non_nit_finding = any(
-        (isinstance(item, dict) and normalize_severity(item.get("severity")) != SEVERITY_NIT)
-        or (isinstance(item, str) and bool(item.strip()))
-        for item in raw_items
-    )
+    has_verdict_driving_finding = any(is_verdict_driving_finding(item) for item in raw_items)
 
-    def _item_sort_key(pair: tuple[int, object]) -> tuple[int, int, int]:
+    def _item_sort_key(pair: tuple[int, object]) -> tuple:
         orig_idx, item = pair
-        if isinstance(item, dict):
-            sev = normalize_severity(item.get("severity"))
-            is_rc = _is_root_cause_finding(item)
-            rank = SEVERITY_RANK[sev] if sev is not None else (0 if is_rc else 1)
-            return (rank, 0 if is_rc else 1, orig_idx)
-        return (1, 1, orig_idx)
+        return finding_rank_key(item, primary_paths=ordered_primary, orig_idx=orig_idx)
 
     ordered_items = [item for _, item in sorted(enumerate(raw_items), key=_item_sort_key)]
     agent_bullets: list[str] = []
@@ -2097,7 +2543,9 @@ def resolve_verdict(
     nit_bullets = 0
     blocker_count = sum(
         1 for item in ordered_items
-        if isinstance(item, dict) and normalize_severity(item.get("severity")) == SEVERITY_BLOCKER
+        if isinstance(item, dict)
+        and is_verdict_driving_finding(item)
+        and normalize_severity(item.get("severity")) == SEVERITY_BLOCKER
     )
     for item in ordered_items:
         sev = normalize_severity(item.get("severity")) if isinstance(item, dict) else None
@@ -2132,7 +2580,10 @@ def resolve_verdict(
             seen.add(key)
             gate_bullets.append(bullet)
 
-    if has_blocker or requested == VERDICT_BELOW_STANDARDS:
+    if has_blocker or (
+        requested == VERDICT_BELOW_STANDARDS
+        and (has_verdict_driving_finding or det_bullets or gate_bullets)
+    ):
         combined = agent_bullets + det_bullets + gate_bullets
         bullets = combined[:max_bullets]
         for b in det_bullets:
@@ -2140,7 +2591,7 @@ def resolve_verdict(
                 bullets.append(b)
         return VERDICT_BELOW_STANDARDS, False, tuple(bullets)
 
-    if gate_bullets or has_non_nit_finding or det_bullets or requested == VERDICT_NEEDS_WORK:
+    if gate_bullets or has_verdict_driving_finding or det_bullets:
         combined = agent_bullets + det_bullets + gate_bullets
         bullets = combined[:max_bullets]
         for b in det_bullets:
@@ -2148,7 +2599,7 @@ def resolve_verdict(
                 bullets.append(b)
         return VERDICT_NEEDS_WORK, False, tuple(bullets)
 
-    return VERDICT_LOOKS_GOOD, bool(gate.ready), ()
+    return VERDICT_LOOKS_GOOD, bool(gate.ready), tuple(agent_bullets[:max_bullets])
 
 
 BANNED_STOCK_PHRASES_RE = re.compile(
@@ -2217,6 +2668,31 @@ _INTERNAL_STATUS_TEXT_RE = re.compile(
 )
 _CI_APPROVAL_PROMISE_RE = re.compile(
     r"(?i)\b(?:i(?:'ll|\u2019ll|\s+will)|happy\s+to|let\s+me)\s+approve\s+(?:the\s+)?(?:ci|github\s+actions|workflows?)\b"
+)
+_UNVERIFIED_CHECK_LEAK_RE = re.compile(
+    r"(?i)\b(?:"
+    r"i\s+(?:didn['\u2019]t|did\s+not|couldn['\u2019]t|could\s+not|haven['\u2019]t|have\s+not)\s+"
+    r"(?:check|verify|confirm|inspect|read|review|trace|run|test)\b"
+    r"|i\s+was(?:n['\u2019]t|\s+not)\s+able\s+to\s+(?:check|verify|confirm|inspect|read|trace)\b"
+    r")"
+)
+_MERGED_CLOSED_MISSTATE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"(?:(?:this|the)\s+pr|\bpr|pull\s+request|it['\u2019]?s|this\s+one)\s+(?:is\s+|already\s+|shows?\s+as\s+|appears?\s+(?:to\s+be\s+)?)closed"
+    r"|closed\s+without\s+(?:being\s+)?merged"
+    r"|closed\s+unmerged"
+    r"|reopen\s+(?:it|this\s+pr|the\s+pr)"
+    r")\b"
+)
+_MERGE_CONFLICT_CLAIM_RE = re.compile(
+    r"(?i)\b(?:merge\s+conflicts?|rebase\s+onto\s+(?:the\s+)?latest\s+main|conflicts?\s+with\s+main)\b"
+)
+_NEEDS_WORK_PRAISE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"(?:nice|great|good|solid|clean|strong)\s+(?:regression\s+guard|guard|change|fix|catch|work|addition|clean-?up|pr|test\s+coverage)"
+    r"|(?:the\s+)?change\s+is\s+(?:small|clean|focused|well[- ]scoped|tight)(?:\s+and\s+(?:focused|clean|small|well[- ]scoped))?"
+    r"|well[- ]structured\s+(?:change|fix|pr)"
+    r")\b"
 )
 _HARSH_MD_RE = re.compile(
     r"(?:\b(?:FORBIDDEN|BANNED|PROHIBITED|VIOLATION|DO\s+NOT\s+ADD|MUST\s+DELETE)\b"
@@ -2298,6 +2774,7 @@ def check_contributor_prose_rules(
     *,
     multi_pr: bool = False,
     check_thank_you: bool = True,
+    allow_partial_disclosure: bool = False,
 ) -> tuple[bool, str]:
     """Validate contributor-facing prose rules without imposing any fixed wording template."""
     body = (text or "").strip()
@@ -2313,6 +2790,8 @@ def check_contributor_prose_rules(
         return False, "contains bot-speak"
     if _INTERNAL_STATUS_TEXT_RE.search(body):
         return False, "contains internal status or tool-failure line"
+    if not allow_partial_disclosure and _UNVERIFIED_CHECK_LEAK_RE.search(body):
+        return False, "leaks unverified check caveat"
     if _CI_APPROVAL_PROMISE_RE.search(body):
         return False, "promises to approve CI workflows"
     if not multi_pr and "**" in body:
@@ -2487,10 +2966,18 @@ def _validate_review_draft(
         return None, "harsh wording on .md house rule"
     if is_non_approved and APPROVAL_PHRASES_RE.search(repaired):
         return None, "approval tone on a non-approved verdict"
+    if is_non_approved and _NEEDS_WORK_PRAISE_RE.search(repaired):
+        return None, "includes praise next to a needs-work verdict"
     if not is_non_approved and has_status_notes and _FULL_APPROVAL_RE.search(repaired):
         return None, "full approval tone while status notes remain"
     if merged and not re.search(r"(?i)\b(?:merged|follow[- ]?up)\b", repaired):
         return None, "dropped merged status note"
+    if merged and _MERGED_CLOSED_MISSTATE_RE.search(repaired):
+        return None, "describes an already-merged PR as closed"
+    if merged and _MERGE_CONFLICT_CLAIM_RE.search(repaired):
+        return None, "claims merge conflicts on an already-merged PR"
+    if closed and not merged and _MERGE_CONFLICT_CLAIM_RE.search(repaired):
+        return None, "claims merge conflicts on a closed PR"
     if closed and not re.search(r"(?i)\bclosed\b", repaired):
         return None, "dropped closed status note"
     if is_draft_pr and not other_bullets and not md_paths and not re.search(r"(?i)\bdraft\b", repaired):
@@ -2556,7 +3043,7 @@ def render_review(
     if is_non_approved and praise_note:
         from aria.pr_review.citations import APPROVAL_PHRASES_RE
 
-        if APPROVAL_PHRASES_RE.search(praise_note):
+        if APPROVAL_PHRASES_RE.search(praise_note) or _NEEDS_WORK_PRAISE_RE.search(praise_note):
             praise_note = None
 
     merged = any("already merged" in n.lower() for n in clean_status_notes)
