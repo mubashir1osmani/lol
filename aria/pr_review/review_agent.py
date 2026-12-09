@@ -138,7 +138,7 @@ _BASE_SYSTEM_PROMPT_BODY = (
     "Every finding MUST cite path plus a line inside a changed hunk: use a RIGHT-side (new file) line from the citable_lines.right ranges that read_file_diff/pr_hunks return, or side='LEFT' with a citable_lines.left line for a deleted line. "
     "Keep the explanation short and specific. For a judgment call (scope, folder placement, design preference) set maintainer_call=true; it may cite a folder or file without a line. "
     "NEVER submit needs work (or doesn't meet our standards) with zero cited changed-line findings — even when CI is failing or bot reviews are pending. Always read the diff and review the actual code first; CI/bot gate status is secondary, not a substitute for reviewing the code. Cite changed lines for concrete issues, or submit looks good only if you reviewed the diff and the code itself is clean.\n"
-    "6. Call submit_verdict once with verdict, findings (concrete PR defects only), reply_text (the full contributor-facing Discord reply written in your own words for this specific PR: open with a genuine thank-you of your choice, present each finding with its path:line and concrete fix, ask questions when unsure, gently mention any unnecessary .md files, note merged/closed/draft/pending-CI status naturally if relevant, and close naturally — no `**` bold markers, no verdict labels, no bot-speak, no internal status lines; "
+    "6. Call submit_verdict once with verdict, findings (concrete PR defects only), reply_text (the full contributor-facing Discord reply written in your own words for this specific PR: open with a genuine thank-you of your choice, present each finding with its path:line and concrete fix, ask questions when unsure, gently mention any unnecessary .md files, note merged/closed/draft status naturally if relevant — never mention CI status, failing checks, workflow approvals, merge conflicts/rebasing, or pending/unresolved bot reviews — and close naturally; no `**` bold markers, no verdict labels, no bot-speak, no internal status lines; "
     f"{BANNED_STOCK_PHRASES_GUIDANCE}), optional summary, and optional reviewer_notes (maintainer-only caveats such as tool errors or incomplete checks).\n"
     "   - For a new third-party provider, note plainly that we do not have credentials to test it and ask for e2e proof.\n"
     "   - For a follow-up question in the thread, answer concisely with post_message. Call submit_verdict on a follow-up only when explicitly asked to recheck (never re-review on pure thanks like 'thanks.' or maintainer instructions to the contributor like 'hey can you fix these comments ^').\n"
@@ -439,6 +439,9 @@ class AgentResult:
     checked: list = field(default_factory=list)
     plan: dict | None = None
     incomplete: bool = False
+    trace_id: str = ""
+    session_id: str = ""
+    head_files: dict = field(default_factory=dict)
 
 
 def _attr(obj, key):
@@ -2997,6 +3000,93 @@ def _extract_skeptic_snippets(
     return snippets
 
 
+_SKEPTIC_LABEL_PREFIX_RE = re.compile(
+    r"(?i)^(?:final\s+)?(?:verdict|answer|result|conclusion|findings?|assessment|status|output)\s*[:\-–—]\s*"
+)
+_SKEPTIC_INLINE_NONE_VERDICT_RE = re.compile(
+    r"(?i)\b(?:final\s+)?(?:verdict|answer|result|conclusion|findings?|assessment|status)\s*[:\-–—]\s*none(?:\b|[.!])"
+)
+_SKEPTIC_NO_CONCERN_SUBSTANCE_RE = re.compile(
+    r"(?i)(?:"
+    r"\bno\s+(?:concrete\s+|real\s+|blocking\s+|actionable\s+)?(?:issues?|bugs?|defects?|concerns?|counterexamples?|violations?|broken\s+invariants?|problems?|findings?)\b"
+    r"|\b(?:every|all)\s+(?:traces?|invariants?|checks?|paths?|bounds?)\s+holds?\b"
+    r"|\bno\s+invariants?\s+(?:is|are|were)?\s*(?:broken|violated)\b"
+    r"|\b(?:nothing|none\s+of\s+the\s+(?:traces?|invariants?|checks?))\s+(?:is|are)?\s*(?:broken|violated|wrong)\b"
+    r"|\b(?:cannot|can'?t|could\s+not|unable\s+to)\s+(?:derive|find|construct|produce|trigger|reproduce)\s+(?:a|any)\s+(?:concrete\s+)?(?:counterexample|bug|issue|defect|violation|broken\s+invariant)\b"
+    r"|\bdoes\s+not\s+(?:violate|break)\s+any\s+(?:invariant|bound|contract)\b"
+    r"|\bclean\s+verdict\s+holds\b"
+    r")"
+)
+_SKEPTIC_PIVOT_TO_BUG_RE = re.compile(
+    r"(?i)\b(?:however|but|except|yet|though)\b[^\n]{0,200}\b(?:breaks?|violates?|overshoots?|underflows?|under-?counts?|overwrites?|leaks?|fails?|raises?|throws?|crashes?|corrupts?|drops?|bypasses?|unbounded|broken\s+invariant)\b"
+)
+_SKEPTIC_STRUCTURED_VIOLATION_RE = re.compile(
+    r"(?i)\b(?:broken\s+invariant|counterexample)\s*:\s*(?!none\b|n/?a\b|no\s+)"
+)
+
+
+def _strip_skeptic_markdown_and_labels(text: str) -> str:
+    """Strip markdown formatting and leading verdict/answer labels from a skeptic reply line or block."""
+    cleaned = re.sub(r"```[A-Za-z0-9_-]*", " ", str(text or ""))
+    lines: list[str] = []
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        line = re.sub(r"^(?:[>#]+\s*)+", "", line)
+        line = re.sub(r"^[-*•]+\s+", "", line)
+        line = line.replace("*", "").replace("_", "").replace("`", "").replace("~", "")
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            lines.append(line)
+    joined = " ".join(lines).strip()
+    for _ in range(3):
+        next_val = _SKEPTIC_LABEL_PREFIX_RE.sub("", joined).strip()
+        if next_val == joined:
+            break
+        joined = next_val
+    return joined
+
+
+def _is_skeptic_no_concern(raw: str) -> bool:
+    """True when a skeptic reply means NONE / no concrete issue even with markdown or labels."""
+    safe = redact(discord_safe(str(raw or ""))).strip()
+    if not safe:
+        return True
+
+    normalized = _strip_skeptic_markdown_and_labels(safe)
+    if not normalized:
+        return True
+
+    if re.match(r"(?i)^none(?!\s+of\b)(?:\b|[.!:\s,;—–\-]|$)", normalized):
+        return True
+    if re.match(
+        r"(?i)^(?:final\s+)?(?:verdict|answer|result|conclusion|findings?|assessment|status|output)\s+none(?!\s+of\b)(?:\b|[.!:\s,;—–\-]|$)",
+        normalized,
+    ):
+        return True
+
+    stripped_lines = [
+        _strip_skeptic_markdown_and_labels(line)
+        for line in safe.splitlines()
+        if line.strip()
+    ]
+    non_empty_lines = [line for line in stripped_lines if line]
+    if non_empty_lines:
+        last_line = non_empty_lines[-1]
+        if re.match(r"(?i)^none(?!\s+of\b)(?:\b|[.!:\s,;—–\-]|$)", last_line):
+            return True
+
+    if _SKEPTIC_INLINE_NONE_VERDICT_RE.search(normalized):
+        return True
+
+    if (
+        _SKEPTIC_NO_CONCERN_SUBSTANCE_RE.search(normalized)
+        and not _SKEPTIC_PIVOT_TO_BUG_RE.search(normalized)
+        and not _SKEPTIC_STRUCTURED_VIOLATION_RE.search(normalized)
+    ):
+        return True
+    return False
+
+
 def _run_skeptic_pass(
     ctx: ReviewContext,
     files_for_checks: list | None,
@@ -3032,7 +3122,7 @@ def _run_skeptic_pass(
                 "and dropped fallback metadata.\n"
                 "If a concrete input violates an invariant on a line changed by this PR, return file:line "
                 "(a changed '+' line from the diff), the concrete input, the step-by-step derived trace, "
-                "and the broken invariant. If every trace holds, say NONE."
+                "and the broken invariant. If every trace holds, respond with plain text NONE only (no markdown, no explanation)."
             ),
         },
         {
@@ -3067,8 +3157,10 @@ def _run_skeptic_pass(
         logging.warning("Review #%s skeptic pass failed (failing open): %s", ctx.number, error)
         return None
 
+    if _is_skeptic_no_concern(raw):
+        return None
     cleaned = " ".join(redact(discord_safe(raw)).split()).strip()
-    if not cleaned or re.match(r"(?i)^none(?:\b|[.!:\s]|$)", cleaned):
+    if not cleaned:
         return None
     return cleaned[:700]
 
@@ -5076,7 +5168,10 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
                 tools_list = submit_only
         instructions = build_system_prompt(kg_enabled=kg_on)
         if not ctx.lessons_block and ctx.store is not None:
-            from aria.pr_review.lesson_distiller import build_lessons_prompt
+            from aria.pr_review.lesson_distiller import (
+                build_lessons_prompt,
+                record_injected_lessons_for_pr,
+            )
 
             lesson_paths = [
                 str(f.get("filename") or "")
@@ -5089,6 +5184,16 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
                 lesson_paths,
                 exclude_pr=(repo, int(ctx.number)),
             )
+            if ctx.lessons_block and ctx.post_to_discord:
+                try:
+                    record_injected_lessons_for_pr(
+                        ctx.store,
+                        repo,
+                        int(ctx.number),
+                        ctx.lessons_block,
+                    )
+                except Exception as err:
+                    logging.debug("Could not record injected lessons for PR #%s: %s", ctx.number, err)
         if ctx.lessons_block:
             instructions = f"{instructions}\n\n{ctx.lessons_block}"
         agent_kwargs: dict = {
@@ -5352,6 +5457,58 @@ def _stamp(result: AgentResult, ctx: ReviewContext) -> AgentResult:
     return result
 
 
+def _extract_judge_head_files(
+    ctx: ReviewContext,
+    *,
+    max_files: int = 6,
+    max_chars_per_file: int = 2000,
+    max_total_chars: int = 6000,
+) -> dict[str, str]:
+    """Collect head-ref file contents already fetched during review for trace-judge context."""
+    cache = getattr(ctx, "raw_file_cache", None)
+    if not isinstance(cache, dict) or not cache:
+        return {}
+    changed_order: list[str] = []
+    seen: set[str] = set()
+    for item in (getattr(ctx, "files", None) or ()):
+        fname = ""
+        if isinstance(item, dict):
+            fname = str(item.get("filename") or "")
+        else:
+            fname = str(getattr(item, "filename", "") or "")
+        if fname and fname not in seen:
+            seen.add(fname)
+            changed_order.append(fname)
+
+    candidates: list[tuple[str, str]] = []
+    used_paths: set[str] = set()
+    for fname in changed_order:
+        entry = cache.get((fname, "head"))
+        if isinstance(entry, tuple) and entry and isinstance(entry[0], str) and entry[0].strip():
+            candidates.append((fname, entry[0]))
+            used_paths.add(fname)
+    for key, entry in cache.items():
+        if not (isinstance(key, tuple) and len(key) == 2 and key[1] == "head"):
+            continue
+        path = str(key[0] or "")
+        if not path or path in used_paths:
+            continue
+        if isinstance(entry, tuple) and entry and isinstance(entry[0], str) and entry[0].strip():
+            candidates.append((path, entry[0]))
+            used_paths.add(path)
+
+    out: dict[str, str] = {}
+    used_chars = 0
+    for path, content in candidates[:max_files]:
+        remaining = max_total_chars - used_chars
+        if remaining <= 200:
+            break
+        snippet = content[: min(max_chars_per_file, remaining)]
+        out[path] = snippet
+        used_chars += len(snippet)
+    return out
+
+
 def run_review_session(
     config,
     store,
@@ -5452,6 +5609,9 @@ def run_review_session(
         if active_cost_tracker() is None
         else nullcontext(active_cost_tracker())
     )
+    captured_trace_id = ""
+    captured_session_id = f"{AGENT_PR_REVIEW}:{config.github_repository}#{number}"
+    result: AgentResult | None = None
     with outer_cm as outer_span:
         with cost_cm as cost_tracker:
             with child_span(
@@ -5460,8 +5620,14 @@ def run_review_session(
                 input_value=input_payload,
                 attributes=span_attrs,
             ) as span:
-                from aria.core.tracing import capture_otel_context
+                from aria.core.tracing import capture_otel_context, current_session_id, current_trace_context
                 ctx.otel_context = capture_otel_context()
+                tid, _ = current_trace_context()
+                if tid:
+                    captured_trace_id = tid
+                active_sid = current_session_id()
+                if active_sid:
+                    captured_session_id = active_sid
                 try:
                     result = _run_sdk_session(ctx, task, config)
                 except RuntimeError as error:
@@ -5481,6 +5647,9 @@ def run_review_session(
                 result.posted_body = ctx.verdict_posted_body
                 result.snapshot = ctx.snapshot
                 result.files = list(ctx.files or ())
+                result.trace_id = captured_trace_id
+                result.session_id = captured_session_id
+                result.head_files = _extract_judge_head_files(ctx)
                 if ctx.snapshot is not None:
                     if isinstance(getattr(ctx.snapshot, "head_sha", ""), str):
                         result.head_sha = ctx.snapshot.head_sha
@@ -5570,7 +5739,36 @@ def run_review_session(
                         if cost_tracker is not None and cost_tracker.llm_calls > 0:
                             compact_attrs.update(cost_tracker.span_attributes())
                         target_agent.set_attributes(compact_attrs)
-                return result
+    if (
+        result is not None
+        and mode == "review"
+        and ctx.post_to_discord
+        and result.verdict_posted
+    ):
+        try:
+            from aria.pr_review.trace_judge import launch_trace_judge_background
+
+            launch_trace_judge_background(
+                config,
+                store,
+                repository=config.github_repository,
+                pr_number=int(number),
+                trace_id=captured_trace_id,
+                session_id=captured_session_id,
+                mode="review",
+                pr_title=result.pr_title,
+                verdict=result.verdict,
+                findings=result.findings,
+                bullets=result.bullets,
+                reply_text=result.posted_body or result.text,
+                files=result.files,
+                head_files=result.head_files,
+                post_to_discord=bool(ctx.post_to_discord),
+                review_dry_run=bool(getattr(config, "review_dry_run", False)),
+            )
+        except Exception as err:
+            logging.warning("Could not schedule per-review trace judge for #%s: %s", number, err)
+    return result
 
 
 def history_text(messages: list[dict]) -> str:

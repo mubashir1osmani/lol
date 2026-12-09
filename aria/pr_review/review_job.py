@@ -802,6 +802,9 @@ def _perform_review(
         "reply": getattr(result, "reply", None),
         "snapshot": getattr(result, "snapshot", None),
         "files": list(getattr(result, "files", ()) or ()),
+        "trace_id": str(getattr(result, "trace_id", "") or ""),
+        "session_id": str(getattr(result, "session_id", "") or ""),
+        "head_files": dict(getattr(result, "head_files", {}) or {}),
         "detail": result.text,
     }
 
@@ -1820,7 +1823,7 @@ def execute_review_plan(
         }
 
     from aria.pr_review.review_llm import ReviewCostTracker, active_cost_tracker
-    from aria.core.tracing import make_run_session_id
+    from aria.core.tracing import current_trace_context, make_run_session_id
 
     plan_sid = (
         f"{AGENT_PR_REVIEW}:{channel_id or 'plan'}:{message_id}"
@@ -1870,8 +1873,13 @@ def execute_review_plan(
     # each PR in the plan receives its own isolated per-PR budget scope.
     plan_cost_tracker = ReviewCostTracker(budget_usd=0.0)
 
+    plan_judge_jobs: list[dict] = []
+    plan_trace_id = ""
     try:
         with outer_cm as outer_span:
+            active_tid, _ = current_trace_context()
+            if active_tid:
+                plan_trace_id = active_tid
             try:
                 outcome = _execute_review_plan_body(
                     config,
@@ -1885,6 +1893,7 @@ def execute_review_plan(
                     thread_id=thread_id,
                     compose_complete_fn=compose_complete_fn,
                     plan_cost_tracker=plan_cost_tracker,
+                    plan_judge_jobs=plan_judge_jobs,
                 )
             finally:
                 if outer_tracker is not None:
@@ -1905,10 +1914,37 @@ def execute_review_plan(
                     "pr_numbers": outcome.get("pr_numbers"),
                     "posted_message_ids": outcome.get("posted_message_ids"),
                 })
-            return outcome
     except Exception:
         _unclaim_plan_post_key(store, channel_id, message_id)
         raise
+
+    if plan_judge_jobs and not config.review_dry_run:
+        try:
+            from aria.pr_review.trace_judge import launch_trace_judge_background
+
+            for job in plan_judge_jobs:
+                launch_trace_judge_background(
+                    config,
+                    store,
+                    repository=repository,
+                    pr_number=int(job["pr_number"]),
+                    trace_id=str(job.get("trace_id") or plan_trace_id or ""),
+                    session_id=str(job.get("session_id") or plan_sid or ""),
+                    mode="review",
+                    pr_title=str(job.get("pr_title") or ""),
+                    verdict=str(job.get("verdict") or ""),
+                    findings=list(job.get("findings") or ()),
+                    bullets=list(job.get("bullets") or ()),
+                    reply_text=str(job.get("reply_text") or ""),
+                    files=list(job.get("files") or ()),
+                    head_files=dict(job.get("head_files") or {}),
+                    post_to_discord=True,
+                    review_dry_run=bool(getattr(config, "review_dry_run", False)),
+                )
+        except Exception as err:
+            logging.warning("Trace judge background launch failed for plan: %s", err)
+
+    return outcome
 
 
 def _execute_review_plan_body(
@@ -1924,6 +1960,7 @@ def _execute_review_plan_body(
     thread_id: str | None = None,
     compose_complete_fn=None,
     plan_cost_tracker=None,
+    plan_judge_jobs: list[dict] | None = None,
 ) -> dict:
     from aria.pr_review.review_llm import ReviewCostTracker, cost_tracking_scope
     from aria.pr_review.reviews import VERDICT_NEEDS_WORK, tag_line
@@ -2076,6 +2113,9 @@ def _execute_review_plan_body(
                         snapshot=res.get("snapshot"),
                         files=list(res.get("files") or ()),
                         reply=res.get("reply") if isinstance(res.get("reply"), dict) else None,
+                        trace_id=str(res.get("trace_id") or ""),
+                        session_id=str(res.get("session_id") or ""),
+                        head_files=dict(res.get("head_files") or {}),
                     )
             elif res_status == "cooldown":
                 outcome = PRReviewOutcome(
@@ -2257,6 +2297,19 @@ def _execute_review_plan_body(
                     model_used=outcome.model_used or "",
                     posted_message_id=posted_ids[0],
                 )
+                if plan_judge_jobs is not None:
+                    plan_judge_jobs.append({
+                        "pr_number": outcome.number,
+                        "pr_title": outcome.title or "",
+                        "trace_id": getattr(outcome, "trace_id", "") or "",
+                        "session_id": getattr(outcome, "session_id", "") or "",
+                        "verdict": outcome.verdict or "",
+                        "findings": list(outcome.findings or ()),
+                        "bullets": list(outcome.bullets or ()),
+                        "reply_text": captured_body,
+                        "files": list(getattr(outcome, "files", ()) or ()),
+                        "head_files": dict(getattr(outcome, "head_files", {}) or {}),
+                    })
                 _trigger_e2e_if_enabled(
                     config,
                     store,

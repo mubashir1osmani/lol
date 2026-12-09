@@ -240,6 +240,7 @@ class CommentEvidence:
     path: str = ""
     line: int | None = None
     state: str = ""
+    author_association: str = ""
 
 
 @dataclass(frozen=True)
@@ -558,6 +559,7 @@ def assess_outcome(
         login = str(user.get("login") or "").strip()
         state = str(rev.get("state") or "").strip().upper()
         body = str(rev.get("body") or "").strip()
+        assoc = str(rev.get("author_association") or "").strip().upper()
         if state == "PENDING" or (not body and state not in {"APPROVED", "CHANGES_REQUESTED"}):
             continue
         is_author = login.lower() == pr_author and bool(pr_author)
@@ -565,7 +567,7 @@ def assess_outcome(
             if not _after_review(rev.get("submitted_at")):
                 continue
             saw_human_activity = True
-            ev = CommentEvidence(author=login, source="review", body=body, state=state)
+            ev = CommentEvidence(author=login, source="review", body=body, state=state, author_association=assoc)
             if _is_dispute_comment(body):
                 contributor_disputes.append(ev)
             elif _is_fix_comment(body):
@@ -573,7 +575,7 @@ def assess_outcome(
             continue
 
         saw_human_activity = True
-        ev = CommentEvidence(author=login, source="review", body=body or state, state=state)
+        ev = CommentEvidence(author=login, source="review", body=body or state, state=state, author_association=assoc)
         overlaps = _comment_overlaps_issues(body=body, issues=record.issues)
         if _is_dispute_comment(body):
             human_disputes.append(ev)
@@ -603,9 +605,10 @@ def assess_outcome(
             continue
         path = _norm_path(comment.get("path"))
         line = _comment_line(comment)
+        assoc = str(comment.get("author_association") or "").strip().upper()
         overlaps = _comment_overlaps_issues(body=body, issues=record.issues, path=path, line=line)
         is_author = login.lower() == pr_author and bool(pr_author)
-        ev = CommentEvidence(author=login, source="inline_comment", body=body, path=path, line=line)
+        ev = CommentEvidence(author=login, source="inline_comment", body=body, path=path, line=line, author_association=assoc)
 
         if is_author:
             if not _after_review(comment.get("created_at")):
@@ -638,7 +641,8 @@ def assess_outcome(
         if not body:
             continue
         is_author = login.lower() == pr_author and bool(pr_author)
-        ev = CommentEvidence(author=login, source="issue_comment", body=body)
+        assoc = str(comment.get("author_association") or "").strip().upper()
+        ev = CommentEvidence(author=login, source="issue_comment", body=body, author_association=assoc)
 
         if is_author:
             if not _after_review(comment.get("created_at")):
@@ -1166,21 +1170,83 @@ def poll_review_outcomes(
             continue
         state = "final" if decision.final else "watching"
         if evaluation.case is not None and str(evaluation.case.get("expected") or "").strip():
-            case = evaluation.case
+            case = dict(evaluation.case)
             confirming_human = ""
+            confirming_assoc = ""
             pr_author = str(((pull.get("user") or {}) if isinstance(pull, dict) else {}).get("login") or "").strip()
             if decision.outcome in {OUTCOME_HUMAN_CONFIRMED, OUTCOME_HUMAN_MISSED_ISSUE, OUTCOME_HUMAN_DISPUTED}:
-                from aria.pr_review.lesson_distiller import is_maintainer_login
+                from aria.pr_review.lesson_distiller import (
+                    is_maintainer_login,
+                    record_active_lesson_regression_evidence,
+                )
 
                 for ev in decision.evidence or ():
                     if (
                         ev.source != "contributor_commit"
                         and ev.author
                         and not is_bot_user({"login": ev.author})
-                        and is_maintainer_login(ev.author, config=config, pr_author=pr_author)
+                        and is_maintainer_login(
+                            ev.author,
+                            config=config,
+                            pr_author=pr_author,
+                            author_association=ev.author_association,
+                        )
                     ):
                         confirming_human = ev.author
+                        confirming_assoc = str(ev.author_association or "").strip().upper()
                         break
+
+                if confirming_human:
+                    raw_exp = str(case.get("expected") or "")
+                    first_nl = raw_exp.find("\n")
+                    header_line = raw_exp if first_nl == -1 else raw_exp[:first_nl]
+                    rest = "" if first_nl == -1 else raw_exp[first_nl:]
+                    if header_line.rstrip().endswith("]") and "maintainer=" not in header_line:
+                        extra = f" maintainer={confirming_human}"
+                        if confirming_assoc in {"OWNER", "MEMBER"}:
+                            extra += f" assoc={confirming_assoc}"
+                        case["expected"] = header_line.rstrip()[:-1] + extra + "]" + rest
+
+                if confirming_human and decision.outcome in {OUTCOME_HUMAN_DISPUTED, OUTCOME_HUMAN_MISSED_ISSUE}:
+                    ev_paths = [ev.path for ev in (decision.evidence or ()) if ev.path]
+                    issue_paths = [
+                        str(i.get("path") or "")
+                        for i in record.issues
+                        if isinstance(i, dict) and i.get("path")
+                    ]
+                    verified_maintainer_comments = [
+                        f"{ev.author}: {ev.body}"
+                        for ev in (decision.evidence or ())
+                        if (
+                            ev.body
+                            and ev.source != "contributor_commit"
+                            and ev.author
+                            and not is_bot_user({"login": ev.author})
+                            and is_maintainer_login(
+                                ev.author,
+                                config=config,
+                                pr_author=pr_author,
+                                author_association=ev.author_association,
+                            )
+                        )
+                    ]
+                    fb_text = "\n".join(verified_maintainer_comments)
+                    try:
+                        record_active_lesson_regression_evidence(
+                            store,
+                            repository=repository,
+                            pr_number=number,
+                            outcome=decision.outcome,
+                            label=evaluation.label,
+                            author=confirming_human,
+                            feedback_text=fb_text,
+                            file_paths=[*ev_paths, *issue_paths],
+                            reviewed_at=record.reviewed_at,
+                            now=moment,
+                        )
+                    except Exception as err:
+                        log.warning("Active lesson regression check failed for PR #%s: %s", number, err)
+
             store.enqueue_feedback_case(
                 case_dedupe_key(case),
                 pr_number=number,

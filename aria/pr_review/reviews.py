@@ -2814,59 +2814,181 @@ def _format_md_list(md_paths: list[str]) -> str:
     return f" ({joined})"
 
 
-def _format_status_notes_clause(status_notes: list[str] | tuple[str, ...]) -> str:
-    """Turn status-only gate notes into a concise, plain-text waiting clause (no bold markdown).
+_NON_CODE_GATE_STATUS_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:failing\s+ci|ci\s+(?:is\s+)?(?:failing|pending|checks?|approval|status|error|not\s+green)|"
+    r"github\s+actions|no\s+github\s+actions|couldn['’]t\s+read\s+ci|"
+    r"workflow\s+approval|awaiting\s+maintainer\s+approval|action_required|"
+    r"status\s+checks?|check\s+suite|the\s+pr\s+checks)\b"
+    r"|\b(?:merge\s+conflicts?|mergeability|rebase\s+onto|needs?\s+(?:a\s+)?rebase)\b"
+    r"|\b(?:unresolved\s+(?:bot\s+)?(?:review\s+)?threads?|bot\s+reviews?|"
+    r"review-thread\s+resolution|has\s+not\s+(?:reviewed|re-reviewed))\b"
+    r"|\[bot\]"
+    r")"
+)
 
-    Returns ``""`` when no actionable waiting items remain (e.g. only ``already merged``).
+
+_PATH_LINE_CITATION_RE = re.compile(
+    r"(?:^|[\s\[(`'\"])(?:(?:\.?[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+|(?:\.?[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9_+-]+):\d+\b"
+)
+_DIFF_LINK_RE = re.compile(r"https://github\.com/[^\s)]+#diff-[0-9a-f]+")
+_CI_WORKFLOW_PATH_RE = re.compile(r"(?i)(?:^|/)(?:\.github/|workflows/|ci\.ya?ml$|\.circleci/|jenkinsfile$)")
+
+_DRAFT_CI_STATUS_RE = re.compile(
+    r"(?i)(?:"
+    r"\bci\s+(?:is\s+|are\s+|still\s+)?(?:failing|failed|red|pending|running|broken|not\s+green|awaiting|needs?\s+approval)\b"
+    r"|\bci\s+(?:hasn['’]t|has\s+not|didn['’]t|did\s+not)\s+(?:run|pass|finish)\b"
+    r"|\bci\s+(?:checks?|runs?|jobs?|workflows?|pipelines?|lint|tests?|build)\s+(?:is\s+|are\s+|still\s+)?(?:failing|failed|red|pending|running|broken|awaiting|needs?\s+approval|green|passing|passed)\b"
+    r"|\b(?:waiting\s+(?:on|for)|pending)\s+(?:the\s+)?ci\b"
+    r"|\bfailing\s+ci\b"
+    r"|\bci\s+(?:checks?|approval|workflow)\b"
+    r"|\b(?:status|pr|required)\s+checks?\s+(?:is\s+|are\s+|still\s+)?(?:failing|failed|red|pending|awaiting|not\s+green)\b"
+    r"|\bworkflow\s+approvals?\b"
+    r"|\bgithub\s+actions?\s+(?:workflows?\s+)?(?:is\s+|are\s+|still\s+)?(?:awaiting|pending|waiting|needs?|requires?)\b"
+    r"|\bawaiting\s+(?:maintainer\s+)?approval\b"
+    r"|\baction_required\b"
+    r"|\bstill\s+waiting\s+on\s+(?:the\s+)?(?:pr\s+)?checks?\b"
+    r")"
+)
+_DRAFT_CONFLICT_STATUS_RE = re.compile(
+    r"(?i)(?:"
+    r"\bmerge\s+conflicts?\b"
+    r"|\bhas\s+conflicts?\s+with\b"
+    r"|\bconflicts?\s+with\s+(?:main|base|master)\b"
+    r"|\bresolve\s+(?:the\s+)?(?:merge\s+)?conflicts?\b"
+    r"|\bplease\s+rebase\b"
+    r"|\bneeds?\s+(?:a\s+)?rebase\b"
+    r"|\brebase\s+(?:onto|against|on|your\s+branch|this\s+(?:branch|pr)|with\s+main)\b"
+    r")"
+)
+_DRAFT_BOT_STATUS_RE = re.compile(
+    r"(?i)(?:"
+    r"\bpending\s+bot\s+reviews?\b"
+    r"|\bbot\s+reviews?\s+(?:from|are|is|still|pending|haven['’]t|have\s+not)\b"
+    r"|\bwaiting\s+on\s+[^.\n]{0,40}bot\s+reviews?\b"
+    r"|\bunresolved\s+bot\s+(?:review\s+)?threads?\b"
+    r"|\b(?:greptile|coderabbit|veria|ellipsis|sourcery|qodo)[^\n.]{0,35}(?:has\s+not|haven['’]t|pending|re-?review|unresolved|review|comment|feedback|flagged)\b"
+    r")"
+)
+
+
+def _has_path_line_citation(text: str) -> bool:
+    """True when text cites a concrete ``path:line`` code location."""
+    return bool(_PATH_LINE_CITATION_RE.search(text or ""))
+
+
+def mentions_non_code_status_commentary(
+    text: str,
+    *,
+    reply: dict | None = None,
+    bullets: list[str] | tuple[str, ...] = (),
+) -> tuple[bool, str]:
+    """Detect non-code CI/workflow/merge-conflict/bot-review commentary in contributor-facing prose.
+
+    Exempts categories that the PR's own code changes or cited findings are actually about
+    (for example, a PR editing ``.github/workflows/`` or a cited finding about merge-conflict code).
+    """
+    body = text or ""
+    if not body.strip():
+        return False, ""
+
+    paths: list[str] = []
+    code_texts: list[str] = []
+    if isinstance(reply, dict):
+        for k in ("checked", "reviewed_files"):
+            for p in reply.get(k) or ():
+                if str(p or "").strip():
+                    paths.append(str(p).strip())
+        for item in reply.get("findings") or ():
+            if not isinstance(item, dict):
+                continue
+            p = str(item.get("path") or "").strip()
+            if p:
+                paths.append(p)
+            t = str(item.get("text") or item.get("reason") or "").strip()
+            if t:
+                code_texts.append(t)
+        for ob in reply.get("other_bullets") or ():
+            s = str(ob or "").strip()
+            if s and _has_path_line_citation(s):
+                code_texts.append(s)
+                m = _PATH_LINE_CITATION_RE.search(s)
+                if m:
+                    paths.append(m.group(0).strip(" \t\n\r[(`'\""))
+        for tk in ("title", "pr_title"):
+            t = str(reply.get(tk) or "").strip()
+            if t:
+                code_texts.append(t)
+
+    for b in bullets or ():
+        s = str(b or "").strip()
+        if s and _has_path_line_citation(s):
+            code_texts.append(s)
+            m = _PATH_LINE_CITATION_RE.search(s)
+            if m:
+                paths.append(m.group(0).strip(" \t\n\r[(`'\""))
+
+    joined_code = "\n".join(code_texts)
+    allow_ci = (
+        any(_CI_WORKFLOW_PATH_RE.search(p) for p in paths)
+        or bool(
+            re.search(
+                r"(?i)\b(?:github\s+actions?|actions\s+workflow|ci\s+workflow|ci\.ya?ml|status\s+checks?|ci\s+pipeline|ci\s+job|ci\s+check)\b",
+                joined_code,
+            )
+        )
+    )
+    allow_conflict = bool(re.search(r"(?i)\b(?:merge\s+conflicts?|rebase)\b", joined_code))
+    allow_bot = bool(re.search(r"(?i)(?:\[bot\]|\bbot\s+review|\bgreptile\b|\bcoderabbit\b|\bveria\b)", joined_code))
+
+    # Exclude cited finding bullets from prose scanning so a real path:line finding never false-positives.
+    prose_lines: list[str] = []
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("-", "*")) and (_has_path_line_citation(stripped) or _DIFF_LINK_RE.search(stripped)):
+            continue
+        prose_lines.append(line)
+    prose = "\n".join(prose_lines)
+
+    if not allow_ci and _DRAFT_CI_STATUS_RE.search(prose):
+        return True, "mentions non-code CI/workflow status"
+    if not allow_conflict and _DRAFT_CONFLICT_STATUS_RE.search(prose):
+        return True, "mentions non-code merge-conflict/rebase status"
+    if not allow_bot and _DRAFT_BOT_STATUS_RE.search(prose):
+        return True, "mentions non-code bot-review status"
+    return False, ""
+
+
+def _is_non_code_gate_status_note(text: str) -> bool:
+    """True when a note describes CI, workflow approval, merge conflicts, or bot status."""
+    cleaned = clean_review_text(str(text or ""), limit=200).replace("**", "").strip()
+    if not cleaned:
+        return True
+    if _is_actions_approval_bullet(cleaned) or _is_internal_status_bullet(cleaned):
+        return True
+    return bool(_NON_CODE_GATE_STATUS_RE.search(cleaned))
+
+
+def _format_status_notes_clause(status_notes: list[str] | tuple[str, ...]) -> str:
+    """Turn contributor-relevant status notes into a concise, plain-text clause.
+
+    CI checks, workflow approvals, merge conflicts, and bot review status stay
+    out of contributor-facing replies (tracked internally only).
     """
     parts: list[str] = []
-    ci_added = False
-    conflict_added = False
-    unresolved_added = False
-    bot_names: list[str] = []
     for raw in status_notes or ():
         cleaned = clean_review_text(str(raw), limit=160).replace("**", "").strip().rstrip(".")
         if not cleaned:
             continue
         low = cleaned.lower()
-        if "already merged" in low or "pr is closed" in low or "already closed" in low or "couldn't read review-thread" in low:
-            continue
-        if "mergeability isn't known yet" in low or "isn't known yet" in low or "isn\u2019t known yet" in low:
+        if "already merged" in low or "pr is closed" in low or "already closed" in low:
             continue
         if "draft" in low:
             continue
-        if "merge conflict" in low:
-            if not conflict_added:
-                parts.append("a rebase onto the latest main")
-                conflict_added = True
-            continue
-        if "unresolved" in low:
-            if not unresolved_added:
-                parts.append("unresolved bot review threads")
-                unresolved_added = True
-            continue
-        if low.startswith(("ci ", "github actions", "no github actions", "couldn't read ci")):
-            if not ci_added:
-                if "failing" in low:
-                    parts.append("failing CI checks")
-                elif "awaiting maintainer approval" in low or "action_required" in low:
-                    parts.append("CI approval")
-                else:
-                    parts.append("CI checks")
-                ci_added = True
-            continue
-        bot_match = re.match(r"(?i)^([^\s:]+)\[bot\]\s+has\s+not\s+(?:reviewed|re-reviewed)", cleaned)
-        if bot_match:
-            short = bot_match.group(1).split("-")[0]
-            if short and short not in bot_names:
-                bot_names.append(short)
-            continue
-        if _is_internal_status_bullet(cleaned):
+        if _is_non_code_gate_status_note(cleaned):
             continue
         if cleaned not in parts:
             parts.append(cleaned)
-    if bot_names:
-        parts.append(("bot reviews from " + " and ".join(bot_names)) if len(bot_names) <= 2 else "bot reviews")
     if not parts:
         return ""
     if len(parts) == 1:
@@ -2982,6 +3104,9 @@ def _validate_review_draft(
         return None, "dropped closed status note"
     if is_draft_pr and not other_bullets and not md_paths and not re.search(r"(?i)\bdraft\b", repaired):
         return None, "dropped draft status note"
+    has_non_code_status, status_reason = mentions_non_code_status_commentary(repaired, bullets=other_bullets)
+    if has_non_code_status:
+        return None, status_reason
     return repaired, ""
 
 
@@ -3016,6 +3141,10 @@ def render_review(
         for n in (status_notes or ())
         if clean_review_text(str(n), limit=MAX_BULLET_CHARS).replace("**", "").strip()
     ]
+    contributor_status_notes = [
+        n for n in clean_status_notes
+        if not _is_non_code_gate_status_note(n)
+    ]
 
     for raw in bullets:
         bullet = _strip_severity_tag(clean_review_text(str(raw), limit=MAX_BULLET_CHARS)).replace("**", "").strip()
@@ -3026,7 +3155,14 @@ def render_review(
             if md_path not in md_paths:
                 md_paths.append(md_path)
             continue
-        if _is_actions_approval_bullet(bullet) or _is_internal_status_bullet(bullet) or is_reviewer_note_text(bullet):
+        has_citation = _has_path_line_citation(bullet)
+        if is_reviewer_note_text(bullet):
+            continue
+        if not has_citation and (
+            _is_actions_approval_bullet(bullet)
+            or _is_internal_status_bullet(bullet)
+            or _is_non_code_gate_status_note(bullet)
+        ):
             continue
         is_non_actionable, maybe_praise = _classify_praise_or_summary(bullet)
         if is_non_actionable:
@@ -3072,7 +3208,7 @@ def render_review(
             "verdict": norm_verdict or verdict,
             "bullets": list(other_bullets),
             "md_paths": list(md_paths),
-            "status_notes": list(clean_status_notes),
+            "status_notes": list(contributor_status_notes),
             "praise": praise_note or "",
             "is_staff_author": is_staff_author,
         }

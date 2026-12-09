@@ -213,8 +213,10 @@ class BotFilterAndVerdictTests(unittest.TestCase):
         rendered = render_status(gate, number=12, title="fix @everyone\nnow", url="https://github.com/BerriAI/litellm/pull/12", head_sha=HEAD)
         self.assertIn("thank", rendered.lower())
         self.assertFalse(rendered.lower().startswith(("needs work", "doesn't meet our standards", "rejected")))
-        self.assertIn("rebase onto the latest main", rendered.lower())
-        self.assertIn("unresolved bot review threads", rendered.lower())
+        self.assertIn("draft", rendered.lower())
+        self.assertNotIn("rebase onto the latest main", rendered.lower())
+        self.assertNotIn("unresolved bot review threads", rendered.lower())
+        self.assertNotIn("failing ci", rendered.lower())
         self.assertNotIn("fix these before a maintainer looks:", rendered)
         self.assertNotIn("@everyone", rendered)
 

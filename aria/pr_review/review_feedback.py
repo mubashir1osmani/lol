@@ -1012,6 +1012,7 @@ def record_and_flush_feedback(
     kind: str,
     source: str = "",
     maintainer: str = "",
+    config: Config | None = None,
     now: datetime | None = None,
     lens_url: str | None = None,
     admin_token: str | None = None,
@@ -1066,6 +1067,7 @@ def record_and_flush_feedback(
 
     flush_res = flush_feedback_queue(
         store,
+        config=config,
         lens_url=lens_url,
         admin_token=admin_token,
         dataset_id=dataset_id,
@@ -1505,11 +1507,25 @@ def handle_feedback_command(
         kind=kind,
         source="slash_command",
         maintainer=maintainer_label,
+        config=config,
         now=moment,
         lens_url=lens_url,
         admin_token=admin_token,
         opener=opener,
     )
+    if verdict_raw != "good" and expected_body:
+        try:
+            from aria.pr_review.lesson_distiller import _KIND_TO_SCOPE, retire_contradicted_lessons
+
+            retire_contradicted_lessons(
+                store,
+                feedback_text=expected_body,
+                scope=_KIND_TO_SCOPE.get(kind, "review"),
+                reason=f"contradicted by {maintainer_label} /aria-feedback correction on PR #{pr_number}",
+                now=moment,
+            )
+        except Exception as err:
+            log.debug("Could not check contradicted lessons on /aria-feedback: %s", err)
     if res.get("ok"):
         if res.get("added", 0) == 0 and res.get("reason") == "already_present":
             return _ephemeral_reply(f"already recorded that feedback for pr #{pr_number} ({kind}).")
@@ -1561,6 +1577,10 @@ def handle_reaction_feedback(
             rec for rec in store.review_threads_by_discord(channel_id)
             if rec["repository"].lower() == config.github_repository.lower()
         ]
+        if not records:
+            by_msg = store.review_thread_by_message(channel_id, message_id)
+            if by_msg and by_msg["repository"].lower() == config.github_repository.lower():
+                records = [by_msg]
         if not records:
             return {"status": "ignored", "reason": "not_review_thread"}
 
@@ -1677,6 +1697,7 @@ def handle_reaction_feedback(
             kind=kind,
             source=f"reaction_{polarity}",
             maintainer=maintainer_label,
+            config=config,
             now=moment,
             lens_url=lens_url,
             admin_token=admin_token,
@@ -1764,8 +1785,34 @@ def maybe_capture_thread_feedback(
             except ValueError:
                 store.delete_feedback_state(pending_key)
 
+        recent_msgs: list[dict] = []
+        recent_loaded = False
+        fetch_msgs = recent_messages_fetcher or (
+            lambda cid, tok, lim: fetch_recent_messages(cid, tok, limit=lim)
+        )
+
+        def _load_recent() -> list[dict]:
+            nonlocal recent_msgs, recent_loaded
+            if recent_loaded:
+                return recent_msgs
+            recent_loaded = True
+            if config.discord_token or recent_messages_fetcher is not None:
+                try:
+                    recent_msgs = list(fetch_msgs(channel_id, config.discord_token, 12) or [])
+                except Exception:
+                    recent_msgs = []
+            return recent_msgs
+
         ref = message.get("message_reference") or {}
         replies_to_bot = bool(ref.get("author_bot"))
+        if not replies_to_bot and ref.get("message_id"):
+            ref_mid = str(ref.get("message_id") or "")
+            for msg in _load_recent():
+                if isinstance(msg, dict) and str(msg.get("id") or "") == ref_mid:
+                    if _is_bot_message(config, msg, bot_user_id=str(message.get("bot_user_id") or "") or None):
+                        replies_to_bot = True
+                    break
+
         if not triggered_by_pending and not is_maintainer_correction_message(
             text,
             replies_to_bot=replies_to_bot,
@@ -1773,16 +1820,7 @@ def maybe_capture_thread_feedback(
         ):
             return None
 
-        recent_msgs: list[dict] = []
-        fetch_msgs = recent_messages_fetcher or (
-            lambda cid, tok, lim: fetch_recent_messages(cid, tok, limit=lim)
-        )
-        if config.discord_token or recent_messages_fetcher is not None:
-            try:
-                recent_msgs = list(fetch_msgs(channel_id, config.discord_token, 12) or [])
-            except Exception:
-                recent_msgs = []
-        thread_history = _format_thread_history(recent_msgs)
+        thread_history = _format_thread_history(_load_recent())
 
         ctx_fn = context_fetcher or (lambda cfg, st, num, **kw: gather_pr_context(cfg, st, num, **kw))
         ctx = ctx_fn(config, store, pr_number, thread_history=thread_history, user_message=text)
@@ -1809,11 +1847,24 @@ def maybe_capture_thread_feedback(
             kind=kind,
             source="reaction_negative_reply" if triggered_by_pending else "discord_thread_correction",
             maintainer=maintainer_label,
+            config=config,
             now=moment,
             lens_url=lens_url,
             admin_token=admin_token,
             opener=opener,
         )
+        try:
+            from aria.pr_review.lesson_distiller import _KIND_TO_SCOPE, retire_contradicted_lessons
+
+            retire_contradicted_lessons(
+                store,
+                feedback_text=text,
+                scope=_KIND_TO_SCOPE.get(kind, "review"),
+                reason=f"contradicted by {maintainer_label} Discord thread correction on PR #{pr_number}",
+                now=moment,
+            )
+        except Exception as err:
+            log.debug("Could not check contradicted lessons on thread feedback: %s", err)
         return {"status": "recorded", "pr_number": pr_number, "kind": kind, **res}
     except Exception as err:
         log.warning("Discord thread feedback capture failed (%s); failing open", _redact_live_env_secrets(str(err)))
@@ -1831,6 +1882,17 @@ def _default_issue_comments_fetcher(repository: str, number: int, token: str | N
     return [item for item in payload if isinstance(item, dict)]
 
 
+def _default_review_comments_fetcher(repository: str, number: int, token: str | None) -> list[dict]:
+    payload = github_get_json(
+        f"{GITHUB_API}/repos/{repository}/pulls/{number}/comments?per_page=50",
+        token,
+        pace=True,
+    )
+    if not isinstance(payload, list):
+        return []
+    return [item for item in payload if isinstance(item, dict)]
+
+
 def poll_github_maintainer_feedback(
     config: Config,
     store: Store,
@@ -1838,6 +1900,7 @@ def poll_github_maintainer_feedback(
     now: datetime | None = None,
     reviews_fetcher: Callable[[str, int, str | None], list[dict]] | None = None,
     comments_fetcher: Callable[[str, int, str | None], list[dict]] | None = None,
+    review_comments_fetcher: Callable[[str, int, str | None], list[dict]] | None = None,
     permission_fetcher: Callable[[str, str, str | None], dict | None] | None = None,
     context_fetcher: Callable[..., FeedbackPRContext] | None = None,
     opener: Callable[..., object] | None = None,
@@ -1875,6 +1938,11 @@ def poll_github_maintainer_feedback(
 
     fetch_reviews = reviews_fetcher or fetch_pull_reviews
     fetch_comments = comments_fetcher or _default_issue_comments_fetcher
+    fetch_inline = (
+        review_comments_fetcher
+        if review_comments_fetcher is not None
+        else (_default_review_comments_fetcher if (reviews_fetcher is None and comments_fetcher is None) else None)
+    )
     ctx_fn = context_fetcher or (lambda cfg, st, num, **kw: gather_pr_context(cfg, st, num, **kw))
 
     for rec in recent_threads:
@@ -1939,6 +2007,30 @@ def poll_github_maintainer_feedback(
         except Exception as err:
             log.debug("GitHub comments fetch failed during feedback poll for #%s (%s)", pr_number, _redact_live_env_secrets(str(err)))
 
+        if fetch_inline is not None:
+            try:
+                for comment in fetch_inline(repo, pr_number, token) or ():
+                    if not isinstance(comment, dict):
+                        continue
+                    cid = f"inline:{comment.get('id')}"
+                    user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+                    login = str(user.get("login") or "").strip()
+                    assoc = str(comment.get("author_association") or "")
+                    body = str(comment.get("body") or "").strip()
+                    created_raw = str(comment.get("created_at") or "").strip()
+                    if reviewed_dt is not None and created_raw:
+                        try:
+                            if parse_time(created_raw) < reviewed_dt:
+                                continue
+                        except ValueError:
+                            pass
+                    if not body or not login:
+                        continue
+                    if is_github_aria_correction(body):
+                        candidates.append((cid, login, assoc, body, "github_inline_comment"))
+            except Exception as err:
+                log.debug("GitHub inline comments fetch failed during feedback poll for #%s (%s)", pr_number, _redact_live_env_secrets(str(err)))
+
         ctx_cached: FeedbackPRContext | None = None
         for item_id, login, assoc, body, source in candidates:
             seen_key = f"gh_seen:{repo.lower()}:{pr_number}:{item_id}"
@@ -1980,9 +2072,22 @@ def poll_github_maintainer_feedback(
             )
             store.set_feedback_state(seen_key, "1", iso(moment))
             summary["captured"] = int(summary["captured"]) + 1
+            try:
+                from aria.pr_review.lesson_distiller import retire_contradicted_lessons
+
+                retire_contradicted_lessons(
+                    store,
+                    feedback_text=body,
+                    scope="review",
+                    reason=f"contradicted by {login} GitHub review feedback on PR #{pr_number}",
+                    now=moment,
+                )
+            except Exception as err:
+                log.debug("Could not check contradicted lessons on GitHub feedback: %s", err)
 
     flush_res = flush_feedback_queue(
         store,
+        config=config,
         lens_url=lens_url,
         admin_token=admin_token,
         opener=opener,

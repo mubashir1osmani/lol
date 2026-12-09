@@ -599,6 +599,7 @@ def evaluate_recheck_llm(
     store=None,
     bot_reviews: list[dict] | tuple[dict, ...] | None = None,
     fetch_reviews_fn=None,
+    trace_out: dict | None = None,
 ) -> dict | None:
     """Run one cheap, prompt-cached LLM call for code issues; resolve inline-import and bot-gate items deterministically."""
     all_raised = [dict(item) for item in (raised_issues or []) if isinstance(item, dict)]
@@ -765,6 +766,13 @@ def evaluate_recheck_llm(
             "recheck.raised_issue_count": len(all_raised),
         },
     ) as span:
+        if trace_out is not None:
+            from aria.core.tracing import current_trace_context
+
+            tid, _ = current_trace_context()
+            trace_out["session_id"] = session_id
+            if tid:
+                trace_out["trace_id"] = tid
         if complete is not None:
             raw = complete(messages)
             parsed = _merge_results(parse_recheck_response(str(raw or ""), llm_issues))
@@ -978,6 +986,7 @@ def recheck_pr_issues(
             raised_issues=raised_issues,
         )
 
+        recheck_trace_info: dict[str, str] = {}
         try:
             verdict = evaluate_recheck_llm(
                 config,
@@ -989,6 +998,7 @@ def recheck_pr_issues(
                 diff_context=diff_context,
                 complete=complete,
                 store=store,
+                trace_out=recheck_trace_info,
             )
         except Exception as error:
             log.warning("PR #%s recheck LLM evaluation failed: %s", number, error)
@@ -1015,6 +1025,40 @@ def recheck_pr_issues(
             head_sha=head_sha,
             remaining_issues=remaining_persisted,
         )
+        if complete is None:
+            try:
+                from aria.pr_review.trace_judge import launch_trace_judge_background
+
+                recheck_files = [
+                    {
+                        "filename": str(h.get("path") or ""),
+                        "status": str(h.get("status") or "modified"),
+                        "patch": str(h.get("diff") or ""),
+                    }
+                    for h in (diff_context.get("hunks") or ())
+                    if isinstance(h, dict) and h.get("path")
+                ]
+                recheck_verdict_label = (
+                    "looks good" if not remaining_persisted else "needs work"
+                )
+                launch_trace_judge_background(
+                    config,
+                    store,
+                    repository=repository,
+                    pr_number=int(number),
+                    trace_id=recheck_trace_info.get("trace_id", ""),
+                    session_id=recheck_trace_info.get("session_id", ""),
+                    mode="recheck",
+                    pr_title=str(pr.get("title") or ""),
+                    verdict=recheck_verdict_label,
+                    findings=remaining_persisted,
+                    reply_text=status_text,
+                    files=recheck_files,
+                    post_to_discord=True,
+                    review_dry_run=bool(getattr(config, "review_dry_run", False)),
+                )
+            except Exception as err:
+                log.warning("Could not schedule trace judge for PR #%s recheck: %s", number, err)
         return {
             "ok": True,
             "posted": True,

@@ -24,7 +24,11 @@ from aria.core.interactions import (
 )
 from aria.engagement.poller import poll_once, preview_roundup
 from aria.integrations.pr_board import sync_pr_board
-from aria.pr_review.lesson_ab_job import LESSON_SLASH_COMMANDS, launch_scheduled_lesson_ab_background
+from aria.pr_review.lesson_ab_job import (
+    LESSON_SLASH_COMMANDS,
+    launch_scheduled_judge_calibration_background,
+    launch_scheduled_lesson_ab_background,
+)
 from aria.pr_review.lesson_distiller import (
     lessons_enabled,
     log_weekly_lesson_digest_if_due,
@@ -510,6 +514,10 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
                 run_lesson_cycle(config, store)
             except Exception:
                 logging.exception("PR review lesson distillation cycle failed")
+            try:
+                launch_scheduled_judge_calibration_background(config, store)
+            except Exception:
+                logging.exception("PR review scheduled judge calibration launch failed")
             try:
                 launch_scheduled_lesson_ab_background(config, store)
             except Exception:
