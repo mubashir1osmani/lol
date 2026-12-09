@@ -2105,37 +2105,79 @@ def collect_status_notes(
 
 _MINOR_STYLE_FINDING_RE = re.compile(
     r"(?i)\b(?:duplicate\s+(?:comprehension|expression|loop)|type:\s*ignore|pyright:\s*ignore|"
+    r"type\s+hints?|type\s+annotations?|mypy|pyright|"
     r"naming|docstring|formatting|cosmetic|readability|verbose|minor\s+clean-?up)\b"
 )
 _OPTIONAL_DESIGN_QUESTION_RE = re.compile(
     r"(?i)(?:^\s*(?:optional|nit|minor|question)\b[:\s-]|"
     r"\b(?:is\s+it\s+intentional|worth\s+confirming\s+whether|design\s+question|maintainer\s+question)\b)"
 )
-_BEHAVIORAL_DEFECT_RE = re.compile(
+_STATIC_TYPING_BREAKAGE_RE = re.compile(
+    r"(?i)\bbreaks?\b[^.!?;]{0,80}\b(?:type\s+hints?|type\s+annotations?|typing|mypy|pyright|lint|docs?|docstrings?|formatting)\b"
+)
+
+# General structural categories of concrete runtime failure mechanisms (not case-tuned word lists):
+# 1. Runtime exceptions/crashes stated as actual behaviour (indicative, not "consider raising ... instead").
+_RUNTIME_CRASH_RE = re.compile(
+    r"(?:"
+    r"\b(?:raises?|throws?|triggers?)\s+(?:an?\s+)?[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b"
+    r"|(?i:\b(?:will|can)\s+(?:raise|throw)\s+(?:an?\s+)?(?:[A-Z][A-Za-z0-9_]*(?:Error|Exception)|exception)\b)"
+    r"|(?i:\b(?:unhandled\s+exception|crash(?:es|ing)?\s+(?:on|when|if|with)|will\s+crash|http\s*500|null\s+dereference|none\s+dereference)\b)"
+    r")"
+)
+# 2. Unbounded execution, concurrency, or resource amplification / leaks / deadlocks.
+_RUNTIME_RESOURCE_RE = re.compile(
     r"(?i)\b(?:"
-    r"overwrites?|clobbers?|corrupts?|data\s+loss|"
-    r"silently\s+(?:ignores?|drops?|skips?|falls?\s+back|overwrites?|swallows?|truncates?)|"
-    r"drops?\s+(?:the\s+)?(?:\w+\s+){0,2}(?:message|turn|prompt|field|value|data|cost|header|parameter|event|chunk|response|user|request)|"
-    r"wrong\s+(?:value|result|status|field|type|user|prompt|key|order|target|endpoint|header)|"
-    r"stale\s+(?:state|data|value|cache|reference|client|session|connection)|"
-    r"crash(?:es|ing)?|unhandled\s+exception|deadlock|infinite\s+loop|race\s+condition|"
-    r"memory\s+leak|resource\s+leak|file\s+descriptor\s+leak|connection\s+leak|"
-    r"exhaust(?:s|ing|ion)?|starv(?:es?|ing|ation)|oom\b|out\s+of\s+memory|"
-    r"unbounded\s+(?:concurrency|growth|fan[- ]?out|requests?|tasks?|parallel\w*|memory|queue|retries?|connections?)|"
-    r"without\s+(?:a\s+)?(?:concurrency\s+)?(?:bound|limit|cap|semaphore)|"
-    r"breaks?\s+(?:backwards?|compatibility|callers?|sdk|auth|routing|streaming|existing)|"
-    r"bypasses?\s+(?:auth|authentication|authorization|validation|check|guard|limit|budget|rate)|"
-    r"leaks?\s+(?:secrets?|tokens?|credentials?|keys?|pii|connections?|clients?)|"
-    r"never\s+(?:runs?|executes?|closes?|fires?|terminates?|matches?|restores?)|"
-    r"always\s+(?:returns?|fails?|throws?|skips?|evaluates?\s+to)"
+    r"unbounded\b(?:\s+[A-Za-z0-9_./:-]+){0,3}"
+    r"|(?:cap|bound|limit)\s+(?:the\s+)?concurrency(?:\s+with\s+(?:a\s+)?semaphore)?"
+    r"|without\s+(?:a\s+|an?\s+)?(?:concurrency\s+|upper\s+)?(?:bound|limit|cap|semaphore|timeout)"
+    r"|no\s+(?:concurrency\s+|upper\s+)?(?:bound|limit|cap|semaphore|timeout)"
+    r"|(?:resource|memory|pool|connection|socket|file\s+descriptor|fd|quota|budget|thread|worker)\s+exhaust(?:ion|ed|s|ing)?"
+    r"|exhaust(?:s|ing)?\s+(?:the\s+)?(?:connection\s+pool|pool|memory|file\s+descriptors?|fds?|sockets?|workers?|threads?|quota|budget|rate\s+limit)"
+    r"|(?:memory|resource|file\s+descriptor|fd|connection|socket|session|client|handle)\s+leaks?"
+    r"|deadlock(?:s|ed|ing)?|infinite\s+loop|race\s+condition|starvation|oom\b|out\s+of\s+memory"
+    r")\b"
+)
+# 3. Data corruption, state clobbering, silent misbehaviour, or wrong runtime values.
+_RUNTIME_CORRUPTION_RE = re.compile(
+    r"(?i)\b(?:"
+    r"overwrit(?:es?|ing|ten)|clobber(?:s|ed|ing)?|corrupt(?:s|ed|ing|ion)?|mutates?\s+shared|data\s+loss"
+    r"|silently\s+(?:ignores?|drops?|skips?|falls?\s+back|overwrites?|swallows?|truncates?|fails?)"
+    r"|(?:is|gets?|are)\s+(?:silently\s+)?dropped\b"
+    r"|drops?\s+(?:the\s+)?(?:\w+\s+){0,2}(?:message|turn|prompt|field|value|data|cost|header|parameter|event|chunk|response|user|request|error|record)"
+    r"|stale\s+(?:state|data|value|cache|reference|client|session|connection)"
+    r"|(?:wrong|incorrect)\s+(?:value|result|status|code|field|type|user|prompt|key|order|target|endpoint|header|cost|count|charge|model|behavior|behaviour)"
+    r"|off[- ]by[- ]one|double[- ]count(?:s|ed|ing)?|over[- ]?charg(?:es?|ed|ing)"
+    r")\b"
+)
+# 4. Security, auth/guard bypass, secret/resource leakage.
+_RUNTIME_SECURITY_RE = re.compile(
+    r"(?i)\b(?:"
+    r"bypasses?\s+(?:auth|authentication|authorization|validation|permission|access|check|guard|limit|budget|rate|policy|sandbox)"
+    r"|leaks?\s+(?:secrets?|tokens?|credentials?|keys?|pii|passwords?|connections?|clients?|sockets?|sessions?|handles?|memory)"
+    r"|cross[- ]tenant|privilege\s+escalation|sql\s+injection|command\s+injection|ssrf\b|path\s+traversal"
+    r")\b"
+)
+# 5. Runtime contract breakage and broken control flow (excluding static typing and normal invariants like "always returns a list").
+_RUNTIME_CONTRACT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"breaks?\s+(?:backwards?\s+compatibility|runtime|sdk|auth|routing|streaming|proxy|endpoint|api|existing\s+callers?)"
+    r"|always\s+(?:fails?|raises?|throws?|skips?|returns?\s+(?:none|false|empty|stale|wrong|incorrect|an?\s+error))"
+    r"|never\s+(?:runs?|executes?|closes?|releases?|fires?|terminates?|restores?)"
     r")\b"
 )
 
 
 def _describes_behavioral_defect(item: dict) -> bool:
-    """True when a production-code finding describes a concrete runtime/behavioural defect."""
+    """True when a production-code finding describes a concrete runtime failure mechanism.
+
+    Evaluates general runtime defect categories (unhandled exceptions/crashes, unbounded
+    concurrency/resources/leaks, data corruption/clobbering/wrong values, security/auth
+    bypasses, and runtime contract failures) while keeping static typing, style/cosmetic
+    notes, and open-ended design questions advisory.
+    """
     path = str(item.get("path") or item.get("file") or "").strip()
-    if path and _is_test_path(path):
+    if path and (_is_test_path(path) or path.lower().endswith((".md", ".rst", ".txt"))):
         return False
     if bool(item.get("maintainer_call")):
         return False
@@ -2144,11 +2186,24 @@ def _describes_behavioral_defect(item: dict) -> bool:
     ).strip()
     if not text:
         return False
-    if _MINOR_STYLE_FINDING_RE.search(text) and not _BEHAVIORAL_DEFECT_RE.search(text):
+
+    has_strong_defect = bool(
+        _RUNTIME_CRASH_RE.search(text)
+        or _RUNTIME_RESOURCE_RE.search(text)
+        or _RUNTIME_CORRUPTION_RE.search(text)
+        or _RUNTIME_SECURITY_RE.search(text)
+    )
+    has_contract_defect = bool(
+        _RUNTIME_CONTRACT_RE.search(text) and not _STATIC_TYPING_BREAKAGE_RE.search(text)
+    )
+    has_defect = has_strong_defect or has_contract_defect
+    if not has_defect:
         return False
-    if _OPTIONAL_DESIGN_QUESTION_RE.search(text) and not _BEHAVIORAL_DEFECT_RE.search(text):
+    if _MINOR_STYLE_FINDING_RE.search(text) and not has_strong_defect:
         return False
-    return bool(_BEHAVIORAL_DEFECT_RE.search(text))
+    if _OPTIONAL_DESIGN_QUESTION_RE.search(text) and not has_strong_defect:
+        return False
+    return True
 
 
 def is_verdict_driving_finding(item: object) -> bool:

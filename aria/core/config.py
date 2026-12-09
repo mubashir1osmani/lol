@@ -560,8 +560,14 @@ def _optional_timeout(values: dict[str, str], name: str, default: int) -> int:
     return seconds
 
 
-def _optional_cost_usd(values: dict[str, str], name: str, default: float = 1.0) -> float:
-    """Unset or empty uses ``default``. 0 disables the per-review USD budget cap."""
+def _optional_cost_usd(
+    values: dict[str, str],
+    name: str,
+    default: float = 1.0,
+    *,
+    max_allowed: float | None = 1.0,
+) -> float:
+    """Unset or empty uses ``default``. Clamps to ``<= max_allowed`` (and > 0) when ``max_allowed`` is set."""
     raw = values.get(name)
     if raw is None or not str(raw).strip():
         return default
@@ -572,6 +578,10 @@ def _optional_cost_usd(values: dict[str, str], name: str, default: float = 1.0) 
         raise ValueError(f"{name} must be a non-negative number") from error
     if not math.isfinite(amount) or not 0.0 <= amount <= 100.0:
         raise ValueError(f"{name} must be between 0 and 100")
+    if max_allowed is not None:
+        if amount <= 0.0 or amount > max_allowed:
+            logging.warning("%s=%s clamped to $%.2f per-review maximum", name, text, max_allowed)
+            return float(max_allowed)
     return amount
 
 

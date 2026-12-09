@@ -4129,13 +4129,16 @@ def _is_unsupported_params_error(error: BaseException) -> bool:
     )
 
 
+MAX_REVIEW_BUDGET_USD = 1.0
+
+
 def effective_review_budget_usd(base_budget_usd: float, *, changed_files: int = 0) -> float:
-    """Return the per-PR USD review budget cap without scaling above the configured limit."""
+    """Return the per-PR USD review budget cap, clamped to <= $1.00 regardless of config/env."""
     del changed_files
     base = float(base_budget_usd or 0.0)
     if base <= 0.0:
         return 0.0
-    return base
+    return min(base, MAX_REVIEW_BUDGET_USD)
 
 
 def _force_agent_submit_only(sdk, agent, *, model_name: str = "") -> None:
@@ -4352,7 +4355,7 @@ def _usage_hooks(
                 and not ctx.verdict_posted
                 and wants_more_tools
                 and (bool(ctx.prefetched_diff_paths) or not ctx.files)
-                and (effective_cost >= effective_budget * 0.75 or projected >= effective_budget)
+                and (effective_cost >= effective_budget * 0.60 or projected >= effective_budget)
             ):
                 # Stay on the same (review-capable) model and force an early submit. The
                 # notice rides on this turn's tool results so the cache prefix survives.
@@ -5079,7 +5082,7 @@ def run_review_session(
         mode=mode,
         total_prs_in_plan=max(1, int(total_prs_in_plan)),
         specific_asks=tuple(specific_asks or ()),
-        budget_usd=float(getattr(config, "review_max_cost_usd", 1.0) or 0.0),
+        budget_usd=effective_review_budget_usd(float(getattr(config, "review_max_cost_usd", 1.0) or 0.0)),
         thread_history=history or "",
         pinned_head_sha=(head_sha or "").strip() or None,
     )
