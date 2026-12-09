@@ -1028,9 +1028,10 @@ class PerReviewTraceJudgeTests(unittest.TestCase):
         self.assertEqual(sent["method"], "PUT")
         self.assertEqual(sent["url"], "https://lens.mock/lens/feedback")
         self.assertEqual(sent["auth"], "Bearer admin-secret-tok")
-        self.assertEqual(set(sent["body"].keys()), {"score", "comment", "user", "trace_id"})
+        self.assertEqual(set(sent["body"].keys()), {"score", "comment", "user", "trace_id", "trace_ref"})
         self.assertNotIn("session_id", sent["body"])  # strictly trace_id XOR session_id
         self.assertEqual(sent["body"]["trace_id"], trace_id)
+        self.assertEqual(sent["body"]["trace_ref"], f"{REPO}#97001")
         self.assertEqual(sent["body"]["score"], 2)
         self.assertEqual(sent["body"]["user"], "aria-trace-judge")
         self.assertIn("non_code_status", sent["body"]["comment"])
@@ -1401,17 +1402,50 @@ class PR90ReviewFixesTests(unittest.TestCase):
         self.store.close()
         self._tmp.cleanup()
 
-    def test_b1_execute_review_plan_launches_trace_judge_once_per_reviewed_pr_with_trace_id_and_composed_text(self) -> None:
-        """B1 + S9: Channel/plan path launches trace judge once per reviewed PR after composer posts."""
-        from aria.pr_review import review_job, trace_judge
+    def test_b1_execute_review_plan_launches_real_trace_judge_with_shared_plan_trace_id(self) -> None:
+        """B1 + SF1 + S9: execute_review_plan calls real launch_trace_judge_background; multi-PR shared trace_id stays isolated."""
+        import threading
+        from aria.pr_review import lesson_distiller, review_job, trace_judge
         from aria.pr_review.review_planner import ReviewPlan
 
         review_job.reset_plan_dedupe_for_tests()
-        launched: list[dict] = []
+        shared_plan_trace_id = "e" * 32
+        spawned_threads: list[threading.Thread] = []
+        eval_calls: list[dict] = []
+        lens_payloads: list[dict] = []
 
-        def fake_launch(*args, **kwargs):
-            launched.append(dict(kwargs))
-            return True
+        orig_thread_cls = threading.Thread
+
+        def track_thread(*args, **kwargs):
+            t = orig_thread_cls(*args, **kwargs)
+            spawned_threads.append(t)
+            return t
+
+        orig_eval = trace_judge.evaluate_review_trace
+
+        def spy_eval(*args, **kwargs):
+            eval_calls.append(dict(kwargs))
+            call_kwargs = dict(kwargs)
+            call_kwargs.update(
+                complete_fn=lambda messages, **_kw: json.dumps({
+                    "verdict_correct": False,
+                    "score": 4,
+                    "issues": [
+                        {
+                            "category": "code_grounding",
+                            "what_aria_did": f"Missed check on PR #{kwargs['pr_number']}",
+                            "what_to_do_differently": "Verify edge case before approving.",
+                        }
+                    ],
+                    "lesson_suggestion": "Always verify edge cases before approving.",
+                }),
+                opener=lambda req, timeout=None: (
+                    lens_payloads.append(json.loads(req.data.decode("utf-8"))) or _FakeHTTPResponse({"ok": True})
+                ),
+                lens_url="https://lens.mock",
+                admin_token="admin-tok",
+            )
+            return orig_eval(*args, **call_kwargs)
 
         def fake_perform(_cfg, _store, number, **kwargs):
             self.assertFalse(kwargs.get("post_to_discord", True))
@@ -1427,8 +1461,8 @@ class PR90ReviewFixesTests(unittest.TestCase):
                 "pr_title": f"Synthetic PR {number}",
                 "files": [{"filename": f"pkg/mod_{number}.py", "patch": "@@ -1 +1 @@\n-a=1\n+a=2\n"}],
                 "head_files": {f"pkg/mod_{number}.py": "def helper():\n    return 2\n"},
-                "trace_id": f"{number:032x}",
-                "session_id": f"sess-{number}",
+                "trace_id": shared_plan_trace_id,
+                "session_id": f"sess-plan-{number}",
                 "reply": {"verdict": "looks good", "code_verdict": "looks good", "findings": []},
             }
 
@@ -1455,7 +1489,11 @@ class PR90ReviewFixesTests(unittest.TestCase):
                 "post_message",
                 side_effect=lambda ch, _t, p, **_k: {"id": "999999999999999902", "channel_id": ch, "content": p["content"]},
             ),
-            patch.object(trace_judge, "launch_trace_judge_background", side_effect=fake_launch),
+            patch("aria.core.tracing.current_trace_context", return_value=(shared_plan_trace_id, "span-1")),
+            patch.object(trace_judge.threading, "Thread", side_effect=track_thread),
+            patch.object(trace_judge, "evaluate_review_trace", side_effect=spy_eval),
+            patch("aria.pr_review.review_job.logging.warning") as warn_mock,
+            patch("aria.pr_review.trace_judge.logging.warning") as judge_warn_mock,
         ):
             out = review_job.execute_review_plan(
                 self.cfg,
@@ -1465,25 +1503,59 @@ class PR90ReviewFixesTests(unittest.TestCase):
                 message_id="888888888888888802",
                 compose_complete_fn=lambda *_a, **_k: composed_reply,
             )
+            for t in spawned_threads:
+                t.join(timeout=5.0)
+
+        # Must NEVER hit the swallowed TypeError/launch warning path or worker failure path
+        for call in warn_mock.call_args_list:
+            self.assertNotIn("Trace judge background launch failed", str(call))
+        for call in judge_warn_mock.call_args_list:
+            self.assertNotIn("Background trace judge failed", str(call))
 
         self.assertEqual(out["status"], "posted")
-        self.assertEqual(len(launched), 2)
-        self.assertEqual([item["pr_number"] for item in launched], [101, 102])
-        self.assertEqual(launched[0]["trace_id"], f"{101:032x}")
-        self.assertEqual(launched[1]["trace_id"], f"{102:032x}")
-        self.assertIn("Thanks for PR 101", launched[0]["reply_text"])
-        self.assertNotIn("Thanks for PR 102", launched[0]["reply_text"])
-        self.assertIn("Thanks for PR 102", launched[1]["reply_text"])
-        self.assertTrue(launched[0]["post_to_discord"])
-        self.assertIn("pkg/mod_101.py", launched[0]["head_files"])
+        self.assertEqual(len(spawned_threads), 2)
+        self.assertEqual(len(eval_calls), 2)
+        by_pr = {item["pr_number"]: item for item in eval_calls}
+        self.assertEqual(set(by_pr.keys()), {101, 102})
+        self.assertEqual(by_pr[101]["repository"], REPO)
+        self.assertEqual(by_pr[101]["trace_id"], shared_plan_trace_id)
+        self.assertEqual(by_pr[102]["trace_id"], shared_plan_trace_id)
+        self.assertIn("Thanks for PR 101", by_pr[101]["reply_text"])
+        self.assertNotIn("Thanks for PR 102", by_pr[101]["reply_text"])
+        self.assertIn("Thanks for PR 102", by_pr[102]["reply_text"])
+        self.assertIn("pkg/mod_101.py", by_pr[101]["head_files"])
+
+        # SF1: Lens feedback sends distinct trace_ref="<repo>#<pr>" per PR sharing one trace_id
+        self.assertEqual(len(lens_payloads), 2)
+        self.assertEqual({p["trace_id"] for p in lens_payloads}, {shared_plan_trace_id})
+        self.assertEqual({p["trace_ref"] for p in lens_payloads}, {f"{REPO}#101", f"{REPO}#102"})
+
+        # SF1: Local SQLite storage keeps BOTH PRs without overwriting
+        stored_101 = trace_judge.get_trace_judge_result(self.store, shared_plan_trace_id, pr_number=101)
+        stored_102 = trace_judge.get_trace_judge_result(self.store, shared_plan_trace_id, pr_number=102)
+        self.assertIsNotNone(stored_101)
+        self.assertIsNotNone(stored_102)
+        self.assertEqual(stored_101["pr_number"], 101)
+        self.assertEqual(stored_102["pr_number"], 102)
+
+        # SF1: Judge lesson signals keep BOTH PRs (PR #102 is NOT dropped as duplicate!)
+        judge_sigs = lesson_distiller.get_pending_judge_signals(self.store)
+        self.assertEqual(len(judge_sigs), 2)
+        self.assertEqual({s["pr_number"] for s in judge_sigs}, {101, 102})
+        self.assertEqual(
+            {s["ref"] for s in judge_sigs},
+            {f"judge:{shared_plan_trace_id}#101", f"judge:{shared_plan_trace_id}#102"},
+        )
 
         # Dry run must NOT launch trace judge
-        launched.clear()
+        spawned_threads.clear()
+        eval_calls.clear()
         dry_cfg = _cfg(review_dry_run=True)
         with (
             patch.object(review_job, "start_public_thread", return_value={"id": "999999999999999903"}),
             patch.object(review_job, "perform_review", side_effect=fake_perform),
-            patch.object(trace_judge, "launch_trace_judge_background", side_effect=fake_launch),
+            patch.object(trace_judge.threading, "Thread", side_effect=track_thread),
+            patch.object(trace_judge, "evaluate_review_trace", side_effect=spy_eval),
         ):
             dry_out = review_job.execute_review_plan(
                 dry_cfg,
@@ -1494,7 +1566,8 @@ class PR90ReviewFixesTests(unittest.TestCase):
                 compose_complete_fn=lambda *_a, **_k: composed_reply,
             )
         self.assertEqual(dry_out["status"], "dry_run")
-        self.assertEqual(launched, [])
+        self.assertEqual(spawned_threads, [])
+        self.assertEqual(eval_calls, [])
 
         # Eval / A-B in-progress must still skip trace judge even when post_to_discord=True
         with patch("aria.core.internal_api.is_eval_in_progress", return_value=True):
@@ -2156,6 +2229,100 @@ class PR90ReviewFixesTests(unittest.TestCase):
         self.assertIn("head_file_context", captured_prompts[0])
         self.assertIn("=== HEAD FILE: src/handler.py ===", captured_prompts[0])
         self.assertIn("def normalize(v):", captured_prompts[0])
+
+    def test_sf2_model_draft_rejects_non_code_ci_conflict_bot_commentary_unless_code_is_about_it(self) -> None:
+        """SF2: _try_use_model_draft rejects CI/conflict/bot chatter and falls back to non-draft rendering, except for .github/ or relevant code."""
+        from aria.pr_review import citations, reviews
+
+        # 1. Ordinary code PR with a model draft complaining about CI + merge conflicts -> rejected & falls back
+        ordinary_reply = {
+            "verdict": reviews.VERDICT_LOOKS_GOOD,
+            "code_verdict": reviews.VERDICT_LOOKS_GOOD,
+            "findings": [],
+            "checked": ["src/service.py"],
+            "reply_text": "Thanks for the PR! CI is failing on lint and there are merge conflicts, so please rebase.",
+        }
+        usable, problem = citations._try_use_model_draft(ordinary_reply["reply_text"], ordinary_reply)
+        self.assertIsNone(usable)
+        self.assertIn("non-code", problem)
+
+        fallback_text = citations.render_verdict_reply(ordinary_reply)
+        self.assertIn("look good", fallback_text.lower())
+        self.assertNotIn("ci is failing", fallback_text.lower())
+        self.assertNotIn("rebase", fallback_text.lower())
+
+        # Bot review chatter in draft is also rejected
+        bot_draft_reply = {
+            "verdict": reviews.VERDICT_LOOKS_GOOD,
+            "code_verdict": reviews.VERDICT_LOOKS_GOOD,
+            "findings": [],
+            "checked": ["src/service.py"],
+            "reply_text": "Thanks for the PR! Code looks clean, still waiting on pending bot reviews from greptile.",
+        }
+        usable_bot, _ = citations._try_use_model_draft(bot_draft_reply["reply_text"], bot_draft_reply)
+        self.assertIsNone(usable_bot)
+
+        # 2. PR editing a .github/ workflow file IS allowed to discuss CI/workflow
+        gh_workflow_reply = {
+            "verdict": reviews.VERDICT_NEEDS_WORK,
+            "code_verdict": reviews.VERDICT_NEEDS_WORK,
+            "checked": [".github/workflows/ci.yml"],
+            "findings": [
+                {
+                    "path": ".github/workflows/ci.yml",
+                    "line": 14,
+                    "text": "The CI workflow triggers on pull_request_target without pinning ref.",
+                }
+            ],
+            "reply_text": (
+                "Thanks for the PR! One CI workflow issue to address:\n\n"
+                "- .github/workflows/ci.yml:14: The CI workflow triggers on pull_request_target without pinning ref."
+            ),
+        }
+        usable_gh, problem_gh = citations._try_use_model_draft(gh_workflow_reply["reply_text"], gh_workflow_reply)
+        self.assertIsNotNone(usable_gh, problem_gh)
+        self.assertIn(".github/workflows/ci.yml:14", usable_gh)
+
+    def test_sf3_render_review_preserves_cited_findings_mentioning_workflows_conflicts_bots_or_checks(self) -> None:
+        """SF3: Non-code status filter only drops status notes / uncited bullets, never path:line findings."""
+        from aria.pr_review import citations, reviews
+
+        cited_bullets = [
+            ".github/workflows/ci.yml:42 GitHub Actions workflow uses untrusted pull_request_target; switch to pull_request.",
+            "src/git_merge.py:18 merge conflict detector ignores dirty index; check porcelain status.",
+            "src/bot_filter.py:9 [bot] suffix check drops valid logins; match exact bot list.",
+            "src/checks.py:31 status checks pagination stops after page 1; loop until next link is empty.",
+        ]
+        rendered = reviews.render_review(
+            reviews.VERDICT_NEEDS_WORK,
+            [
+                *cited_bullets,
+                "CI failing: unit-tests",
+                "merge conflicts with main",
+                "veria-ai[bot] has not reviewed this PR yet",
+            ],
+        )
+        self.assertIn(".github/workflows/ci.yml:42", rendered)
+        self.assertIn("src/git_merge.py:18", rendered)
+        self.assertIn("src/bot_filter.py:9", rendered)
+        self.assertIn("src/checks.py:31", rendered)
+        self.assertNotIn("CI failing: unit-tests", rendered)
+        self.assertNotIn("merge conflicts with main", rendered)
+        self.assertNotIn("veria-ai[bot]", rendered)
+
+        # _actionable_other preserves cited bullets too
+        actionable = citations._actionable_other([*cited_bullets, "CI failing: lint", "merge conflicts with main"])
+        self.assertEqual(len(actionable), 4)
+
+    def test_sf4_seed_status_notes_lesson_matches_code_only_review_policy(self) -> None:
+        """SF4: seed-status-notes-not-blockers no longer instructs Aria to mention CI/conflicts/bots as status notes."""
+        from aria.pr_review import lesson_distiller
+
+        by_id = {s["id"]: s for s in lesson_distiller.SEED_LESSONS}
+        self.assertIn("seed-status-notes-not-blockers", by_id)
+        rule = by_id["seed-status-notes-not-blockers"]["rule"].lower()
+        self.assertNotIn("are status notes", rule)
+        self.assertIn("never mention", rule)
 
 
 if __name__ == "__main__":

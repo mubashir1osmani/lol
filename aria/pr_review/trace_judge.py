@@ -607,6 +607,7 @@ def attach_trace_judge_feedback_to_lens(
     trace_id: str,
     score: int,
     comment: str,
+    trace_ref: str = "",
     lens_url: str | None = None,
     admin_token: str | None = None,
     opener: Callable[..., Any] | None = None,
@@ -618,13 +619,16 @@ def attach_trace_judge_feedback_to_lens(
 
     Requires a real OTel ``trace_id`` (never falls back to ``session_id`` because Lens
     hashes ``session_id`` using Claude Code's session namespace, which 404s for Aria's
-    OTel traces). Retries HTTP 404 with exponential backoff to handle OTel export lag.
+    OTel traces). Passes ``trace_ref`` (e.g. ``<repo>#<pr>``) so multi-PR plans sharing
+    one trace id keep distinct feedback entries per PR. Retries HTTP 404 with
+    exponential backoff to handle OTel export lag.
     """
     resolved_url, resolved_token = _resolve_lens_feedback_config(
         lens_url=lens_url,
         admin_token=admin_token,
     )
     clean_tid = str(trace_id or "").strip()
+    clean_trace_ref = str(trace_ref or "").strip()
 
     if not clean_tid:
         return {
@@ -632,6 +636,7 @@ def attach_trace_judge_feedback_to_lens(
             "status_code": None,
             "target_key": "",
             "target_value": "",
+            "trace_ref": clean_trace_ref,
             "attempts": 0,
             "error": "missing_trace_id",
         }
@@ -641,6 +646,7 @@ def attach_trace_judge_feedback_to_lens(
             "status_code": None,
             "target_key": "trace_id",
             "target_value": clean_tid,
+            "trace_ref": clean_trace_ref,
             "attempts": 0,
             "error": "lens_not_configured",
         }
@@ -651,6 +657,8 @@ def attach_trace_judge_feedback_to_lens(
         "user": TRACE_JUDGE_LENS_USER,
         "trace_id": clean_tid,
     }
+    if clean_trace_ref:
+        payload["trace_ref"] = clean_trace_ref
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     endpoint = f"{resolved_url}/lens/feedback"
     open_fn = opener or urllib.request.urlopen
@@ -682,6 +690,7 @@ def attach_trace_judge_feedback_to_lens(
                         "status_code": status,
                         "target_key": "trace_id",
                         "target_value": clean_tid,
+                        "trace_ref": clean_trace_ref,
                         "attempts": attempts_made,
                         "error": "",
                     }
@@ -710,6 +719,7 @@ def attach_trace_judge_feedback_to_lens(
         "status_code": last_status,
         "target_key": "trace_id",
         "target_value": clean_tid,
+        "trace_ref": clean_trace_ref,
         "attempts": attempts_made,
         "error": last_error,
     }
@@ -721,14 +731,21 @@ def store_trace_judge_result(
     *,
     now: datetime | None = None,
 ) -> str:
-    """Persist a trace judge result locally in SQLite keyed by trace_id (or session_id)."""
+    """Persist a trace judge result locally in SQLite keyed by trace_id (or session_id) + PR."""
     if store is None:
         return ""
     trace_id = str(record.get("trace_id") or "").strip()
     session_id = str(record.get("session_id") or "").strip()
-    storage_key = trace_id or session_id
-    if not storage_key:
+    base_key = trace_id or session_id
+    if not base_key:
         return ""
+    raw_pr = record.get("pr_number")
+    pr_num = 0
+    if isinstance(raw_pr, int) and not isinstance(raw_pr, bool):
+        pr_num = raw_pr
+    elif isinstance(raw_pr, str) and raw_pr.strip().isdigit():
+        pr_num = int(raw_pr.strip())
+    storage_key = f"{base_key}#{pr_num}" if pr_num > 0 else base_key
 
     ts = iso(now or datetime.now(UTC))
     full_key = f"{TRACE_JUDGE_RESULT_PREFIX}{storage_key}"
@@ -758,21 +775,53 @@ def store_trace_judge_result(
     return storage_key
 
 
-def get_trace_judge_result(store, trace_or_session_id: str) -> dict[str, Any] | None:
-    """Retrieve a locally stored trace judge result by trace_id or session_id."""
+def get_trace_judge_result(
+    store,
+    trace_or_session_id: str,
+    *,
+    pr_number: int | None = None,
+) -> dict[str, Any] | None:
+    """Retrieve a locally stored trace judge result by trace_id/session_id and optional PR number."""
     if store is None:
         return None
     key = str(trace_or_session_id or "").strip()
     if not key:
         return None
-    raw = store.get_feedback_state(f"{TRACE_JUDGE_RESULT_PREFIX}{key}")
-    if not raw:
-        return None
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else None
-    except ValueError:
-        return None
+
+    def _read_key(k: str) -> dict[str, Any] | None:
+        raw = store.get_feedback_state(f"{TRACE_JUDGE_RESULT_PREFIX}{k}")
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else None
+        except ValueError:
+            return None
+
+    if pr_number is not None and int(pr_number) > 0:
+        found = _read_key(f"{key}#{int(pr_number)}")
+        if found is not None:
+            return found
+        return _read_key(key)
+
+    direct = _read_key(key)
+    if direct is not None:
+        return direct
+    raw_index = store.get_feedback_state(TRACE_JUDGE_RECENT_INDEX_KEY)
+    if raw_index:
+        try:
+            parsed_index = json.loads(raw_index)
+            if isinstance(parsed_index, list):
+                prefix = f"{key}#"
+                for item in reversed(parsed_index):
+                    s = str(item or "")
+                    if s.startswith(prefix):
+                        found = _read_key(s)
+                        if found is not None:
+                            return found
+        except ValueError:
+            pass
+    return None
 
 
 def _invoke_judge_llm(
@@ -1073,10 +1122,17 @@ def evaluate_review_trace(
             }
 
         comment_text = format_trace_judge_lens_comment(parsed)
+        clean_repo = str(repository or "").strip()
+        trace_ref = (
+            f"{clean_repo}#{int(pr_number)}"
+            if clean_repo and int(pr_number) > 0
+            else (f"#{int(pr_number)}" if int(pr_number) > 0 else "")
+        )
         lens_res = attach_trace_judge_feedback_to_lens(
             trace_id=trace_id,
             score=int(parsed["score"]),
             comment=comment_text,
+            trace_ref=trace_ref,
             lens_url=lens_url,
             admin_token=admin_token,
             opener=opener,
@@ -1107,6 +1163,7 @@ def evaluate_review_trace(
             "lens_attached": bool(lens_res.get("attached")),
             "lens_target_key": str(lens_res.get("target_key") or ""),
             "lens_target_value": str(lens_res.get("target_value") or ""),
+            "lens_trace_ref": str(lens_res.get("trace_ref") or trace_ref),
             "lens_error": str(lens_res.get("error") or ""),
             "cost_usd": round(actual_cost_usd, 6),
             "judged_at": iso(moment),

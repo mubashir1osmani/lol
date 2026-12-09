@@ -302,9 +302,11 @@ def render_finding_bullet(item: dict) -> str:
 def _actionable_other(items) -> list[str]:
     """Non-code bullets a contributor can act on (e.g. stray .md files).
 
-    CI, workflow-approval, merge-conflict, and bot-status items stay out of contributor replies.
+    CI, workflow-approval, merge-conflict, and bot-status items stay out of contributor replies
+    when they are uncited status notes; cited ``path:line`` findings are always preserved.
     """
     from aria.pr_review.reviews import (
+        _has_path_line_citation,
         _is_actions_approval_bullet,
         _is_internal_status_bullet,
         _is_non_code_gate_status_note,
@@ -314,16 +316,16 @@ def _actionable_other(items) -> list[str]:
     out: list[str] = []
     for raw in items or ():
         text = str(raw or "").strip()
-        if (
-            not text
-            or _is_actions_approval_bullet(text)
-            or _is_internal_status_bullet(text)
-            or _is_non_code_gate_status_note(text)
-            or is_reviewer_note_text(text)
-        ):
+        if not text or is_reviewer_note_text(text):
             continue
-        if _BOT_STATUS_RE.search(text):
-            continue
+        if not _has_path_line_citation(text):
+            if (
+                _is_actions_approval_bullet(text)
+                or _is_internal_status_bullet(text)
+                or _is_non_code_gate_status_note(text)
+                or _BOT_STATUS_RE.search(text)
+            ):
+                continue
         if text not in out:
             out.append(text)
     return out
@@ -753,6 +755,12 @@ def reply_matches_verdict(
         return False, "dropped closed status note"
     if is_draft and not merged and not closed and not reply.get("findings") and not reply.get("other_bullets") and not re.search(r"(?i)\bdraft\b", body):
         return False, "dropped draft status note"
+
+    from aria.pr_review.reviews import mentions_non_code_status_commentary
+
+    has_non_code_status, status_reason = mentions_non_code_status_commentary(body, reply=reply)
+    if has_non_code_status:
+        return False, status_reason
 
     known_read = {
         str(p).strip()

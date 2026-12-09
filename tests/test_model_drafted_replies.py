@@ -164,7 +164,7 @@ class ModelDraftedScenariosTests(unittest.TestCase):
                     "gate_reasons": ["github actions awaiting maintainer approval (3 workflow runs action_required: Tests)"],
                     "status_notes": [],
                 },
-                "Thanks for adding the Bedrock retry header support! The implementation and tests look solid to me — it's just waiting on CI approval from a maintainer before it can move forward.",
+                "Thanks for adding the Bedrock retry header support! The implementation and tests look solid to me.",
             ),
             (
                 "one_finding",

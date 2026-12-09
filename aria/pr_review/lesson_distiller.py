@@ -130,7 +130,7 @@ SEED_LESSONS: tuple[dict, ...] = (
         "id": "seed-status-notes-not-blockers",
         "scope": "review",
         "path_glob": "",
-        "rule": "Merge conflicts, CI approval and bot re-reviews are status notes, not reasons for needs work.",
+        "rule": "Keep reviews strictly about the code; never mention CI, workflow approvals, merge conflicts, or bot reviews.",
         "source_pr": "BerriAI/litellm#54147",
         "evidence": [
             {
@@ -1539,8 +1539,12 @@ def record_judge_lesson_signal(
     source_pr = f"{repo}#{int(pr_number)}"
     tid = str(trace_id or "").strip()
     sid = str(session_id or "").strip()
-    ref_id = tid or sid or f"{source_pr}:{mode}"
-    ref = f"judge:{ref_id}"
+    if tid:
+        ref = f"judge:{tid}#{int(pr_number)}"
+    elif sid:
+        ref = f"judge:{sid}#{int(pr_number)}"
+    else:
+        ref = f"judge:{source_pr}:{mode}"
 
     first_path = ""
     for p in file_paths or ():

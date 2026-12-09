@@ -1926,10 +1926,12 @@ def execute_review_plan(
                 launch_trace_judge_background(
                     config,
                     store,
+                    repository=repository,
                     pr_number=int(job["pr_number"]),
-                    head_sha=str(job.get("head_sha") or ""),
                     trace_id=str(job.get("trace_id") or plan_trace_id or ""),
                     session_id=str(job.get("session_id") or plan_sid or ""),
+                    mode="review",
+                    pr_title=str(job.get("pr_title") or ""),
                     verdict=str(job.get("verdict") or ""),
                     findings=list(job.get("findings") or ()),
                     bullets=list(job.get("bullets") or ()),
@@ -2298,7 +2300,7 @@ def _execute_review_plan_body(
                 if plan_judge_jobs is not None:
                     plan_judge_jobs.append({
                         "pr_number": outcome.number,
-                        "head_sha": outcome.head_sha or "",
+                        "pr_title": outcome.title or "",
                         "trace_id": getattr(outcome, "trace_id", "") or "",
                         "session_id": getattr(outcome, "session_id", "") or "",
                         "verdict": outcome.verdict or "",
