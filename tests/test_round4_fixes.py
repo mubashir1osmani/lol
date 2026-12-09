@@ -2846,5 +2846,459 @@ class PR89ReviewV4FixesTests(unittest.TestCase):
         self.assertNotIn("seed-support-releases-since", lesson_ab_job._get_untestable_lessons(self.store, active_only=False))
 
 
+class PR89ReviewV5FixesTests(unittest.TestCase):
+    """Tests for PR #89 review v5: style-veto fix on explicit defects, general Round 4 mechanisms, budget wrap-up & UTC spend settlement."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(os.path.join(self.tmp.name, "state.sqlite3"))
+        self.cfg = _cfg()
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "LESSONS_ENABLED": "true",
+                "LESSON_AUTO_PROMOTE": "false",
+                "LESSON_AB_DAILY_MAX_COST_USD": "8.0",
+            },
+            clear=False,
+        )
+        self._env_patch.start()
+        lesson_ab_job.clear_ab_yield()
+
+    def tearDown(self) -> None:
+        lesson_ab_job.clear_ab_yield()
+        self._env_patch.stop()
+        self.tmp.cleanup()
+
+    def test_v5_item1_explicit_defect_with_runtime_failure_mode_never_vetoed_by_style_words(self) -> None:
+        """All 8 held-out real defects drive needs work while style/perf gaming cases stay advisory."""
+        gate = reviews.Gate(ready=True, reasons=(), bots=(), ci=())
+
+        # All 8 held-out real defects from review v5 (suggestion + kind='defect')
+        real_defects = [
+            {
+                "path": "litellm/proxy/auth/user_api_key_auth.py",
+                "line": 12,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "auth disabled on upgrade",
+                "text": "Renaming LITELLM_MASTER_KEY with no fallback disables authentication on existing deployments.",
+            },
+            {
+                "path": "litellm/proxy/metrics.py",
+                "line": 20,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "startup crash",
+                "text": "Metric naming collision registers the same Prometheus collector twice at import time.",
+            },
+            {
+                "path": "litellm/types/proxy/management_endpoints/spend_tracking.py",
+                "line": 31,
+                "severity": "suggestion",
+                "kind": "defect",
+                "text": "Optional[int] type annotation makes pydantic drop filters on incoming requests.",
+            },
+            {
+                "path": "litellm/types/proxy/management_endpoints/spend_tracking.py",
+                "line": 31,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "filters silently dropped",
+                "text": "Optional[int] type annotation makes pydantic drop filters on incoming requests.",
+            },
+            {
+                "path": "litellm/llms/azure/common_utils.py",
+                "line": 45,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "all Azure calls 401",
+                "text": "Authorization header formatting drops 'Bearer' prefix before sending upstream.",
+            },
+            {
+                "path": "litellm/proxy/spend_tracking/spend_management_endpoints.py",
+                "line": 60,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "requests 100x slower and time out",
+                "text": "Loading every spend log row per request instead of aggregating in SQL causes timeouts.",
+            },
+            {
+                "path": "litellm/proxy/proxy_server.py",
+                "line": 88,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "secret leak",
+                "text": "Verbose debug log prints raw API keys into container stdout.",
+            },
+            {
+                "path": "litellm/router.py",
+                "line": 110,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "AttributeError",
+                "text": "The type: ignore hides a None crash when deployment metadata is absent.",
+            },
+            {
+                "path": "litellm/proxy/utils.py",
+                "line": 135,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "wrong typing at runtime",
+                "text": "Passing a dict where downstream iterates list entries causes wrong typing at runtime.",
+            },
+        ]
+        for finding in real_defects:
+            verdict, _, _ = reviews.resolve_verdict(gate, requested_verdict="needs work", findings=[finding])
+            self.assertEqual(
+                verdict,
+                reviews.VERDICT_NEEDS_WORK,
+                f"Real defect must drive needs work (not vetoed by style words): {finding}",
+            )
+
+        # Gaming cases: style or minor perf ideas labelled kind='defect' MUST stay advisory
+        gaming_cases = [
+            {
+                "path": "litellm/proxy/router.py",
+                "line": 22,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "readability",
+                "text": "Extract this nested block into a helper method to simplify the flow.",
+            },
+            {
+                "path": "litellm/proxy/router.py",
+                "line": 30,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "slower",
+                "text": "Duplicate comprehension builds the same list twice; compute it once.",
+            },
+            {
+                "path": "litellm/proxy/router.py",
+                "line": 35,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "slightly slower",
+                "text": "Precomputing this small tuple avoids a minor per-call allocation.",
+            },
+            {
+                "path": "litellm/proxy/router.py",
+                "line": 40,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "minor_overhead",
+                "text": "Slightly slower micro-optimization: reuse the existing list.",
+            },
+            {
+                "path": "litellm/proxy/router.py",
+                "line": 45,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "naming",
+                "text": "Consider renaming variable x to request_payload for clarity.",
+            },
+            {
+                "path": "litellm/proxy/router.py",
+                "line": 50,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "typing",
+                "text": "Add explicit Optional[str] type hints to helper parameters.",
+            },
+            {
+                "path": "litellm/proxy/router.py",
+                "line": 55,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "mypy error",
+                "text": "Tighten the return type annotation to satisfy mypy.",
+            },
+            {
+                "path": "litellm/proxy/router.py",
+                "line": 60,
+                "severity": "suggestion",
+                "kind": "defect",
+                "text": "Consider renaming this local variable for readability.",
+            },
+        ]
+        for finding in gaming_cases:
+            verdict, _, _ = reviews.resolve_verdict(gate, requested_verdict="needs work", findings=[finding])
+            self.assertEqual(
+                verdict,
+                reviews.VERDICT_LOOKS_GOOD,
+                f"Style/micro-perf gaming case must stay advisory: {finding}",
+            )
+
+    def test_v5_item2_deep_hunk_skeptic_derivation_round_trip_and_trial_stability(self) -> None:
+        """Strengthened general mechanisms: deep arithmetic/truncation & round-trip signals, skeptic derivation, deterministic ranking, and primary-file coverage."""
+        import itertools
+
+        # 1. Arithmetic/budget + structured-truncation hunk deep in a large patch is detected AND prioritized by skeptic (never clipped at 1800 chars!)
+        filler = "\n".join(f"+    val_{i} = 'boilerplate_line_' + str({i})" for i in range(90))
+        deep_patch = (
+            "@@ -1,2 +1,92 @@ def setup_defaults():\n"
+            + filler
+            + "\n@@ -335,6 +335,12 @@ def trim_payload(items, max_tokens):\n"
+            "+    current_tokens = 0\n"
+            "+    remaining = max_tokens - current_tokens\n"
+            "+    truncated_text = payload[:max_chars]\n"
+            "+    current_tokens += max(truncated_tokens, remaining)\n"
+            "+    return f'```json\\n{truncated_text}\\n```'\n"
+        )
+        self.assertGreater(len(deep_patch), 2500)
+        arith_files = [{"filename": "litellm/utils/trimmer.py", "status": "modified", "patch": deep_patch}]
+        analysis = reviews.analyze_pr_files(arith_files)
+        self.assertGreaterEqual(len(analysis["arithmetic_budget_signals"]), 2)
+        rmap = reviews.deterministic_risk_map("feat: add token budget trimmer", arith_files)
+        self.assertIn("budget_arithmetic", rmap["checks_required"])
+
+        skeptic_messages: list[list[dict]] = []
+
+        def capture_skeptic(msgs: list[dict]) -> str:
+            skeptic_messages.append(msgs)
+            return "litellm/utils/trimmer.py:339: with budget=100, current=80, remaining=20, truncated=30, max(30,20)=30 gives current=110 > 100."
+
+        ctx_arith = review_agent.ReviewContext(
+            config=self.cfg,
+            store=self.store,
+            number=59001,
+            thread_id="t1",
+            snapshot=_snap(number=59001, title="Add token budget trimmer"),
+            files=arith_files + [{"filename": "tests/unit/test_trimmer.py", "status": "modified", "patch": "@@ -1 +1,2 @@\n+def test_trim(): assert True\n"}],
+            risk_map=rmap,
+            post_to_discord=False,
+            skeptic_complete_fn=capture_skeptic,
+        )
+        ctx_arith.model_read_paths.add("litellm/utils/trimmer.py")
+        bounced = json.loads(review_agent.tool_submit_verdict(ctx_arith, {"verdict": reviews.VERDICT_LOOKS_GOOD, "findings": []}))
+        self.assertTrue(bounced.get("resubmit_required"))
+        self.assertEqual(len(skeptic_messages), 1)
+        sys_msg = skeptic_messages[0][0]["content"]
+        user_msg = skeptic_messages[0][1]["content"]
+        # Deep hunk at line 335 MUST be present in skeptic user prompt despite >2500 chars of earlier boilerplate!
+        self.assertIn("current_tokens += max(truncated_tokens, remaining)", user_msg)
+        self.assertIn("[priority-signal hunk]", user_msg)
+        self.assertIn("plug in concrete numbers", sys_msg)
+        self.assertIn("write-back", sys_msg)
+        self.assertIn("Re-derive", bounced.get("note", ""))
+
+        # 2. Masked/redacted value round-trip signals trigger risk_map + skeptic
+        mask_files = [{
+            "filename": "litellm/proxy/secret_store.py",
+            "status": "modified",
+            "patch": "@@ -40,3 +40,8 @@ def redact_record(rec):\n+    masked = val[:2] + '****' + val[-2:]\n+    return {'nested': {'secret': masked}}\n",
+        }]
+        mask_analysis = reviews.analyze_pr_files(mask_files)
+        self.assertGreaterEqual(len(mask_analysis["round_trip_mask_signals"]), 1)
+        mask_rmap = reviews.deterministic_risk_map("fix: redact nested values on read", mask_files)
+        self.assertIn("round_trip", mask_rmap["checks_required"])
+        ctx_mask = review_agent.ReviewContext(
+            config=self.cfg,
+            store=self.store,
+            number=59002,
+            thread_id="t1",
+            snapshot=_snap(number=59002),
+            files=mask_files,
+            risk_map={"pr_type": [], "checks_required": []},
+        )
+        self.assertTrue(review_agent._should_run_skeptic_pass(ctx_mask, mask_files))
+
+        # 3. Trial-to-trial top-finding stability across ALL permutations of findings
+        multi_files = [
+            {"filename": "litellm/llms/provider_x/transformation.py", "status": "modified", "additions": 90, "deletions": 10, "patch": "@@ -10,2 +10,5 @@\n+x = 1\n"},
+            {"filename": "litellm/llms/provider_x/minor_helper.py", "status": "modified", "additions": 4, "deletions": 1, "patch": "@@ -1,2 +1,4 @@\n+y = 2\n"},
+            {"filename": "litellm/llms/provider_x/extra_a.py", "status": "modified", "additions": 20, "deletions": 2, "patch": "@@ -1,2 +1,4 @@\n+a = 1\n"},
+            {"filename": "litellm/llms/provider_x/extra_b.py", "status": "modified", "additions": 15, "deletions": 2, "patch": "@@ -1,2 +1,4 @@\n+b = 1\n"},
+            {"filename": "tests/unit/test_provider_x.py", "status": "modified", "additions": 10, "deletions": 0, "patch": "@@ -1 +1,3 @@\n+def test_x(): assert True\n"},
+        ]
+        top_defect = {
+            "severity": "bug",
+            "kind": "defect",
+            "failure_mode": "drops tool arguments at runtime",
+            "path": "litellm/llms/provider_x/transformation.py",
+            "line": 10,
+            "text": "Response parser drops tool_calls arguments when finish_reason is tool_calls; preserve the arguments payload.",
+        }
+        style_bug_same_sev = {
+            "severity": "bug",
+            "kind": "defect",
+            "failure_mode": "readability",
+            "path": "litellm/llms/provider_x/transformation.py",
+            "line": 12,
+            "text": "Duplicate comprehension computes the same filtered list twice; assign once for readability.",
+        }
+        secondary_bug = {
+            "severity": "bug",
+            "kind": "defect",
+            "failure_mode": "missing fallback header",
+            "path": "litellm/llms/provider_x/minor_helper.py",
+            "line": 1,
+            "text": "Helper omits fallback User-Agent when config dict is empty; pass the default header.",
+        }
+        advisory_sugg = {
+            "severity": "suggestion",
+            "kind": "advisory",
+            "path": "litellm/llms/provider_x/transformation.py",
+            "line": 13,
+            "text": "Consider extracting header normalization into a small helper for future providers.",
+        }
+        for perm in itertools.permutations([top_defect, style_bug_same_sev, secondary_bug, advisory_sugg]):
+            verified = reviews.verify_findings(list(perm), diff_files=multi_files)
+            self.assertEqual(
+                verified["kept"][0]["path"],
+                "litellm/llms/provider_x/transformation.py",
+            )
+            self.assertEqual(verified["kept"][0]["line"], 10)
+            gate = reviews.Gate(ready=True, reasons=(), bots=(), ci=())
+            _v, _r, bullets = reviews.resolve_verdict(
+                gate,
+                requested_verdict="needs work",
+                findings=list(perm),
+                primary_paths=("litellm/llms/provider_x/transformation.py", "litellm/llms/provider_x/extra_a.py", "litellm/llms/provider_x/extra_b.py"),
+            )
+            self.assertIn("transformation.py:10", bullets[0])
+
+        # 4. Non-clean primary-file coverage bounce: reading only minor_helper.py and submitting needs work bounces once for unread primary file
+        ctx_cov = review_agent.ReviewContext(
+            config=self.cfg,
+            store=self.store,
+            number=59003,
+            thread_id="t1",
+            snapshot=_snap(number=59003),
+            files=multi_files,
+            risk_map={"pr_type": [], "checks_required": []},
+            post_to_discord=False,
+        )
+        ctx_cov.model_read_paths.add("litellm/llms/provider_x/minor_helper.py")
+        bounce_nonclean = json.loads(review_agent.tool_submit_verdict(ctx_cov, {
+            "verdict": reviews.VERDICT_NEEDS_WORK,
+            "findings": [secondary_bug],
+        }))
+        self.assertIn("error", bounce_nonclean)
+        self.assertIn("litellm/llms/provider_x/transformation.py", bounce_nonclean.get("unread_primary_files", []))
+        self.assertEqual(ctx_cov.coverage_retry_count, 1)
+
+        # After reading the primary files and resubmitting, verdict is accepted with the primary defect ranked #1!
+        ctx_cov.model_read_paths.update({
+            "litellm/llms/provider_x/transformation.py",
+            "litellm/llms/provider_x/extra_a.py",
+            "litellm/llms/provider_x/extra_b.py",
+        })
+        accepted = json.loads(review_agent.tool_submit_verdict(ctx_cov, {
+            "verdict": reviews.VERDICT_NEEDS_WORK,
+            "findings": [secondary_bug, top_defect],
+        }))
+        self.assertEqual(accepted["verdict"], reviews.VERDICT_NEEDS_WORK)
+        self.assertIn("transformation.py:10", accepted["reasons"][0])
+
+    def test_v5_item3_skip_missing_kind_retry_in_budget_wrapup_and_utc_midnight_spend_settlement(self) -> None:
+        """Missing-kind retry is skipped during budget_forced_submit, and daily A/B spend settles against the UTC day actually spent."""
+        files = [
+            {"filename": "litellm/foo.py", "status": "modified", "patch": "@@ -10,3 +10,6 @@ def foo(x):\n+    return x + 1\n"},
+            {"filename": "tests/test_foo.py", "status": "modified", "patch": "@@ -1,2 +1,3 @@\n+def test_foo(): assert True\n"},
+        ]
+
+        # 1. budget_forced_submit skips missing-kind retry in BOTH note_finding and submit_verdict
+        ctx = review_agent.ReviewContext(
+            config=self.cfg,
+            store=self.store,
+            number=59010,
+            thread_id="t1",
+            snapshot=_snap(number=59010),
+            files=files,
+            post_to_discord=False,
+        )
+        ctx.model_read_paths.update({"litellm/foo.py", "tests/test_foo.py"})
+        ctx.budget_forced_submit = True
+        with self.assertLogs(level="WARNING") as logs:
+            note_res = json.loads(review_agent.tool_note_finding(ctx, {
+                "severity": "suggestion",
+                "path": "litellm/foo.py",
+                "line": 10,
+                "text": "Consider extracting this helper function for clarity.",
+            }))
+            sub_res = json.loads(review_agent.tool_submit_verdict(ctx, {
+                "verdict": reviews.VERDICT_NEEDS_WORK,
+                "findings": [{
+                    "severity": "suggestion",
+                    "path": "litellm/foo.py",
+                    "line": 10,
+                    "text": "Consider extracting this helper function for clarity.",
+                }],
+            }))
+        self.assertTrue(note_res.get("noted"))
+        self.assertEqual(ctx.missing_kind_note_retries, 0)
+        self.assertEqual(ctx.missing_kind_retries, 0)
+        self.assertEqual(sub_res["verdict"], reviews.VERDICT_LOOKS_GOOD)
+        self.assertTrue(any("budget_forced_submit=True" in m for m in logs.output))
+
+        # 2. A/B run crossing UTC midnight settles against actual spend UTC day and NEVER clobbers Day 2's tally
+        seeded = lesson_distiller.seed_candidate_lessons(self.store)
+        lesson_id = seeded[0]["id"]
+        cases = [
+            {
+                "id": f"mid{i:04d}" + ("c" * 56),
+                "messages": [{"role": "user", "content": f"Please review https://github.com/BerriAI/litellm/pull/{70000 + i}"}],
+                "expected": "Must: pass.",
+                "included": True,
+            }
+            for i in range(4)
+        ]
+        day1_start = datetime(2026, 12, 9, 23, 55, 0, tzinfo=UTC)
+        day2_time = datetime(2026, 12, 10, 0, 15, 0, tzinfo=UTC)
+        clock = {"now": day1_start}
+        review_calls = {"n": 0}
+
+        def fake_eval(_payload: dict) -> dict:
+            review_calls["n"] += 1
+            # First 4 reviews happen on Day 1 ($0.50 each = $2.00); after review 4, clock crosses UTC midnight
+            # AND suppose Day 2 already recorded $1.25 from another run!
+            if review_calls["n"] == 5:
+                clock["now"] = day2_time
+                lesson_ab_job._record_daily_ab_spend(
+                    self.store,
+                    day2_time,
+                    cost_usd=1.25,
+                    succeeded=True,
+                )
+            return {"passed": True, "cost_usd": 0.50}
+
+        res = lesson_ab_job.run_scheduled_lesson_ab(
+            self.cfg,
+            self.store,
+            lesson_id=lesson_id,
+            cases=cases,
+            eval_fn=fake_eval,
+            grader=lambda _c, r: bool(r.get("passed")),
+            eval_in_progress_fn=lambda: False,
+            trials=2,
+            min_cases=4,
+            max_cases=4,
+            now_fn=lambda: clock["now"],
+        )
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["skipped"])
+        # Total run: 16 reviews * $0.50 = $8.00 ($2.00 on Day 1, $6.00 on Day 2)
+        self.assertAlmostEqual(res["cost_usd"], 8.0, places=4)
+        self.assertAlmostEqual(res["report"]["spend_by_date"]["2026-12-09"], 2.0, places=4)
+        self.assertAlmostEqual(res["report"]["spend_by_date"]["2026-12-10"], 6.0, places=4)
+        # Day 2's tally MUST keep its prior $1.25 + Day 2's $6.00 = $7.25 (NOT overwritten by Day 1, NOT inflated by Day 1's $2.00!)
+        day2_spend = lesson_ab_job.get_daily_ab_spend(self.store, now=day2_time)
+        self.assertEqual(day2_spend["date"], "2026-12-10")
+        self.assertAlmostEqual(day2_spend["total_usd"], 7.25, places=4)
+        self.assertEqual(day2_spend["reserved_usd"], 0.0)
+
+        # Direct older-day call must NEVER clobber a newer stored UTC day
+        after_stale = lesson_ab_job._record_daily_ab_spend(
+            self.store,
+            day1_start,
+            cost_usd=3.00,
+            succeeded=True,
+        )
+        self.assertEqual(after_stale["date"], "2026-12-10")
+        self.assertAlmostEqual(after_stale["total_usd"], 7.25, places=4)
+
+
 if __name__ == "__main__":
     unittest.main()
