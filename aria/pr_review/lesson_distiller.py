@@ -877,25 +877,87 @@ def _is_human_author(login: str) -> bool:
     return _BOT_AUTHOR_RE.search(clean) is None
 
 
-def _extract_outcome_confirming_author(row: Mapping[str, Any], raw_expected: str) -> str:
+def _configured_maintainers(config=None) -> set[str]:
+    names: set[str] = set()
+    for attr in ("maintainer_logins", "maintainer_github_logins", "staff_github_logins"):
+        for item in getattr(config, attr, None) or ():
+            clean = str(item or "").strip().lower()
+            if clean:
+                names.add(clean)
+    for env_key in ("MAINTAINER_GITHUB_LOGINS", "MAINTAINER_LOGINS", "STAFF_GITHUB_LOGINS"):
+        raw = os.environ.get(env_key, "")
+        for part in raw.split(","):
+            clean = part.strip().lower()
+            if clean:
+                names.add(clean)
+    return names
+
+
+def is_maintainer_login(login: str, *, config=None, pr_author: str = "") -> bool:
+    """True when ``login`` is an allowlisted maintainer/staff reviewer (not a bot, not the PR author)."""
+    clean = (login or "").strip()
+    if not _is_human_author(clean):
+        return False
+    low = clean.lower()
+    if pr_author and low == pr_author.strip().lower():
+        return False
+    maintainers = _configured_maintainers(config)
+    if low in maintainers:
+        return True
+    if low.endswith("-berri") and len(low) > len("-berri"):
+        return True
+    return False
+
+
+_PR_AUTHOR_IN_TEXT_RE = re.compile(r"(?i)\bauthor:\s*@?([A-Za-z0-9][A-Za-z0-9_-]{0,38})\b")
+
+
+def _extract_pr_author(row: Mapping[str, Any], case: Mapping[str, Any], parsed_input: dict | None) -> str:
+    for candidate in (
+        row.get("pr_author"),
+        case.get("pr_author"),
+        (parsed_input or {}).get("author_login"),
+        (parsed_input or {}).get("pr_author"),
+    ):
+        clean = str(candidate or "").strip().lstrip("@")
+        if clean:
+            return clean
+    messages = case.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if isinstance(msg, Mapping) and isinstance(msg.get("content"), str):
+                m = _PR_AUTHOR_IN_TEXT_RE.search(msg["content"])
+                if m:
+                    return m.group(1).strip()
+    return ""
+
+
+def _extract_outcome_confirming_author(
+    row: Mapping[str, Any],
+    raw_expected: str,
+    *,
+    config=None,
+    pr_author: str = "",
+) -> str:
     direct = str(row.get("maintainer") or "").strip()
-    if _is_human_author(direct):
+    if is_maintainer_login(direct, config=config, pr_author=pr_author):
         return direct
     for pattern in _OUTCOME_HUMAN_AUTHOR_PATTERNS:
         m = pattern.search(raw_expected or "")
         if m:
             candidate = m.group(1).strip()
-            if _is_human_author(candidate):
+            if is_maintainer_login(candidate, config=config, pr_author=pr_author):
                 return candidate
     return ""
 
 
-def signal_from_queue_row(row: Mapping[str, Any]) -> dict | None:
+def signal_from_queue_row(row: Mapping[str, Any], *, config=None) -> dict | None:
     """Adapt one ``feedback_queue`` row into a human distillation signal, or return None.
 
-    Maps maintainer feedback sources AND human-confirmed ``outcome-auto`` rows (where
-    a real non-bot human reviewer confirmed/disputed/identified an issue). Never maps
-    unconfirmed merge-only outcomes, bot-only comments, or unlabelled ``tr-*`` traces.
+    Maps maintainer feedback sources AND maintainer-confirmed ``outcome-auto`` rows (where
+    a verified maintainer — excluding bots, outside commenters, and the PR author — confirmed,
+    disputed, or identified a missed issue). Never maps contributor_fixes, unconfirmed
+    merge-only outcomes, bot-only comments, or unlabelled ``tr-*`` traces.
     """
     if not isinstance(row, Mapping):
         return None
@@ -921,7 +983,20 @@ def signal_from_queue_row(row: Mapping[str, Any]) -> dict | None:
     if case_id.lower().startswith("tr-"):
         return None
 
+    raw_input = case.get("input")
+    parsed_input: dict | None = None
+    if isinstance(raw_input, dict):
+        parsed_input = raw_input
+    elif isinstance(raw_input, str) and raw_input.strip().startswith("{"):
+        try:
+            maybe = json.loads(raw_input)
+            if isinstance(maybe, dict):
+                parsed_input = maybe
+        except ValueError:
+            parsed_input = None
+
     raw_expected = str(case.get("expected") or row.get("expected") or "")
+    pr_author = _extract_pr_author(row, case, parsed_input)
     author = ""
     text = ""
     confirmed_by_human = False
@@ -937,8 +1012,10 @@ def signal_from_queue_row(row: Mapping[str, Any]) -> dict | None:
         allowed_labels = _HUMAN_CONFIRMED_OUTCOME_LABELS.get(outcome_val)
         if not allowed_labels or label_val not in allowed_labels:
             return None
-        author = _extract_outcome_confirming_author(row, raw_expected)
-        if not _is_human_author(author):
+        author = _extract_outcome_confirming_author(
+            row, raw_expected, config=config, pr_author=pr_author,
+        )
+        if not is_maintainer_login(author, config=config, pr_author=pr_author):
             return None
         mapped_source = "human_confirmed_eval"
         confirmed_by_human = True
@@ -965,18 +1042,6 @@ def signal_from_queue_row(row: Mapping[str, Any]) -> dict | None:
             if header_match:
                 author = header_match.group(1).strip()
         text = _FEEDBACK_HEADER_STRIP_RE.sub("", raw_expected).strip()
-
-    raw_input = case.get("input")
-    parsed_input: dict | None = None
-    if isinstance(raw_input, dict):
-        parsed_input = raw_input
-    elif isinstance(raw_input, str) and raw_input.strip().startswith("{"):
-        try:
-            maybe = json.loads(raw_input)
-            if isinstance(maybe, dict):
-                parsed_input = maybe
-        except ValueError:
-            parsed_input = None
 
     repo = str((parsed_input or {}).get("repository") or row.get("repository") or "BerriAI/litellm").strip()
     pr_num_raw = row.get("pr_number")
@@ -1033,6 +1098,7 @@ def record_pending_lesson_signals(
     store,
     rows: Sequence[Mapping[str, Any]],
     *,
+    config=None,
     now: datetime | None = None,
 ) -> int:
     """Convert ``feedback_queue`` rows into human signals and buffer them before queue deletion."""
@@ -1044,7 +1110,7 @@ def record_pending_lesson_signals(
 
     added = 0
     for row in rows:
-        sig = signal_from_queue_row(row)
+        sig = signal_from_queue_row(row, config=config)
         if sig is None:
             continue
         ref = str(sig.get("ref") or sig.get("case_id") or "").strip()
@@ -1228,7 +1294,7 @@ def backfill_historical_lesson_signals(
         except Exception as err:
             log.warning("Lesson signal backfill could not read Lens aria-train dataset: %s", err)
 
-    added = record_pending_lesson_signals(store, candidate_rows, now=moment)
+    added = record_pending_lesson_signals(store, candidate_rows, config=config, now=moment)
     total_pending = len([
         s for s in _load_json_list_state(store, _LESSONS_PENDING_SIGNALS_KEY) if isinstance(s, dict)
     ])
@@ -1307,7 +1373,7 @@ def run_lesson_cycle(
     except Exception:
         queue_rows = []
     for row in queue_rows:
-        sig = signal_from_queue_row(row)
+        sig = signal_from_queue_row(row, config=config)
         if sig is None:
             continue
         ref = str(sig.get("ref") or sig.get("case_id") or "").strip()

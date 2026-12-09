@@ -24,7 +24,7 @@ from aria.core.interactions import (
 )
 from aria.engagement.poller import poll_once, preview_roundup
 from aria.integrations.pr_board import sync_pr_board
-from aria.pr_review.lesson_ab_job import LESSON_SLASH_COMMANDS, run_scheduled_lesson_ab
+from aria.pr_review.lesson_ab_job import LESSON_SLASH_COMMANDS, launch_scheduled_lesson_ab_background
 from aria.pr_review.lesson_distiller import (
     lessons_enabled,
     log_weekly_lesson_digest_if_due,
@@ -503,7 +503,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
             try:
                 if is_lens_feedback_configured():
                     poll_github_maintainer_feedback(config, store)
-                    flush_feedback_queue(store)
+                    flush_feedback_queue(store, config=config)
             except Exception:
                 logging.exception("PR review feedback poll/flush failed")
             try:
@@ -511,9 +511,9 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
             except Exception:
                 logging.exception("PR review lesson distillation cycle failed")
             try:
-                run_scheduled_lesson_ab(config, store)
+                launch_scheduled_lesson_ab_background(config, store)
             except Exception:
-                logging.exception("PR review scheduled lesson A/B job failed")
+                logging.exception("PR review scheduled lesson A/B launch failed")
             try:
                 log_weekly_lesson_digest_if_due(store)
             except Exception:

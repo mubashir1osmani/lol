@@ -1168,9 +1168,17 @@ def poll_review_outcomes(
         if evaluation.case is not None and str(evaluation.case.get("expected") or "").strip():
             case = evaluation.case
             confirming_human = ""
+            pr_author = str(((pull.get("user") or {}) if isinstance(pull, dict) else {}).get("login") or "").strip()
             if decision.outcome in {OUTCOME_HUMAN_CONFIRMED, OUTCOME_HUMAN_MISSED_ISSUE, OUTCOME_HUMAN_DISPUTED}:
+                from aria.pr_review.lesson_distiller import is_maintainer_login
+
                 for ev in decision.evidence or ():
-                    if ev.source != "contributor_commit" and ev.author and not is_bot_user({"login": ev.author}):
+                    if (
+                        ev.source != "contributor_commit"
+                        and ev.author
+                        and not is_bot_user({"login": ev.author})
+                        and is_maintainer_login(ev.author, config=config, pr_author=pr_author)
+                    ):
                         confirming_human = ev.author
                         break
             store.enqueue_feedback_case(
@@ -1225,7 +1233,7 @@ def poll_review_outcomes(
                 )
 
     if flush and is_lens_feedback_configured():
-        result = flush_feedback_queue(store)
+        result = flush_feedback_queue(store, config=config)
         summary["flush"] = {k: result.get(k) for k in ("ok", "flushed", "added", "revision", "remaining", "reason")}
     summary["counts"] = store.review_outcome_counts(repository)
     if summary["checked"] or summary.get("flush", {}).get("flushed"):

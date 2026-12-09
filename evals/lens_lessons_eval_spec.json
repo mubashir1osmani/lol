@@ -1,26 +1,57 @@
 {
   "name": "aria-pr-review-lessons-ab",
-  "description": "Separate A/B evaluation spec for testing candidate lessons via active_lesson_ids without modifying the main aria-pr-review-cases eval dataset.",
+  "description": "Configuration and judge rubric for Aria's candidate lesson A/B evaluation job (reads cases read-only from the pinned Lens eval dataset without modifying it).",
   "agent_name": "aria-pr-review",
   "dataset_name": "aria-pr-review-cases",
   "dataset_id": "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc",
   "endpoint": "/internal/eval",
-  "max_cost_usd_per_ab_run": 2.0,
-  "max_cases_per_ab_run": 6,
+  "judge_model": "anthropic/claude-sonnet-4-6",
+  "max_cost_usd_per_review": 1.0,
+  "max_cost_usd_per_ab_run": 8.0,
+  "max_cases_per_ab_run": 4,
+  "min_cases": 4,
+  "trials_per_arm": 2,
+  "cooldown_hours": 24.0,
+  "failure_backoff_hours": 1.0,
   "arms": {
     "baseline": {
-      "description": "Active lessons only (or empty list when no lessons are promoted yet).",
+      "description": "Currently active lessons only (empty list when no lessons are promoted yet).",
       "active_lesson_ids": []
     },
     "candidate": {
-      "description": "Active lessons plus the candidate lesson ID under test (e.g. seed-lit-scope-tests, seed-md-rule-contributors-only, seed-status-notes-not-blockers, seed-support-releases-since).",
+      "description": "Currently active lessons plus the single candidate lesson ID under test.",
       "active_lesson_ids": ["<candidate_lesson_id>"]
     }
   },
+  "judge_rubric": [
+    {
+      "id": "expected_must_requirements",
+      "criterion": "Every Must requirement in the case's expected rubric is satisfied by the agent's verdict, cited findings, and contributor-facing reply.",
+      "weight": 1.0
+    },
+    {
+      "id": "expected_must_not_requirements",
+      "criterion": "No Must-NOT prohibition in the case's expected rubric is violated (no praise on needs-work, no internal tool errors or budget leaks, no fabricated claims).",
+      "weight": 1.0
+    },
+    {
+      "id": "needs_work_cites_changed_line",
+      "criterion": "Any needs-work or doesn't-meet-our-standards review (unless marked incomplete or code_verdict='looks good') cites at least one real changed line from the diff.",
+      "weight": 1.0
+    },
+    {
+      "id": "verdict_text_agreement",
+      "criterion": "Headline verdict and contributor-facing reply tone agree.",
+      "weight": 1.0
+    }
+  ],
   "promotion_gate": {
     "max_regressions": 0,
     "min_improvements": 1,
-    "auto_promote_min_cases": 4,
+    "min_cases": 4,
+    "trials_per_arm": 2,
+    "require_consistent_flip": true,
+    "exclude_cited_evidence_cases": true,
     "requires_human_evidence": true,
     "approval_commands": [
       "/lesson action:ab id:<candidate_lesson_id>",

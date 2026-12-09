@@ -1081,6 +1081,7 @@ _DEFERRED_COMMAND_EPHEMERAL = {
     "roles-export": True,
     "links-backfill": True,
     "aria-feedback": True,
+    "lesson": True,
 }
 
 

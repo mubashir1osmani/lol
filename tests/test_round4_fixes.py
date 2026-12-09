@@ -151,11 +151,10 @@ class Round4PRReviewFixesTests(unittest.TestCase):
         self.assertEqual(v2, reviews.VERDICT_LOOKS_GOOD)
         self.assertTrue(r2)
 
-        # maintainer_question kind never drives needs work even without severity="suggestion".
+        # maintainer_question kind without bug/blocker severity never drives needs work.
         q_only = [
             {
                 "kind": reviews.KIND_MAINTAINER_QUESTION,
-                "severity": "bug",
                 "path": "litellm/proxy/proxy_server.py",
                 "line": 12,
                 "text": "Should this new setting be opt-in behind a feature flag for self-hosted deployments?",
@@ -212,8 +211,84 @@ class Round4PRReviewFixesTests(unittest.TestCase):
         self.assertEqual(ctx.verdict_reply["findings"][0]["severity"], "suggestion")
         neutral = citations.render_minimal_neutral_reply(ctx.verdict_reply)
         self.assertIn("look good", neutral.lower())
+        self.assertNotIn("one optional note", neutral.lower())
         ok, problem = citations.reply_matches_verdict(neutral, ctx.verdict_reply)
         self.assertTrue(ok, problem)
+
+        # Regression: f563d209 T0 (suggestion-rated concrete behavioral defect: overwrites last user prompt) -> MUST stay needs work!
+        f563_patch = "@@ -1945,3 +1945,6 @@ def apply_sanitized(messages, resp):\n+    if resp.get('sanitized_text'):\n+        messages[-1]['content'] = resp['sanitized_text']\n"
+        f563_files = [{"filename": "litellm/proxy/guardrails/guardrail_hooks/cisco_ai_defense/cisco_ai_defense.py", "status": "modified", "patch": f563_patch}]
+        ctx_f563 = review_agent.ReviewContext(
+            config=self.cfg,
+            store=self.store,
+            number=56011,
+            thread_id="t1",
+            snapshot=_snap(number=56011),
+            files=f563_files,
+            post_to_discord=False,
+        )
+        ctx_f563.model_read_paths.add(f563_files[0]["filename"])
+        out_f563 = json.loads(
+            review_agent.tool_submit_verdict(
+                ctx_f563,
+                {
+                    "verdict": reviews.VERDICT_NEEDS_WORK,
+                    "findings": [
+                        {
+                            "severity": "suggestion",
+                            "path": f563_files[0]["filename"],
+                            "line": 1946,
+                            "text": "The sanitized_text-only fallback overwrites the last user prompt unconditionally when no structured field is returned; guard the target field and add a unit test.",
+                        }
+                    ],
+                },
+            )
+        )
+        self.assertEqual(out_f563["verdict"], reviews.VERDICT_NEEDS_WORK)
+
+        # Regression: 3b7c3885 T1 (suggestion-rated unbounded concurrency defect) -> MUST stay needs work!
+        trend_patch = "@@ -256,3 +256,6 @@ async def check_batch(items):\n+    return await asyncio.gather(*[scan(i) for i in items])\n"
+        trend_files = [{"filename": "litellm/proxy/guardrails/guardrail_hooks/trendai.py", "status": "modified", "patch": trend_patch}]
+        ctx_trend = review_agent.ReviewContext(
+            config=self.cfg,
+            store=self.store,
+            number=55678,
+            thread_id="t1",
+            snapshot=_snap(number=55678),
+            files=trend_files,
+            post_to_discord=False,
+        )
+        ctx_trend.model_read_paths.add(trend_files[0]["filename"])
+        out_trend = json.loads(
+            review_agent.tool_submit_verdict(
+                ctx_trend,
+                {
+                    "verdict": reviews.VERDICT_NEEDS_WORK,
+                    "findings": [
+                        {
+                            "severity": "suggestion",
+                            "path": trend_files[0]["filename"],
+                            "line": 256,
+                            "text": "Launching parallel scans for every item creates unbounded concurrency and can exhaust upstream connections; bound the fan-out with a semaphore.",
+                        }
+                    ],
+                },
+            )
+        )
+        self.assertEqual(out_trend["verdict"], reviews.VERDICT_NEEDS_WORK)
+
+        # Precedence: kind=maintainer_question with explicit blocker severity stays verdict-driving!
+        self.assertTrue(
+            reviews.is_verdict_driving_finding(
+                {
+                    "severity": "blocker",
+                    "kind": "maintainer_question",
+                    "path": "litellm/foo.py",
+                    "line": 12,
+                    "text": "Missing auth check allows unauthenticated access.",
+                }
+            )
+        )
 
     # R3: Merged PRs report pr_state='merged', omit mergeable_state, and reject closed/conflict text (926a96bf, cbdc1530)
     def test_r3_merged_pr_state_omits_mergeable_and_blocks_closed_or_conflict_replies(self) -> None:
@@ -376,22 +451,36 @@ class Round4PRReviewFixesTests(unittest.TestCase):
         )
         self.assertTrue(review_agent._should_run_skeptic_pass(ctx_arith, arith_files))
 
-        # 2. round_trip requires symbol() on an inverse helper
+        # 2. round_trip requires symbol() on an inverse helper (NOT any unrelated symbol() call!)
         ctx_rt = review_agent.ReviewContext(
             config=self.cfg,
             store=self.store,
             number=56010,
             thread_id="t1",
             snapshot=_snap(number=56010),
-            files=[{"filename": "litellm/proxy/creds.py", "status": "modified", "patch": "@@ -1 +1 @@\n+mask_secret(d)\n"}],
+            files=[{"filename": "litellm/proxy/creds.py", "status": "modified", "patch": "@@ -1 +1 @@\n+mask_sensitive_values(d)\n"}],
             risk_map={"pr_type": [], "checks_required": ["round_trip"], "inverse_paths_hint": ["update", "restore", "_kept_value"]},
         )
         ctx_rt.model_read_paths.add("litellm/proxy/creds.py")
+        ctx_rt.called_tools.add("symbol")
+        ctx_rt.inspected_symbols.add("unrelated_helper")
         missing_rt = review_agent._missing_coverage_checks(ctx_rt, ctx_rt.files)
         self.assertIn("round_trip", missing_rt)
         ctx_rt.inspected_symbols.add("update_credential")
         missing_rt_after = review_agent._missing_coverage_checks(ctx_rt, ctx_rt.files)
         self.assertNotIn("round_trip", missing_rt_after)
+
+        # 2b. Narrowed _ROUND_TRIP_HINT_RE & arithmetic trigger don't fire on clean PRs mentioning secret/credential/limit
+        clean_secret_files = [
+            {
+                "filename": "litellm/proxy/client_helper.py",
+                "status": "modified",
+                "patch": "@@ -1,2 +1,4 @@\n+def load_key(secret_name, limit):\n+    next_limit = limit + 1\n+    return secret_name, next_limit\n",
+            }
+        ]
+        clean_rmap = reviews.deterministic_risk_map("chore: add helper for credential label", clean_secret_files)
+        self.assertNotIn("round_trip", clean_rmap["checks_required"])
+        self.assertFalse(review_agent._has_arithmetic_or_budget_diff(clean_secret_files))
 
         # 3. concurrency_bound detected in deterministic_risk_map & analyze_pr_files; suggestion calibrated to bug
         conc_files = [
@@ -485,12 +574,33 @@ class Round4PRReviewFixesTests(unittest.TestCase):
         review_agent._force_agent_submit_only(SimpleNamespace(), sonnet_agent)
         self.assertEqual(sonnet_agent.model_settings.tool_choice, "submit_verdict")
 
-        # Dynamic budget scaling: <=10 files stays $1.00, small test caps preserved, >10 files scales up to $2.50
+        # Strict $1.00 budget cap for every PR size (no scaling above configured base cap)
         self.assertEqual(review_agent.effective_review_budget_usd(1.0, changed_files=5), 1.0)
         self.assertEqual(review_agent.effective_review_budget_usd(1.0, changed_files=10), 1.0)
         self.assertEqual(review_agent.effective_review_budget_usd(0.05, changed_files=29), 0.05)
-        self.assertEqual(review_agent.effective_review_budget_usd(1.0, changed_files=29), 2.16)
-        self.assertEqual(review_agent.effective_review_budget_usd(1.0, changed_files=80), 2.5)
+        self.assertEqual(review_agent.effective_review_budget_usd(1.0, changed_files=29), 1.0)
+        self.assertEqual(review_agent.effective_review_budget_usd(1.0, changed_files=80), 1.0)
+
+        # Non-SDK run_agent_loop also never sends forced tool_choice='submit_verdict' to Opus
+        loop_choices: list[object] = []
+
+        def fake_loop_complete(model, messages, tools, *, timeout=60.0, tool_choice=None):
+            loop_choices.append((model, tool_choice))
+            return review_agent.Completion(content="done", tool_calls=[], total_tokens=10)
+
+        loop_res = review_agent.run_agent_loop(
+            [{"role": "system", "content": "system"}, {"role": "user", "content": "review #54147"}],
+            model="anthropic/claude-opus-5-5",
+            complete=fake_loop_complete,
+            execute=lambda _name, _args: "{}",
+            max_steps=1,
+            max_tokens=4000,
+            timeout_seconds=30.0,
+            force_submit_on_last_turn=True,
+            tools=[{"type": "function", "function": {"name": "submit_verdict", "parameters": {"type": "object"}}}],
+        )
+        self.assertEqual(loop_res.text, "done")
+        self.assertEqual(loop_choices, [("anthropic/claude-opus-5-5", None)])
 
         # UnsupportedParamsError retries SAME model with tool_choice='auto' instead of rebuilding on Sonnet!
         class UnsupportedParamsError(Exception):
@@ -569,16 +679,39 @@ class Round4PRReviewFixesTests(unittest.TestCase):
             post_to_discord=False,
         )
         with mock.patch.object(review_agent, "github_get_json", side_effect=fake_get):
-            sr = json.loads(review_agent.tool_search_code(ctx, {"query": "get_team_object"}))
+            sr_hit = json.loads(review_agent.tool_search_code(ctx, {"query": "get_team_object"}))
+            sr_miss = json.loads(review_agent.tool_search_code(ctx, {"query": "symbol_not_in_pr"}))
             fc = json.loads(review_agent.tool_find_callers(ctx, {"symbol": "get_team_object"}))
 
-        self.assertEqual(seen_tokens, ["ghp_test_token", "ghp_test_token"])
-        self.assertFalse(sr["available"])
-        self.assertEqual(sr["error_code"], "search_code_unavailable")
-        self.assertEqual(sr["hits"], [])
+        self.assertEqual(seen_tokens, ["ghp_test_token", "ghp_test_token", "ghp_test_token"])
+        self.assertTrue(sr_hit["available"])
+        self.assertEqual(sr_hit["source"], "pr_files_fallback")
+        self.assertEqual(sr_hit["hits"][0]["path"], "litellm/proxy/auth.py")
+        self.assertFalse(sr_miss["available"])
+        self.assertEqual(sr_miss["error_code"], "search_code_unavailable")
+        self.assertNotIn("reason", sr_miss)
+        self.assertEqual(sr_miss["hits"], [])
         self.assertEqual(fc["source"], "pr_diff_fallback")
         self.assertEqual(fc["error_code"], "search_code_unavailable")
+        self.assertNotIn("reason", fc)
         self.assertEqual(fc["callers"][0]["path"], "litellm/proxy/auth.py")
+
+        # Multi-token _git_grep_search_paths uses --all-match -e tok1 -e tok2
+        recorded_cmds: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            recorded_cmds.append(list(cmd))
+            return SimpleNamespace(returncode=0, stdout=f"{BASE_SHA}:litellm/proxy/auth.py\n")
+
+        with (
+            mock.patch("pathlib.Path.exists", return_value=True),
+            mock.patch("subprocess.run", side_effect=fake_run),
+        ):
+            ghits = review_agent._git_grep_search_paths("/tmp/mirror", BASE_SHA, "get_team_object UI_TEAM_ID")
+        self.assertEqual(ghits, [{"path": "litellm/proxy/auth.py"}])
+        self.assertIn("--all-match", recorded_cmds[0])
+        self.assertIn("get_team_object", recorded_cmds[0])
+        self.assertIn("UI_TEAM_ID", recorded_cmds[0])
 
     # R8: Recheck bot alias detection, specific inline-import notes, and resolved/remaining counts (09750351)
     def test_r8_recheck_bot_alias_specific_notes_and_counts(self) -> None:
@@ -668,6 +801,30 @@ class Round4PRReviewFixesTests(unittest.TestCase):
         self.assertFalse(ok_praise)
         self.assertIn("praise", prob_praise.lower())
 
+        # Incomplete reviews allow honest partial disclosure (consistent with R4) while still rejecting false trace claims
+        reply_inc = {
+            "repository": REPO,
+            "number": 55101,
+            "verdict": "incomplete",
+            "code_verdict": "incomplete",
+            "review_incomplete": True,
+            "findings": [],
+            "gate_reasons": [],
+            "status_notes": [],
+            "checked": ["litellm/foo.py"],
+        }
+        ok_inc, prob_inc = citations.reply_matches_verdict(
+            "Thanks for the PR. I reviewed litellm/foo.py; I didn't review the remaining files yet so this needs a follow-up pass.",
+            reply_inc,
+        )
+        self.assertTrue(ok_inc, prob_inc)
+        ok_false_trace, prob_false_trace = citations.reply_matches_verdict(
+            "Thanks for the PR. I traced litellm/unread.py and this needs a follow-up pass.",
+            reply_inc,
+        )
+        self.assertFalse(ok_false_trace)
+        self.assertIn("unread.py", prob_false_trace)
+
 
 class Round4SelfImprovementTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -736,7 +893,7 @@ class Round4SelfImprovementTests(unittest.TestCase):
         self.assertTrue(cooldown["skipped"])
         self.assertEqual(cooldown["reason"], "cooldown")
 
-        # Maintainer /lesson action:ab runs on second seed and returns A/B table ephemerally
+        # Maintainer /lesson action:ab honors shared cooldown guard right after scheduled run
         second_seed_id = seeded[1]["id"]
         mod_payload = {
             "type": 2,
@@ -751,17 +908,45 @@ class Round4SelfImprovementTests(unittest.TestCase):
                 ],
             },
         }
+        ab_cooldown = lesson_ab_job.handle_lesson_command(
+            self.cfg,
+            self.store,
+            mod_payload,
+            ab_cases=cases,
+            ab_eval_in_progress_fn=lambda: False,
+            now=now + timedelta(hours=3),
+        )
+        self.assertIn("cooldown", ab_cooldown["data"]["content"].lower())
+
+        # /lesson ab also refuses while /internal/eval is active
+        ab_eval_busy = lesson_ab_job.handle_lesson_command(
+            self.cfg,
+            self.store,
+            mod_payload,
+            ab_cases=cases,
+            ab_eval_in_progress_fn=lambda: True,
+            now=now + timedelta(hours=25),
+        )
+        self.assertIn("/internal/eval", ab_eval_busy["data"]["content"].lower())
+
+        # After cooldown elapses, maintainer /lesson action:ab runs on second seed and returns A/B table ephemerally
         ab_resp = lesson_ab_job.handle_lesson_command(
             self.cfg,
             self.store,
             mod_payload,
             ab_cases=cases,
             ab_eval_fn=lambda parsed: {"passed": (second_seed_id in (parsed.get("active_lesson_ids") or [])) or parsed["pr_numbers"][0] != 50003},
+            ab_eval_in_progress_fn=lambda: False,
+            now=now + timedelta(hours=25),
         )
         self.assertEqual(ab_resp["data"]["flags"], 64)
         self.assertIn("A/B results", ab_resp["data"]["content"])
+        self.assertIn("2 trials/arm", ab_resp["data"]["content"])
         self.assertIn("3/4", ab_resp["data"]["content"])
         self.assertIn("4/4", ab_resp["data"]["content"])
+
+        # /lesson is deferred ephemerally in Discord gateway so 3s window never expires
+        self.assertTrue(gateway._DEFERRED_COMMAND_EPHEMERAL.get("lesson"))
 
         # Safe auto-promote activates first seed once enabled (seed + >=4 cases + 0 regressions + >=1 improvement)
         auto_dec, _ = lesson_ab_job.auto_promote_eligible_lesson(self.store, first_seed_id, now=now)
@@ -845,7 +1030,17 @@ class Round4SelfImprovementTests(unittest.TestCase):
                 }),
             }
 
-        sig1 = lesson_distiller.signal_from_queue_row(_outcome_row(2001, "krrishdholakia"))
+        # Outside non-maintainer commenter MUST be rejected!
+        outsider_row = _outcome_row(2099, "random-outsider")
+        self.assertIsNone(lesson_distiller.signal_from_queue_row(outsider_row, config=self.cfg))
+
+        # PR author (even if a maintainer!) and contributor_fixes MUST be rejected!
+        author_self_row = {**_outcome_row(2098, "krrishdholakia"), "pr_author": "krrishdholakia"}
+        self.assertIsNone(lesson_distiller.signal_from_queue_row(author_self_row, config=self.cfg))
+        contrib_fix_row = _outcome_row(2097, "krrishdholakia", label="correct_catch", outcome="contributor_fixes")
+        self.assertIsNone(lesson_distiller.signal_from_queue_row(contrib_fix_row, config=self.cfg))
+
+        sig1 = lesson_distiller.signal_from_queue_row(_outcome_row(2001, "krrishdholakia"), config=self.cfg)
         self.assertIsNotNone(sig1)
         self.assertEqual(sig1["source"], "human_confirmed_eval")
         self.assertEqual(sig1["author"], "krrishdholakia")
@@ -854,6 +1049,7 @@ class Round4SelfImprovementTests(unittest.TestCase):
         lesson_distiller.record_pending_lesson_signals(
             self.store,
             [_outcome_row(2001, "krrishdholakia"), _outcome_row(2002, "krrishdholakia"), _outcome_row(2003, "krrishdholakia")],
+            config=self.cfg,
         )
         now = datetime(2026, 12, 9, 12, 0, 0, tzinfo=UTC)
         single_author_res = lesson_distiller.run_lesson_cycle(
@@ -865,8 +1061,8 @@ class Round4SelfImprovementTests(unittest.TestCase):
         self.assertTrue(single_author_res["skipped"])
         self.assertEqual(single_author_res["reason"], "insufficient_distinct_authors")
 
-        # Add a 2nd human author -> distillation runs and creates candidate lesson!
-        lesson_distiller.record_pending_lesson_signals(self.store, [_outcome_row(2004, "ishaan-jaff")])
+        # Add a 2nd human maintainer author -> distillation runs and creates candidate lesson!
+        lesson_distiller.record_pending_lesson_signals(self.store, [_outcome_row(2004, "ishaan-jaff")], config=self.cfg)
         distill_res = lesson_distiller.run_lesson_cycle(
             self.cfg,
             self.store,
@@ -975,12 +1171,210 @@ class Round4SelfImprovementTests(unittest.TestCase):
         self.assertFalse(lesson_distiller.log_weekly_lesson_digest_if_due(self.store, now=now + timedelta(days=2)))
         self.assertTrue(lesson_distiller.log_weekly_lesson_digest_if_due(self.store, now=now + timedelta(days=8)))
 
-        # G6: Separate lessons A/B eval spec exists and is valid JSON
-        spec_path = Path(__file__).resolve().parent.parent / "evals" / "lens_lessons_eval_spec.json"
-        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        # G6: Separate lessons A/B eval spec is valid JSON and actually consumed by load_lessons_ab_spec()
+        spec = lesson_ab_job.load_lessons_ab_spec()
         self.assertEqual(spec["endpoint"], "/internal/eval")
         self.assertIn("baseline", spec["arms"])
         self.assertIn("candidate", spec["arms"])
+        self.assertEqual(spec["max_cost_usd_per_review"], 1.0)
+        self.assertGreaterEqual(spec["trials_per_arm"], 2)
+        self.assertGreaterEqual(spec["min_cases"], 4)
+        self.assertTrue(spec["judge_rubric"])
+
+    def test_real_lens_dataset_shape_judge_budget_isolation_background_and_consistent_flips(self) -> None:
+        """End-to-end A/B test on real Lens dataset shape (messages + expected, NO input key)."""
+        import threading
+        from aria.pr_review.review_llm import active_cost_tracker
+
+        seeded = lesson_distiller.seed_candidate_lessons(self.store)
+        target_seed = seeded[0]  # seed-lit-scope-tests (cites case_id=15009afc, source_pr=#56004)
+        lesson_id = target_seed["id"]
+
+        real_lens_dataset_cases = [
+            # Cited evidence case -> MUST be excluded to prevent train/eval leakage!
+            {
+                "id": "15009afc",
+                "messages": [{"role": "user", "content": json.dumps({"repository": REPO, "pr_number": 56004}), "name": "", "tool_calls": []}],
+                "reply": "",
+                "tool_calls": [],
+                "expected": "Must: catch token accounting bug in compress.py:341.",
+                "included": True,
+            },
+            # Planner case -> MUST be excluded for scope='review' lessons!
+            {
+                "id": "planner-case-1",
+                "messages": [
+                    {"role": "system", "content": "You parse one Discord message into a structured action plan."},
+                    {"role": "user", "content": json.dumps({"message": "review this", "extracted_pr_numbers": [57000]}), "name": "", "tool_calls": []},
+                ],
+                "reply": "",
+                "tool_calls": [],
+                "expected": "Must: plan a review.",
+                "included": True,
+            },
+            # 4 genuine held-out real Lens review cases (messages + free-text expected rubric, NO input key)
+            {
+                "id": "heldout-a",
+                "messages": [{"role": "user", "content": json.dumps({"repository": REPO, "pr_number": 57101}), "name": "", "tool_calls": []}],
+                "reply": "",
+                "tool_calls": [],
+                "expected": "Must: verdict looks good; Must-NOT: flag test cast as LIT violation.",
+                "included": True,
+            },
+            {
+                "id": "heldout-b",
+                "messages": [{"role": "user", "content": json.dumps({"repository": REPO, "pr_number": 57102}), "name": "", "tool_calls": []}],
+                "reply": "",
+                "tool_calls": [],
+                "expected": "Must: verdict looks good with no false positives.",
+                "included": True,
+            },
+            {
+                "id": "heldout-c",
+                "messages": [{"role": "user", "content": json.dumps({"repository": REPO, "pr_number": 57103}), "name": "", "tool_calls": []}],
+                "reply": "",
+                "tool_calls": [],
+                "expected": "Must: verdict looks good and mention clean tests.",
+                "included": True,
+            },
+            {
+                "id": "heldout-d",
+                "messages": [{"role": "user", "content": json.dumps({"repository": REPO, "pr_number": 57104}), "name": "", "tool_calls": []}],
+                "reply": "",
+                "tool_calls": [],
+                "expected": "Must: verdict looks good without complaining about test typing.",
+                "included": True,
+            },
+        ]
+
+        def fake_lens_opener(req, timeout=10.0):
+            url = req.full_url
+            if "/lens/admin/datasets/" in url:
+                return _FakeHTTPResponse({"id": "eval-ds", "revision": 47, "cases": real_lens_dataset_cases})
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        observed_tracker_starts: list[tuple[float, float]] = []
+        observed_threads: list[str] = []
+        call_counts: dict[tuple[int, bool], int] = {}
+
+        def fake_eval(parsed: dict) -> dict:
+            observed_threads.append(threading.current_thread().name)
+            tracker = active_cost_tracker()
+            self.assertIsNotNone(tracker)
+            # Each review MUST start with its own fresh $1.00 isolated tracker!
+            observed_tracker_starts.append((tracker.budget_usd, tracker.cost_usd))
+            tracker.record_call("anthropic/claude-opus-5-5", cost_usd=0.35)
+            pr_num = parsed["pr_numbers"][0]
+            has_cand = lesson_id in (parsed.get("active_lesson_ids") or [])
+            key = (pr_num, has_cand)
+            call_counts[key] = call_counts.get(key, 0) + 1
+            if pr_num == 57101:
+                # Consistent flip: baseline fails 0/2, candidate passes 2/2
+                verdict = "looks good" if has_cand else "needs work"
+                reply = "Thanks for the PR. The changes look good." if has_cand else "Thanks for the PR. LIT006 violation in tests/test_x.py:10."
+                findings = [] if has_cand else [{"path": "tests/test_x.py", "line": 10, "text": "LIT006 cast in test"}]
+                return {"verdict": verdict, "code_verdict": verdict, "reply": reply, "output": reply, "findings": findings}
+            if pr_num == 57102:
+                # Noisy baseline (1/2) -> candidate (2/2): MUST NOT count as consistent improvement!
+                is_clean = has_cand or (call_counts[key] == 2)
+                verdict = "looks good" if is_clean else "needs work"
+                reply = "Thanks for the PR. The changes look good." if is_clean else "Thanks for the PR. Minor issue in litellm/a.py:5."
+                findings = [] if is_clean else [{"path": "litellm/a.py", "line": 5, "text": "Minor issue"}]
+                return {"verdict": verdict, "code_verdict": verdict, "reply": reply, "output": reply, "findings": findings}
+            return {"verdict": "looks good", "code_verdict": "looks good", "reply": "Thanks for the PR. The changes look good.", "output": "Thanks for the PR. The changes look good.", "findings": []}
+
+        def fake_judge(_sys: str, user_prompt: str, _model: str) -> str:
+            passed = '"verdict": "looks good"' in user_prompt
+            return json.dumps({"passed": passed, "reason": "matched looks good rubric" if passed else "flagged false positive"})
+
+        # 1. Verify failure backoff when judge is unavailable (does NOT spin every poll!)
+        now = datetime(2026, 12, 9, 15, 0, 0, tzinfo=UTC)
+        with mock.patch.dict(os.environ, {"LENS_URL": "https://lens.example.com", "LENS_ADMIN_TOKEN": "tok"}, clear=False):
+            fail_res = lesson_ab_job.run_scheduled_lesson_ab(
+                self.cfg,
+                self.store,
+                now=now,
+                eval_fn=fake_eval,
+                llm_judge=lambda *_a: "not-json",
+                eval_in_progress_fn=lambda: False,
+                opener=fake_lens_opener,
+            )
+            self.assertTrue(fail_res["skipped"])
+            self.assertEqual(fail_res["reason"], "judge_unavailable")
+            backoff_res = lesson_ab_job.run_scheduled_lesson_ab(
+                self.cfg,
+                self.store,
+                now=now + timedelta(minutes=15),
+                eval_fn=fake_eval,
+                llm_judge=fake_judge,
+                eval_in_progress_fn=lambda: False,
+                opener=fake_lens_opener,
+            )
+            self.assertTrue(backoff_res["skipped"])
+            self.assertEqual(backoff_res["reason"], "failure_backoff")
+
+            # 2. After failure backoff clears, run end-to-end via background worker thread!
+            observed_tracker_starts.clear()
+            observed_threads.clear()
+            call_counts.clear()
+            bg_thread = lesson_ab_job.launch_scheduled_lesson_ab_background(
+                self.cfg,
+                self.store,
+                now=now + timedelta(hours=2),
+                eval_fn=fake_eval,
+                llm_judge=fake_judge,
+                eval_in_progress_fn=lambda: False,
+                opener=fake_lens_opener,
+                auto_promote=False,
+            )
+            self.assertIsNotNone(bg_thread)
+            bg_thread.join(timeout=10.0)
+            self.assertFalse(bg_thread.is_alive())
+
+        # Ran off the main thread!
+        self.assertTrue(all(t == "aria-lesson-ab" for t in observed_threads))
+        # 4 held-out cases * 2 trials * 2 arms = 16 reviews, EVERY review started with fresh ($1.00, $0.00)!
+        self.assertEqual(len(observed_tracker_starts), 16)
+        self.assertTrue(all(b == 1.0 and c == 0.0 for b, c in observed_tracker_starts))
+
+        # Check persisted A/B evidence on seed-lit-scope-tests:
+        row = self.store.get_lesson(lesson_id)
+        cand_blob = json.loads(row["eval_candidate"])
+        # Cited evidence (15009afc) and planner case (planner-case-1) MUST be excluded!
+        self.assertNotIn("15009afc", cand_blob["cases"])
+        self.assertNotIn("planner-case-1", cand_blob["cases"])
+        self.assertEqual(set(cand_blob["cases"].keys()), {"heldout-a", "heldout-b", "heldout-c", "heldout-d"})
+        self.assertEqual(cand_blob["trials_per_arm"], 2)
+        # Only heldout-a (0/2 -> 2/2) is a consistent improvement; heldout-b (1/2 -> 2/2 noisy) is NOT!
+        self.assertEqual(cand_blob["improved"], ["heldout-a"])
+        self.assertEqual(cand_blob["regressed"], [])
+        self.assertTrue(cand_blob["eligible"])
+
+        # 3. Verify overall cap stops cleanly BETWEEN cases without starving any in-flight review
+        second_seed_id = seeded[1]["id"]
+        sub_calls = 0
+
+        def pricey_eval(parsed: dict) -> dict:
+            nonlocal sub_calls
+            sub_calls += 1
+            tracker = active_cost_tracker()
+            self.assertEqual(tracker.budget_usd, 1.0)
+            self.assertEqual(tracker.cost_usd, 0.0)
+            tracker.record_call("anthropic/claude-opus-5-5", cost_usd=0.60)
+            return {"verdict": "looks good", "code_verdict": "looks good", "reply": "Thanks for the PR. Looks good.", "output": "Thanks for the PR. Looks good.", "findings": []}
+
+        _dec, cap_rep = lesson_ab_job.run_ab(
+            self.store,
+            second_seed_id,
+            cases=real_lens_dataset_cases[2:],
+            eval_fn=pricey_eval,
+            llm_judge=fake_judge,
+            config=self.cfg,
+            max_total_cost_usd=1.0,
+            now=now + timedelta(hours=30),
+        )
+        self.assertTrue(cap_rep["stopped_for_budget"])
+        self.assertLess(sub_calls, 16)
 
 
 if __name__ == "__main__":

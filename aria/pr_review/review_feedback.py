@@ -907,6 +907,7 @@ def flush_feedback_queue(
     store: Store,
     *,
     limit: int = 50,
+    config=None,
     lens_url: str | None = None,
     admin_token: str | None = None,
     dataset_id: str | None = None,
@@ -969,7 +970,7 @@ def flush_feedback_queue(
         try:
             from aria.pr_review.lesson_distiller import record_pending_lesson_signals
 
-            record_pending_lesson_signals(store, valid_rows)
+            record_pending_lesson_signals(store, valid_rows, config=config)
         except Exception as err:
             log.warning("Could not buffer lesson signals before queue cleanup (%s)", _redact_live_env_secrets(str(err)))
         try:
