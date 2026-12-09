@@ -88,6 +88,25 @@ def is_eval_in_progress() -> bool:
     """True while any ``POST /internal/eval`` request is actively running."""
     with _EVAL_INFLIGHT_LOCK:
         return _ACTIVE_EVAL_REQUESTS > 0
+
+
+def _try_enter_external_eval() -> bool:
+    """Atomically enter an external ``/internal/eval`` slot unless a lesson A/B job is active."""
+    global _ACTIVE_EVAL_REQUESTS
+    from aria.pr_review import lesson_ab_job
+
+    with _EVAL_INFLIGHT_LOCK:
+        with lesson_ab_job._AB_IN_FLIGHT_LOCK:
+            if lesson_ab_job._AB_IN_FLIGHT:
+                return False
+            _ACTIVE_EVAL_REQUESTS += 1
+            return True
+
+
+def _exit_external_eval() -> None:
+    global _ACTIVE_EVAL_REQUESTS
+    with _EVAL_INFLIGHT_LOCK:
+        _ACTIVE_EVAL_REQUESTS = max(0, _ACTIVE_EVAL_REQUESTS - 1)
 _EVAL_INFLIGHT: dict[tuple[int, str], _InflightEval] = {}
 
 
@@ -1756,9 +1775,17 @@ def _handle_eval_request(
                     return 200, dict(cached)
             return 500, {"error": "eval request failed"}
 
-    global _ACTIVE_EVAL_REQUESTS
-    with _EVAL_INFLIGHT_LOCK:
-        _ACTIVE_EVAL_REQUESTS += 1
+    if not _try_enter_external_eval():
+        if owned and inflight is not None:
+            with _EVAL_INFLIGHT_LOCK:
+                for key in dedupe_keys:
+                    if _EVAL_INFLIGHT.get((store_scope, key)) is inflight:
+                        _EVAL_INFLIGHT.pop((store_scope, key), None)
+            inflight.event.set()
+        return 503, {
+            "error": "lesson_ab_in_progress",
+            "detail": "A lesson A/B evaluation is currently running; retry once it finishes.",
+        }
     try:
         import uuid
 
@@ -1806,6 +1833,7 @@ def _handle_eval_request(
         raise
     finally:
         with _EVAL_INFLIGHT_LOCK:
+            global _ACTIVE_EVAL_REQUESTS
             _ACTIVE_EVAL_REQUESTS = max(0, _ACTIVE_EVAL_REQUESTS - 1)
             if owned and inflight is not None:
                 for key in dedupe_keys:

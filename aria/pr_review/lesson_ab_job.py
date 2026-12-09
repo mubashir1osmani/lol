@@ -3,11 +3,11 @@
 Runs held-out subsets from the pinned Lens eval dataset (read-only GET, never mutating
 any dataset) through ``aria.core.internal_api.run_eval_request`` twice per trial
 (baseline vs baseline + candidate lesson via ``active_lesson_ids``), grades outputs
-with a Lens-mirroring rubric judge, persists A/B trial evidence on the candidate row
-with ``approved=False``, and promotes ONLY after explicit maintainer approval
-(``/lesson approve <id>``) or the opt-in zero-regression auto-promote gate.
+with a Lens-mirroring rubric judge via ``complete_litellm``, persists A/B trial evidence
+on the candidate row with ``approved=False``, and promotes ONLY after explicit maintainer
+approval (``/lesson approve <id>``) or the opt-in zero-regression auto-promote gate.
 
-Pure stdlib only at import time. Never posts to Discord channels or GitHub.
+Pure stdlib only at import time. Never posts to GitHub.
 """
 
 from __future__ import annotations
@@ -33,23 +33,58 @@ from aria.pr_review.lesson_distiller import (
     lessons_enabled,
     promote_candidate_lesson,
 )
-from aria.pr_review.reviews import discord_safe, parse_json_object_tolerant, redact_secrets
+from aria.pr_review.reviews import (
+    asks_for_review,
+    discord_safe,
+    parse_json_object_tolerant,
+    redact_secrets,
+    wants_recheck,
+)
 
 log = logging.getLogger(__name__)
 
 _EPHEMERAL = 64
 _LESSONS_LAST_AB_RUN_KEY = "lessons_last_ab_run"
 _LESSONS_LAST_AB_FAILURE_KEY = "lessons_last_ab_failure"
+_LESSONS_AB_FAILURE_STATE_KEY = "lessons_ab_failure_state"
+_LESSONS_DAILY_AB_SPEND_KEY = "lessons_ab_daily_spend"
+
 DEFAULT_LESSON_AB_INTERVAL_HOURS = 24.0
 DEFAULT_LESSON_AB_FAILURE_BACKOFF_HOURS = 1.0
+DEFAULT_LESSON_AB_MAX_FAILURE_BACKOFF_HOURS = 24.0
 DEFAULT_LESSON_AB_MAX_CASES = 4
 DEFAULT_LESSON_AB_MIN_CASES = 4
 DEFAULT_LESSON_AB_TRIALS = 2
 DEFAULT_LESSON_AB_MAX_COST_USD = 8.0
+DEFAULT_LESSON_AB_DAILY_MAX_COST_USD = 8.0
 DEFAULT_PER_REVIEW_BUDGET_USD = 1.0
 DEFAULT_AUTO_PROMOTE_MIN_CASES = 4
 _LESSONS_EVAL_SPEC_PATH = Path(__file__).resolve().parents[2] / "evals" / "lens_lessons_eval_spec.json"
 _PR_NUM_RE = re.compile(r"(?:#|pull/|pr\s*#?)(\d{2,7})\b", re.IGNORECASE)
+_GITHUB_PR_URL_RE = re.compile(r"https?://github\.com/[^/\s]+/[^/\s]+/pull/(\d{2,7})\b", re.IGNORECASE)
+_HEX_CASE_PREFIX_RE = re.compile(r"\b([0-9a-f]{8,64})\b", re.IGNORECASE)
+_REVIEW_REQUEST_TEXT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"pre-?review|review(?:\s+this|\s+my|\s+the)?\s+(?:pr|pull\s+request)"
+    r"|review\s+#?\d{2,7}"
+    r"|review\s+https?://github\.com/\S+/pull/\d+"
+    r"|can\s+(?:you|someone|aria)\s+(?:please\s+)?(?:pre-?)?review"
+    r"|please\s+(?:pre-?)?review"
+    r"|take\s+a\s+look\s+at\s+(?:this\s+|my\s+)?(?:pr|pull\s+request)"
+    r")\b"
+)
+_SUPPORT_QUESTION_TEXT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"is\s+(?:this|it|#?\d+)\s+fixed\s+in"
+    r"|which\s+(?:version|release)|what\s+(?:version|release)"
+    r"|when\s+(?:will|was)\s+(?:this|it)\s+released"
+    r"|how\s+do\s+i|how\s+can\s+i|how\s+to\s+configure"
+    r"|getting\s+an?\s+error\s+(?:in|with|on)\s+v?\d+\.\d+"
+    r")\b"
+)
+_REVIEW_EXPECTED_RUBRIC_RE = re.compile(
+    r"(?i)\b(?:looks\s+good|needs\s+work|doesn't\s+meet\s+our\s+standards|code_verdict|submit_verdict|pr\s+review)\b"
+)
 
 _AB_IN_FLIGHT_LOCK = threading.Lock()
 _AB_IN_FLIGHT = False
@@ -87,6 +122,10 @@ LESSON_SLASH_COMMANDS = [
 class JudgeUnavailableError(RuntimeError):
     """Raised when the Lens-mirroring LLM judge cannot execute (e.g. missing credentials)."""
 
+    def __init__(self, message: str, *, cost_usd: float = 0.0) -> None:
+        super().__init__(message)
+        self.cost_usd = max(0.0, float(cost_usd or 0.0))
+
 
 def is_lesson_ab_in_progress() -> bool:
     """True while a lesson A/B job (scheduled or /lesson ab) is currently running."""
@@ -94,13 +133,32 @@ def is_lesson_ab_in_progress() -> bool:
         return _AB_IN_FLIGHT
 
 
-def _try_acquire_ab_slot() -> bool:
+def _try_acquire_ab_slot(eval_in_progress_fn: Callable[[], bool] | None = None) -> str:
+    """Atomically acquire the A/B slot unless an external eval or another A/B is active.
+
+    Returns ``""`` when acquired, or ``"eval_in_progress"`` / ``"ab_in_progress"`` when busy.
+    Uses consistent lock ordering (``_EVAL_INFLIGHT_LOCK`` then ``_AB_IN_FLIGHT_LOCK``)
+    matching ``aria.core.internal_api._try_enter_external_eval``.
+    """
     global _AB_IN_FLIGHT
+    if eval_in_progress_fn is None:
+        from aria.core import internal_api
+
+        with internal_api._EVAL_INFLIGHT_LOCK:
+            with _AB_IN_FLIGHT_LOCK:
+                if internal_api._ACTIVE_EVAL_REQUESTS > 0:
+                    return "eval_in_progress"
+                if _AB_IN_FLIGHT:
+                    return "ab_in_progress"
+                _AB_IN_FLIGHT = True
+                return ""
+    if eval_in_progress_fn():
+        return "eval_in_progress"
     with _AB_IN_FLIGHT_LOCK:
         if _AB_IN_FLIGHT:
-            return False
+            return "ab_in_progress"
         _AB_IN_FLIGHT = True
-        return True
+        return ""
 
 
 def _release_ab_slot() -> None:
@@ -111,17 +169,21 @@ def _release_ab_slot() -> None:
 
 def load_lessons_ab_spec() -> dict[str, Any]:
     """Load configuration and judge rubric from ``evals/lens_lessons_eval_spec.json``."""
+    from aria.core.routing import FALLBACK_REVIEW_MODEL
+
     defaults: dict[str, Any] = {
         "dataset_id": "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc",
         "dataset_name": "aria-pr-review-cases",
-        "judge_model": "anthropic/claude-sonnet-4-6",
+        "judge_model": FALLBACK_REVIEW_MODEL,
         "max_cost_usd_per_review": DEFAULT_PER_REVIEW_BUDGET_USD,
         "max_cost_usd_per_ab_run": DEFAULT_LESSON_AB_MAX_COST_USD,
+        "max_daily_cost_usd": DEFAULT_LESSON_AB_DAILY_MAX_COST_USD,
         "max_cases_per_ab_run": DEFAULT_LESSON_AB_MAX_CASES,
         "min_cases": DEFAULT_LESSON_AB_MIN_CASES,
         "trials_per_arm": DEFAULT_LESSON_AB_TRIALS,
         "cooldown_hours": DEFAULT_LESSON_AB_INTERVAL_HOURS,
         "failure_backoff_hours": DEFAULT_LESSON_AB_FAILURE_BACKOFF_HOURS,
+        "max_failure_backoff_hours": DEFAULT_LESSON_AB_MAX_FAILURE_BACKOFF_HOURS,
         "judge_rubric": [],
     }
     if not _LESSONS_EVAL_SPEC_PATH.is_file():
@@ -157,10 +219,29 @@ def extract_case_eval_input(case: Mapping[str, Any]) -> Any:
     raise ValueError("case missing messages or input")
 
 
+def _case_user_text(case: Mapping[str, Any], parsed: Mapping[str, Any] | None = None) -> str:
+    parts: list[str] = []
+    if isinstance(parsed, Mapping):
+        for key in ("content", "question", "message", "text"):
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+    messages = case.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if isinstance(msg, Mapping) and str(msg.get("role") or "").lower() == "user":
+                val = msg.get("content")
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+    return "\n".join(parts)
+
+
 def _extract_case_pr_numbers(case: Mapping[str, Any], *, default_repository: str = "BerriAI/litellm") -> set[int]:
     from aria.core.internal_api import parse_eval_input
+    from aria.engagement.poller import extract_pr_numbers_ordered
 
     nums: set[int] = set()
+    parsed: dict[str, Any] | None = None
     try:
         raw_in = extract_case_eval_input(case)
         parsed = parse_eval_input(raw_in, default_repository=default_repository)
@@ -182,12 +263,29 @@ def _extract_case_pr_numbers(case: Mapping[str, Any], *, default_repository: str
                 nums.add(int(case[key]))
             except (TypeError, ValueError):
                 pass
+    text = _case_user_text(case, parsed)
+    if text:
+        try:
+            for p in extract_pr_numbers_ordered({"content": text}, default_repository, allow_shorthand=True):
+                nums.add(int(p))
+        except Exception:
+            pass
+        for m in _PR_NUM_RE.finditer(text):
+            try:
+                nums.add(int(m.group(1)))
+            except ValueError:
+                pass
     return nums
 
 
 def _infer_case_scope(case: Mapping[str, Any], *, default_repository: str = "BerriAI/litellm") -> str | None:
-    """Classify a Lens dataset case into ``review``, ``recheck``, ``support``, or ``planner``."""
+    """Classify a Lens dataset case into ``review``, ``recheck``, ``support``, or ``planner``.
+
+    Handles ``discord_message`` and plain-text cases accurately so PR review requests
+    posted as Discord messages are classified as ``review`` (or ``recheck``), never ``support``.
+    """
     from aria.core.internal_api import parse_eval_input
+    from aria.core.routing import obvious_skip
 
     try:
         raw_in = extract_case_eval_input(case)
@@ -199,15 +297,43 @@ def _infer_case_scope(case: Mapping[str, Any], *, default_repository: str = "Ber
         return "review"
     if mode == "recheck_step":
         return "recheck"
-    if mode in {"support", "support_answer", "discord_message"}:
-        return "support"
     if mode in {"planner", "thread_followup"}:
         return "planner"
+    if mode in {"support", "support_answer", "discord_message"}:
+        text = _case_user_text(case, parsed)
+        expected_text = str(case.get("expected") or "")
+        if wants_recheck(text):
+            return "recheck"
+        if asks_for_review(text) or _REVIEW_REQUEST_TEXT_RE.search(text):
+            return "review"
+        has_pr_url = bool(_GITHUB_PR_URL_RE.search(text))
+        is_support_q = bool(_SUPPORT_QUESTION_TEXT_RE.search(text))
+        if has_pr_url and not is_support_q:
+            return "review"
+        if mode == "discord_message":
+            if _REVIEW_EXPECTED_RUBRIC_RE.search(expected_text) and not is_support_q:
+                return "review"
+            if obvious_skip(text):
+                return None
+        return "support"
     return None
 
 
+def _case_id_matches_excluded(case_id: str, excl_ids: set[str]) -> bool:
+    """Return True if ``case_id`` matches any excluded ID exactly or by >=6-char hex/id prefix."""
+    cid = (case_id or "").strip().lower()
+    if not cid or not excl_ids:
+        return False
+    if cid in excl_ids:
+        return True
+    for excl in excl_ids:
+        if len(excl) >= 6 and (cid.startswith(excl) or excl.startswith(cid)):
+            return True
+    return False
+
+
 def _candidate_excluded_refs(candidate: Mapping[str, Any]) -> tuple[set[str], set[int]]:
-    """Collect all case IDs and PR numbers cited by a candidate lesson to prevent train/eval leakage."""
+    """Collect all case IDs (including short prefixes) and PR numbers cited by a candidate lesson."""
     case_ids: set[str] = set()
     pr_nums: set[int] = set()
 
@@ -220,14 +346,24 @@ def _candidate_excluded_refs(candidate: Mapping[str, Any]) -> tuple[set[str], se
                 pr_nums.add(int(m.group(1)))
             except ValueError:
                 pass
+        for m in _HEX_CASE_PREFIX_RE.finditer(text):
+            token = m.group(1).lower()
+            if not token.isdigit():
+                case_ids.add(token)
 
     _scan_text(candidate.get("source_pr"))
     for ev in candidate.get("evidence") or ():
         if not isinstance(ev, Mapping):
             continue
-        cid = str(ev.get("case_id") or "").strip().lower()
-        if cid:
-            case_ids.add(cid)
+        for key in ("case_id", "eval_case_id"):
+            cid = str(ev.get(key) or "").strip().lower()
+            if cid:
+                case_ids.add(cid)
+        if ev.get("pr_number"):
+            try:
+                pr_nums.add(int(ev["pr_number"]))
+            except (TypeError, ValueError):
+                pass
         _scan_text(ev.get("ref"))
         _scan_text(ev.get("source_pr"))
     return case_ids, pr_nums
@@ -286,17 +422,85 @@ _JUDGE_SYSTEM_PROMPT = (
     "Mark passed=true ONLY if the agent output satisfies EVERY Must requirement AND violates ZERO Must-NOT prohibitions.\n"
     "Return ONLY raw JSON (no markdown fences): {\"passed\": true|false, \"reason\": \"concise 1-sentence justification\"}."
 )
+_JUDGE_PREFLIGHT_SYSTEM = "Respond with raw JSON only: {\"ok\": true}"
+_JUDGE_PREFLIGHT_USER = "healthcheck"
 
 
 def _judge_model_for(config=None) -> str:
+    """Resolve a judge model ID the worker is known to accept.
+
+    Priority: ``LESSON_AB_JUDGE_MODEL`` env -> ``config.review_fallback_model`` ->
+    ``config.review_model`` -> ``evals/lens_lessons_eval_spec.json`` ``judge_model`` ->
+    ``FALLBACK_REVIEW_MODEL`` (``anthropic/claude-sonnet-5-5``).
+    """
+    from aria.core.routing import FALLBACK_REVIEW_MODEL
+
     env_model = os.environ.get("LESSON_AB_JUDGE_MODEL", "").strip()
     if env_model:
         return env_model
+    cfg_fallback = str(getattr(config, "review_fallback_model", "") or "").strip()
+    if cfg_fallback:
+        return cfg_fallback
+    cfg_review = str(getattr(config, "review_model", "") or "").strip()
+    if cfg_review:
+        return cfg_review
     spec = load_lessons_ab_spec()
     spec_model = str(spec.get("judge_model") or "").strip()
     if spec_model:
         return spec_model
-    return str(getattr(config, "review_model", "") or "anthropic/claude-sonnet-4-6").strip()
+    return FALLBACK_REVIEW_MODEL
+
+
+def verify_ab_judge_ready(
+    *,
+    config=None,
+    llm_complete: Callable[..., str] | None = None,
+) -> tuple[str, float]:
+    """Verify the LLM judge is usable ONCE before spending on any A/B review.
+
+    Checks credentials and ``litellm`` availability at $0.00 cost first, then performs
+    one minimal JSON preflight call through ``complete_litellm`` so invalid credentials
+    or unsupported model IDs abort before running any review.
+    """
+    judge_model = _judge_model_for(config)
+    if llm_complete is not None:
+        return judge_model, 0.0
+
+    from aria.pr_review.review_llm import complete_litellm, cost_tracking_scope
+    from aria.pr_review.review_planner import _has_model_credentials
+
+    if not _has_model_credentials(judge_model):
+        raise JudgeUnavailableError(f"missing credentials for judge model {judge_model}", cost_usd=0.0)
+    try:
+        import litellm  # noqa: F401
+    except ImportError as err:
+        raise JudgeUnavailableError("litellm is not installed", cost_usd=0.0) from err
+
+    preflight_cost = 0.0
+    try:
+        with cost_tracking_scope(0.05, reuse_existing=False) as j_tracker:
+            raw_reply = complete_litellm(
+                judge_model,
+                [
+                    {"role": "system", "content": _JUDGE_PREFLIGHT_SYSTEM},
+                    {"role": "user", "content": _JUDGE_PREFLIGHT_USER},
+                ],
+                max_tokens=24,
+                timeout=20.0,
+                temperature=0.0,
+                enable_prompt_caching=False,
+            )
+            preflight_cost = float(j_tracker.cost_usd)
+    except Exception as err:
+        raise JudgeUnavailableError(f"judge preflight failed for {judge_model}: {err}", cost_usd=preflight_cost) from err
+
+    parsed = parse_json_object_tolerant(str(raw_reply or ""))
+    if not isinstance(parsed, dict):
+        raise JudgeUnavailableError(
+            f"judge preflight returned unparseable JSON for {judge_model}",
+            cost_usd=preflight_cost,
+        )
+    return judge_model, round(preflight_cost, 6)
 
 
 def judge_ab_result(
@@ -311,8 +515,8 @@ def judge_ab_result(
     - Synthetic fixture cases with ``expected_verdict`` or ``expected_contains`` (and no free-text
       ``expected`` rubric) are graded deterministically.
     - Real Lens dataset cases with free-text ``expected`` rubrics run deterministic Lens checks
-      followed by a rubric-evaluating LLM judge. Raises ``JudgeUnavailableError`` if the LLM
-      judge cannot run so A/B aborts cleanly rather than recording bogus 0/N scores.
+      followed by a rubric-evaluating LLM judge called through ``complete_litellm(model, messages, ...)``.
+      Raises ``JudgeUnavailableError`` if the LLM judge cannot run so A/B aborts cleanly.
     """
     expected_rubric = str(case.get("expected") or "").strip()
     expected_verdict = str(case.get("expected_verdict") or "").strip().lower()
@@ -358,7 +562,9 @@ def judge_ab_result(
         f"CASE ID: {case.get('id') or 'unknown'}\n\n"
         f"=== CASE INPUT ===\n{_case_prompt_summary(case)}\n\n"
         f"=== EXPECTED RUBRIC ===\n{expected_rubric[:4000]}\n\n"
-        f"=== STANDARD INVARIANTS ===\n" + ("\n".join(rubric_lines) if rubric_lines else "- Match expected rubric.") + "\n\n"
+        f"=== STANDARD INVARIANTS ===\n"
+        + ("\n".join(rubric_lines) if rubric_lines else "- Match expected rubric.")
+        + "\n\n"
         f"=== AGENT OUTPUT ===\n{json.dumps(agent_payload, ensure_ascii=False)[:5000]}"
     )
 
@@ -372,12 +578,15 @@ def judge_ab_result(
             from aria.pr_review.review_planner import _has_model_credentials
 
             if not _has_model_credentials(judge_model):
-                raise JudgeUnavailableError(f"missing credentials for judge model {judge_model}")
+                raise JudgeUnavailableError(f"missing credentials for judge model {judge_model}", cost_usd=0.0)
+            messages = [
+                {"role": "system", "content": _JUDGE_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ]
             with cost_tracking_scope(0.25, reuse_existing=False) as j_tracker:
                 raw_reply = complete_litellm(
                     judge_model,
-                    _JUDGE_SYSTEM_PROMPT,
-                    user_prompt,
+                    messages,
                     max_tokens=300,
                     timeout=45.0,
                     temperature=0.0,
@@ -386,14 +595,76 @@ def judge_ab_result(
     except JudgeUnavailableError:
         raise
     except Exception as err:
-        raise JudgeUnavailableError(f"judge call failed: {err}") from err
+        raise JudgeUnavailableError(f"judge call failed: {err}", cost_usd=judge_cost) from err
 
     parsed = parse_json_object_tolerant(str(raw_reply or ""))
     if not isinstance(parsed, dict) or "passed" not in parsed:
-        raise JudgeUnavailableError("judge returned unparseable verdict JSON")
+        raise JudgeUnavailableError("judge returned unparseable verdict JSON", cost_usd=judge_cost)
     passed = bool(parsed["passed"])
     reason = str(parsed.get("reason") or "").strip()[:240]
     return passed, reason, round(judge_cost, 6)
+
+
+def calibrate_judge_against_cases(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    config=None,
+    llm_complete: Callable[..., str] | None = None,
+) -> dict[str, Any]:
+    """Compare ``judge_ab_result`` against ground-truth Lens pass/fail records (e.g. run 6 ``cases6``).
+
+    Each item in ``records`` should contain ``{"case": dict, "result": dict, "expected_passed": bool}``.
+    Returns exact agreement rate, confusion matrix (``tp``, ``tn``, ``fp``, ``fn``), precision,
+    recall, total judge cost, and per-case disagreements.
+    """
+    tp = tn = fp = fn = 0
+    total_cost = 0.0
+    disagreements: list[dict[str, Any]] = []
+    for idx, rec in enumerate(records or ()):
+        if not isinstance(rec, Mapping):
+            continue
+        case = rec.get("case") if isinstance(rec.get("case"), Mapping) else {}
+        result = rec.get("result") if isinstance(rec.get("result"), Mapping) else {}
+        truth = bool(rec.get("expected_passed"))
+        pred, reason, cost = judge_ab_result(case, result, config=config, llm_complete=llm_complete)
+        total_cost += cost
+        if pred and truth:
+            tp += 1
+        elif (not pred) and (not truth):
+            tn += 1
+        elif pred and (not truth):
+            fp += 1
+            disagreements.append({
+                "case_id": str(case.get("id") or f"rec-{idx}"),
+                "expected_passed": truth,
+                "judge_passed": pred,
+                "reason": reason,
+            })
+        else:
+            fn += 1
+            disagreements.append({
+                "case_id": str(case.get("id") or f"rec-{idx}"),
+                "expected_passed": truth,
+                "judge_passed": pred,
+                "reason": reason,
+            })
+    total = tp + tn + fp + fn
+    agreed = tp + tn
+    precision = (tp / (tp + fp)) if (tp + fp) else 1.0
+    recall = (tp / (tp + fn)) if (tp + fn) else 1.0
+    return {
+        "total": total,
+        "agreed": agreed,
+        "agreement_rate": round(agreed / total, 4) if total else 0.0,
+        "tp": tp,
+        "tn": tn,
+        "fp": fp,
+        "fn": fn,
+        "precision": round(precision, 4),
+        "recall": round(recall, 4),
+        "cost_usd": round(total_cost, 6),
+        "disagreements": disagreements,
+    }
 
 
 def _consistent_case_outcomes(
@@ -452,9 +723,10 @@ def run_ab(
 ) -> tuple[PromotionDecision, dict[str, Any]]:
     """Run a held-out eval subset twice per trial (baseline vs candidate) and record A/B evidence.
 
-    - Excludes any case cited in the candidate's own evidence (anti-leakage).
-    - Isolates EVERY individual review in its own ``$1.00`` ``cost_tracking_scope(reuse_existing=False)``.
-    - Enforces ``max_total_cost_usd`` BETWEEN cases so no review is ever starved mid-run.
+    - Excludes any case cited in the candidate's own evidence by ID prefix or PR number.
+    - Verifies the LLM judge is usable ONCE before spending on any review.
+    - Isolates EVERY individual review in its own ``<= $1.00`` ``cost_tracking_scope(reuse_existing=False)``.
+    - Enforces ``max_total_cost_usd`` BETWEEN reviews/cases so no review is starved mid-run.
     - Runs ``>= 2`` trials per arm by default and requires consistent flips.
     """
     from aria.core.internal_api import parse_eval_input, run_eval_request
@@ -463,6 +735,7 @@ def run_ab(
     spec = load_lessons_ab_spec()
     num_trials = max(2, int(trials if trials is not None else spec.get("trials_per_arm", DEFAULT_LESSON_AB_TRIALS)))
     per_review_cap = min(
+        DEFAULT_PER_REVIEW_BUDGET_USD,
         float(spec.get("max_cost_usd_per_review", DEFAULT_PER_REVIEW_BUDGET_USD)),
         float(getattr(config, "review_max_cost_usd", DEFAULT_PER_REVIEW_BUDGET_USD) or DEFAULT_PER_REVIEW_BUDGET_USD),
     )
@@ -503,8 +776,42 @@ def run_ab(
     baseline_ids = [str(r["id"]) for r in active_rows if isinstance(r, dict) and r.get("id")]
     candidate_ids = [*baseline_ids, lesson_id]
 
+    prepared_cases: list[tuple[str, Mapping[str, Any], dict[str, Any]]] = []
+    skipped_cases: list[str] = []
+    for idx, case in enumerate(cases or ()):
+        if not isinstance(case, Mapping):
+            continue
+        if case.get("included") is False:
+            continue
+        cid = str(case.get("id") or f"case-{idx}")
+        if _case_id_matches_excluded(cid, excl_case_ids):
+            skipped_cases.append(f"{cid}:cited_evidence")
+            continue
+        case_prs = _extract_case_pr_numbers(case, default_repository=default_repository)
+        if case_prs & excl_pr_nums:
+            skipped_cases.append(f"{cid}:cited_pr")
+            continue
+        try:
+            raw_input = extract_case_eval_input(case)
+            parsed_input = parse_eval_input(raw_input, default_repository=default_repository)
+        except Exception as err:
+            log.warning("Lesson A/B skipping unparseable case %s: %s", cid, err)
+            skipped_cases.append(f"{cid}:unparseable")
+            continue
+        prepared_cases.append((cid, case, parsed_input))
+
     total_spent_usd = 0.0
     stopped_for_budget = False
+
+    # Preflight the LLM judge ONCE before spending on any review.
+    needs_llm_judge = (
+        grader is None
+        and llm_judge is None
+        and any(bool(str(c.get("expected") or "").strip()) for _, c, _ in prepared_cases)
+    )
+    if needs_llm_judge:
+        _jmodel, preflight_cost = verify_ab_judge_ready(config=config, llm_complete=llm_judge)
+        total_spent_usd += preflight_cost
 
     def _run_one(parsed_base: Mapping[str, Any], active_ids: list[str]) -> tuple[dict[str, Any], float]:
         payload = dict(parsed_base)
@@ -535,70 +842,57 @@ def run_ab(
 
     baseline_trial_passes: dict[str, int] = {}
     candidate_trial_passes: dict[str, int] = {}
-    skipped_cases: list[str] = []
 
-    for idx, case in enumerate(cases or ()):
-        if not isinstance(case, Mapping):
-            continue
-        if case.get("included") is False:
-            continue
-        cid = str(case.get("id") or f"case-{idx}")
-        if cid.lower() in excl_case_ids:
-            skipped_cases.append(f"{cid}:cited_evidence")
-            continue
-        case_prs = _extract_case_pr_numbers(case, default_repository=default_repository)
-        if case_prs & excl_pr_nums:
-            skipped_cases.append(f"{cid}:cited_pr")
-            continue
-        try:
-            raw_input = extract_case_eval_input(case)
-            parsed_input = parse_eval_input(raw_input, default_repository=default_repository)
-        except Exception as err:
-            log.warning("Lesson A/B skipping unparseable case %s: %s", cid, err)
-            skipped_cases.append(f"{cid}:unparseable")
-            continue
-
-        if total_cap > 0.0 and total_spent_usd >= total_cap:
-            stopped_for_budget = True
-            log.info(
-                "Lesson A/B stopping before case %s: spent=$%.4f >= cap=$%.2f",
-                cid,
-                total_spent_usd,
-                total_cap,
-            )
-            break
-
-        b_pass_count = 0
-        c_pass_count = 0
-        case_completed = True
-        for _trial in range(num_trials):
+    try:
+        for cid, case, parsed_input in prepared_cases:
             if total_cap > 0.0 and total_spent_usd >= total_cap:
                 stopped_for_budget = True
-                case_completed = False
+                log.info(
+                    "Lesson A/B stopping before case %s: spent=$%.4f >= cap=$%.2f",
+                    cid,
+                    total_spent_usd,
+                    total_cap,
+                )
                 break
-            base_out, base_cost = _run_one(parsed_input, baseline_ids)
-            total_spent_usd += base_cost
-            b_ok, b_jcost = _grade_one(case, base_out)
-            total_spent_usd += b_jcost
-            if b_ok:
-                b_pass_count += 1
 
-            if total_cap > 0.0 and total_spent_usd >= total_cap:
-                stopped_for_budget = True
-                case_completed = False
+            b_pass_count = 0
+            c_pass_count = 0
+            case_completed = True
+            for _trial in range(num_trials):
+                if total_cap > 0.0 and total_spent_usd >= total_cap:
+                    stopped_for_budget = True
+                    case_completed = False
+                    break
+                base_out, base_cost = _run_one(parsed_input, baseline_ids)
+                total_spent_usd += base_cost
+                b_ok, b_jcost = _grade_one(case, base_out)
+                total_spent_usd += b_jcost
+                if b_ok:
+                    b_pass_count += 1
+
+                if total_cap > 0.0 and total_spent_usd >= total_cap:
+                    stopped_for_budget = True
+                    case_completed = False
+                    break
+                cand_out, cand_cost = _run_one(parsed_input, candidate_ids)
+                total_spent_usd += cand_cost
+                c_ok, c_jcost = _grade_one(case, cand_out)
+                total_spent_usd += c_jcost
+                if c_ok:
+                    c_pass_count += 1
+
+            if case_completed:
+                baseline_trial_passes[cid] = b_pass_count
+                candidate_trial_passes[cid] = c_pass_count
+            else:
                 break
-            cand_out, cand_cost = _run_one(parsed_input, candidate_ids)
-            total_spent_usd += cand_cost
-            c_ok, c_jcost = _grade_one(case, cand_out)
-            total_spent_usd += c_jcost
-            if c_ok:
-                c_pass_count += 1
-
-        if case_completed:
-            baseline_trial_passes[cid] = b_pass_count
-            candidate_trial_passes[cid] = c_pass_count
-        else:
-            break
+    except JudgeUnavailableError as err:
+        total_spent_usd += float(getattr(err, "cost_usd", 0.0) or 0.0)
+        err.cost_usd = round(total_spent_usd, 6)
+        raise
+    except Exception as err:
+        setattr(err, "_ab_spent_usd", round(total_spent_usd, 6))
+        raise
 
     baseline_results, candidate_results, consistent_improved, consistent_regressed = _consistent_case_outcomes(
         baseline_trial_passes,
@@ -689,6 +983,25 @@ def lesson_ab_max_cost_usd() -> float:
     return DEFAULT_LESSON_AB_MAX_COST_USD
 
 
+def lesson_ab_daily_max_cost_usd() -> float:
+    raw = os.environ.get("LESSON_AB_DAILY_MAX_COST_USD", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    spec = load_lessons_ab_spec()
+    try:
+        spec_val = float(spec.get("max_daily_cost_usd", DEFAULT_LESSON_AB_DAILY_MAX_COST_USD))
+        if spec_val > 0:
+            return spec_val
+    except (TypeError, ValueError):
+        pass
+    return DEFAULT_LESSON_AB_DAILY_MAX_COST_USD
+
+
 def _parse_json_blob(raw_blob: object) -> dict[str, Any]:
     if isinstance(raw_blob, str) and raw_blob.strip():
         try:
@@ -705,6 +1018,62 @@ def _extract_ab_cases(raw_blob: object) -> dict[str, bool]:
     if not isinstance(cases, dict):
         return {}
     return {str(k): bool(v) for k, v in cases.items() if str(k).strip()}
+
+
+def get_daily_ab_spend(store, *, now: datetime | None = None) -> dict[str, Any]:
+    """Return today's UTC A/B spend summary (including failed attempts)."""
+    moment = now or datetime.now(UTC)
+    day = moment.astimezone(UTC).strftime("%Y-%m-%d")
+    daily_cap = lesson_ab_daily_max_cost_usd()
+    empty = {
+        "date": day,
+        "total_usd": 0.0,
+        "failed_usd": 0.0,
+        "succeeded_usd": 0.0,
+        "attempts": 0,
+        "failures": 0,
+        "daily_cap_usd": round(daily_cap, 4),
+    }
+    if store is None:
+        return empty
+    raw = _parse_json_blob(store.get_feedback_state(_LESSONS_DAILY_AB_SPEND_KEY))
+    if str(raw.get("date") or "") != day:
+        return empty
+    return {
+        "date": day,
+        "total_usd": round(max(0.0, float(raw.get("total_usd") or 0.0)), 6),
+        "failed_usd": round(max(0.0, float(raw.get("failed_usd") or 0.0)), 6),
+        "succeeded_usd": round(max(0.0, float(raw.get("succeeded_usd") or 0.0)), 6),
+        "attempts": max(0, int(raw.get("attempts") or 0)),
+        "failures": max(0, int(raw.get("failures") or 0)),
+        "daily_cap_usd": round(daily_cap, 4),
+    }
+
+
+def _record_daily_ab_spend(
+    store,
+    moment: datetime,
+    *,
+    cost_usd: float,
+    succeeded: bool,
+) -> dict[str, Any]:
+    current = get_daily_ab_spend(store, now=moment)
+    spent = max(0.0, float(cost_usd or 0.0))
+    updated = {
+        "date": current["date"],
+        "total_usd": round(current["total_usd"] + spent, 6),
+        "failed_usd": round(current["failed_usd"] + (0.0 if succeeded else spent), 6),
+        "succeeded_usd": round(current["succeeded_usd"] + (spent if succeeded else 0.0), 6),
+        "attempts": current["attempts"] + 1,
+        "failures": current["failures"] + (0 if succeeded else 1),
+        "daily_cap_usd": current["daily_cap_usd"],
+    }
+    if store is not None:
+        try:
+            store.set_feedback_state(_LESSONS_DAILY_AB_SPEND_KEY, json.dumps(updated, ensure_ascii=False), iso(moment))
+        except Exception:
+            pass
+    return updated
 
 
 def format_ab_table(
@@ -840,6 +1209,107 @@ def auto_promote_eligible_lesson(
     return decision, updated
 
 
+def _fetch_dataset_cases_raw(
+    *,
+    lens_url: str | None = None,
+    admin_token: str | None = None,
+    opener: Callable[..., object] | None = None,
+) -> list[dict[str, Any]]:
+    from aria.pr_review import review_feedback
+
+    spec = load_lessons_ab_spec()
+    eval_ds_id = (
+        os.environ.get("EVAL_DATASET_ID", "").strip()
+        or os.environ.get("LENS_EVAL_DATASET_ID", "").strip()
+        or str(spec.get("dataset_id") or "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc")
+    )
+    eval_ds_name = str(spec.get("dataset_name") or "aria-pr-review-cases")
+    resolved_url, resolved_token, eval_ds_id, eval_ds_name = review_feedback._resolve_lens_config(
+        lens_url=lens_url,
+        admin_token=admin_token,
+        dataset_id=eval_ds_id,
+        dataset_name=eval_ds_name,
+    )
+    if not (resolved_url and resolved_token):
+        return []
+    try:
+        _ds_id, _rev, raw_cases = review_feedback._fetch_latest_dataset_raw(
+            resolved_url,
+            resolved_token,
+            eval_ds_id,
+            eval_ds_name,
+            timeout=review_feedback.DEFAULT_HTTP_TIMEOUT_SECONDS,
+            opener=opener,
+        )
+        return [dict(c) for c in (raw_cases or ()) if isinstance(c, Mapping)]
+    except Exception as err:
+        log.warning("Lesson A/B could not fetch Lens eval dataset: %s", err)
+        return []
+
+
+def _select_held_out_cases(
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    scope: str = "review",
+    path_glob: str = "",
+    lesson_id: str = "",
+    exclude_case_ids: Sequence[str] = (),
+    exclude_pr_numbers: Sequence[int] = (),
+    max_cases: int | None = None,
+    min_cases: int | None = None,
+    default_repository: str = "BerriAI/litellm",
+) -> tuple[list[dict[str, Any]], int]:
+    """Filter ``cases`` to genuinely held-out cases matching ``scope``; returns ``(selected, eligible_count)``."""
+    spec = load_lessons_ab_spec()
+    limit = max(1, min(int(max_cases if max_cases is not None else spec.get("max_cases_per_ab_run", DEFAULT_LESSON_AB_MAX_CASES)), 12))
+    required_min = max(1, int(min_cases if min_cases is not None else spec.get("min_cases", DEFAULT_LESSON_AB_MIN_CASES)))
+    scope_low = (scope or "review").strip().lower()
+    glob_low = (path_glob or "").strip().lower()
+    excl_ids = {str(cid).strip().lower() for cid in (exclude_case_ids or ()) if str(cid).strip()}
+    excl_prs = {int(p) for p in (exclude_pr_numbers or ()) if p}
+
+    eligible: list[dict[str, Any]] = []
+    for case in cases or ():
+        if not isinstance(case, Mapping):
+            continue
+        if case.get("included") is False:
+            continue
+        cid = str(case.get("id") or "").strip()
+        if cid and _case_id_matches_excluded(cid, excl_ids):
+            continue
+        inferred = _infer_case_scope(case, default_repository=default_repository)
+        if inferred != scope_low:
+            continue
+        if excl_prs and (_extract_case_pr_numbers(case, default_repository=default_repository) & excl_prs):
+            continue
+        eligible.append(dict(case))
+
+    if len(eligible) < required_min:
+        log.info(
+            "Lesson A/B subset has %d eligible %s case(s) (< min %d) for %s; skipping",
+            len(eligible),
+            scope_low,
+            required_min,
+            lesson_id or "lesson",
+        )
+        return [], len(eligible)
+
+    glob_token = glob_low.replace("*", "").strip("/")
+
+    def _case_rank(case: Mapping[str, Any]) -> tuple[int, str]:
+        cid = str(case.get("id") or "")
+        glob_hit = 0
+        if glob_token:
+            raw_text = json.dumps(case, ensure_ascii=False).lower()
+            if glob_token in raw_text:
+                glob_hit = 1
+        seed_hash = hashlib.sha256(f"{lesson_id}:{cid}".encode("utf-8")).hexdigest()
+        return (-glob_hit, seed_hash)
+
+    ranked = sorted(eligible, key=_case_rank)
+    return ranked[:limit], len(eligible)
+
+
 def fetch_pinned_ab_subset(
     config=None,
     *,
@@ -858,88 +1328,25 @@ def fetch_pinned_ab_subset(
     """Fetch a bounded, held-out, scope-matched read-only subset from the pinned Lens eval dataset.
 
     - Reads the pinned eval dataset via GET only (never mutates it).
-    - Filters out ``included=False``, non-matching scopes (e.g. planner/recheck cases for ``review``),
-      and any case or PR cited in the candidate's own evidence.
-    - Returns ``[]`` if fewer than ``min_cases`` eligible cases are available (never falls back to
-      the 1-case local spec).
+    - Filters out ``included=False``, non-matching scopes, and any case or PR cited
+      in the candidate's own evidence (matching case IDs by prefix as well as exact ID).
+    - Returns ``[]`` if fewer than ``min_cases`` genuinely held-out cases exist.
     """
-    from aria.pr_review import review_feedback
-
-    spec = load_lessons_ab_spec()
-    limit = max(1, min(int(max_cases if max_cases is not None else spec.get("max_cases_per_ab_run", DEFAULT_LESSON_AB_MAX_CASES)), 12))
-    required_min = max(1, int(min_cases if min_cases is not None else spec.get("min_cases", DEFAULT_LESSON_AB_MIN_CASES)))
-    eval_ds_id = (
-        os.environ.get("EVAL_DATASET_ID", "").strip()
-        or os.environ.get("LENS_EVAL_DATASET_ID", "").strip()
-        or str(spec.get("dataset_id") or "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc")
-    )
-    eval_ds_name = str(spec.get("dataset_name") or "aria-pr-review-cases")
-    resolved_url, resolved_token, eval_ds_id, eval_ds_name = review_feedback._resolve_lens_config(
-        lens_url=lens_url,
-        admin_token=admin_token,
-        dataset_id=eval_ds_id,
-        dataset_name=eval_ds_name,
-    )
-    cases: list[dict[str, Any]] = []
-    if resolved_url and resolved_token:
-        try:
-            _ds_id, _rev, raw_cases = review_feedback._fetch_latest_dataset_raw(
-                resolved_url,
-                resolved_token,
-                eval_ds_id,
-                eval_ds_name,
-                timeout=review_feedback.DEFAULT_HTTP_TIMEOUT_SECONDS,
-                opener=opener,
-            )
-            cases = [dict(c) for c in (raw_cases or ()) if isinstance(c, Mapping)]
-        except Exception as err:
-            log.warning("Lesson A/B could not fetch Lens eval dataset: %s", err)
-
+    cases = _fetch_dataset_cases_raw(lens_url=lens_url, admin_token=admin_token, opener=opener)
     if not cases:
         return []
-
-    scope_low = (scope or "review").strip().lower()
-    glob_low = (path_glob or "").strip().lower()
-    excl_ids = {str(cid).strip().lower() for cid in (exclude_case_ids or ()) if str(cid).strip()}
-    excl_prs = {int(p) for p in (exclude_pr_numbers or ()) if p}
-
-    eligible: list[dict[str, Any]] = []
-    for case in cases:
-        if case.get("included") is False:
-            continue
-        cid = str(case.get("id") or "").strip()
-        if cid and cid.lower() in excl_ids:
-            continue
-        inferred = _infer_case_scope(case, default_repository=default_repository)
-        if inferred != scope_low:
-            continue
-        if excl_prs and (_extract_case_pr_numbers(case, default_repository=default_repository) & excl_prs):
-            continue
-        eligible.append(case)
-
-    if len(eligible) < required_min:
-        log.info(
-            "Lesson A/B subset has %d eligible %s case(s) (< min %d); skipping",
-            len(eligible),
-            scope_low,
-            required_min,
-        )
-        return []
-
-    glob_token = glob_low.replace("*", "").strip("/")
-
-    def _case_rank(case: Mapping[str, Any]) -> tuple[int, str]:
-        cid = str(case.get("id") or "")
-        glob_hit = 0
-        if glob_token:
-            raw_text = json.dumps(case, ensure_ascii=False).lower()
-            if glob_token in raw_text:
-                glob_hit = 1
-        seed_hash = hashlib.sha256(f"{lesson_id}:{cid}".encode("utf-8")).hexdigest()
-        return (-glob_hit, seed_hash)
-
-    ranked = sorted(eligible, key=_case_rank)
-    return ranked[:limit]
+    selected, _eligible_count = _select_held_out_cases(
+        cases,
+        scope=scope,
+        path_glob=path_glob,
+        lesson_id=lesson_id,
+        exclude_case_ids=exclude_case_ids,
+        exclude_pr_numbers=exclude_pr_numbers,
+        max_cases=max_cases,
+        min_cases=min_cases,
+        default_repository=default_repository,
+    )
+    return selected
 
 
 def _record_ab_status(store, payload: dict[str, Any], moment: datetime) -> None:
@@ -952,19 +1359,74 @@ def _record_ab_status(store, payload: dict[str, Any], moment: datetime) -> None:
         pass
 
 
-def _record_ab_failure(store, reason: str, lesson_id: str, moment: datetime) -> None:
+def _reset_ab_failure_state(store, moment: datetime) -> None:
     if store is None:
         return
     ts = iso(moment)
     try:
-        store.set_feedback_state(_LESSONS_LAST_AB_FAILURE_KEY, ts, ts)
+        store.set_feedback_state(
+            _LESSONS_AB_FAILURE_STATE_KEY,
+            json.dumps({"consecutive_failures": 0, "last_reset_at": ts}, ensure_ascii=False),
+            ts,
+        )
     except Exception:
         pass
-    _record_ab_status(
-        store,
-        {"ok": False, "skipped": True, "reason": reason, "lesson_id": lesson_id},
-        moment,
-    )
+
+
+def _record_ab_failure(
+    store,
+    reason: str,
+    lesson_id: str,
+    moment: datetime,
+    *,
+    cost_usd: float = 0.0,
+    base_backoff_hours: float = DEFAULT_LESSON_AB_FAILURE_BACKOFF_HOURS,
+    max_backoff_hours: float = DEFAULT_LESSON_AB_MAX_FAILURE_BACKOFF_HOURS,
+    detail: str = "",
+) -> dict[str, Any]:
+    """Record a failed A/B attempt with exponential backoff and daily spend accounting."""
+    ts = iso(moment)
+    spent = round(max(0.0, float(cost_usd or 0.0)), 6)
+    daily_spend = _record_daily_ab_spend(store, moment, cost_usd=spent, succeeded=False)
+
+    prev_state = _parse_json_blob(store.get_feedback_state(_LESSONS_AB_FAILURE_STATE_KEY)) if store is not None else {}
+    consecutive = max(0, int(prev_state.get("consecutive_failures") or 0)) + 1
+    base_h = max(0.0, float(base_backoff_hours))
+    max_h = max(base_h, float(max_backoff_hours))
+    backoff_h = min(max_h, base_h * (2 ** (consecutive - 1))) if base_h > 0 else 0.0
+    next_retry_iso = iso(moment + timedelta(hours=backoff_h)) if backoff_h > 0 else ts
+
+    failure_state = {
+        "consecutive_failures": consecutive,
+        "backoff_hours": round(backoff_h, 3),
+        "last_failure_at": ts,
+        "next_retry_at": next_retry_iso,
+        "last_reason": reason,
+        "last_lesson_id": lesson_id,
+        "last_cost_usd": spent,
+    }
+    if store is not None:
+        try:
+            store.set_feedback_state(_LESSONS_LAST_AB_FAILURE_KEY, ts, ts)
+            store.set_feedback_state(_LESSONS_AB_FAILURE_STATE_KEY, json.dumps(failure_state, ensure_ascii=False), ts)
+        except Exception:
+            pass
+
+    status_payload: dict[str, Any] = {
+        "ok": False,
+        "skipped": True,
+        "reason": reason,
+        "lesson_id": lesson_id,
+        "cost_usd": spent,
+        "consecutive_failures": consecutive,
+        "backoff_hours": round(backoff_h, 3),
+        "next_retry_at": next_retry_iso,
+        "daily_spend": daily_spend,
+    }
+    if detail:
+        status_payload["detail"] = detail[:300]
+    _record_ab_status(store, status_payload, moment)
+    return status_payload
 
 
 def _check_ab_cooldown(
@@ -974,7 +1436,7 @@ def _check_ab_cooldown(
     min_interval_hours: float,
     failure_backoff_hours: float,
 ) -> tuple[str | None, str]:
-    """Return ``(skip_reason, next_eligible_iso)`` when in run cooldown or failure backoff."""
+    """Return ``(skip_reason, next_eligible_iso)`` when in run cooldown or exponential failure backoff."""
     if store is None:
         return None, ""
     if min_interval_hours > 0:
@@ -987,14 +1449,25 @@ def _check_ab_cooldown(
             except ValueError:
                 pass
     if failure_backoff_hours > 0:
-        last_fail_raw = store.get_feedback_state(_LESSONS_LAST_AB_FAILURE_KEY)
-        if last_fail_raw:
+        f_state = _parse_json_blob(store.get_feedback_state(_LESSONS_AB_FAILURE_STATE_KEY))
+        consecutive = int(f_state.get("consecutive_failures") or 0)
+        next_retry_raw = str(f_state.get("next_retry_at") or "").strip()
+        if consecutive > 0 and next_retry_raw:
             try:
-                next_retry = parse_time(last_fail_raw) + timedelta(hours=float(failure_backoff_hours))
+                next_retry = parse_time(next_retry_raw)
                 if moment < next_retry:
                     return "failure_backoff", iso(next_retry)
             except ValueError:
                 pass
+        elif not f_state:
+            last_fail_raw = store.get_feedback_state(_LESSONS_LAST_AB_FAILURE_KEY)
+            if last_fail_raw:
+                try:
+                    next_retry = parse_time(last_fail_raw) + timedelta(hours=float(failure_backoff_hours))
+                    if moment < next_retry:
+                        return "failure_backoff", iso(next_retry)
+                except ValueError:
+                    pass
     return None, ""
 
 
@@ -1005,6 +1478,7 @@ def run_scheduled_lesson_ab(
     now: datetime | None = None,
     min_interval_hours: float | None = None,
     failure_backoff_hours: float | None = None,
+    max_failure_backoff_hours: float | None = None,
     max_cases: int | None = None,
     min_cases: int | None = None,
     trials: int | None = None,
@@ -1017,66 +1491,89 @@ def run_scheduled_lesson_ab(
     eval_in_progress_fn: Callable[[], bool] | None = None,
     opener: Callable[..., object] | None = None,
     lesson_id: str | None = None,
+    ignore_cooldown: bool = False,
+    _slot_acquired: bool = False,
 ) -> dict[str, Any]:
-    """Run one candidate lesson A/B job with full concurrency, cooldown, and budget guards.
+    """Run one candidate lesson A/B job with full concurrency, cooldown, and daily budget guards.
 
-    Used by both the background scheduled worker thread and ``/lesson action:ab``.
+    Used by both the background scheduled worker thread and manual ``/lesson action:ab``.
+    Manual runs pass ``ignore_cooldown=True`` to bypass the 24h scheduled cooldown while
+    keeping the in-flight lock, Lens eval mutual exclusion, and daily spend cap.
     """
     spec = load_lessons_ab_spec()
     moment = now or datetime.now(UTC)
     interval_h = float(min_interval_hours if min_interval_hours is not None else spec.get("cooldown_hours", DEFAULT_LESSON_AB_INTERVAL_HOURS))
     backoff_h = float(failure_backoff_hours if failure_backoff_hours is not None else spec.get("failure_backoff_hours", DEFAULT_LESSON_AB_FAILURE_BACKOFF_HOURS))
+    max_backoff_h = float(
+        max_failure_backoff_hours
+        if max_failure_backoff_hours is not None
+        else spec.get("max_failure_backoff_hours", DEFAULT_LESSON_AB_MAX_FAILURE_BACKOFF_HOURS)
+    )
     required_min = max(1, int(min_cases if min_cases is not None else spec.get("min_cases", DEFAULT_LESSON_AB_MIN_CASES)))
 
-    if not lessons_enabled():
-        _LOOP_COUNTERS["ab_skips"] += 1
-        log.info("Lesson A/B job skipped: reason=lessons_disabled")
-        return {"ok": True, "skipped": True, "reason": "lessons_disabled"}
-    if store is None:
-        _LOOP_COUNTERS["ab_skips"] += 1
-        log.info("Lesson A/B job skipped: reason=no_store")
-        return {"ok": False, "skipped": True, "reason": "no_store"}
-
-    in_flight_check = eval_in_progress_fn
-    if in_flight_check is None:
-        from aria.core.internal_api import is_eval_in_progress
-
-        in_flight_check = is_eval_in_progress
-    if in_flight_check():
-        _LOOP_COUNTERS["ab_skips"] += 1
-        log.info("Lesson A/B job skipped: reason=eval_in_progress")
-        out = {"ok": True, "skipped": True, "reason": "eval_in_progress"}
-        _record_ab_status(store, out, moment)
-        return out
-
-    cooldown_reason, next_iso = _check_ab_cooldown(
-        store,
-        moment=moment,
-        min_interval_hours=interval_h,
-        failure_backoff_hours=backoff_h,
-    )
-    if cooldown_reason:
-        _LOOP_COUNTERS["ab_skips"] += 1
-        log.info("Lesson A/B job skipped: reason=%s next_eligible_at=%s", cooldown_reason, next_iso)
-        out = {"ok": True, "skipped": True, "reason": cooldown_reason, "next_eligible_at": next_iso}
-        _record_ab_status(store, out, moment)
-        return out
-
-    if not _try_acquire_ab_slot():
-        _LOOP_COUNTERS["ab_skips"] += 1
-        log.info("Lesson A/B job skipped: reason=ab_in_progress")
-        out = {"ok": True, "skipped": True, "reason": "ab_in_progress"}
-        _record_ab_status(store, out, moment)
-        return out
-
-    target_id = ""
+    owns_slot = _slot_acquired
     try:
+        if not lessons_enabled():
+            _LOOP_COUNTERS["ab_skips"] += 1
+            log.info("Lesson A/B job skipped: reason=lessons_disabled")
+            return {"ok": True, "skipped": True, "reason": "lessons_disabled"}
+        if store is None:
+            _LOOP_COUNTERS["ab_skips"] += 1
+            log.info("Lesson A/B job skipped: reason=no_store")
+            return {"ok": False, "skipped": True, "reason": "no_store"}
+
+        if not ignore_cooldown:
+            cooldown_reason, next_iso = _check_ab_cooldown(
+                store,
+                moment=moment,
+                min_interval_hours=interval_h,
+                failure_backoff_hours=backoff_h,
+            )
+            if cooldown_reason:
+                _LOOP_COUNTERS["ab_skips"] += 1
+                log.info("Lesson A/B job skipped: reason=%s next_eligible_at=%s", cooldown_reason, next_iso)
+                out = {"ok": True, "skipped": True, "reason": cooldown_reason, "next_eligible_at": next_iso}
+                _record_ab_status(store, out, moment)
+                return out
+
+        daily_spend = get_daily_ab_spend(store, now=moment)
+        daily_cap = float(daily_spend["daily_cap_usd"])
+        daily_remaining = max(0.0, daily_cap - float(daily_spend["total_usd"]))
+        if daily_cap > 0.0 and daily_remaining <= 1e-6:
+            _LOOP_COUNTERS["ab_skips"] += 1
+            log.warning(
+                "Lesson A/B job skipped: reason=daily_budget_exhausted spent=$%.4f cap=$%.2f",
+                daily_spend["total_usd"],
+                daily_cap,
+            )
+            out = {
+                "ok": False,
+                "skipped": True,
+                "reason": "daily_budget_exhausted",
+                "daily_spend": daily_spend,
+                "cost_usd": 0.0,
+            }
+            _record_ab_status(store, out, moment)
+            return out
+
+        if not owns_slot:
+            busy_reason = _try_acquire_ab_slot(eval_in_progress_fn=eval_in_progress_fn)
+            if busy_reason:
+                _LOOP_COUNTERS["ab_skips"] += 1
+                log.info("Lesson A/B job skipped: reason=%s", busy_reason)
+                out = {"ok": True, "skipped": True, "reason": busy_reason}
+                _record_ab_status(store, out, moment)
+                return out
+            owns_slot = True
+
+        repo = str(getattr(config, "github_repository", "") or "BerriAI/litellm")
         if lesson_id:
             target = store.get_lesson(lesson_id)
             if target is None:
                 return {"ok": False, "skipped": True, "reason": f"lesson not found: {lesson_id}"}
             if target["status"] != "candidate":
                 return {"ok": False, "skipped": True, "reason": f"lesson status is {target['status']!r}, expected 'candidate'"}
+            candidate_queue = [target]
         else:
             candidates = store.list_lessons(status="candidate", limit=50)
             pending_candidates = [
@@ -1090,33 +1587,84 @@ def run_scheduled_lesson_ab(
                 _record_ab_status(store, out, moment)
                 return out
             pending_candidates.sort(key=lambda r: (str(r.get("created_at") or ""), str(r.get("id") or "")))
-            target = pending_candidates[0]
+            candidate_queue = pending_candidates
+
+        raw_dataset_cases: list[dict[str, Any]] | None = None
+        if cases is None:
+            raw_dataset_cases = _fetch_dataset_cases_raw(opener=opener)
+
+        target = None
+        subset: list[dict[str, Any]] = []
+        skipped_scopes: list[dict[str, Any]] = []
+
+        for cand in candidate_queue:
+            cid = str(cand["id"])
+            cand_scope = str(cand.get("scope") or "review")
+            excl_ids, excl_prs = _candidate_excluded_refs(cand)
+            if cases is not None:
+                selected, eligible_cnt = _select_held_out_cases(
+                    cases,
+                    scope=cand_scope,
+                    path_glob=str(cand.get("path_glob") or ""),
+                    lesson_id=cid,
+                    exclude_case_ids=sorted(excl_ids),
+                    exclude_pr_numbers=sorted(excl_prs),
+                    max_cases=max_cases,
+                    min_cases=required_min,
+                    default_repository=repo,
+                )
+            else:
+                selected, eligible_cnt = _select_held_out_cases(
+                    raw_dataset_cases or [],
+                    scope=cand_scope,
+                    path_glob=str(cand.get("path_glob") or ""),
+                    lesson_id=cid,
+                    exclude_case_ids=sorted(excl_ids),
+                    exclude_pr_numbers=sorted(excl_prs),
+                    max_cases=max_cases,
+                    min_cases=required_min,
+                    default_repository=repo,
+                )
+            if len(selected) >= required_min:
+                target = cand
+                subset = selected
+                break
+            skipped_scopes.append({
+                "lesson_id": cid,
+                "scope": cand_scope,
+                "eligible_cases": eligible_cnt,
+                "min_cases": required_min,
+            })
+
+        if target is None or not subset:
+            _LOOP_COUNTERS["ab_skips"] += 1
+            first_skip = skipped_scopes[0] if skipped_scopes else {}
+            log.info(
+                "Lesson A/B skipped: reason=insufficient_held_out_cases skipped=%s",
+                skipped_scopes,
+            )
+            out = {
+                "ok": True,
+                "skipped": True,
+                "reason": "insufficient_held_out_cases",
+                "lesson_id": str(first_skip.get("lesson_id") or lesson_id or ""),
+                "scope": str(first_skip.get("scope") or ""),
+                "eligible_cases": int(first_skip.get("eligible_cases") or 0),
+                "min_cases": required_min,
+                "skipped_lessons": skipped_scopes,
+                "cost_usd": 0.0,
+                "daily_spend": daily_spend,
+            }
+            _record_ab_status(store, out, moment)
+            return out
 
         target_id = str(target["id"])
-        excl_ids, excl_prs = _candidate_excluded_refs(target)
-        repo = str(getattr(config, "github_repository", "") or "BerriAI/litellm")
-
-        if cases is not None:
-            subset = list(cases)
-        else:
-            subset = fetch_pinned_ab_subset(
-                config,
-                scope=str(target.get("scope") or "review"),
-                path_glob=str(target.get("path_glob") or ""),
-                lesson_id=target_id,
-                exclude_case_ids=sorted(excl_ids),
-                exclude_pr_numbers=sorted(excl_prs),
-                max_cases=max_cases,
-                min_cases=required_min,
-                opener=opener,
-                default_repository=repo,
-            )
-
-        if not subset:
-            _LOOP_COUNTERS["ab_skips"] += 1
-            log.info("Lesson A/B job skipped: reason=insufficient_eval_cases lesson_id=%s", target_id)
-            _record_ab_failure(store, "insufficient_eval_cases", target_id, moment)
-            return {"ok": True, "skipped": True, "reason": "insufficient_eval_cases", "lesson_id": target_id}
+        requested_run_cap = (
+            float(max_total_cost_usd)
+            if max_total_cost_usd is not None
+            else lesson_ab_max_cost_usd()
+        )
+        effective_run_cap = min(requested_run_cap, daily_remaining) if daily_cap > 0.0 else requested_run_cap
 
         try:
             decision, report = run_ab(
@@ -1129,19 +1677,50 @@ def run_scheduled_lesson_ab(
                 eval_fn=eval_fn,
                 default_repository=repo,
                 trials=trials,
-                max_total_cost_usd=max_total_cost_usd,
+                max_total_cost_usd=effective_run_cap,
                 now=moment,
             )
         except JudgeUnavailableError as err:
             _LOOP_COUNTERS["ab_skips"] += 1
-            log.warning("Lesson A/B aborted (judge unavailable) for %s: %s", target_id, err)
-            _record_ab_failure(store, "judge_unavailable", target_id, moment)
-            return {"ok": False, "skipped": True, "reason": "judge_unavailable", "lesson_id": target_id, "detail": str(err)}
+            failed_cost = float(getattr(err, "cost_usd", 0.0) or 0.0)
+            log.warning(
+                "Lesson A/B aborted (judge unavailable) for %s (cost=$%.4f): %s",
+                target_id,
+                failed_cost,
+                err,
+            )
+            status_payload = _record_ab_failure(
+                store,
+                "judge_unavailable",
+                target_id,
+                moment,
+                cost_usd=failed_cost,
+                base_backoff_hours=backoff_h,
+                max_backoff_hours=max_backoff_h,
+                detail=str(err),
+            )
+            return {
+                **status_payload,
+                "detail": str(err),
+            }
         except Exception as err:
             _LOOP_COUNTERS["ab_skips"] += 1
-            log.warning("Lesson A/B failed for %s: %s", target_id, err)
-            _record_ab_failure(store, "ab_error", target_id, moment)
-            return {"ok": False, "skipped": True, "reason": "ab_error", "lesson_id": target_id, "detail": str(err)}
+            failed_cost = float(getattr(err, "_ab_spent_usd", 0.0) or 0.0)
+            log.warning("Lesson A/B failed for %s (cost=$%.4f): %s", target_id, failed_cost, err)
+            status_payload = _record_ab_failure(
+                store,
+                "ab_error",
+                target_id,
+                moment,
+                cost_usd=failed_cost,
+                base_backoff_hours=backoff_h,
+                max_backoff_hours=max_backoff_h,
+                detail=str(err),
+            )
+            return {
+                **status_payload,
+                "detail": str(err),
+            }
 
         spent_usd = float(report.get("cost_usd") or 0.0)
         if decision.candidate_total < required_min:
@@ -1153,21 +1732,27 @@ def run_scheduled_lesson_ab(
                 target_id,
                 spent_usd,
             )
-            _record_ab_failure(store, "insufficient_completed_cases", target_id, moment)
+            status_payload = _record_ab_failure(
+                store,
+                "insufficient_completed_cases",
+                target_id,
+                moment,
+                cost_usd=spent_usd,
+                base_backoff_hours=backoff_h,
+                max_backoff_hours=max_backoff_h,
+            )
             return {
-                "ok": False,
-                "skipped": True,
-                "reason": "insufficient_completed_cases",
-                "lesson_id": target_id,
+                **status_payload,
                 "completed_cases": decision.candidate_total,
                 "min_cases": required_min,
-                "cost_usd": spent_usd,
                 "report": report,
             }
 
         _LOOP_COUNTERS["ab_runs"] += 1
         ts = iso(moment)
         store.set_feedback_state(_LESSONS_LAST_AB_RUN_KEY, ts, ts)
+        _reset_ab_failure_state(store, moment)
+        updated_daily = _record_daily_ab_spend(store, moment, cost_usd=spent_usd, succeeded=True)
 
         auto_promoted = False
         should_auto = lesson_auto_promote_enabled() if auto_promote is None else bool(auto_promote)
@@ -1176,7 +1761,7 @@ def run_scheduled_lesson_ab(
             auto_promoted = bool(auto_dec.promoted)
 
         log.info(
-            "Lesson A/B job ran: lesson_id=%s cases=%d trials=%d baseline=%d/%d candidate=%d/%d improved=%d regressed=%d eligible=%s auto_promoted=%s cost_usd=%.4f",
+            "Lesson A/B job ran: lesson_id=%s cases=%d trials=%d baseline=%d/%d candidate=%d/%d improved=%d regressed=%d eligible=%s auto_promoted=%s cost_usd=%.4f daily_total_usd=%.4f",
             target_id,
             decision.candidate_total,
             int(report.get("trials_per_arm") or DEFAULT_LESSON_AB_TRIALS),
@@ -1189,6 +1774,7 @@ def run_scheduled_lesson_ab(
             bool(decision.eligible),
             auto_promoted,
             spent_usd,
+            updated_daily["total_usd"],
         )
         out = {
             "ok": True,
@@ -1203,7 +1789,9 @@ def run_scheduled_lesson_ab(
             "candidate_total": decision.candidate_total,
             "improved_cases": list(decision.improved_cases),
             "regressed_cases": list(decision.regressed_cases),
+            "skipped_lessons": skipped_scopes,
             "cost_usd": spent_usd,
+            "daily_spend": updated_daily,
             "report": report,
         }
         _record_ab_status(
@@ -1213,7 +1801,8 @@ def run_scheduled_lesson_ab(
         )
         return out
     finally:
-        _release_ab_slot()
+        if owns_slot:
+            _release_ab_slot()
 
 
 def launch_scheduled_lesson_ab_background(
@@ -1258,6 +1847,15 @@ def launch_scheduled_lesson_ab_background(
     )
     if cooldown_reason:
         log.info("Lesson A/B background launch skipped: reason=%s next_eligible_at=%s", cooldown_reason, next_iso)
+        return None
+
+    daily_spend = get_daily_ab_spend(store, now=moment)
+    if float(daily_spend["daily_cap_usd"]) > 0.0 and float(daily_spend["total_usd"]) >= float(daily_spend["daily_cap_usd"]):
+        log.info(
+            "Lesson A/B background launch skipped: reason=daily_budget_exhausted spent=$%.4f cap=$%.2f",
+            daily_spend["total_usd"],
+            daily_spend["daily_cap_usd"],
+        )
         return None
 
     candidates = store.list_lessons(status="candidate", limit=50)
@@ -1338,6 +1936,100 @@ def approve_lesson_promotion(
     )
 
 
+def _format_ab_result_message(lesson_id: str, res: Mapping[str, Any]) -> str:
+    if res.get("skipped"):
+        reason = str(res.get("reason") or "skipped")
+        cost = float(res.get("cost_usd") or 0.0)
+        cost_note = f" (spent ${cost:.2f})" if cost > 0 else ""
+        if reason == "eval_in_progress":
+            return "cannot run lesson A/B while an external `/internal/eval` run is active; try again once it finishes."
+        if reason == "ab_in_progress":
+            return "a lesson A/B run is already in progress; wait for it to finish."
+        if reason == "daily_budget_exhausted":
+            ds = res.get("daily_spend") or {}
+            return (
+                f"daily lesson A/B spend cap reached "
+                f"(${float(ds.get('total_usd') or 0.0):.2f}/${float(ds.get('daily_cap_usd') or 0.0):.2f} today, "
+                f"failed: ${float(ds.get('failed_usd') or 0.0):.2f})."
+            )
+        if reason == "insufficient_held_out_cases":
+            scope = str(res.get("scope") or "unknown")
+            eligible = int(res.get("eligible_cases") or 0)
+            req = int(res.get("min_cases") or DEFAULT_LESSON_AB_MIN_CASES)
+            return (
+                f"skipped A/B for `{lesson_id}`: only {eligible} genuinely held-out `{scope}` case(s) "
+                f"available (need >= {req})."
+            )
+        detail = str(res.get("detail") or "").strip()
+        suffix = f" ({detail[:160]})" if detail else ""
+        return f"could not complete A/B for `{lesson_id}`: {reason}{cost_note}{suffix}."
+
+    report = res.get("report") or {}
+    table = format_ab_table(
+        lesson_id=lesson_id,
+        baseline_cases=report.get("baseline_results") or {},
+        candidate_cases=report.get("candidate_results") or {},
+        trials_per_arm=int(report.get("trials_per_arm") or DEFAULT_LESSON_AB_TRIALS),
+        baseline_trial_passes=report.get("baseline_trial_passes") or {},
+        candidate_trial_passes=report.get("candidate_trial_passes") or {},
+    )
+    cost_note = f" (spent ${float(res.get('cost_usd') or 0.0):.2f})"
+    if res.get("eligible"):
+        return (
+            f"{table}{cost_note}\nEligible for promotion (0 regressions). "
+            f"Run `/lesson action:approve id:{lesson_id}` to activate."
+        )
+    return f"{table}{cost_note}\nNot eligible for promotion: {report.get('reason') or 'gate not met'}."
+
+
+def _deliver_ab_notification(
+    config,
+    payload: Mapping[str, Any],
+    content: str,
+    res: Mapping[str, Any],
+    *,
+    notify_fn: Callable[[str, Mapping[str, Any]], None] | None = None,
+) -> None:
+    safe = discord_safe(redact_secrets(content)).strip()[:1900]
+    if notify_fn is not None:
+        notify_fn(safe, res)
+        return
+
+    from aria.core.api import post_interaction_followup, post_message
+    from aria.core.config import is_discord_id
+
+    app_id = str(payload.get("application_id") or getattr(config, "discord_application_id", "") or "").strip()
+    interaction_token = str(payload.get("token") or "").strip()
+    if app_id and interaction_token:
+        try:
+            post_interaction_followup(
+                app_id,
+                interaction_token,
+                {"content": safe, "flags": _EPHEMERAL, "allowed_mentions": {"parse": []}},
+            )
+            return
+        except Exception as err:
+            log.warning("Lesson A/B interaction follow-up failed (token may have expired); trying channel fallback: %s", err)
+
+    channel_id = str(payload.get("channel_id") or "").strip()
+    bot_token = str(getattr(config, "discord_token", "") or getattr(config, "discord_bot_token", "") or "").strip()
+    user_id = str(((payload.get("member") or {}).get("user") or {}).get("id") or "").strip()
+    if channel_id and bot_token and is_discord_id(channel_id):
+        prefix = f"<@{user_id}> " if is_discord_id(user_id) else ""
+        users = [user_id] if is_discord_id(user_id) else []
+        try:
+            post_message(
+                channel_id,
+                bot_token,
+                {
+                    "content": f"{prefix}{safe}"[:1900],
+                    "allowed_mentions": {"parse": [], "users": users},
+                },
+            )
+        except Exception as err:
+            log.warning("Lesson A/B channel notification fallback failed: %s", err)
+
+
 def _parse_lesson_options(payload: Mapping[str, Any]) -> tuple[str, str]:
     options = (payload.get("data") or {}).get("options") or []
     action = ""
@@ -1399,6 +2091,8 @@ def handle_lesson_command(
     ab_eval_in_progress_fn: Callable[[], bool] | None = None,
     ab_min_cases: int | None = None,
     ab_trials: int | None = None,
+    ab_notify_fn: Callable[[str, Mapping[str, Any]], None] | None = None,
+    ab_thread_out: list[threading.Thread] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Handle Discord ``/lesson`` slash command (ephemeral, deferred, maintainer-only management)."""
@@ -1413,12 +2107,19 @@ def handle_lesson_command(
     if action == "list":
         status_snap = lesson_loop_status(store)
         counts = status_snap["counts"]
+        daily_spend = get_daily_ab_spend(store, now=now)
         candidates = store.list_lessons(status="candidate", limit=20)
         actives = store.list_lessons(status="active", limit=20)
+        spend_note = (
+            f" | daily A/B spend: ${daily_spend['total_usd']:.2f}/${daily_spend['daily_cap_usd']:.2f}"
+            f" (failed: ${daily_spend['failed_usd']:.2f})"
+            if daily_spend["attempts"] > 0
+            else ""
+        )
         lines: list[str] = [
             f"active lessons: {counts['active']}, candidates: {counts['candidate']} "
             f"(ab-ready: {counts['candidate_ab_ready']}, needs-ab: {counts['candidate_needs_ab']}), "
-            f"pending signals: {counts['pending_signals']}"
+            f"pending signals: {counts['pending_signals']}{spend_note}"
         ]
         for row in actives[:10]:
             lines.append(f"- [active] `{row['id']}` ({row['scope']}): {row['rule'][:100]}")
@@ -1436,46 +2137,67 @@ def handle_lesson_command(
     if action == "ab":
         if not lesson_id:
             return _ephemeral("provide a lesson `id` to A/B test (run `/lesson action:list` to see candidates).")
-        res = run_scheduled_lesson_ab(
-            config,
-            store,
-            lesson_id=lesson_id,
-            cases=ab_cases,
-            eval_fn=ab_eval_fn,
-            grader=ab_grader,
-            llm_judge=ab_llm_judge,
-            eval_in_progress_fn=ab_eval_in_progress_fn,
-            min_cases=ab_min_cases,
-            trials=ab_trials,
-            auto_promote=False,
-            now=now,
-        )
-        if res.get("skipped"):
-            reason = str(res.get("reason") or "skipped")
-            next_at = str(res.get("next_eligible_at") or "")
-            if reason == "eval_in_progress":
-                return _ephemeral("cannot run lesson A/B while an external `/internal/eval` run is active; try again once it finishes.")
-            if reason == "ab_in_progress":
-                return _ephemeral("a lesson A/B run is already in progress; wait for it to finish.")
-            if reason in {"cooldown", "failure_backoff"} and next_at:
-                return _ephemeral(f"lesson A/B is in `{reason}` until `{next_at}`.")
-            return _ephemeral(f"could not run A/B for `{lesson_id}`: {reason}.")
+        target = store.get_lesson(lesson_id) if store is not None else None
+        if target is None:
+            return _ephemeral(f"lesson `{lesson_id}` not found.")
+        if target["status"] != "candidate":
+            return _ephemeral(f"lesson `{lesson_id}` status is `{target['status']}`, expected `candidate`.")
 
-        report = res.get("report") or {}
-        table = format_ab_table(
-            lesson_id=lesson_id,
-            baseline_cases=report.get("baseline_results") or {},
-            candidate_cases=report.get("candidate_results") or {},
-            trials_per_arm=int(report.get("trials_per_arm") or DEFAULT_LESSON_AB_TRIALS),
-            baseline_trial_passes=report.get("baseline_trial_passes") or {},
-            candidate_trial_passes=report.get("candidate_trial_passes") or {},
-        )
-        cost_note = f" (spent ${float(res.get('cost_usd') or 0.0):.2f})"
-        if res.get("eligible"):
+        moment = now or datetime.now(UTC)
+        daily_spend = get_daily_ab_spend(store, now=moment)
+        if float(daily_spend["daily_cap_usd"]) > 0.0 and float(daily_spend["total_usd"]) >= float(daily_spend["daily_cap_usd"]):
             return _ephemeral(
-                f"{table}{cost_note}\nEligible for promotion (0 regressions). Run `/lesson action:approve id:{lesson_id}` to activate."
+                f"daily lesson A/B spend cap reached "
+                f"(${daily_spend['total_usd']:.2f}/${daily_spend['daily_cap_usd']:.2f} today, "
+                f"failed: ${daily_spend['failed_usd']:.2f})."
             )
-        return _ephemeral(f"{table}{cost_note}\nNot eligible for promotion: {report.get('reason') or 'gate not met'}.")
+
+        # Manual /lesson ab is exempt from the 24h cooldown, but keeps the in-flight & Lens eval guards.
+        busy_reason = _try_acquire_ab_slot(eval_in_progress_fn=ab_eval_in_progress_fn)
+        if busy_reason == "eval_in_progress":
+            return _ephemeral("cannot run lesson A/B while an external `/internal/eval` run is active; try again once it finishes.")
+        if busy_reason == "ab_in_progress":
+            return _ephemeral("a lesson A/B run is already in progress; wait for it to finish.")
+
+        def _run_manual_ab() -> None:
+            res: dict[str, Any] = {}
+            try:
+                res = run_scheduled_lesson_ab(
+                    config,
+                    store,
+                    lesson_id=lesson_id,
+                    cases=ab_cases,
+                    eval_fn=ab_eval_fn,
+                    grader=ab_grader,
+                    llm_judge=ab_llm_judge,
+                    eval_in_progress_fn=ab_eval_in_progress_fn,
+                    min_cases=ab_min_cases,
+                    trials=ab_trials,
+                    auto_promote=False,
+                    ignore_cooldown=True,
+                    _slot_acquired=True,
+                    now=moment,
+                )
+                msg = _format_ab_result_message(lesson_id, res)
+            except Exception as err:
+                log.exception("Background manual /lesson ab failed for %s", lesson_id)
+                _release_ab_slot()
+                res = {"ok": False, "skipped": True, "reason": "ab_error", "lesson_id": lesson_id, "detail": str(err)}
+                msg = f"lesson A/B for `{lesson_id}` crashed: {err}"
+            _deliver_ab_notification(config, payload, msg, res, notify_fn=ab_notify_fn)
+
+        thread = threading.Thread(
+            target=_run_manual_ab,
+            name=f"aria-lesson-ab-{lesson_id[:24]}",
+            daemon=True,
+        )
+        thread.start()
+        if ab_thread_out is not None:
+            ab_thread_out.append(thread)
+        return _ephemeral(
+            f"started background A/B evaluation for `{lesson_id}`. "
+            f"I'll post the result here when it finishes (check `/lesson action:list` anytime)."
+        )
 
     if action == "approve":
         if not lesson_id:

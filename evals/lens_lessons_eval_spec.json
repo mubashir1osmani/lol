@@ -5,14 +5,16 @@
   "dataset_name": "aria-pr-review-cases",
   "dataset_id": "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc",
   "endpoint": "/internal/eval",
-  "judge_model": "anthropic/claude-sonnet-4-6",
+  "judge_model": "anthropic/claude-sonnet-5-5",
   "max_cost_usd_per_review": 1.0,
   "max_cost_usd_per_ab_run": 8.0,
+  "max_daily_cost_usd": 8.0,
   "max_cases_per_ab_run": 4,
   "min_cases": 4,
   "trials_per_arm": 2,
   "cooldown_hours": 24.0,
   "failure_backoff_hours": 1.0,
+  "max_failure_backoff_hours": 24.0,
   "arms": {
     "baseline": {
       "description": "Currently active lessons only (empty list when no lessons are promoted yet).",

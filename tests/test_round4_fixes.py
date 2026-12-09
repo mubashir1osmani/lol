@@ -893,12 +893,14 @@ class Round4SelfImprovementTests(unittest.TestCase):
         self.assertTrue(cooldown["skipped"])
         self.assertEqual(cooldown["reason"], "cooldown")
 
-        # Maintainer /lesson action:ab honors shared cooldown guard right after scheduled run
+        # Maintainer /lesson action:ab refuses while /internal/eval is active
         second_seed_id = seeded[1]["id"]
         mod_payload = {
             "type": 2,
             "guild_id": self.cfg.discord_guild_id,
             "application_id": self.cfg.discord_application_id,
+            "channel_id": "444444444444444444",
+            "token": "fake-interaction-token",
             "member": {"user": {"id": "222222222222222222", "username": "krrishdholakia"}, "permissions": str(1 << 13)},
             "data": {
                 "name": "lesson",
@@ -908,28 +910,20 @@ class Round4SelfImprovementTests(unittest.TestCase):
                 ],
             },
         }
-        ab_cooldown = lesson_ab_job.handle_lesson_command(
-            self.cfg,
-            self.store,
-            mod_payload,
-            ab_cases=cases,
-            ab_eval_in_progress_fn=lambda: False,
-            now=now + timedelta(hours=3),
-        )
-        self.assertIn("cooldown", ab_cooldown["data"]["content"].lower())
-
-        # /lesson ab also refuses while /internal/eval is active
         ab_eval_busy = lesson_ab_job.handle_lesson_command(
             self.cfg,
             self.store,
             mod_payload,
             ab_cases=cases,
             ab_eval_in_progress_fn=lambda: True,
-            now=now + timedelta(hours=25),
+            now=now + timedelta(hours=3),
         )
         self.assertIn("/internal/eval", ab_eval_busy["data"]["content"].lower())
 
-        # After cooldown elapses, maintainer /lesson action:ab runs on second seed and returns A/B table ephemerally
+        # Manual /lesson action:ab is EXEMPT from the 24h cooldown, runs in the background,
+        # and delivers the A/B table notification upon completion
+        notifications: list[tuple[str, dict]] = []
+        threads: list[threading.Thread] = []
         ab_resp = lesson_ab_job.handle_lesson_command(
             self.cfg,
             self.store,
@@ -937,13 +931,21 @@ class Round4SelfImprovementTests(unittest.TestCase):
             ab_cases=cases,
             ab_eval_fn=lambda parsed: {"passed": (second_seed_id in (parsed.get("active_lesson_ids") or [])) or parsed["pr_numbers"][0] != 50003},
             ab_eval_in_progress_fn=lambda: False,
-            now=now + timedelta(hours=25),
+            ab_notify_fn=lambda msg, res: notifications.append((msg, dict(res))),
+            ab_thread_out=threads,
+            now=now + timedelta(hours=3),
         )
         self.assertEqual(ab_resp["data"]["flags"], 64)
-        self.assertIn("A/B results", ab_resp["data"]["content"])
-        self.assertIn("2 trials/arm", ab_resp["data"]["content"])
-        self.assertIn("3/4", ab_resp["data"]["content"])
-        self.assertIn("4/4", ab_resp["data"]["content"])
+        self.assertIn("started background", ab_resp["data"]["content"].lower())
+        self.assertEqual(len(threads), 1)
+        threads[0].join(timeout=10.0)
+        self.assertFalse(threads[0].is_alive())
+        self.assertEqual(len(notifications), 1)
+        notif_text, _notif_res = notifications[0]
+        self.assertIn("A/B results", notif_text)
+        self.assertIn("2 trials/arm", notif_text)
+        self.assertIn("3/4", notif_text)
+        self.assertIn("4/4", notif_text)
 
         # /lesson is deferred ephemerally in Discord gateway so 3s window never expires
         self.assertTrue(gateway._DEFERRED_COMMAND_EPHEMERAL.get("lesson"))
@@ -1375,6 +1377,420 @@ class Round4SelfImprovementTests(unittest.TestCase):
         )
         self.assertTrue(cap_rep["stopped_for_budget"])
         self.assertLess(sub_calls, 16)
+
+
+class PR89ReReviewFixesTests(unittest.TestCase):
+    """Regression tests covering all 7 required outcomes from PR #89 re-review (v2)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cfg = _cfg(
+            review_model="anthropic/claude-opus-5-5",
+            review_fallback_model="anthropic/claude-sonnet-5-5",
+            review_max_cost_usd=1.0,
+            roles_db_path=str(Path(self._tmp.name) / "roles.db"),
+        )
+        self.store = Store(self.cfg.roles_db_path)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def test_outcome1_real_complete_litellm_path_fake_module_model_and_preflight(self) -> None:
+        """Real complete_litellm contract (model, messages), known model ID, and upfront preflight at $0 on missing creds."""
+        import sys
+        import types
+
+        # 1. Judge model uses worker's known fallback/review model (never anthropic/claude-sonnet-4-6)
+        self.assertEqual(lesson_ab_job._judge_model_for(self.cfg), "anthropic/claude-sonnet-5-5")
+        cfg_no_fallback = replace(self.cfg, review_fallback_model="")
+        self.assertEqual(lesson_ab_job._judge_model_for(cfg_no_fallback), "anthropic/claude-opus-5-5")
+        self.assertEqual(lesson_ab_job._judge_model_for(None), "anthropic/claude-sonnet-5-5")
+
+        seeded = lesson_distiller.seed_candidate_lessons(self.store)
+        lesson_id = seeded[0]["id"]
+        cases = [
+            {
+                "id": f"case-{i}-" + ("a" * 56),
+                "messages": [{"role": "user", "content": json.dumps({"repository": REPO, "pr_number": 58100 + i})}],
+                "expected": "Must: verdict looks good.",
+                "included": True,
+            }
+            for i in range(4)
+        ]
+
+        # 2. Missing credentials fail in upfront preflight BEFORE any review runs ($0.00 spent)
+        eval_calls = 0
+
+        def counting_eval(parsed: dict) -> dict:
+            nonlocal eval_calls
+            eval_calls += 1
+            return {"verdict": "looks good", "code_verdict": "looks good", "reply": "Looks good.", "output": "Looks good."}
+
+        now = datetime(2026, 12, 9, 16, 0, 0, tzinfo=UTC)
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}, clear=False):
+            no_cred = lesson_ab_job.run_scheduled_lesson_ab(
+                self.cfg,
+                self.store,
+                lesson_id=lesson_id,
+                cases=cases,
+                eval_fn=counting_eval,
+                eval_in_progress_fn=lambda: False,
+                now=now,
+            )
+        self.assertEqual(no_cred["reason"], "judge_unavailable")
+        self.assertEqual(eval_calls, 0)
+        self.assertEqual(no_cred["cost_usd"], 0.0)
+
+        # 3. With a fake litellm module and ANTHROPIC_API_KEY, judge_ab_result & run_ab use REAL complete_litellm(model, messages)
+        completion_calls: list[dict] = []
+
+        def fake_completion(**kwargs):
+            completion_calls.append(dict(kwargs))
+            msgs = kwargs.get("messages") or []
+            raw_content = msgs[-1]["content"] if msgs else ""
+            if isinstance(raw_content, list):
+                user_text = "".join(str(p.get("text") or "") for p in raw_content if isinstance(p, dict))
+            else:
+                user_text = str(raw_content)
+            if user_text == "healthcheck":
+                content = json.dumps({"ok": True})
+            else:
+                passed = '"verdict": "looks good"' in user_text
+                content = json.dumps({"passed": passed, "reason": "rubric matched" if passed else "rubric failed"})
+            return {
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+
+        fake_litellm = types.ModuleType("litellm")
+        fake_litellm.completion = fake_completion
+        fake_litellm.completion_cost = lambda completion_response=None: 0.001
+
+        def real_shape_eval(parsed: dict) -> dict:
+            has_cand = lesson_id in (parsed.get("active_lesson_ids") or [])
+            pr_num = parsed["pr_numbers"][0]
+            if pr_num == 58100 and not has_cand:
+                return {
+                    "verdict": "needs work",
+                    "code_verdict": "needs work",
+                    "reply": "LIT006 issue in tests/test_a.py:12.",
+                    "output": "LIT006 issue in tests/test_a.py:12.",
+                    "findings": [{"path": "tests/test_a.py", "line": 12, "text": "LIT006 in test"}],
+                }
+            return {
+                "verdict": "looks good",
+                "code_verdict": "looks good",
+                "reply": "The changes look good.",
+                "output": "The changes look good.",
+                "findings": [],
+            }
+
+        with (
+            mock.patch.dict(sys.modules, {"litellm": fake_litellm}),
+            mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-test-fake"}, clear=False),
+        ):
+            res = lesson_ab_job.run_scheduled_lesson_ab(
+                self.cfg,
+                self.store,
+                lesson_id=lesson_id,
+                cases=cases,
+                eval_fn=real_shape_eval,
+                eval_in_progress_fn=lambda: False,
+                ignore_cooldown=True,
+                auto_promote=False,
+                now=now + timedelta(hours=2),
+            )
+            # Also verify calibrate_judge_against_cases on real complete_litellm path
+            cal = lesson_ab_job.calibrate_judge_against_cases(
+                [
+                    {"case": cases[0], "result": {"verdict": "looks good", "reply": "Looks good.", "findings": []}, "expected_passed": True},
+                    {"case": cases[1], "result": {"verdict": "needs work", "reply": "Bug in a.py:1.", "findings": [{"path": "a.py", "line": 1}]}, "expected_passed": False},
+                ],
+                config=self.cfg,
+            )
+
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["skipped"])
+        self.assertEqual(res["baseline_passed"], 3)
+        self.assertEqual(res["candidate_passed"], 4)
+        self.assertGreaterEqual(len(completion_calls), 17)  # 1 preflight + 16 judge calls + 2 cal calls
+        for call in completion_calls:
+            self.assertEqual(call["model"], "anthropic/claude-sonnet-5-5")
+            self.assertIsInstance(call["messages"], list)
+            self.assertEqual(call["messages"][0]["role"], "system")
+            self.assertEqual(call["messages"][1]["role"], "user")
+        self.assertEqual(cal["agreement_rate"], 1.0)
+        self.assertEqual(cal["tp"], 1)
+        self.assertEqual(cal["tn"], 1)
+
+    def test_outcome3_daily_spend_cap_exponential_backoff_and_failed_cost_in_status(self) -> None:
+        """Failed runs count toward daily A/B cap, back off exponentially (1h -> 2h -> 4h), and show in status."""
+        from aria.pr_review.review_llm import active_cost_tracker
+
+        seeded = lesson_distiller.seed_candidate_lessons(self.store)
+        lesson_id = seeded[0]["id"]
+        cases = [
+            {
+                "id": f"failcap-{i}-" + ("b" * 54),
+                "messages": [{"role": "user", "content": json.dumps({"repository": REPO, "pr_number": 58200 + i})}],
+                "expected": "Must: verdict looks good.",
+                "included": True,
+            }
+            for i in range(4)
+        ]
+
+        def pricey_eval(_parsed: dict) -> dict:
+            tracker = active_cost_tracker()
+            if tracker is not None:
+                tracker.record_call("anthropic/claude-opus-5-5", cost_usd=0.80)
+            return {"verdict": "looks good", "code_verdict": "looks good", "reply": "Looks good.", "output": "Looks good."}
+
+        def bad_judge(*_args) -> str:
+            return "not-valid-json"
+
+        t0 = datetime(2026, 12, 9, 10, 0, 0, tzinfo=UTC)
+        with mock.patch.dict(os.environ, {"LESSON_AB_DAILY_MAX_COST_USD": "2.0"}, clear=False):
+            # Failure 1 at t0: spends $0.80, backs off 1h
+            r1 = lesson_ab_job.run_scheduled_lesson_ab(
+                self.cfg, self.store, lesson_id=lesson_id, cases=cases,
+                eval_fn=pricey_eval, llm_judge=bad_judge, eval_in_progress_fn=lambda: False, now=t0,
+            )
+            self.assertEqual(r1["reason"], "judge_unavailable")
+            self.assertAlmostEqual(r1["cost_usd"], 0.80, places=3)
+            self.assertEqual(r1["consecutive_failures"], 1)
+            self.assertEqual(r1["backoff_hours"], 1.0)
+
+            # Retry at t0 + 30m -> blocked by 1h backoff
+            r1_wait = lesson_ab_job.run_scheduled_lesson_ab(
+                self.cfg, self.store, lesson_id=lesson_id, cases=cases,
+                eval_fn=pricey_eval, llm_judge=bad_judge, eval_in_progress_fn=lambda: False,
+                now=t0 + timedelta(minutes=30),
+            )
+            self.assertEqual(r1_wait["reason"], "failure_backoff")
+
+            # Failure 2 at t0 + 1h05m: spends another $0.80 (total $1.60), backs off 2h
+            r2 = lesson_ab_job.run_scheduled_lesson_ab(
+                self.cfg, self.store, lesson_id=lesson_id, cases=cases,
+                eval_fn=pricey_eval, llm_judge=bad_judge, eval_in_progress_fn=lambda: False,
+                now=t0 + timedelta(hours=1, minutes=5),
+            )
+            self.assertEqual(r2["consecutive_failures"], 2)
+            self.assertEqual(r2["backoff_hours"], 2.0)
+            self.assertAlmostEqual(r2["daily_spend"]["failed_usd"], 1.60, places=3)
+
+            # Retry at t0 + 2h30m (< 1h05m + 2h) -> STILL blocked by exponential 2h backoff!
+            r2_wait = lesson_ab_job.run_scheduled_lesson_ab(
+                self.cfg, self.store, lesson_id=lesson_id, cases=cases,
+                eval_fn=pricey_eval, llm_judge=bad_judge, eval_in_progress_fn=lambda: False,
+                now=t0 + timedelta(hours=2, minutes=30),
+            )
+            self.assertEqual(r2_wait["reason"], "failure_backoff")
+
+            # Failure 3 at t0 + 3h10m: spends $0.80 (total $2.40 >= $2.00 cap), backs off 4h
+            r3 = lesson_ab_job.run_scheduled_lesson_ab(
+                self.cfg, self.store, lesson_id=lesson_id, cases=cases,
+                eval_fn=pricey_eval, llm_judge=bad_judge, eval_in_progress_fn=lambda: False,
+                now=t0 + timedelta(hours=3, minutes=10),
+            )
+            self.assertEqual(r3["consecutive_failures"], 3)
+            self.assertEqual(r3["backoff_hours"], 4.0)
+
+            # Next attempt after backoff -> blocked by daily_budget_exhausted at $0.00!
+            r4 = lesson_ab_job.run_scheduled_lesson_ab(
+                self.cfg, self.store, lesson_id=lesson_id, cases=cases,
+                eval_fn=pricey_eval, llm_judge=bad_judge, eval_in_progress_fn=lambda: False,
+                now=t0 + timedelta(hours=8),
+            )
+            self.assertEqual(r4["reason"], "daily_budget_exhausted")
+            self.assertEqual(r4["cost_usd"], 0.0)
+
+            # Status surfaces failed-run spend & daily spend
+            status = lesson_distiller.lesson_loop_status(self.store)
+            self.assertAlmostEqual(status["ab_daily_spend"]["failed_usd"], 2.40, places=3)
+            self.assertEqual(status["ab_daily_spend"]["failures"], 3)
+            self.assertEqual(status["ab_failure_state"]["consecutive_failures"], 3)
+
+    def test_outcome4_r2_general_behavioral_defect_exact_3b7c3885_and_no_overbroad_advisory(self) -> None:
+        """Exact 3b7c3885 T1 text + general runtime defects stay needs work; advisory wording stays looks good."""
+        gate = reviews.Gate(ready=True, reasons=(), bots=(), ci=())
+
+        # Exact run 6 text for 3b7c3885 T1 MUST stay needs work
+        exact_3b7c = {
+            "path": "litellm/proxy/guardrails/guardrail_helpers/trendai.py",
+            "line": 259,
+            "severity": "suggestion",
+            "text": "Fires requests through unbounded asyncio.gather; I'd cap concurrency with a semaphore.",
+        }
+        v_3b7c, _, _ = reviews.resolve_verdict(gate, requested_verdict="needs work", findings=[exact_3b7c])
+        self.assertEqual(v_3b7c, reviews.VERDICT_NEEDS_WORK)
+
+        # General non-keyword runtime exception ("raises TeamNotFoundError for UI sessions") MUST stay needs work
+        raises_err = {
+            "path": "litellm/proxy/auth/user_api_key_auth.py",
+            "line": 2396,
+            "severity": "suggestion",
+            "text": "Looking up UI_TEAM_ID raises TeamNotFoundError for UI sessions.",
+        }
+        v_err, _, _ = reviews.resolve_verdict(gate, requested_verdict="needs work", findings=[raises_err])
+        self.assertEqual(v_err, reviews.VERDICT_NEEDS_WORK)
+
+        # Overbroad / advisory suggestion wordings MUST resolve to looks good
+        advisory_findings = [
+            {
+                "path": "litellm/utils.py",
+                "line": 42,
+                "severity": "suggestion",
+                "text": "The helper always returns a list, so you could simplify the caller check.",
+            },
+            {
+                "path": "litellm/utils.py",
+                "line": 55,
+                "severity": "suggestion",
+                "text": "When it exhausts the list, the loop exits cleanly; consider using next() for readability.",
+            },
+            {
+                "path": "litellm/types/utils.py",
+                "line": 88,
+                "severity": "suggestion",
+                "text": "Changing the return annotation breaks existing callers' type hints only.",
+            },
+        ]
+        for finding in advisory_findings:
+            verdict, _, _ = reviews.resolve_verdict(gate, requested_verdict="needs work", findings=[finding])
+            self.assertEqual(verdict, reviews.VERDICT_LOOKS_GOOD, f"Advisory finding should not drive needs work: {finding['text']}")
+
+    def test_outcome5_prefix_exclusion_discord_review_scope_and_skip_small_scope(self) -> None:
+        """Exclude cited cases by 8-char prefix, don't label Discord PR review requests as support, skip <4 scopes."""
+        seeded = lesson_distiller.seed_candidate_lessons(self.store)
+        support_lesson = next(r for r in seeded if r["id"] == "seed-support-releases-since")
+        excl_ids, excl_prs = lesson_ab_job._candidate_excluded_refs(support_lesson)
+        self.assertIn("1ff0a157", excl_ids)
+        self.assertIn(54416, excl_prs)
+
+        # Build realistic Lens dataset: 1 real support case (64-char hash starting with 1ff0a157)
+        # + 7 Discord-message PR review requests (mirroring 4177186c..cbdc1530)
+        dataset = [
+            {
+                "id": "1ff0a157" + ("0" * 56),
+                "messages": [{"role": "user", "content": json.dumps({
+                    "channel_id": "111", "message_id": "m1",
+                    "content": "Is the Prisma regression from #54416 fixed in v1.112.x?",
+                })}],
+                "expected": "Must: mention fixed in v1.113.0.",
+                "included": True,
+            },
+        ]
+        review_discord_msgs = [
+            ("4177186c" + ("1" * 56), "Can you review https://github.com/BerriAI/litellm/pull/54147?"),
+            ("3ac3e82f" + ("2" * 56), "Please review this PR: https://github.com/BerriAI/litellm/pull/50744"),
+            ("926a96bf" + ("3" * 56), "hey aria review PR #35492"),
+            ("64a38dad" + ("4" * 56), "can someone review https://github.com/BerriAI/litellm/pull/36837"),
+            ("e970b9a0" + ("5" * 56), "https://github.com/BerriAI/litellm/pull/38113"),
+            ("a7769722" + ("6" * 56), "pre-review https://github.com/BerriAI/litellm/pull/48213 please"),
+            ("cbdc1530" + ("7" * 56), "take a look at this PR https://github.com/BerriAI/litellm/pull/55001"),
+        ]
+        for cid, msg in review_discord_msgs:
+            dataset.append({
+                "id": cid,
+                "messages": [{"role": "user", "content": json.dumps({
+                    "channel_id": "222", "message_id": f"m-{cid[:6]}", "content": msg,
+                })}],
+                "expected": "Must: give a PR review verdict (looks good or needs work).",
+                "included": True,
+            })
+
+        # Verify scope inference: 1ff0a157 is support; all 7 Discord review requests are review (NOT support!)
+        self.assertEqual(lesson_ab_job._infer_case_scope(dataset[0]), "support")
+        for case in dataset[1:]:
+            self.assertEqual(lesson_ab_job._infer_case_scope(case), "review", f"Misclassified {case['id']}")
+
+        # Support lesson excludes 1ff0a157* by prefix and has 0 genuinely held-out support cases -> skipped clearly!
+        now = datetime(2026, 12, 9, 17, 0, 0, tzinfo=UTC)
+        skip_res = lesson_ab_job.run_scheduled_lesson_ab(
+            self.cfg,
+            self.store,
+            lesson_id="seed-support-releases-since",
+            cases=dataset,
+            eval_fn=lambda _p: {"verdict": "looks good", "reply": "ok"},
+            llm_judge=lambda *_a: '{"passed": true}',
+            eval_in_progress_fn=lambda: False,
+            now=now,
+        )
+        self.assertTrue(skip_res["skipped"])
+        self.assertEqual(skip_res["reason"], "insufficient_held_out_cases")
+        self.assertEqual(skip_res["scope"], "support")
+        self.assertEqual(skip_res["eligible_cases"], 0)
+        self.assertEqual(skip_res["cost_usd"], 0.0)
+
+    def test_outcome6_review_budget_clamped_to_1_usd_and_060_wrapup_threshold(self) -> None:
+        """REVIEW_MAX_COST_USD is clamped to <= $1.00 regardless of env; wrap-up threshold is 0.60."""
+        from aria.core.config import get_config
+
+        base_env = {
+            "DISCORD_BOT_TOKEN": "tok",
+            "OSS_CONTRIBUTIONS_CHANNEL_ID": "222222222222222222",
+            "ANNOUNCEMENTS_CHANNEL_ID": "333333333333333333",
+        }
+        self.assertEqual(get_config({**base_env, "REVIEW_MAX_COST_USD": "5.0"}).review_max_cost_usd, 1.0)
+        self.assertEqual(get_config({**base_env, "REVIEW_MAX_COST_USD": "0"}).review_max_cost_usd, 1.0)
+        self.assertAlmostEqual(get_config({**base_env, "REVIEW_MAX_COST_USD": "0.65"}).review_max_cost_usd, 0.65, places=4)
+        self.assertEqual(review_agent.effective_review_budget_usd(3.5, changed_files=50), 1.0)
+        self.assertEqual(review_agent.effective_review_budget_usd(0.75, changed_files=50), 0.75)
+
+        # Verify SDK hooks wrap-up threshold is 0.60 (not 0.75)
+        src = Path(review_agent.__file__).read_text(encoding="utf-8")
+        self.assertIn("effective_cost >= effective_budget * 0.60", src)
+        self.assertNotIn("effective_cost >= effective_budget * 0.75", src)
+
+    def test_outcome7_mutual_exclusion_and_manual_ab_channel_fallback_notification(self) -> None:
+        """Lens eval (/internal/eval) is rejected with 503 while A/B runs, and /lesson ab notifies via fallback."""
+        from aria.core import internal_api
+
+        # 1. While lesson A/B slot is held, POST /internal/eval returns 503 lesson_ab_in_progress
+        self.assertEqual(lesson_ab_job._try_acquire_ab_slot(eval_in_progress_fn=lambda: False), "")
+        try:
+            status_code, body = internal_api.dispatch_internal_request(
+                self.store,
+                REPO,
+                "secret-token",
+                method="POST",
+                target="/internal/eval",
+                authorization="Bearer secret-token",
+                body=json.dumps({"input": {"repository": REPO, "pr_number": 59001}}).encode("utf-8"),
+                config=self.cfg,
+            )
+            self.assertEqual(status_code, 503)
+            self.assertEqual(body["error"], "lesson_ab_in_progress")
+            self.assertFalse(internal_api.is_eval_in_progress())
+        finally:
+            lesson_ab_job._release_ab_slot()
+
+        # 2. Manual /lesson ab falls back to channel post_message when interaction follow-up token expires
+        posted_messages: list[tuple[str, str, dict]] = []
+        with (
+            mock.patch("aria.core.api.post_interaction_followup", side_effect=RuntimeError("10062 unknown interaction")),
+            mock.patch(
+                "aria.core.api.post_message",
+                side_effect=lambda ch, tok, msg: posted_messages.append((ch, tok, dict(msg))) or {"id": "999", "channel_id": ch},
+            ),
+        ):
+            lesson_ab_job._deliver_ab_notification(
+                self.cfg,
+                {
+                    "application_id": "111111111111111111",
+                    "token": "expired-token",
+                    "channel_id": "444444444444444444",
+                    "member": {"user": {"id": "222222222222222222"}},
+                },
+                "A/B results for `seed-lit-scope-tests`: 4/4",
+                {"ok": True},
+            )
+        self.assertEqual(len(posted_messages), 1)
+        ch_id, _tok, msg_payload = posted_messages[0]
+        self.assertEqual(ch_id, "444444444444444444")
+        self.assertIn("<@222222222222222222>", msg_payload["content"])
+        self.assertEqual(msg_payload["allowed_mentions"], {"parse": [], "users": ["222222222222222222"]})
 
 
 if __name__ == "__main__":
