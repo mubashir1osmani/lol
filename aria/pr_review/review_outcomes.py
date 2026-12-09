@@ -1167,12 +1167,19 @@ def poll_review_outcomes(
         state = "final" if decision.final else "watching"
         if evaluation.case is not None and str(evaluation.case.get("expected") or "").strip():
             case = evaluation.case
+            confirming_human = ""
+            if decision.outcome in {OUTCOME_HUMAN_CONFIRMED, OUTCOME_HUMAN_MISSED_ISSUE, OUTCOME_HUMAN_DISPUTED}:
+                for ev in decision.evidence or ():
+                    if ev.source != "contributor_commit" and ev.author and not is_bot_user({"login": ev.author}):
+                        confirming_human = ev.author
+                        break
             store.enqueue_feedback_case(
                 case_dedupe_key(case),
                 pr_number=number,
                 kind=KIND_PR_REVIEW,
                 case_json=json.dumps(case, ensure_ascii=False),
                 source=OUTCOME_SOURCE_PREFIX,
+                maintainer=confirming_human,
                 created_at=iso(moment),
             )
             store.save_review_outcome(

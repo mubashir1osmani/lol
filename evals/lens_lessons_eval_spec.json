@@ -1,0 +1,30 @@
+{
+  "name": "aria-pr-review-lessons-ab",
+  "description": "Separate A/B evaluation spec for testing candidate lessons via active_lesson_ids without modifying the main aria-pr-review-cases eval dataset.",
+  "agent_name": "aria-pr-review",
+  "dataset_name": "aria-pr-review-cases",
+  "dataset_id": "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc",
+  "endpoint": "/internal/eval",
+  "max_cost_usd_per_ab_run": 2.0,
+  "max_cases_per_ab_run": 6,
+  "arms": {
+    "baseline": {
+      "description": "Active lessons only (or empty list when no lessons are promoted yet).",
+      "active_lesson_ids": []
+    },
+    "candidate": {
+      "description": "Active lessons plus the candidate lesson ID under test (e.g. seed-lit-scope-tests, seed-md-rule-contributors-only, seed-status-notes-not-blockers, seed-support-releases-since).",
+      "active_lesson_ids": ["<candidate_lesson_id>"]
+    }
+  },
+  "promotion_gate": {
+    "max_regressions": 0,
+    "min_improvements": 1,
+    "auto_promote_min_cases": 4,
+    "requires_human_evidence": true,
+    "approval_commands": [
+      "/lesson action:ab id:<candidate_lesson_id>",
+      "/lesson action:approve id:<candidate_lesson_id>"
+    ]
+  }
+}

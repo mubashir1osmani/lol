@@ -1200,6 +1200,7 @@ def _bind_command_tree(discord, client, config: Config, store: Store | None):
                 correction: str | None = None,
                 pr_number: int | None = None,
                 kind: Literal["pr_review", "recheck", "followup", "planner"] | None = None,
+                action: Literal["submit", "backfill"] | None = None,
             ):
                 await _dispatch_command(discord, interaction, config, store, client=client)
 
@@ -1208,6 +1209,7 @@ def _bind_command_tree(discord, client, config: Config, store: Store | None):
                 correction="Maintainer's corrected review text",
                 pr_number="Pull request number (defaults to this review thread's PR)",
                 kind="Dataset case kind (pr_review, recheck, followup, planner)",
+                action="submit (default) or backfill (import historical maintainer signals for lessons)",
             )(aria_feedback)
             add(feedback_spec, described_fb)
             if lessons_enabled():
@@ -1215,14 +1217,14 @@ def _bind_command_tree(discord, client, config: Config, store: Store | None):
 
                 async def lesson(
                     interaction,
-                    action: Literal["approve", "list", "retire"],
+                    action: Literal["ab", "approve", "list", "retire"],
                     id: str | None = None,
                 ):
                     await _dispatch_command(discord, interaction, config, store, client=client)
 
                 described_lesson = app.describe(
-                    action="Action to perform: approve, list, or retire",
-                    id="Lesson ID (required for approve or retire)",
+                    action="Action to perform: ab, approve, list, or retire",
+                    id="Lesson ID (required for ab, approve, or retire)",
                 )(lesson)
                 add(lesson_spec, described_lesson)
     if config.merged_weekly_enabled and config.discord_guild_id:

@@ -24,9 +24,10 @@ from aria.core.interactions import (
 )
 from aria.engagement.poller import poll_once, preview_roundup
 from aria.integrations.pr_board import sync_pr_board
-from aria.pr_review.lesson_ab_job import LESSON_SLASH_COMMANDS
+from aria.pr_review.lesson_ab_job import LESSON_SLASH_COMMANDS, run_scheduled_lesson_ab
 from aria.pr_review.lesson_distiller import (
     lessons_enabled,
+    log_weekly_lesson_digest_if_due,
     run_lesson_cycle,
     seed_candidate_lessons,
 )
@@ -509,6 +510,14 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
                 run_lesson_cycle(config, store)
             except Exception:
                 logging.exception("PR review lesson distillation cycle failed")
+            try:
+                run_scheduled_lesson_ab(config, store)
+            except Exception:
+                logging.exception("PR review scheduled lesson A/B job failed")
+            try:
+                log_weekly_lesson_digest_if_due(store)
+            except Exception:
+                logging.exception("PR review weekly lesson digest failed")
         if reviews and time.monotonic() >= next_outcome_poll:
             next_outcome_poll = time.monotonic() + outcome_poll_interval_seconds()
             try:

@@ -81,6 +81,13 @@ class _InflightEval:
 
 
 _EVAL_INFLIGHT_LOCK = threading.Lock()
+_ACTIVE_EVAL_REQUESTS = 0
+
+
+def is_eval_in_progress() -> bool:
+    """True while any ``POST /internal/eval`` request is actively running."""
+    with _EVAL_INFLIGHT_LOCK:
+        return _ACTIVE_EVAL_REQUESTS > 0
 _EVAL_INFLIGHT: dict[tuple[int, str], _InflightEval] = {}
 
 
@@ -1494,13 +1501,19 @@ def run_eval_request(
             items = [_fmt_recheck_item(item) for item in raw_items if isinstance(item, dict)]
             resolved_items = [item for item in items if item["status"] == "resolved"]
             remaining_items = [item for item in items if item["status"] != "resolved"]
-            out_obj = {"items": items}
+            out_obj = {
+                "items": items,
+                "resolved_count": len(resolved_items),
+                "remaining_count": len(remaining_items),
+            }
             return {
                 "output": json.dumps(out_obj, ensure_ascii=False),
                 "mode": "recheck_step",
                 "items": items,
                 "resolved": resolved_items,
                 "remaining": remaining_items,
+                "resolved_count": len(resolved_items),
+                "remaining_count": len(remaining_items),
             }
 
     if mode == "thread_followup":
@@ -1743,6 +1756,9 @@ def _handle_eval_request(
                     return 200, dict(cached)
             return 500, {"error": "eval request failed"}
 
+    global _ACTIVE_EVAL_REQUESTS
+    with _EVAL_INFLIGHT_LOCK:
+        _ACTIVE_EVAL_REQUESTS += 1
     try:
         import uuid
 
@@ -1789,11 +1805,13 @@ def _handle_eval_request(
             inflight.error = err
         raise
     finally:
-        if owned and inflight is not None:
-            with _EVAL_INFLIGHT_LOCK:
+        with _EVAL_INFLIGHT_LOCK:
+            _ACTIVE_EVAL_REQUESTS = max(0, _ACTIVE_EVAL_REQUESTS - 1)
+            if owned and inflight is not None:
                 for key in dedupe_keys:
                     if _EVAL_INFLIGHT.get((store_scope, key)) is inflight:
                         _EVAL_INFLIGHT.pop((store_scope, key), None)
+        if owned and inflight is not None:
             inflight.event.set()
 
 
@@ -1846,6 +1864,15 @@ def dispatch_internal_request(
                 config=config,
                 eval_runner=eval_runner,
             )
+        if path == "/internal/lessons/status":
+            if verb != "GET":
+                return 405, {"error": "method not allowed"}
+            from aria.pr_review.lesson_distiller import lesson_loop_status
+
+            status_snap = lesson_loop_status(store)
+            status_snap["eval_in_progress"] = is_eval_in_progress()
+            return 200, status_snap
+
         if path == "/internal/insights":
             if verb != "GET":
                 return 405, {"error": "method not allowed"}
