@@ -30,8 +30,10 @@ SEVERITY_SUGGESTION = "suggestion"
 SEVERITY_NIT = "nit"
 VALID_SEVERITIES = (SEVERITY_BLOCKER, SEVERITY_BUG, SEVERITY_SUGGESTION, SEVERITY_NIT)
 KIND_DEFECT = "defect"
+KIND_ADVISORY = "advisory"
 KIND_REVIEWER_NOTE = "reviewer_note"
 KIND_MAINTAINER_QUESTION = "maintainer_question"
+VALID_KINDS = (KIND_DEFECT, KIND_ADVISORY, KIND_REVIEWER_NOTE, KIND_MAINTAINER_QUESTION)
 SEVERITY_RANK = {
     SEVERITY_BLOCKER: 0,
     SEVERITY_BUG: 1,
@@ -1795,6 +1797,16 @@ def verify_findings(
             normalized_item["text"] = text_field
         elif reason_field and item.get("reason"):
             normalized_item["reason"] = reason_field
+        kind_val = str(normalized_item.get("kind") or "").strip().lower()
+        if kind_val in VALID_KINDS:
+            normalized_item["kind"] = kind_val
+        elif kind_val:
+            normalized_item.pop("kind", None)
+        failure_mode_val = str(normalized_item.get("failure_mode") or "").strip()
+        if failure_mode_val:
+            normalized_item["failure_mode"] = failure_mode_val[:120]
+        elif "failure_mode" in normalized_item:
+            normalized_item.pop("failure_mode", None)
         # Rubric calibration: breaking standalone SDK callers when llm_router is None is a bug, not a suggestion.
         if (
             severity == SEVERITY_SUGGESTION
@@ -1804,8 +1816,7 @@ def verify_findings(
             normalized_item["severity"] = SEVERITY_BUG
         elif (
             severity == SEVERITY_SUGGESTION
-            and str(normalized_item.get("kind") or "").strip().lower() not in {KIND_REVIEWER_NOTE, KIND_MAINTAINER_QUESTION}
-            and _describes_behavioral_defect(normalized_item)
+            and is_verdict_driving_finding(normalized_item)
         ):
             normalized_item["severity"] = SEVERITY_BUG
         if text_field and strict_word_count:
@@ -2106,129 +2117,84 @@ def collect_status_notes(
 _MINOR_STYLE_FINDING_RE = re.compile(
     r"(?i)\b(?:duplicate\s+(?:comprehension|expression|loop)|type:\s*ignore|pyright:\s*ignore|"
     r"type\s+hints?|type\s+annotations?|mypy|pyright|"
-    r"naming|docstring|formatting|cosmetic|readability|verbose|minor\s+clean-?up)\b"
+    r"naming|docstring|formatting|cosmetic|readability|verbose|minor\s+clean-?up|style\s+nit)\b"
 )
-_OPTIONAL_DESIGN_QUESTION_RE = re.compile(
-    r"(?i)(?:^\s*(?:optional|nit|minor|question)\b[:\s-]|"
-    r"\b(?:is\s+it\s+intentional|worth\s+confirming\s+whether|design\s+question|maintainer\s+question)\b)"
-)
-_STATIC_TYPING_BREAKAGE_RE = re.compile(
-    r"(?i)\bbreaks?\b[^.!?;]{0,80}\b(?:type\s+hints?|type\s+annotations?|typing|mypy|pyright|lint|docs?|docstrings?|formatting)\b"
-)
-
-# General structural categories of concrete runtime failure mechanisms (not case-tuned word lists):
-# 1. Runtime exceptions/crashes stated as actual behaviour (indicative, not "consider raising ... instead").
-_RUNTIME_CRASH_RE = re.compile(
-    r"(?:"
-    r"\b(?:raises?|throws?|triggers?)\s+(?:an?\s+)?[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b"
-    r"|(?i:\b(?:will|can)\s+(?:raise|throw)\s+(?:an?\s+)?(?:[A-Z][A-Za-z0-9_]*(?:Error|Exception)|exception)\b)"
-    r"|(?i:\b(?:unhandled\s+exception|crash(?:es|ing)?\s+(?:on|when|if|with)|will\s+crash|http\s*500|null\s+dereference|none\s+dereference)\b)"
-    r")"
-)
-# 2. Unbounded execution, concurrency, or resource amplification / leaks / deadlocks.
-_RUNTIME_RESOURCE_RE = re.compile(
-    r"(?i)\b(?:"
-    r"unbounded\b(?:\s+[A-Za-z0-9_./:-]+){0,3}"
-    r"|(?:cap|bound|limit)\s+(?:the\s+)?concurrency(?:\s+with\s+(?:a\s+)?semaphore)?"
-    r"|without\s+(?:a\s+|an?\s+)?(?:concurrency\s+|upper\s+)?(?:bound|limit|cap|semaphore|timeout)"
-    r"|no\s+(?:concurrency\s+|upper\s+)?(?:bound|limit|cap|semaphore|timeout)"
-    r"|(?:resource|memory|pool|connection|socket|file\s+descriptor|fd|quota|budget|thread|worker)\s+exhaust(?:ion|ed|s|ing)?"
-    r"|exhaust(?:s|ing)?\s+(?:the\s+)?(?:connection\s+pool|pool|memory|file\s+descriptors?|fds?|sockets?|workers?|threads?|quota|budget|rate\s+limit)"
-    r"|(?:memory|resource|file\s+descriptor|fd|connection|socket|session|client|handle)\s+leaks?"
-    r"|deadlock(?:s|ed|ing)?|infinite\s+loop|race\s+condition|starvation|oom\b|out\s+of\s+memory"
-    r")\b"
-)
-# 3. Data corruption, state clobbering, silent misbehaviour, or wrong runtime values.
-_RUNTIME_CORRUPTION_RE = re.compile(
-    r"(?i)\b(?:"
-    r"overwrit(?:es?|ing|ten)|clobber(?:s|ed|ing)?|corrupt(?:s|ed|ing|ion)?|mutates?\s+shared|data\s+loss"
-    r"|silently\s+(?:ignores?|drops?|skips?|falls?\s+back|overwrites?|swallows?|truncates?|fails?)"
-    r"|(?:is|gets?|are)\s+(?:silently\s+)?dropped\b"
-    r"|drops?\s+(?:the\s+)?(?:\w+\s+){0,2}(?:message|turn|prompt|field|value|data|cost|header|parameter|event|chunk|response|user|request|error|record)"
-    r"|stale\s+(?:state|data|value|cache|reference|client|session|connection)"
-    r"|(?:wrong|incorrect)\s+(?:value|result|status|code|field|type|user|prompt|key|order|target|endpoint|header|cost|count|charge|model|behavior|behaviour)"
-    r"|off[- ]by[- ]one|double[- ]count(?:s|ed|ing)?|over[- ]?charg(?:es?|ed|ing)"
-    r")\b"
-)
-# 4. Security, auth/guard bypass, secret/resource leakage.
-_RUNTIME_SECURITY_RE = re.compile(
-    r"(?i)\b(?:"
-    r"bypasses?\s+(?:auth|authentication|authorization|validation|permission|access|check|guard|limit|budget|rate|policy|sandbox)"
-    r"|leaks?\s+(?:secrets?|tokens?|credentials?|keys?|pii|passwords?|connections?|clients?|sockets?|sessions?|handles?|memory)"
-    r"|cross[- ]tenant|privilege\s+escalation|sql\s+injection|command\s+injection|ssrf\b|path\s+traversal"
-    r")\b"
-)
-# 5. Runtime contract breakage and broken control flow (excluding static typing and normal invariants like "always returns a list").
-_RUNTIME_CONTRACT_RE = re.compile(
-    r"(?i)\b(?:"
-    r"breaks?\s+(?:backwards?\s+compatibility|runtime|sdk|auth|routing|streaming|proxy|endpoint|api|existing\s+callers?)"
-    r"|always\s+(?:fails?|raises?|throws?|skips?|returns?\s+(?:none|false|empty|stale|wrong|incorrect|an?\s+error))"
-    r"|never\s+(?:runs?|executes?|closes?|releases?|fires?|terminates?|restores?)"
-    r")\b"
+_OPEN_DESIGN_QUESTION_RE = re.compile(
+    r"(?i)(?:^\s*(?:optional|nit|minor|question|is\s+it\s+intentional|was\s+it\s+intentional|"
+    r"worth\s+confirming\s+whether|just\s+checking\s+whether|design\s+question|maintainer\s+question)\b|"
+    r"^\s*(?:should\s+we|do\s+we\s+want\s+to|would\s+you\s+prefer|could\s+we)\b[^.!]*\?\s*$|"
+    r"\b(?:is\s+it\s+intentional\s+that|worth\s+confirming\s+whether|design\s+question|maintainer\s+question)\b)"
 )
 
 
-def _describes_behavioral_defect(item: dict) -> bool:
-    """True when a production-code finding describes a concrete runtime failure mechanism.
-
-    Evaluates general runtime defect categories (unhandled exceptions/crashes, unbounded
-    concurrency/resources/leaks, data corruption/clobbering/wrong values, security/auth
-    bypasses, and runtime contract failures) while keeping static typing, style/cosmetic
-    notes, and open-ended design questions advisory.
-    """
-    path = str(item.get("path") or item.get("file") or "").strip()
-    if path and (_is_test_path(path) or path.lower().endswith((".md", ".rst", ".txt"))):
+def _is_doc_or_test_path(path: str) -> bool:
+    cleaned = (path or "").strip()
+    if not cleaned:
         return False
-    if bool(item.get("maintainer_call")):
-        return False
-    text = " ".join(
-        str(item.get(k) or "") for k in ("text", "reason", "message", "issue", "suggestion", "fix")
+    low = cleaned.lower()
+    return _is_test_path(cleaned) or low.startswith(("docs/", ".github/")) or low.endswith((".md", ".mdx", ".rst", ".txt"))
+
+
+def _finding_problem_text(item: dict) -> str:
+    """Return ONLY the finding's own problem description (never scanning suggested-fix fields)."""
+    return " ".join(
+        str(item.get(k) or "") for k in ("text", "reason", "message", "issue")
     ).strip()
-    if not text:
-        return False
 
-    has_strong_defect = bool(
-        _RUNTIME_CRASH_RE.search(text)
-        or _RUNTIME_RESOURCE_RE.search(text)
-        or _RUNTIME_CORRUPTION_RE.search(text)
-        or _RUNTIME_SECURITY_RE.search(text)
-    )
-    has_contract_defect = bool(
-        _RUNTIME_CONTRACT_RE.search(text) and not _STATIC_TYPING_BREAKAGE_RE.search(text)
-    )
-    has_defect = has_strong_defect or has_contract_defect
-    if not has_defect:
-        return False
-    if _MINOR_STYLE_FINDING_RE.search(text) and not has_strong_defect:
-        return False
-    if _OPTIONAL_DESIGN_QUESTION_RE.search(text) and not has_strong_defect:
-        return False
-    return True
+
+def _is_blocking_md_house_rule(item: dict) -> bool:
+    rule = str(item.get("rule") or "").strip().lower()
+    if rule == "no_md_files":
+        return True
+    path = str(item.get("path") or item.get("file") or "").strip().lower()
+    text = _finding_problem_text(item).lower()
+    if "no .md files" in text or (".md" in text and any(w in text for w in ("revert", "remove", "shouldn't", "should not"))):
+        return True
+    return path.endswith(".md") and not path.startswith("docs/")
 
 
 def is_verdict_driving_finding(item: object) -> bool:
-    """True when a finding represents a concrete defect (bug/blocker) that should drive needs work.
+    """Decide deterministically whether a finding drives ``needs work`` from structured fields.
 
-    Maintainer .md house-rule findings and explicit ``blocker`` / ``bug`` findings are
-    always verdict-driving (even if tagged with an advisory ``kind``). Optional
-    ``nit`` items and advisory ``reviewer_note`` / ``maintainer_question`` items without
-    ``blocker``/``bug`` severity never flip a clean PR to ``needs work``. A
-    ``suggestion``-rated finding stays advisory unless it describes a concrete
-    runtime/behavioural defect on production code.
+    Classification uses the reviewing model's structured ``kind`` (``defect`` vs ``advisory`` /
+    ``maintainer_question`` / ``reviewer_note``), optional ``failure_mode``, and ``severity`` —
+    never keyword-matching defect prose:
+    - Maintainer ``.md`` house-rule items and explicit ``blocker`` / ``bug`` findings always
+      drive ``needs work``.
+    - Explicit ``nit`` severity, ``maintainer_call=True``, advisory kinds (``advisory``,
+      ``reviewer_note``, ``maintainer_question``), docs/test-only notes, style-only notes,
+      and open design questions stay advisory regardless.
+    - A ``suggestion`` on production code drives ``needs work`` ONLY when the model explicitly
+      classified it as ``kind="defect"`` (and it is not a style-only note or open design question).
+    - If ``kind`` is missing on a ``suggestion``, falls back conservatively to advisory
+      (never promotes on missing fields).
     """
     if isinstance(item, dict):
-        if _is_md_house_rule_item(item):
+        if _is_blocking_md_house_rule(item):
             return True
         sev = normalize_severity(item.get("severity"))
         if sev in {SEVERITY_BLOCKER, SEVERITY_BUG}:
             return True
-        kind = str(item.get("kind") or "").strip().lower()
-        if kind in {KIND_REVIEWER_NOTE, KIND_MAINTAINER_QUESTION}:
-            return False
         if sev == SEVERITY_NIT:
             return False
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind in {KIND_ADVISORY, KIND_REVIEWER_NOTE, KIND_MAINTAINER_QUESTION}:
+            return False
+        if bool(item.get("maintainer_call")):
+            return False
         if sev == SEVERITY_SUGGESTION:
-            return _describes_behavioral_defect(item)
+            if kind != KIND_DEFECT:
+                return False
+            path = str(item.get("path") or item.get("file") or "").strip()
+            if _is_doc_or_test_path(path):
+                return False
+            problem_text = _finding_problem_text(item)
+            if problem_text and _OPEN_DESIGN_QUESTION_RE.search(problem_text):
+                return False
+            failure_mode = str(item.get("failure_mode") or "").strip()
+            if not failure_mode and problem_text and _MINOR_STYLE_FINDING_RE.search(problem_text):
+                return False
+            return True
         return True
     if isinstance(item, str):
         return bool(item.strip())

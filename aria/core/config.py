@@ -437,7 +437,7 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         review_watch_all_channels=True if review_settings is None else review_settings["review_watch_all_channels"],
         review_max_steps=0 if review_settings is None else review_settings["review_max_steps"],
         review_usage_cap=0 if review_settings is None else review_settings["review_usage_cap"],
-        review_max_cost_usd=_optional_cost_usd(values, "REVIEW_MAX_COST_USD", 1.0) if review_settings is None else review_settings["review_max_cost_usd"],
+        review_max_cost_usd=_review_cost_usd(values, "REVIEW_MAX_COST_USD", 1.0) if review_settings is None else review_settings["review_max_cost_usd"],
         review_timeout_seconds=600 if review_settings is None else review_settings["review_timeout_seconds"],
         review_daily_run_budget=0 if review_settings is None else review_settings["review_daily_run_budget"],
         review_followup_cooldown_seconds=45 if review_settings is None else review_settings["review_followup_cooldown_seconds"],
@@ -560,14 +560,8 @@ def _optional_timeout(values: dict[str, str], name: str, default: int) -> int:
     return seconds
 
 
-def _optional_cost_usd(
-    values: dict[str, str],
-    name: str,
-    default: float = 1.0,
-    *,
-    max_allowed: float | None = 1.0,
-) -> float:
-    """Unset or empty uses ``default``. Clamps to ``<= max_allowed`` (and > 0) when ``max_allowed`` is set."""
+def _optional_cost_usd(values: dict[str, str], name: str, default: float = 1.0) -> float:
+    """Unset or empty uses ``default``. 0 disables the per-request USD budget cap."""
     raw = values.get(name)
     if raw is None or not str(raw).strip():
         return default
@@ -578,10 +572,15 @@ def _optional_cost_usd(
         raise ValueError(f"{name} must be a non-negative number") from error
     if not math.isfinite(amount) or not 0.0 <= amount <= 100.0:
         raise ValueError(f"{name} must be between 0 and 100")
-    if max_allowed is not None:
-        if amount <= 0.0 or amount > max_allowed:
-            logging.warning("%s=%s clamped to $%.2f per-review maximum", name, text, max_allowed)
-            return float(max_allowed)
+    return amount
+
+
+def _review_cost_usd(values: dict[str, str], name: str = "REVIEW_MAX_COST_USD", default: float = 1.0) -> float:
+    """Parse ``REVIEW_MAX_COST_USD`` strictly clamped to ``(0, 1.0]`` (never unlimited, never > $1.00)."""
+    amount = _optional_cost_usd(values, name, default)
+    if amount <= 0.0 or amount > 1.0:
+        logging.warning("%s=%s clamped to $1.00 per-review maximum", name, values.get(name, ""))
+        return 1.0
     return amount
 
 
@@ -846,7 +845,7 @@ def _review_settings(values: dict[str, str]) -> dict:
         "review_watch_all_channels": _flag(values, "REVIEW_WATCH_ALL_CHANNELS", True),
         "review_max_steps": _optional_cap(values, "REVIEW_AGENT_MAX_STEPS"),
         "review_usage_cap": _optional_cap(values, "REVIEW_AGENT_MAX_TOKENS"),
-        "review_max_cost_usd": _optional_cost_usd(values, "REVIEW_MAX_COST_USD", 1.0),
+        "review_max_cost_usd": _review_cost_usd(values, "REVIEW_MAX_COST_USD", 1.0),
         "review_timeout_seconds": _optional_timeout(values, "REVIEW_AGENT_TIMEOUT_SECONDS", 600),
         "review_daily_run_budget": _optional_cap(values, "REVIEW_DAILY_RUN_BUDGET"),
         "review_followup_cooldown_seconds": _bounded_int(values, "REVIEW_FOLLOWUP_COOLDOWN_SECONDS", 45, 10, 3600),

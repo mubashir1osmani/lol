@@ -82,6 +82,16 @@ class _InflightEval:
 
 _EVAL_INFLIGHT_LOCK = threading.Lock()
 _ACTIVE_EVAL_REQUESTS = 0
+_LAST_EVAL_REQUEST_AT: datetime | None = None
+_LAST_EVAL_BY_STORE: dict[str, datetime] = {}
+_LAST_EVAL_STATE_KEY = "last_internal_eval_at"
+DEFAULT_EVAL_QUIET_WINDOW_MINUTES = 30.0
+
+
+def _store_eval_key(store: Store | None) -> str:
+    if store is None:
+        return ""
+    return str(getattr(store, "path", "") or id(store))
 
 
 def is_eval_in_progress() -> bool:
@@ -90,23 +100,86 @@ def is_eval_in_progress() -> bool:
         return _ACTIVE_EVAL_REQUESTS > 0
 
 
-def _try_enter_external_eval() -> bool:
-    """Atomically enter an external ``/internal/eval`` slot unless a lesson A/B job is active."""
-    global _ACTIVE_EVAL_REQUESTS
-    from aria.pr_review import lesson_ab_job
+def record_eval_activity(moment: datetime | None = None, *, store: Store | None = None) -> None:
+    """Record that an external ``/internal/eval`` request is active or just completed."""
+    global _LAST_EVAL_REQUEST_AT
+    ts = moment or datetime.now(timezone.utc)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    ts = ts.astimezone(timezone.utc)
+    store_key = _store_eval_key(store)
+    with _EVAL_INFLIGHT_LOCK:
+        if _LAST_EVAL_REQUEST_AT is None or ts > _LAST_EVAL_REQUEST_AT:
+            _LAST_EVAL_REQUEST_AT = ts
+        if store_key:
+            prev = _LAST_EVAL_BY_STORE.get(store_key)
+            if prev is None or ts > prev:
+                _LAST_EVAL_BY_STORE[store_key] = ts
+    if store is not None:
+        try:
+            iso_ts = ts.isoformat()
+            store.set_feedback_state(_LAST_EVAL_STATE_KEY, iso_ts, iso_ts)
+        except Exception:
+            pass
+
+
+def eval_quiet_window_remaining_seconds(
+    *,
+    quiet_minutes: float = DEFAULT_EVAL_QUIET_WINDOW_MINUTES,
+    now: datetime | None = None,
+    store: Store | None = None,
+) -> float:
+    """Seconds remaining in the post-eval quiet window (0.0 when safe to launch scheduled A/B)."""
+    window_s = max(0.0, float(quiet_minutes) * 60.0)
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    moment = moment.astimezone(timezone.utc)
+    store_key = _store_eval_key(store)
 
     with _EVAL_INFLIGHT_LOCK:
-        with lesson_ab_job._AB_IN_FLIGHT_LOCK:
-            if lesson_ab_job._AB_IN_FLIGHT:
-                return False
-            _ACTIVE_EVAL_REQUESTS += 1
-            return True
+        if _ACTIVE_EVAL_REQUESTS > 0:
+            return max(1.0, window_s)
+        last_at = _LAST_EVAL_BY_STORE.get(store_key) if store_key else _LAST_EVAL_REQUEST_AT
+
+    if store is not None:
+        try:
+            raw = store.get_feedback_state(_LAST_EVAL_STATE_KEY)
+            if raw:
+                persisted = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                if persisted.tzinfo is None:
+                    persisted = persisted.replace(tzinfo=timezone.utc)
+                persisted = persisted.astimezone(timezone.utc)
+                if last_at is None or persisted > last_at:
+                    last_at = persisted
+        except Exception:
+            pass
+
+    if last_at is None or window_s <= 0.0:
+        return 0.0
+    elapsed = (moment - last_at).total_seconds()
+    if elapsed < 0.0:
+        return 0.0
+    return max(0.0, window_s - elapsed)
 
 
-def _exit_external_eval() -> None:
-    global _ACTIVE_EVAL_REQUESTS
+def is_eval_active_or_recent(
+    *,
+    quiet_minutes: float = DEFAULT_EVAL_QUIET_WINDOW_MINUTES,
+    now: datetime | None = None,
+    store: Store | None = None,
+) -> bool:
+    """True if an external ``/internal/eval`` request is active OR completed within ``quiet_minutes``."""
+    return eval_quiet_window_remaining_seconds(quiet_minutes=quiet_minutes, now=now, store=store) > 0.0
+
+
+def reset_eval_activity_for_tests() -> None:
+    """Reset module-level eval activity tracking between isolated unit tests."""
+    global _ACTIVE_EVAL_REQUESTS, _LAST_EVAL_REQUEST_AT
     with _EVAL_INFLIGHT_LOCK:
-        _ACTIVE_EVAL_REQUESTS = max(0, _ACTIVE_EVAL_REQUESTS - 1)
+        _ACTIVE_EVAL_REQUESTS = 0
+        _LAST_EVAL_REQUEST_AT = None
+        _LAST_EVAL_BY_STORE.clear()
 _EVAL_INFLIGHT: dict[tuple[int, str], _InflightEval] = {}
 
 
@@ -1775,17 +1848,19 @@ def _handle_eval_request(
                     return 200, dict(cached)
             return 500, {"error": "eval request failed"}
 
-    if not _try_enter_external_eval():
-        if owned and inflight is not None:
-            with _EVAL_INFLIGHT_LOCK:
-                for key in dedupe_keys:
-                    if _EVAL_INFLIGHT.get((store_scope, key)) is inflight:
-                        _EVAL_INFLIGHT.pop((store_scope, key), None)
-            inflight.event.set()
-        return 503, {
-            "error": "lesson_ab_in_progress",
-            "detail": "A lesson A/B evaluation is currently running; retry once it finishes.",
-        }
+    # Lens evals ALWAYS take priority over lesson A/B: never refuse /internal/eval
+    # because an A/B is active; instead record eval activity and ask A/B to yield cleanly.
+    global _ACTIVE_EVAL_REQUESTS
+    with _EVAL_INFLIGHT_LOCK:
+        _ACTIVE_EVAL_REQUESTS += 1
+    record_eval_activity(now_fn(), store=store)
+    try:
+        from aria.pr_review.lesson_ab_job import is_lesson_ab_in_progress, request_ab_yield
+
+        if is_lesson_ab_in_progress():
+            request_ab_yield()
+    except Exception:
+        pass
     try:
         import uuid
 
@@ -1832,8 +1907,8 @@ def _handle_eval_request(
             inflight.error = err
         raise
     finally:
+        record_eval_activity(now_fn(), store=store)
         with _EVAL_INFLIGHT_LOCK:
-            global _ACTIVE_EVAL_REQUESTS
             _ACTIVE_EVAL_REQUESTS = max(0, _ACTIVE_EVAL_REQUESTS - 1)
             if owned and inflight is not None:
                 for key in dedupe_keys:

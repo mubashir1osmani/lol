@@ -26,7 +26,9 @@ from aria.core.api import GITHUB_API, edit_message, github_get_json, post_messag
 from aria.pr_review.review_github import gather_snapshot
 from aria.pr_review.reviews import (
     BANNED_STOCK_PHRASES_GUIDANCE,
+    KIND_ADVISORY,
     KIND_DEFECT,
+    KIND_MAINTAINER_QUESTION,
     KIND_REVIEWER_NOTE,
     SEVERITY_BLOCKER,
     SEVERITY_BUG,
@@ -119,14 +121,14 @@ _BASE_SYSTEM_PROMPT_BODY = (
     "   - Pre-existing lint counts the PR does not raise (lint_delta <= 0), or legacy-file style in a small fix.\n"
     "   - Speculation without a concrete trigger and concrete bad outcome.\n"
     "5. Ranking, verdict, and maintainer voice (strict):\n"
-    "   - Internal JSON fields only: severity (blocker > bug > suggestion > nit) and verdict "
-    f"(any blocker -> \"{VERDICT_BELOW_STANDARDS}\"; any bug -> \"{VERDICT_NEEDS_WORK}\"; "
-    f"\"{VERDICT_LOOKS_GOOD}\" when you have reviewed the diff and found zero bugs/blockers — optional suggestions, nits, or maintainer_question items NEVER flip the verdict to needs work; CI/bot gate status is checked automatically by submit_verdict and noted separately). "
-    "NEVER downgrade a real runtime, security, arithmetic/budget, round-trip, or unbounded-concurrency bug to suggestion; conversely, if you only have optional suggestions/nits or a maintainer question (kind='maintainer_question'), submit verdict=\"looks good\". "
+    "   - Internal JSON fields only: kind ('defect' | 'advisory' | 'maintainer_question' | 'reviewer_note'), optional failure_mode (short phrase naming what breaks at runtime when kind='defect'), severity (blocker > bug > suggestion > nit), and verdict "
+    f"(any blocker -> \"{VERDICT_BELOW_STANDARDS}\"; any bug or production-code kind='defect' -> \"{VERDICT_NEEDS_WORK}\"; "
+    f"\"{VERDICT_LOOKS_GOOD}\" when you have reviewed the diff and found zero defects — advisory suggestions (kind='advisory'), nits, docs/test-only notes, and maintainer questions (kind='maintainer_question') NEVER flip the verdict to needs work; CI/bot gate status is checked automatically by submit_verdict and noted separately). "
+    "Classify every finding honestly via kind: use kind='defect' (and failure_mode) whenever production code has a concrete runtime, correctness, security, data-integrity, or resource-management failure; use kind='advisory' for optional improvements, style/typing nits, or refactoring ideas; use kind='maintainer_question' for open design questions. "
     "Max 5 inline findings, max 1 nit; if 2+ blockers exist, drop nits and suggestions.\n"
     "   - Check pr_state from review_bundle ('merged', 'closed_unmerged', or 'open'). When pr_state is 'merged', NEVER describe the PR as closed and NEVER claim merge conflicts; note naturally that it is already merged. Never claim merge conflicts on closed PRs either.\n"
     "   - If pr_hunks returns truncated=true with omitted_line_ranges, call pr_hunks again with start_line and end_line to inspect the remaining hunks before submitting looks good.\n"
-    "   - Every item in findings MUST be ONE concrete PR defect with a real file path, line number, and concrete fix (1-2 concise sentences, roughly 15-35 words, never cut off mid-sentence), written like a friendly, constructive LiteLLM maintainer ('I'd...', direct, concrete fix, ask a question when unsure). NEVER start a defect bullet with praise (like 'The X change looks fine: ...') or include praise ('nice regression guard', 'change is small and focused') next to a needs-work verdict, or pack multiple topics into one bullet.\n"
+    "   - Every item in findings MUST be ONE concrete PR finding with a real file path, line number, and concrete fix (1-2 concise sentences, roughly 15-35 words, never cut off mid-sentence), written like a friendly, constructive LiteLLM maintainer ('I'd...', direct, concrete fix, ask a question when unsure). NEVER start a defect bullet with praise or include praise next to a needs-work verdict, or pack multiple topics into one bullet.\n"
     "   - NEVER put verdict labels ('doesn't meet standards', 'doesn't meet our standards', 'needs work', 'rejected'), severity tags ([blocker]/[bug]), rubric jargon, bot-speak, harsh wording, all-caps, no headings, no emojis, and no em-dashes, internal GitHub/CI/Actions status lines, unverified check caveats ('I didn't check ...', 'I couldn't verify ...'), or tool-failure caveats into findings, reply_text, summary, or follow-up replies. Never claim 'I traced/checked <file>' for a file you did not actually read.\n"
     "   - Put ANY tool-failure caveat, search error, file-too-large limit, or reviewer uncertainty in reviewer_notes (or tag an item kind='reviewer_note') — NEVER as a defect in findings and NEVER in reply_text or summary. Reviewer notes go to maintainer-only status and are never shown to the contributor.\n"
     "5b. Code citations (required): raise the concrete issues you actually read in the diff (unnecessary or out-of-scope changes such as edits under deploy/ or unrelated files, new env variables or config the change doesn't need, missing or weak tests for new behavior, and real bugs). "
@@ -706,7 +708,9 @@ TOOLS = [
         "submit_verdict",
         "Post the review verdict. verdict must be one of: looks good, needs work, doesn't meet our standards. "
         "findings is a list of at most 5 concrete PR defects (max 1 nit; drop nit/suggestions if 2+ blockers). "
-        "Each defect has kind ('defect' default, or 'reviewer_note' for tool-failure/uncertainty caveats which stay maintainer-only), "
+        "Each finding has kind ('defect' for concrete runtime/correctness bugs, 'advisory' for optional/style improvements, "
+        "'maintainer_question' for open design questions, or 'reviewer_note' for maintainer-only tool/uncertainty caveats), "
+        "optional failure_mode (short description of the concrete runtime failure when kind='defect'), "
         "severity (blocker|bug|suggestion|nit), path, line (a changed line from citable_lines; RIGHT side by default), side ('RIGHT' or 'LEFT' for a deleted line), "
         "maintainer_call (true for a judgment call to leave to a maintainer), text (15-35 words, 1-2 complete concise sentences: one concrete defect + fix, no praise lead-in), "
         "evidence ({quote, rule, callers, lint_delta, sibling}), and root_cause. "
@@ -728,8 +732,9 @@ TOOLS = [
                     "properties": {
                         "kind": {
                             "type": "string",
-                            "enum": [KIND_DEFECT, KIND_REVIEWER_NOTE],
+                            "enum": [KIND_DEFECT, KIND_ADVISORY, KIND_MAINTAINER_QUESTION, KIND_REVIEWER_NOTE],
                         },
+                        "failure_mode": {"type": "string"},
                         "severity": {
                             "type": "string",
                             "enum": [SEVERITY_BLOCKER, SEVERITY_BUG, SEVERITY_SUGGESTION, SEVERITY_NIT],
@@ -2543,6 +2548,12 @@ def tool_note_finding(ctx: ReviewContext, args: dict) -> str:
         "path": path,
         "line": line,
     }
+    kind_arg = str(args.get("kind") or "").strip().lower()
+    if kind_arg in {KIND_DEFECT, KIND_ADVISORY, KIND_MAINTAINER_QUESTION, KIND_REVIEWER_NOTE}:
+        entry["kind"] = kind_arg
+    failure_mode_arg = str(args.get("failure_mode") or "").strip()
+    if failure_mode_arg:
+        entry["failure_mode"] = failure_mode_arg[:120]
     if text:
         entry["text"] = text
     if reason:
@@ -3530,7 +3541,7 @@ def _build_verdict_reply(
         "findings": [
             {
                 k: f.get(k)
-                for k in ("path", "line", "side", "text", "maintainer_call", "link", "severity", "kind")
+                for k in ("path", "line", "side", "text", "maintainer_call", "link", "severity", "kind", "failure_mode")
                 if f.get(k) not in (None, "")
             }
             for f in code_findings
@@ -4133,12 +4144,12 @@ MAX_REVIEW_BUDGET_USD = 1.0
 
 
 def effective_review_budget_usd(base_budget_usd: float, *, changed_files: int = 0) -> float:
-    """Return the per-PR USD review budget cap, clamped to <= $1.00 regardless of config/env."""
+    """Return the per-PR USD review budget cap: always in (0, $1.00], never unlimited."""
     del changed_files
     base = float(base_budget_usd or 0.0)
-    if base <= 0.0:
-        return 0.0
-    return min(base, MAX_REVIEW_BUDGET_USD)
+    if base <= 0.0 or base > MAX_REVIEW_BUDGET_USD:
+        return MAX_REVIEW_BUDGET_USD
+    return base
 
 
 def _force_agent_submit_only(sdk, agent, *, model_name: str = "") -> None:
@@ -4500,6 +4511,8 @@ def _sdk_tools(sdk, *, kg_enabled: bool = False) -> list:
         suggestion: str = "",
         evidence_json: str = "",
         root_cause: bool = False,
+        kind: str = KIND_DEFECT,
+        failure_mode: str = "",
     ):
         payload: dict = {
             "path": path,
@@ -4509,6 +4522,8 @@ def _sdk_tools(sdk, *, kg_enabled: bool = False) -> list:
             "reason": reason,
             "suggestion": suggestion,
             "root_cause": root_cause,
+            "kind": kind,
+            "failure_mode": failure_mode,
         }
         if isinstance(evidence_json, str) and evidence_json.strip():
             try:
@@ -4587,7 +4602,7 @@ def _sdk_tools(sdk, *, kg_enabled: bool = False) -> list:
             "submit_verdict",
             "Post the verdict. verdict must be one of: looks good, needs work, doesn't meet our standards. "
             "findings_json is a JSON list of at most 5 concrete PR defects (max 1 nit; drop nit/suggestions if 2+ blockers), each with "
-            "{kind ('defect'|'reviewer_note'|'maintainer_question'), severity, path, line (changed line from citable_lines; RIGHT side unless side='LEFT' for a deleted line), side, "
+            "{kind ('defect'|'advisory'|'maintainer_question'|'reviewer_note'), failure_mode (short runtime failure phrase when kind='defect'), severity, path, line (changed line from citable_lines; RIGHT side unless side='LEFT' for a deleted line), side, "
             "maintainer_call (true = judgment call for a maintainer), text (15-35 words, 1-2 complete sentences: one concrete defect + fix, no praise lead-in), "
             "evidence: {quote, rule, callers, lint_delta, sibling}, root_cause}. "
             "reply_text is the full contributor-facing Discord reply drafted in your own natural words for this specific PR "

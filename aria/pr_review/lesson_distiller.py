@@ -1175,6 +1175,19 @@ def lesson_loop_status(store) -> dict:
     last_ab = _load_json_dict_state(store, _LESSONS_LAST_AB_KEY)
     ab_daily_spend = _load_json_dict_state(store, "lessons_ab_daily_spend")
     ab_failure_state = _load_json_dict_state(store, "lessons_ab_failure_state")
+    untestable_lessons = _load_json_dict_state(store, "lessons_ab_untestable")
+    raw_cal = _load_json_dict_state(store, "lessons_judge_calibration")
+    judge_calibration = (
+        raw_cal
+        if raw_cal
+        else {
+            "calibrated": False,
+            "status": "uncalibrated",
+            "note": "LLM judge has not been calibrated against real Lens run pass/fail exports; auto-promotion is blocked.",
+            "agreement_rate": None,
+            "sample_size": 0,
+        }
+    )
     return {
         "enabled": lessons_enabled(),
         "counts": {
@@ -1189,6 +1202,8 @@ def lesson_loop_status(store) -> dict:
         "last_ab": last_ab,
         "ab_daily_spend": ab_daily_spend,
         "ab_failure_state": ab_failure_state,
+        "untestable_lessons": untestable_lessons,
+        "judge_calibration": judge_calibration,
         "counters": dict(_LOOP_COUNTERS),
     }
 

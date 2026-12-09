@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -236,6 +237,8 @@ class Round4PRReviewFixesTests(unittest.TestCase):
                     "findings": [
                         {
                             "severity": "suggestion",
+                            "kind": "defect",
+                            "failure_mode": "data_corruption",
                             "path": f563_files[0]["filename"],
                             "line": 1946,
                             "text": "The sanitized_text-only fallback overwrites the last user prompt unconditionally when no structured field is returned; guard the target field and add a unit test.",
@@ -267,6 +270,8 @@ class Round4PRReviewFixesTests(unittest.TestCase):
                     "findings": [
                         {
                             "severity": "suggestion",
+                            "kind": "defect",
+                            "failure_mode": "resource_exhaustion",
                             "path": trend_files[0]["filename"],
                             "line": 256,
                             "text": "Launching parallel scans for every item creates unbounded concurrency and can exhaust upstream connections; bound the fan-out with a semaphore.",
@@ -499,6 +504,8 @@ class Round4PRReviewFixesTests(unittest.TestCase):
             [
                 {
                     "severity": "suggestion",
+                    "kind": "defect",
+                    "failure_mode": "resource_exhaustion",
                     "path": "litellm/proxy/batch_runner.py",
                     "line": 11,
                     "text": "Calling asyncio.gather over all items causes unbounded concurrency and can exhaust upstream rate limits; bound with an asyncio.Semaphore.",
@@ -950,7 +957,18 @@ class Round4SelfImprovementTests(unittest.TestCase):
         # /lesson is deferred ephemerally in Discord gateway so 3s window never expires
         self.assertTrue(gateway._DEFERRED_COMMAND_EPHEMERAL.get("lesson"))
 
-        # Safe auto-promote activates first seed once enabled (seed + >=4 cases + 0 regressions + >=1 improvement)
+        # Safe auto-promote stays blocked until LLM judge calibration is recorded
+        uncal_dec, _ = lesson_ab_job.auto_promote_eligible_lesson(self.store, first_seed_id, now=now)
+        self.assertFalse(uncal_dec.promoted)
+        self.assertIn("uncalibrated", uncal_dec.reason.lower())
+
+        # Once judge calibration meets threshold (>=80% on >=20 cases), auto-promote activates first seed
+        lesson_ab_job.record_judge_calibration(
+            self.store,
+            {"total": 20, "agreed": 18, "agreement_rate": 0.90},
+            source="unit_test_calibration",
+            now=now,
+        )
         auto_dec, _ = lesson_ab_job.auto_promote_eligible_lesson(self.store, first_seed_id, now=now)
         self.assertTrue(auto_dec.promoted)
         self.assertEqual(self.store.get_lesson(first_seed_id)["status"], "active")
@@ -1612,24 +1630,28 @@ class PR89ReReviewFixesTests(unittest.TestCase):
             self.assertEqual(status["ab_failure_state"]["consecutive_failures"], 3)
 
     def test_outcome4_r2_general_behavioral_defect_exact_3b7c3885_and_no_overbroad_advisory(self) -> None:
-        """Exact 3b7c3885 T1 text + general runtime defects stay needs work; advisory wording stays looks good."""
+        """Structured kind=defect drives needs work regardless of phrasing; advisory & missing kind stay looks good."""
         gate = reviews.Gate(ready=True, reasons=(), bots=(), ci=())
 
-        # Exact run 6 text for 3b7c3885 T1 MUST stay needs work
+        # Exact run 6 text for 3b7c3885 T1 with kind=defect MUST stay needs work
         exact_3b7c = {
             "path": "litellm/proxy/guardrails/guardrail_helpers/trendai.py",
             "line": 259,
             "severity": "suggestion",
+            "kind": "defect",
+            "failure_mode": "resource_exhaustion",
             "text": "Fires requests through unbounded asyncio.gather; I'd cap concurrency with a semaphore.",
         }
         v_3b7c, _, _ = reviews.resolve_verdict(gate, requested_verdict="needs work", findings=[exact_3b7c])
         self.assertEqual(v_3b7c, reviews.VERDICT_NEEDS_WORK)
 
-        # General non-keyword runtime exception ("raises TeamNotFoundError for UI sessions") MUST stay needs work
+        # General non-keyword runtime exception ("raises TeamNotFoundError for UI sessions") with kind=defect -> needs work
         raises_err = {
             "path": "litellm/proxy/auth/user_api_key_auth.py",
             "line": 2396,
             "severity": "suggestion",
+            "kind": "defect",
+            "failure_mode": "runtime_error",
             "text": "Looking up UI_TEAM_ID raises TeamNotFoundError for UI sessions.",
         }
         v_err, _, _ = reviews.resolve_verdict(gate, requested_verdict="needs work", findings=[raises_err])
@@ -1641,18 +1663,21 @@ class PR89ReReviewFixesTests(unittest.TestCase):
                 "path": "litellm/utils.py",
                 "line": 42,
                 "severity": "suggestion",
+                "kind": "advisory",
                 "text": "The helper always returns a list, so you could simplify the caller check.",
             },
             {
                 "path": "litellm/utils.py",
                 "line": 55,
                 "severity": "suggestion",
+                "kind": "advisory",
                 "text": "When it exhausts the list, the loop exits cleanly; consider using next() for readability.",
             },
             {
                 "path": "litellm/types/utils.py",
                 "line": 88,
                 "severity": "suggestion",
+                "kind": "advisory",
                 "text": "Changing the return annotation breaks existing callers' type hints only.",
             },
         ]
@@ -1744,11 +1769,13 @@ class PR89ReReviewFixesTests(unittest.TestCase):
         self.assertNotIn("effective_cost >= effective_budget * 0.75", src)
 
     def test_outcome7_mutual_exclusion_and_manual_ab_channel_fallback_notification(self) -> None:
-        """Lens eval (/internal/eval) is rejected with 503 while A/B runs, and /lesson ab notifies via fallback."""
+        """Lens eval (/internal/eval) ALWAYS proceeds (never 503) while A/B runs and requests A/B yield; /lesson ab notifies via fallback."""
         from aria.core import internal_api
 
-        # 1. While lesson A/B slot is held, POST /internal/eval returns 503 lesson_ab_in_progress
-        self.assertEqual(lesson_ab_job._try_acquire_ab_slot(eval_in_progress_fn=lambda: False), "")
+        # 1. While lesson A/B slot is held, POST /internal/eval proceeds (200) and signals A/B to yield
+        owner, busy = lesson_ab_job._try_acquire_ab_slot(eval_in_progress_fn=lambda: False)
+        self.assertEqual(busy, "")
+        self.assertIsNotNone(owner)
         try:
             status_code, body = internal_api.dispatch_internal_request(
                 self.store,
@@ -1759,12 +1786,15 @@ class PR89ReReviewFixesTests(unittest.TestCase):
                 authorization="Bearer secret-token",
                 body=json.dumps({"input": {"repository": REPO, "pr_number": 59001}}).encode("utf-8"),
                 config=self.cfg,
+                eval_runner=lambda _parsed: {"output": "looks good", "verdict": "looks good"},
             )
-            self.assertEqual(status_code, 503)
-            self.assertEqual(body["error"], "lesson_ab_in_progress")
+            self.assertEqual(status_code, 200)
+            self.assertEqual(body["output"], "looks good")
+            self.assertTrue(lesson_ab_job.is_ab_yield_requested())
             self.assertFalse(internal_api.is_eval_in_progress())
         finally:
-            lesson_ab_job._release_ab_slot()
+            lesson_ab_job._release_ab_slot(owner)
+            internal_api.reset_eval_activity_for_tests()
 
         # 2. Manual /lesson ab falls back to channel post_message when interaction follow-up token expires
         posted_messages: list[tuple[str, str, dict]] = []
@@ -1791,6 +1821,525 @@ class PR89ReReviewFixesTests(unittest.TestCase):
         self.assertEqual(ch_id, "444444444444444444")
         self.assertIn("<@222222222222222222>", msg_payload["content"])
         self.assertEqual(msg_payload["allowed_mentions"], {"parse": [], "users": ["222222222222222222"]})
+
+
+class PR89ReviewV3FixesTests(unittest.TestCase):
+    """Tests covering all 5 items from PR #89 review v3."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = Store(os.path.join(self._tmp.name, "state.sqlite3"))
+        self.cfg = _cfg()
+        self._env_patch = mock.patch.dict(os.environ, {"LESSONS_ENABLED": "true"}, clear=False)
+        self._env_patch.start()
+        from aria.core import internal_api
+
+        internal_api.reset_eval_activity_for_tests()
+        lesson_ab_job.clear_ab_yield()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        from aria.core import internal_api
+
+        internal_api.reset_eval_activity_for_tests()
+        lesson_ab_job.clear_ab_yield()
+        self._tmp.cleanup()
+
+    def test_item1_r2_structured_classification_all_15_review_texts_and_fresh_held_out_set(self) -> None:
+        """Structured kind field classifies all 15 review-v3 texts + fresh held-out wordings without keyword matching."""
+        gate = reviews.Gate(ready=True, reasons=(), bots=(), ci=())
+
+        # A. 4 newly invented real defects from review v3 (marked kind='defect' by reviewing model) -> needs work
+        review_v3_defects = [
+            (
+                "litellm/proxy/proxy_server.py",
+                "Accessing payload['model'] directly hits a KeyError and returns HTTP 500 when the field is omitted.",
+                "runtime_error",
+            ),
+            (
+                "litellm/proxy/management_endpoints/key_management_endpoints.py",
+                "Using OR instead of AND in the SQL filter lets callers list keys belonging to other teams.",
+                "security",
+            ),
+            (
+                "litellm/proxy/spend_tracking/spend_tracking_utils.py",
+                "Streamed responses record spend both in the chunk callback and in the finalizer, double-counting spend.",
+                "data_corruption",
+            ),
+            (
+                "litellm/caching/redis_cache.py",
+                "Passing TTL in milliseconds where Redis EX expects seconds keeps entries alive 1000x longer than configured.",
+                "wrong_behavior",
+            ),
+        ]
+        # Plus the 3 earlier real-defect texts cited in review v3 (3b7c3885 T1, f563d209 T0, UI_TEAM_ID)
+        earlier_defects = [
+            (
+                "litellm/proxy/guardrails/guardrail_helpers/trendai.py",
+                "Fires requests through unbounded asyncio.gather; I'd cap concurrency with a semaphore.",
+                "resource_exhaustion",
+            ),
+            (
+                "litellm/proxy/guardrails/guardrail_hooks/cisco_ai_defense/cisco_ai_defense.py",
+                "The sanitized_text-only fallback overwrites the last user prompt unconditionally when no structured field is returned.",
+                "data_corruption",
+            ),
+            (
+                "litellm/proxy/auth/user_api_key_auth.py",
+                "Looking up UI_TEAM_ID raises TeamNotFoundError for UI sessions.",
+                "runtime_error",
+            ),
+        ]
+        for path, text, fm in review_v3_defects + earlier_defects:
+            verdict, _, _ = reviews.resolve_verdict(
+                gate,
+                requested_verdict="needs work",
+                findings=[{
+                    "path": path,
+                    "line": 42,
+                    "severity": "suggestion",
+                    "kind": "defect",
+                    "failure_mode": fm,
+                    "text": text,
+                }],
+            )
+            self.assertEqual(verdict, reviews.VERDICT_NEEDS_WORK, f"Real defect must drive needs work: {text}")
+
+        # B. 6 newly invented advisory wordings + 3 earlier advisory wordings from review v3 -> MUST stay looks good!
+        review_v3_advisories = [
+            ("litellm/proxy/auth.py", "I'd raise a ValueError instead of returning None here for cleaner semantics."),
+            ("litellm/types/utils.py", "Using an unbounded TypeVar T here works, though binding it could help IDE autocomplete."),
+            ("litellm/proxy/client.py", "This helper has no timeout, which is fine because the outer caller enforces a deadline."),
+            ("litellm/proxy/headers.py", "You can drop the request prefix from the local variable name to keep it shorter."),
+            ("litellm/caching/local.py", "You could overwrite the key in place to avoid allocating a second temporary dict."),
+            ("litellm/proxy/router.py", "Is it intentional that this path will raise an exception when retries are disabled?"),
+            ("litellm/utils.py", "The helper always returns a list, so you could simplify the caller check."),
+            ("litellm/utils.py", "When it exhausts the list, the loop exits cleanly; consider using next() for readability."),
+            ("litellm/types/utils.py", "Changing the return annotation breaks existing callers' type hints only."),
+        ]
+        for path, text in review_v3_advisories:
+            verdict, _, _ = reviews.resolve_verdict(
+                gate,
+                requested_verdict="needs work",
+                findings=[{
+                    "path": path,
+                    "line": 10,
+                    "severity": "suggestion",
+                    "kind": "advisory",
+                    "text": text,
+                }],
+            )
+            self.assertEqual(verdict, reviews.VERDICT_LOOKS_GOOD, f"Advisory wording must stay looks good: {text}")
+
+        # Open design question stays advisory EVEN IF the model accidentally sets kind='defect'
+        v_open_q, _, _ = reviews.resolve_verdict(
+            gate,
+            requested_verdict="needs work",
+            findings=[{
+                "path": "litellm/proxy/router.py",
+                "line": 10,
+                "severity": "suggestion",
+                "kind": "defect",
+                "text": "Is it intentional that this path will raise an exception?",
+            }],
+        )
+        self.assertEqual(v_open_q, reviews.VERDICT_LOOKS_GOOD)
+
+        # C. Fresh held-out set NOT copied from any review
+        fresh_held_out_defects = [
+            ("litellm/router.py", "Sorting fallback deployments mutates the caller's list across concurrent requests.", "data_corruption"),
+            ("litellm/proxy/hooks/budget.py", "Comparing naive and timezone-aware timestamps throws TypeError at month rollover.", "runtime_error"),
+            ("litellm/llms/anthropic/chat.py", "Base64-encoding the image twice sends corrupt bytes to the upstream provider.", "wrong_behavior"),
+            ("litellm/proxy/db/prisma_client.py", "Leaving the transaction open on early return exhausts the connection pool.", "resource_exhaustion"),
+            ("litellm/proxy/guardrails/pii.py", "Skipping the header check lets callers bypass the tenant-level guardrail opt-in.", "security"),
+        ]
+        for path, text, fm in fresh_held_out_defects:
+            verdict, _, _ = reviews.resolve_verdict(
+                gate,
+                requested_verdict="needs work",
+                findings=[{
+                    "path": path,
+                    "line": 77,
+                    "severity": "suggestion",
+                    "kind": "defect",
+                    "failure_mode": fm,
+                    "text": text,
+                }],
+            )
+            self.assertEqual(verdict, reviews.VERDICT_NEEDS_WORK, f"Held-out defect must drive needs work: {text}")
+
+        fresh_held_out_advisories = [
+            ("litellm/router.py", "Splitting this 60-line function into two helpers would make future edits easier.", "advisory", "suggestion"),
+            ("litellm/proxy/hooks/budget.py", "Nit: sort imports alphabetically.", "defect", "nit"),
+            ("tests/test_router.py", "This test fixture shares a mutable list across two cases.", "defect", "suggestion"),
+            ("docs/proxy/caching.md", "The example config still shows the older YAML key name.", "defect", "suggestion"),
+            ("litellm/proxy/db/prisma_client.py", "Should we also expose this flag in the Helm chart or keep it env-only?", "defect", "suggestion"),
+        ]
+        for path, text, kind, sev in fresh_held_out_advisories:
+            verdict, _, _ = reviews.resolve_verdict(
+                gate,
+                requested_verdict="needs work",
+                findings=[{
+                    "path": path,
+                    "line": 12,
+                    "severity": sev,
+                    "kind": kind,
+                    "text": text,
+                }],
+            )
+            self.assertEqual(verdict, reviews.VERDICT_LOOKS_GOOD, f"Held-out non-blocking note must stay looks good: {text}")
+
+        # D. Missing kind falls back conservatively: suggestion without kind does NOT promote to needs work!
+        v_missing_kind, _, _ = reviews.resolve_verdict(
+            gate,
+            requested_verdict="needs work",
+            findings=[{
+                "path": "litellm/proxy/proxy_server.py",
+                "line": 100,
+                "severity": "suggestion",
+                "text": "Accessing payload['model'] raises KeyError and causes a 500.",
+            }],
+        )
+        self.assertEqual(v_missing_kind, reviews.VERDICT_LOOKS_GOOD)
+
+        # E. Suggested-fix text is NEVER scanned as if it were the defect
+        v_fix_text, _, _ = reviews.resolve_verdict(
+            gate,
+            requested_verdict="needs work",
+            findings=[{
+                "path": "litellm/proxy/proxy_server.py",
+                "line": 100,
+                "severity": "suggestion",
+                "kind": "advisory",
+                "text": "Consider renaming this helper for clarity.",
+                "suggestion": "raise ValueError('bad input') or drop the timeout",
+            }],
+        )
+        self.assertEqual(v_fix_text, reviews.VERDICT_LOOKS_GOOD)
+
+        # F. Structured classification guidance in prompt must stay free of eval case text
+        prompt_low = review_agent.SYSTEM_PROMPT.lower()
+        for banned in (
+            "sanitized_text",
+            "3b7c3885",
+            "f563d209",
+            "trendai",
+            "typevar",
+            "streamed spend",
+            "ttl in ms",
+            "other teams' keys",
+        ):
+            self.assertNotIn(banned, prompt_low)
+
+    def test_item2_lens_eval_priority_mid_ab_yield_and_quiet_window_between_cases(self) -> None:
+        """Lens /internal/eval proceeds immediately, yields mid-A/B cleanly, and blocks A/B between eval cases."""
+        from aria.core import internal_api
+
+        seeded = lesson_distiller.seed_candidate_lessons(self.store)
+        lesson_id = seeded[0]["id"]
+        cases = [{"id": f"c{i}", "input": {"pr_number": 52000 + i}} for i in range(4)]
+
+        # 1. Mid-A/B preemption: start A/B in background; after first review begins, POST /internal/eval
+        review_started = threading.Event()
+        allow_review_finish = threading.Event()
+        ab_result_box: dict[str, object] = {}
+        ab_eval_calls = {"count": 0}
+
+        def slow_ab_eval(parsed: dict) -> dict:
+            ab_eval_calls["count"] += 1
+            review_started.set()
+            allow_review_finish.wait(timeout=5.0)
+            return {"passed": True, "cost_usd": 0.15}
+
+        t0 = datetime.now(UTC)
+
+        def _bg_ab() -> None:
+            ab_result_box["res"] = lesson_ab_job.run_scheduled_lesson_ab(
+                self.cfg,
+                self.store,
+                lesson_id=lesson_id,
+                cases=cases,
+                eval_fn=slow_ab_eval,
+                trials=2,
+                now=t0,
+            )
+
+        ab_thread = threading.Thread(target=_bg_ab, daemon=True)
+        ab_thread.start()
+        try:
+            self.assertTrue(review_started.wait(timeout=5.0), "A/B worker did not start first review")
+            self.assertTrue(lesson_ab_job.is_lesson_ab_in_progress())
+
+            # Now an external Lens /internal/eval request arrives mid-A/B -> MUST succeed with 200 (never 503!)
+            eval_status, eval_body = internal_api.dispatch_internal_request(
+                self.store,
+                REPO,
+                "secret-token",
+                method="POST",
+                target="/internal/eval",
+                authorization="Bearer secret-token",
+                body=json.dumps({"input": {"repository": REPO, "pr_number": 59901}}).encode("utf-8"),
+                config=self.cfg,
+                eval_runner=lambda _p: {"output": "looks good", "verdict": "looks good"},
+            )
+            self.assertEqual(eval_status, 200)
+            self.assertEqual(eval_body["output"], "looks good")
+            self.assertTrue(lesson_ab_job.is_ab_yield_requested())
+        finally:
+            allow_review_finish.set()
+            ab_thread.join(timeout=5.0)
+        self.assertFalse(ab_thread.is_alive())
+        ab_res = ab_result_box["res"]
+        assert isinstance(ab_res, dict)
+        self.assertTrue(ab_res["skipped"])
+        self.assertTrue(ab_res["yielded_for_eval"])
+        self.assertEqual(ab_res["reason"], "yielded_for_eval")
+        # Stopped right after 1st review instead of running all 4*2*2 = 16 reviews
+        self.assertEqual(ab_eval_calls["count"], 1)
+        # Partial spend accounted, no failure backoff penalty incurred
+        self.assertAlmostEqual(ab_res["cost_usd"], 0.15, places=4)
+        status_snap = lesson_distiller.lesson_loop_status(self.store)
+        self.assertEqual(status_snap["ab_failure_state"].get("consecutive_failures", 0), 0)
+        self.assertFalse(lesson_ab_job.is_lesson_ab_in_progress())
+
+        # 2. Between two Lens eval cases (quiet window): 5 min after case 1 completes,
+        # is_eval_in_progress() is False, yet BOTH scheduled A/B entry points MUST skip!
+        self.assertFalse(internal_api.is_eval_in_progress())
+        between_cases = t0 + timedelta(minutes=5)
+        quiet_res = lesson_ab_job.run_scheduled_lesson_ab(
+            self.cfg,
+            self.store,
+            cases=cases,
+            eval_fn=lambda _p: {"passed": True},
+            now=between_cases,
+        )
+        self.assertTrue(quiet_res["skipped"])
+        self.assertEqual(quiet_res["reason"], "eval_quiet_window")
+        self.assertGreater(quiet_res["remaining_seconds"], 1400.0)
+
+        bg_skip = lesson_ab_job.launch_scheduled_lesson_ab_background(
+            self.cfg,
+            self.store,
+            cases=cases,
+            eval_fn=lambda _p: {"passed": True},
+            now=between_cases,
+        )
+        self.assertIsNone(bg_skip)
+
+        # 3. After the 30-min quiet window expires (t0 + 31m), scheduled A/B runs normally
+        after_quiet = t0 + timedelta(minutes=31)
+        ran_after = lesson_ab_job.run_scheduled_lesson_ab(
+            self.cfg,
+            self.store,
+            cases=cases,
+            eval_fn=lambda _p: {"passed": True},
+            now=after_quiet,
+        )
+        self.assertFalse(ran_after["skipped"])
+        self.assertEqual(ran_after["lesson_id"], lesson_id)
+
+    def test_item3_judge_calibration_status_run_export_and_auto_promote_gate(self) -> None:
+        """Uncalibrated judge is explicitly reported in status & /lesson list and blocks auto-promote."""
+        seeded = lesson_distiller.seed_candidate_lessons(self.store)
+        lesson_id = seeded[0]["id"]
+        now = datetime(2026, 12, 9, 14, 0, 0, tzinfo=UTC)
+
+        # Default status explicitly reports uncalibrated judge
+        st = lesson_distiller.lesson_loop_status(self.store)
+        self.assertFalse(st["judge_calibration"]["calibrated"])
+        self.assertEqual(st["judge_calibration"]["status"], "uncalibrated")
+
+        # /lesson list explicitly mentions uncalibrated judge
+        list_payload = {
+            "type": 2,
+            "guild_id": self.cfg.discord_guild_id,
+            "application_id": self.cfg.discord_application_id,
+            "channel_id": "444444444444444444",
+            "member": {"user": {"id": "222222222222222222", "username": "krrishdholakia"}, "permissions": str(1 << 13)},
+            "data": {"name": "lesson", "options": [{"name": "action", "value": "list"}]},
+        }
+        list_resp = lesson_ab_job.handle_lesson_command(self.cfg, self.store, list_payload, now=now)
+        self.assertIn("judge: uncalibrated", list_resp["data"]["content"].lower())
+
+        # Run A/B with LESSON_AUTO_PROMOTE=true while judge is uncalibrated -> MUST NOT auto-promote!
+        cases = [{"id": f"cal{i}", "input": {"pr_number": 53000 + i}} for i in range(4)]
+        with mock.patch.dict(os.environ, {"LESSON_AUTO_PROMOTE": "true"}, clear=False):
+            ab_res = lesson_ab_job.run_scheduled_lesson_ab(
+                self.cfg,
+                self.store,
+                lesson_id=lesson_id,
+                cases=cases,
+                eval_fn=lambda p: {"passed": (lesson_id in (p.get("active_lesson_ids") or [])) or p["pr_numbers"][0] != 53003},
+                now=now,
+            )
+        self.assertTrue(ab_res["eligible"])
+        self.assertFalse(ab_res["auto_promoted"])
+        self.assertEqual(self.store.get_lesson(lesson_id)["status"], "candidate")
+
+        # Wire real Lens run export loader -> calibrate_judge_against_cases -> record_judge_calibration
+        export_dir = Path(self._tmp.name) / "run_export"
+        export_dir.mkdir()
+        ds_file = Path(self._tmp.name) / "dataset.json"
+        ds_cases = []
+        for idx in range(20):
+            cid = f"{idx:08x}" + ("a" * 56)
+            expected_pass = idx % 2 == 0
+            ds_cases.append({"id": cid, "expected": "Must: looks good"})
+            (export_dir / f"{cid[:8]}.json").write_text(
+                json.dumps({
+                    "case_id": cid,
+                    "passed": expected_pass,
+                    "result": {"output": "looks good" if expected_pass else "needs work\n- litellm/a.py:1 bug"},
+                }),
+                encoding="utf-8",
+            )
+        ds_file.write_text(json.dumps({"cases": ds_cases}), encoding="utf-8")
+
+        loaded = lesson_ab_job.load_lens_run_export_for_calibration(export_dir, dataset_path=ds_file)
+        self.assertEqual(len(loaded), 20)
+
+        def mock_judge(_sys: str, user_msg: str, _model: str) -> str:
+            got_good = "needs work" not in user_msg.split("=== AGENT OUTPUT ===", 1)[-1]
+            return json.dumps({"passed": got_good, "reason": "ok"})
+
+        cal_metrics = lesson_ab_job.calibrate_judge_against_cases(loaded, llm_complete=mock_judge)
+        self.assertEqual(cal_metrics["total"], 20)
+        self.assertGreaterEqual(cal_metrics["agreement_rate"], 0.8)
+
+        # Low agreement / small sample stays uncalibrated
+        failed_cal = lesson_ab_job.record_judge_calibration(
+            self.store,
+            {"total": 5, "agreed": 5, "agreement_rate": 1.0},
+            now=now,
+        )
+        self.assertFalse(failed_cal["calibrated"])
+
+        # Passing calibration (>=80% on >=20 cases) marks calibrated and unblocks auto-promote
+        ok_cal = lesson_ab_job.record_judge_calibration(self.store, cal_metrics, source="run_export", now=now)
+        self.assertTrue(ok_cal["calibrated"])
+        dec, _ = lesson_ab_job.auto_promote_eligible_lesson(self.store, lesson_id, now=now)
+        self.assertTrue(dec.promoted)
+
+    def test_item4_cost_clamp_applies_only_to_review_and_never_unlimited(self) -> None:
+        """REVIEW_MAX_COST_USD is clamped to (0, $1.00]; SUPPORT_MAX_COST_USD keeps $0.25 default and 0=unlimited."""
+        from aria.core.config import get_config
+
+        base_env = {
+            "DISCORD_BOT_TOKEN": "tok",
+            "OSS_CONTRIBUTIONS_CHANNEL_ID": "222222222222222222",
+            "ANNOUNCEMENTS_CHANNEL_ID": "333333333333333333",
+        }
+        # Support budget semantics preserved: default $0.25, 0 = unlimited, >$1 allowed if configured
+        self.assertAlmostEqual(get_config(base_env).support_max_cost_usd, 0.25, places=4)
+        self.assertEqual(get_config({**base_env, "SUPPORT_MAX_COST_USD": "0"}).support_max_cost_usd, 0.0)
+        self.assertAlmostEqual(get_config({**base_env, "SUPPORT_MAX_COST_USD": "2.5"}).support_max_cost_usd, 2.5, places=4)
+
+        # Review budget strictly in (0, $1.00]: unset, 0, and >1 all become $1.00; negative rejected
+        self.assertEqual(get_config(base_env).review_max_cost_usd, 1.0)
+        self.assertEqual(get_config({**base_env, "REVIEW_MAX_COST_USD": "0"}).review_max_cost_usd, 1.0)
+        with self.assertRaises(ValueError):
+            get_config({**base_env, "REVIEW_MAX_COST_USD": "-2"})
+        self.assertEqual(get_config({**base_env, "REVIEW_MAX_COST_USD": "5.0"}).review_max_cost_usd, 1.0)
+        self.assertAlmostEqual(get_config({**base_env, "REVIEW_MAX_COST_USD": "0.40"}).review_max_cost_usd, 0.40, places=4)
+
+        self.assertEqual(review_agent.effective_review_budget_usd(0.0), 1.0)
+        self.assertEqual(review_agent.effective_review_budget_usd(-1.0), 1.0)
+        self.assertEqual(review_agent.effective_review_budget_usd(3.0), 1.0)
+        self.assertAlmostEqual(review_agent.effective_review_budget_usd(0.55), 0.55, places=4)
+
+    def test_item5_owned_idempotent_ab_slot_lease_and_untestable_scope_marking(self) -> None:
+        """A/B slot release is strictly owned & idempotent, expires on lease, and untestable scopes stop retrying."""
+        # 1. Owned, idempotent slot release: double-release of token A cannot release token B
+        tok_a, reason_a = lesson_ab_job._try_acquire_ab_slot(eval_in_progress_fn=lambda: False)
+        self.assertEqual(reason_a, "")
+        self.assertIsNotNone(tok_a)
+        self.assertTrue(lesson_ab_job.is_lesson_ab_in_progress())
+
+        # Second acquire fails while tok_a is held
+        tok_dup, reason_dup = lesson_ab_job._try_acquire_ab_slot(eval_in_progress_fn=lambda: False)
+        self.assertIsNone(tok_dup)
+        self.assertEqual(reason_dup, "ab_in_progress")
+
+        # Releasing tok_a once succeeds; second release is a safe no-op returning False
+        self.assertTrue(lesson_ab_job._release_ab_slot(tok_a))
+        self.assertFalse(lesson_ab_job._release_ab_slot(tok_a))
+        self.assertFalse(lesson_ab_job.is_lesson_ab_in_progress())
+
+        # Acquire tok_b; stale release of tok_a MUST NOT release tok_b!
+        tok_b, reason_b = lesson_ab_job._try_acquire_ab_slot(eval_in_progress_fn=lambda: False)
+        self.assertEqual(reason_b, "")
+        self.assertIsNotNone(tok_b)
+        self.assertFalse(lesson_ab_job._release_ab_slot(tok_a))
+        self.assertTrue(lesson_ab_job.is_lesson_ab_in_progress())
+        self.assertTrue(lesson_ab_job._release_ab_slot(tok_b))
+        self.assertFalse(lesson_ab_job.is_lesson_ab_in_progress())
+
+        # 2. Expired wall-clock lease automatically recovers a wedged slot
+        tok_stale, _ = lesson_ab_job._try_acquire_ab_slot(eval_in_progress_fn=lambda: False, lease_seconds=0.01)
+        self.assertIsNotNone(tok_stale)
+        lesson_ab_job._AB_SLOT_EXPIRES_AT = 0.0  # force lease expiry
+        self.assertFalse(lesson_ab_job.is_lesson_ab_in_progress())
+        tok_new, reason_new = lesson_ab_job._try_acquire_ab_slot(eval_in_progress_fn=lambda: False)
+        self.assertEqual(reason_new, "")
+        self.assertIsNotNone(tok_new)
+        self.assertTrue(lesson_ab_job._release_ab_slot(tok_new))
+
+        # 3. Untestable scope marking: support seed with 0 held-out cases is marked untestable
+        # and the background launcher stops retrying it on subsequent polls!
+        seeded = lesson_distiller.seed_candidate_lessons(self.store)
+        for row in seeded:
+            if row["id"] != "seed-support-releases-since":
+                self.store.retire_lesson(row["id"], reason="test")
+
+        dataset = [
+            {
+                "id": "1ff0a157" + ("0" * 56),
+                "messages": [{"role": "user", "content": json.dumps({"channel_id": "111", "message_id": "m1", "content": "Is #54416 fixed in v1.112?"})}],
+                "expected": "Must: mention v1.113.0",
+                "included": True,
+            },
+            {
+                "id": "4177186c" + ("1" * 56),
+                "messages": [{"role": "user", "content": json.dumps({"channel_id": "222", "message_id": "m2", "content": "Review https://github.com/BerriAI/litellm/pull/54147"})}],
+                "expected": "Must: give PR review verdict",
+                "included": True,
+            },
+        ]
+        now = datetime(2026, 12, 9, 15, 0, 0, tzinfo=UTC)
+        first = lesson_ab_job.run_scheduled_lesson_ab(
+            self.cfg,
+            self.store,
+            cases=dataset,
+            eval_fn=lambda _p: {"passed": True},
+            now=now,
+        )
+        self.assertTrue(first["skipped"])
+        self.assertEqual(first["reason"], "insufficient_held_out_cases")
+
+        # Marked untestable in store & status
+        st = lesson_distiller.lesson_loop_status(self.store)
+        self.assertIn("seed-support-releases-since", st["untestable_lessons"])
+
+        # Subsequent scheduled poll skips immediately with no_testable_candidates and never spawns a thread!
+        opener_called = {"n": 0}
+        bg_thread = lesson_ab_job.launch_scheduled_lesson_ab_background(
+            self.cfg,
+            self.store,
+            opener=lambda *_a, **_kw: opener_called.__setitem__("n", opener_called["n"] + 1),
+            now=now + timedelta(hours=30),
+        )
+        self.assertIsNone(bg_thread)
+        self.assertEqual(opener_called["n"], 0)
+
+        second = lesson_ab_job.run_scheduled_lesson_ab(
+            self.cfg,
+            self.store,
+            opener=lambda *_a, **_kw: opener_called.__setitem__("n", opener_called["n"] + 1),
+            now=now + timedelta(hours=30),
+        )
+        self.assertTrue(second["skipped"])
+        self.assertEqual(second["reason"], "no_testable_candidates")
+        self.assertEqual(opener_called["n"], 0)
 
 
 if __name__ == "__main__":
