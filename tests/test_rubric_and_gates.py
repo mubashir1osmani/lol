@@ -666,6 +666,7 @@ class VerifierAndSubmitVerdictTests(unittest.TestCase):
             findings = [
                 {
                     "severity": "blocker",
+                    "kind": "defect",
                     "path": "litellm/proxy/credential_endpoints/endpoints.py",
                     "line": 977,
                     "text": too_long,
@@ -673,6 +674,7 @@ class VerifierAndSubmitVerdictTests(unittest.TestCase):
                 },
                 {
                     "severity": "blocker",
+                    "kind": "advisory",
                     "scope": "summary",
                     "path": "litellm/litellm_core_utils/litellm_logging.py",
                     "line": 1,
@@ -1175,6 +1177,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
 
             noted = json.loads(execute_tool(ctx, "note_finding", {
                 "severity": "blocker",
+                "kind": "defect",
                 "path": "litellm/proxy/auth/auth_checks.py",
                 "line": 142,
                 "text": "litellm-dashboard UI_TEAM_ID has no team row so lookup raises TeamNotFoundError and 404s every UI request; exempt UI_TEAM_ID.",
@@ -1478,6 +1481,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
                     },
                     {
                         "severity": "suggestion",
+                        "kind": "reviewer_note",
                         "path": "litellm/proxy/health_endpoints.py",
                         "line": 10,
                         "text": "I couldn't run search_code (the tool errored) to verify all callers.",
@@ -1543,6 +1547,7 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
                 "findings": [
                     {
                         "severity": "blocker",
+                        "kind": "defect",
                         "path": "litellm/proxy/credential_endpoints/endpoints.py",
                         "line": 977,
                         "text": "The Reco change looks fine: update_credential still overwrites nested masked secrets with literal stars. I'd recursively restore nested fields before saving.",

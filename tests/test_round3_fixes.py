@@ -406,6 +406,7 @@ class Round3SectionAFixesTests(unittest.TestCase):
                             "path": "litellm/ui/litellm-dashboard/src/lib/http/schema.d.ts",
                             "line": 9571,
                             "severity": "bug",
+                            "kind": "defect",
                             "text": "Unexpected /lens/login route added to generated schema types; remove it.",
                             "suggestion": "Remove /lens/login from schema.d.ts.",
                         }

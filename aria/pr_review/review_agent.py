@@ -34,6 +34,7 @@ from aria.pr_review.reviews import (
     SEVERITY_BUG,
     SEVERITY_NIT,
     SEVERITY_SUGGESTION,
+    VALID_KINDS,
     VERDICT_BELOW_STANDARDS,
     VERDICT_LOOKS_GOOD,
     VERDICT_NEEDS_WORK,
@@ -45,6 +46,7 @@ from aria.pr_review.reviews import (
     extract_linked_issue_numbers,
     extract_praise_sentence,
     files_from_unified_diff,
+    findings_missing_kind,
     findings_missing_suggestions,
     is_reviewer_note_text,
     is_staff_pr_author,
@@ -685,6 +687,11 @@ TOOLS = [
                 "type": "string",
                 "enum": [SEVERITY_BLOCKER, SEVERITY_BUG, SEVERITY_SUGGESTION, SEVERITY_NIT],
             },
+            "kind": {
+                "type": "string",
+                "enum": [KIND_DEFECT, KIND_ADVISORY, KIND_MAINTAINER_QUESTION, KIND_REVIEWER_NOTE],
+            },
+            "failure_mode": {"type": "string"},
             "path": {"type": "string"},
             "line": {"type": ["integer", "null"]},
             "text": {"type": "string"},
@@ -702,7 +709,7 @@ TOOLS = [
             },
             "root_cause": {"type": "boolean"},
         },
-        ["path"],
+        ["path", "kind"],
     ),
     _tool(
         "submit_verdict",
@@ -756,7 +763,7 @@ TOOLS = [
                         },
                         "root_cause": {"type": "boolean"},
                     },
-                    "required": ["path"],
+                    "required": ["path", "kind"],
                 },
             },
             "reply_text": {"type": "string"},
@@ -869,6 +876,9 @@ class ReviewContext:
     coverage_retry_used: bool = False
     coverage_retry_count: int = 0
     budget_coverage_retry_used: bool = False
+    missing_kind_retries: int = 0
+    missing_kind_note_retries: int = 0
+    missing_kind_count: int = 0
     skeptic_pass_used: bool = False
     skeptic_complete_fn: object = None
     budget_forced_submit: bool = False
@@ -2524,6 +2534,9 @@ def _merge_noted_findings(submitted: list, noted: list) -> list:
     return merged
 
 
+MAX_MISSING_KIND_RETRIES = 2
+
+
 def tool_note_finding(ctx: ReviewContext, args: dict) -> str:
     """Record a confirmed candidate finding in the running scratchpad."""
     if not isinstance(args, dict):
@@ -2538,9 +2551,42 @@ def tool_note_finding(ctx: ReviewContext, args: dict) -> str:
         return _json({"error": "text or reason is required"})
     if not text and not suggestion:
         return _json({"error": "provide either 'text' (problem + fix) or both 'reason' and 'suggestion'"})
-    severity = str(args.get("severity") or SEVERITY_BUG).strip().lower()
-    if severity not in {SEVERITY_BLOCKER, SEVERITY_BUG, SEVERITY_SUGGESTION, SEVERITY_NIT}:
+    kind_arg = str(args.get("kind") or "").strip().lower()
+    if kind_arg not in VALID_KINDS:
+        ctx.missing_kind_count += 1
+        logging.warning(
+            "Review #%s note_finding missing/invalid kind=%r on path=%s (retry=%d/%d)",
+            ctx.number,
+            kind_arg,
+            path,
+            ctx.missing_kind_note_retries,
+            MAX_MISSING_KIND_RETRIES,
+        )
+        if ctx.missing_kind_note_retries < MAX_MISSING_KIND_RETRIES and not ctx.forced_final_turn:
+            ctx.missing_kind_note_retries += 1
+            return _json({
+                "error": (
+                    "missing or invalid 'kind' on note_finding. Classify the finding with "
+                    "kind='defect', 'advisory', 'maintainer_question', or 'reviewer_note' "
+                    "(plus optional 'failure_mode' when kind='defect') and call note_finding again."
+                ),
+                "missing_kind": True,
+            })
+        logging.warning(
+            "Review #%s note_finding still missing kind on path=%s after %d retry(ies); "
+            "falling back conservatively without defect classification",
+            ctx.number,
+            path,
+            ctx.missing_kind_note_retries,
+        )
+        kind_arg = ""
+    raw_sev = str(args.get("severity") or "").strip().lower()
+    if raw_sev in {SEVERITY_BLOCKER, SEVERITY_BUG, SEVERITY_SUGGESTION, SEVERITY_NIT}:
+        severity = raw_sev
+    elif kind_arg == KIND_DEFECT:
         severity = SEVERITY_BUG
+    else:
+        severity = SEVERITY_SUGGESTION
     raw_line = args.get("line")
     line = raw_line if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line > 0 else None
     entry: dict = {
@@ -2548,8 +2594,7 @@ def tool_note_finding(ctx: ReviewContext, args: dict) -> str:
         "path": path,
         "line": line,
     }
-    kind_arg = str(args.get("kind") or "").strip().lower()
-    if kind_arg in {KIND_DEFECT, KIND_ADVISORY, KIND_MAINTAINER_QUESTION, KIND_REVIEWER_NOTE}:
+    if kind_arg in VALID_KINDS:
         entry["kind"] = kind_arg
     failure_mode_arg = str(args.get("failure_mode") or "").strip()
     if failure_mode_arg:
@@ -2934,6 +2979,34 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         findings = _merge_noted_findings(findings, ctx.noted_findings)
         if any(is_verdict_driving_finding(f) for f in findings) and requested_verdict == VERDICT_LOOKS_GOOD:
             requested_verdict = VERDICT_NEEDS_WORK
+    missing_kind = findings_missing_kind(findings)
+    if missing_kind:
+        ctx.missing_kind_count += len(missing_kind)
+        logging.warning(
+            "Review #%s submit_verdict missing/invalid kind on finding indices %s (retry=%d/%d)",
+            ctx.number,
+            missing_kind,
+            ctx.missing_kind_retries,
+            MAX_MISSING_KIND_RETRIES,
+        )
+        if ctx.missing_kind_retries < MAX_MISSING_KIND_RETRIES and not ctx.forced_final_turn:
+            ctx.missing_kind_retries += 1
+            return _json({
+                "error": (
+                    "every finding requires a valid 'kind' ('defect', 'advisory', 'maintainer_question', "
+                    "or 'reviewer_note'; include optional 'failure_mode' when kind='defect'). "
+                    f"Missing 'kind' on finding indices: {missing_kind}. "
+                    "Resubmit submit_verdict with 'kind' set on each finding."
+                ),
+                "missing_kind_indices": missing_kind,
+            })
+        logging.warning(
+            "Review #%s submit_verdict still missing kind on finding indices %s after %d retry(ies); "
+            "proceeding with conservative fallback",
+            ctx.number,
+            missing_kind,
+            ctx.missing_kind_retries,
+        )
     missing_suggestions = findings_missing_suggestions(requested_verdict, findings)
     if missing_suggestions:
         return _json({
@@ -3461,6 +3534,10 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
             "review.ready": bool(ready),
             "review.incomplete": bool(reply.get("review_incomplete")),
             "review.findings_count": len(kept_findings),
+            "review.finding_kinds": [
+                str(f.get("kind") or "missing") for f in kept_findings if isinstance(f, dict)
+            ],
+            "review.missing_kind_count": int(ctx.missing_kind_count),
             "review.reviewer_notes_count": len(reviewer_notes),
             "review.dropped_count": len(verified["dropped"]),
             "review.posted_message_ids": list(ctx.posted_ids),
@@ -3476,6 +3553,7 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         "status_notes": list(status_notes),
         "reviewer_notes": list(reviewer_notes),
         "dropped": verified["dropped"],
+        "missing_kind_count": int(ctx.missing_kind_count),
         "posted_message_ids": list(ctx.posted_ids),
     })
 
@@ -3513,6 +3591,9 @@ def _build_verdict_reply(
                 "line": f.get("line") if isinstance(f.get("line"), int) and f.get("line") > 0 else None,
                 "text": finding_text(f),
                 "maintainer_call": bool(f.get("maintainer_call")),
+                "severity": f.get("severity"),
+                "kind": f.get("kind"),
+                "failure_mode": f.get("failure_mode"),
             }
             for f in kept_findings
             if isinstance(f, dict) and finding_text(f)
@@ -4504,25 +4585,25 @@ def _sdk_tools(sdk, *, kg_enabled: bool = False) -> list:
     def note_finding(
         ctx,
         path: str,
-        severity: str = SEVERITY_BUG,
+        kind: str,
+        severity: str = "",
         line: int | None = None,
         text: str = "",
         reason: str = "",
         suggestion: str = "",
         evidence_json: str = "",
         root_cause: bool = False,
-        kind: str = KIND_DEFECT,
         failure_mode: str = "",
     ):
         payload: dict = {
             "path": path,
+            "kind": kind,
             "severity": severity,
             "line": line,
             "text": text,
             "reason": reason,
             "suggestion": suggestion,
             "root_cause": root_cause,
-            "kind": kind,
             "failure_mode": failure_mode,
         }
         if isinstance(evidence_json, str) and evidence_json.strip():
@@ -4593,8 +4674,9 @@ def _sdk_tools(sdk, *, kg_enabled: bool = False) -> list:
         (
             note_finding,
             "note_finding",
-            "Record a confirmed candidate defect in the running scratchpad as soon as you find it "
-            "(path, severity=blocker|bug|suggestion|nit, line, text or reason+suggestion, optional evidence_json, root_cause) "
+            "Record a confirmed candidate finding in the running scratchpad as soon as you find it "
+            "(path, required kind=defect|advisory|maintainer_question|reviewer_note, optional failure_mode when kind='defect', "
+            "severity=blocker|bug|suggestion|nit, line, text or reason+suggestion, optional evidence_json, root_cause) "
             "so a forced final-turn submit never loses already-discovered findings.",
         ),
         (
@@ -4602,7 +4684,7 @@ def _sdk_tools(sdk, *, kg_enabled: bool = False) -> list:
             "submit_verdict",
             "Post the verdict. verdict must be one of: looks good, needs work, doesn't meet our standards. "
             "findings_json is a JSON list of at most 5 concrete PR defects (max 1 nit; drop nit/suggestions if 2+ blockers), each with "
-            "{kind ('defect'|'advisory'|'maintainer_question'|'reviewer_note'), failure_mode (short runtime failure phrase when kind='defect'), severity, path, line (changed line from citable_lines; RIGHT side unless side='LEFT' for a deleted line), side, "
+            "{path, kind (REQUIRED: 'defect'|'advisory'|'maintainer_question'|'reviewer_note'), failure_mode (short runtime failure phrase when kind='defect'), severity, line (changed line from citable_lines; RIGHT side unless side='LEFT' for a deleted line), side, "
             "maintainer_call (true = judgment call for a maintainer), text (15-35 words, 1-2 complete sentences: one concrete defect + fix, no praise lead-in), "
             "evidence: {quote, rule, callers, lint_delta, sibling}, root_cause}. "
             "reply_text is the full contributor-facing Discord reply drafted in your own natural words for this specific PR "

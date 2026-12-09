@@ -402,6 +402,7 @@ class ReviewFixesR1ToR10Tests(unittest.TestCase):
                 "path": "litellm/proxy/spend.py",
                 "line": 2,
                 "severity": "major",
+                "kind": "defect",
                 "detail": "Returning 0 drops spend tracking.",
                 "suggestion": "Return the computed spend amount.",
             }

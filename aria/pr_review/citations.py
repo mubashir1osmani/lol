@@ -181,6 +181,7 @@ def cite_findings(findings, *, repository: str, number: int, diff_files, strict:
             "maintainer_call": maintainer_call,
             "severity": item.get("severity"),
             "kind": item.get("kind"),
+            "failure_mode": item.get("failure_mode"),
         }
         if path and line is not None and path in index:
             right, left = index[path]

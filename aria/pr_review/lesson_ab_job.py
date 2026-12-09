@@ -58,8 +58,10 @@ DEFAULT_LESSON_AB_FAILURE_BACKOFF_HOURS = 1.0
 DEFAULT_LESSON_AB_MAX_FAILURE_BACKOFF_HOURS = 24.0
 DEFAULT_EVAL_QUIET_WINDOW_MINUTES = 30.0
 DEFAULT_AB_SLOT_LEASE_SECONDS = 3600.0
+DEFAULT_UNTESTABLE_SCOPE_RECHECK_DAYS = 7.0
 DEFAULT_MIN_CALIBRATION_AGREEMENT = 0.80
 DEFAULT_MIN_CALIBRATION_CASES = 20
+_DAILY_SPEND_LOCK = threading.Lock()
 DEFAULT_LESSON_AB_MAX_CASES = 4
 DEFAULT_LESSON_AB_MIN_CASES = 4
 DEFAULT_LESSON_AB_TRIALS = 2
@@ -209,6 +211,60 @@ def _try_acquire_ab_slot(
         _AB_SLOT_EXPIRES_AT = now_mono + lease_s
         _AB_YIELD_EVENT.clear()
         return owner, ""
+
+
+def _renew_ab_slot_lease(
+    owner_token: str | None,
+    *,
+    lease_seconds: float | None = None,
+) -> bool:
+    """Extend the wall-clock lease for the currently owned A/B slot.
+
+    Never clears ``_AB_YIELD_EVENT``, so Lens ``/internal/eval`` preemption stays intact.
+    """
+    global _AB_SLOT_EXPIRES_AT
+    if not owner_token:
+        return False
+    spec = load_lessons_ab_spec()
+    lease_s = float(
+        lease_seconds
+        if lease_seconds is not None
+        else spec.get("ab_slot_lease_seconds", DEFAULT_AB_SLOT_LEASE_SECONDS)
+    )
+    if lease_s <= 0.0:
+        lease_s = DEFAULT_AB_SLOT_LEASE_SECONDS
+    with _AB_IN_FLIGHT_LOCK:
+        if not _AB_IN_FLIGHT or _AB_SLOT_OWNER != owner_token:
+            return False
+        _AB_SLOT_EXPIRES_AT = time.monotonic() + lease_s
+        return True
+
+
+def _start_ab_lease_heartbeat(
+    owner_token: str | None,
+    *,
+    lease_seconds: float,
+) -> tuple[threading.Event, threading.Thread | None]:
+    """Keep an actively executing A/B run's slot lease renewed without defeating eval yield."""
+    stop_event = threading.Event()
+    if not owner_token:
+        return stop_event, None
+    lease_s = max(0.05, float(lease_seconds))
+    interval_s = max(0.05, min(lease_s / 3.0, 60.0))
+    # Cap total heartbeat lifetime so a genuinely wedged process cannot renew indefinitely.
+    max_wall_s = max(lease_s * 60.0, 4.0 * 3600.0 if lease_s >= 60.0 else 120.0)
+    deadline = time.monotonic() + max_wall_s
+
+    def _beat() -> None:
+        while not stop_event.wait(interval_s):
+            if time.monotonic() >= deadline:
+                break
+            if not _renew_ab_slot_lease(owner_token, lease_seconds=lease_s):
+                break
+
+    thread = threading.Thread(target=_beat, name="aria-lesson-ab-lease", daemon=True)
+    thread.start()
+    return stop_event, thread
 
 
 def _release_ab_slot(owner_token: str | None = None) -> bool:
@@ -928,6 +984,8 @@ def run_ab(
     trials: int | None = None,
     max_total_cost_usd: float | None = None,
     yield_check_fn: Callable[[], bool] | None = None,
+    slot_owner: str | None = None,
+    lease_seconds: float | None = None,
     now: datetime | None = None,
 ) -> tuple[PromotionDecision, dict[str, Any]]:
     """Run a held-out eval subset twice per trial (baseline vs candidate) and record A/B evidence.
@@ -1030,13 +1088,18 @@ def run_ab(
     if needs_llm_judge:
         if _should_yield():
             raise ABYieldedForEvalError(cost_usd=0.0, completed_cases=0)
+        _renew_ab_slot_lease(slot_owner, lease_seconds=lease_seconds)
         _jmodel, preflight_cost = verify_ab_judge_ready(config=config, llm_complete=llm_judge)
         total_spent_usd += preflight_cost
 
     def _run_one(parsed_base: Mapping[str, Any], active_ids: list[str]) -> tuple[dict[str, Any], float]:
+        _renew_ab_slot_lease(slot_owner, lease_seconds=lease_seconds)
         payload = dict(parsed_base)
         payload["active_lesson_ids"] = list(active_ids)
-        with cost_tracking_scope(per_review_cap, reuse_existing=False) as rev_tracker:
+        step_cap = per_review_cap
+        if total_cap > 0.0:
+            step_cap = min(per_review_cap, max(0.0, total_cap - total_spent_usd))
+        with cost_tracking_scope(step_cap, reuse_existing=False) as rev_tracker:
             if eval_fn is not None:
                 out = eval_fn(payload)
             else:
@@ -1257,14 +1320,15 @@ def _extract_ab_cases(raw_blob: object) -> dict[str, bool]:
     return {str(k): bool(v) for k, v in cases.items() if str(k).strip()}
 
 
-def get_daily_ab_spend(store, *, now: datetime | None = None) -> dict[str, Any]:
-    """Return today's UTC A/B spend summary (including failed attempts)."""
-    moment = now or datetime.now(UTC)
+def _parse_daily_spend_unlocked(store, moment: datetime) -> dict[str, Any]:
     day = moment.astimezone(UTC).strftime("%Y-%m-%d")
     daily_cap = lesson_ab_daily_max_cost_usd()
-    empty = {
+    empty: dict[str, Any] = {
         "date": day,
         "total_usd": 0.0,
+        "reserved_usd": 0.0,
+        "remaining_usd": round(max(0.0, daily_cap), 6),
+        "reservations": {},
         "failed_usd": 0.0,
         "succeeded_usd": 0.0,
         "attempts": 0,
@@ -1276,9 +1340,21 @@ def get_daily_ab_spend(store, *, now: datetime | None = None) -> dict[str, Any]:
     raw = _parse_json_blob(store.get_feedback_state(_LESSONS_DAILY_AB_SPEND_KEY))
     if str(raw.get("date") or "") != day:
         return empty
+    total_usd = round(max(0.0, float(raw.get("total_usd") or 0.0)), 6)
+    raw_res = raw.get("reservations") if isinstance(raw.get("reservations"), Mapping) else {}
+    reservations = {
+        str(k): round(max(0.0, float(v or 0.0)), 6)
+        for k, v in raw_res.items()
+        if str(k).strip() and float(v or 0.0) > 0.0
+    }
+    reserved_usd = round(sum(reservations.values()), 6)
+    remaining_usd = round(max(0.0, daily_cap - (total_usd + reserved_usd)), 6) if daily_cap > 0.0 else 0.0
     return {
         "date": day,
-        "total_usd": round(max(0.0, float(raw.get("total_usd") or 0.0)), 6),
+        "total_usd": total_usd,
+        "reserved_usd": reserved_usd,
+        "remaining_usd": remaining_usd,
+        "reservations": reservations,
         "failed_usd": round(max(0.0, float(raw.get("failed_usd") or 0.0)), 6),
         "succeeded_usd": round(max(0.0, float(raw.get("succeeded_usd") or 0.0)), 6),
         "attempts": max(0, int(raw.get("attempts") or 0)),
@@ -1287,30 +1363,121 @@ def get_daily_ab_spend(store, *, now: datetime | None = None) -> dict[str, Any]:
     }
 
 
+def get_daily_ab_spend(store, *, now: datetime | None = None) -> dict[str, Any]:
+    """Return today's UTC A/B spend summary (committed spend + active in-flight reservations)."""
+    moment = now or datetime.now(UTC)
+    with _DAILY_SPEND_LOCK:
+        return _parse_daily_spend_unlocked(store, moment)
+
+
+def _reserve_daily_ab_spend(
+    store,
+    moment: datetime,
+    *,
+    owner_token: str,
+    requested_usd: float,
+) -> tuple[float, dict[str, Any]]:
+    """Atomically reserve up to ``requested_usd`` against today's daily cap at run launch."""
+    with _DAILY_SPEND_LOCK:
+        current = _parse_daily_spend_unlocked(store, moment)
+        daily_cap = float(current["daily_cap_usd"])
+        reservations = dict(current.get("reservations") or {})
+        reservations.pop(owner_token, None)
+        other_reserved = sum(reservations.values())
+        req = max(0.0, float(requested_usd or 0.0))
+        if daily_cap > 0.0:
+            available = max(0.0, daily_cap - (float(current["total_usd"]) + other_reserved))
+            if available <= 1e-6:
+                return 0.0, current
+            granted = round(min(req, available) if req > 0.0 else available, 6)
+        else:
+            granted = round(req, 6)
+        if granted > 0.0:
+            reservations[owner_token] = granted
+        reserved_usd = round(sum(reservations.values()), 6)
+        remaining_usd = round(max(0.0, daily_cap - (float(current["total_usd"]) + reserved_usd)), 6) if daily_cap > 0.0 else 0.0
+        updated = {
+            **current,
+            "reservations": reservations,
+            "reserved_usd": reserved_usd,
+            "remaining_usd": remaining_usd,
+        }
+        if store is not None:
+            try:
+                store.set_feedback_state(_LESSONS_DAILY_AB_SPEND_KEY, json.dumps(updated, ensure_ascii=False), iso(moment))
+            except Exception:
+                pass
+        return granted, updated
+
+
+def _release_daily_ab_reservation(
+    store,
+    moment: datetime,
+    *,
+    owner_token: str | None,
+) -> dict[str, Any]:
+    """Release an unsettled reservation (idempotent no-op if already settled)."""
+    with _DAILY_SPEND_LOCK:
+        current = _parse_daily_spend_unlocked(store, moment)
+        if not owner_token or owner_token not in current.get("reservations", {}):
+            return current
+        reservations = dict(current.get("reservations") or {})
+        reservations.pop(owner_token, None)
+        daily_cap = float(current["daily_cap_usd"])
+        reserved_usd = round(sum(reservations.values()), 6)
+        remaining_usd = round(max(0.0, daily_cap - (float(current["total_usd"]) + reserved_usd)), 6) if daily_cap > 0.0 else 0.0
+        updated = {
+            **current,
+            "reservations": reservations,
+            "reserved_usd": reserved_usd,
+            "remaining_usd": remaining_usd,
+        }
+        if store is not None:
+            try:
+                store.set_feedback_state(_LESSONS_DAILY_AB_SPEND_KEY, json.dumps(updated, ensure_ascii=False), iso(moment))
+            except Exception:
+                pass
+        return updated
+
+
 def _record_daily_ab_spend(
     store,
     moment: datetime,
     *,
     cost_usd: float,
     succeeded: bool,
+    owner_token: str | None = None,
+    count_as_failure: bool | None = None,
 ) -> dict[str, Any]:
-    current = get_daily_ab_spend(store, now=moment)
-    spent = max(0.0, float(cost_usd or 0.0))
-    updated = {
-        "date": current["date"],
-        "total_usd": round(current["total_usd"] + spent, 6),
-        "failed_usd": round(current["failed_usd"] + (0.0 if succeeded else spent), 6),
-        "succeeded_usd": round(current["succeeded_usd"] + (spent if succeeded else 0.0), 6),
-        "attempts": current["attempts"] + 1,
-        "failures": current["failures"] + (0 if succeeded else 1),
-        "daily_cap_usd": current["daily_cap_usd"],
-    }
-    if store is not None:
-        try:
-            store.set_feedback_state(_LESSONS_DAILY_AB_SPEND_KEY, json.dumps(updated, ensure_ascii=False), iso(moment))
-        except Exception:
-            pass
-    return updated
+    with _DAILY_SPEND_LOCK:
+        current = _parse_daily_spend_unlocked(store, moment)
+        reservations = dict(current.get("reservations") or {})
+        if owner_token:
+            reservations.pop(owner_token, None)
+        spent = max(0.0, float(cost_usd or 0.0))
+        daily_cap = float(current["daily_cap_usd"])
+        total_usd = round(current["total_usd"] + spent, 6)
+        reserved_usd = round(sum(reservations.values()), 6)
+        remaining_usd = round(max(0.0, daily_cap - (total_usd + reserved_usd)), 6) if daily_cap > 0.0 else 0.0
+        is_fail = (not succeeded) if count_as_failure is None else bool(count_as_failure)
+        updated = {
+            "date": current["date"],
+            "total_usd": total_usd,
+            "reserved_usd": reserved_usd,
+            "remaining_usd": remaining_usd,
+            "reservations": reservations,
+            "failed_usd": round(current["failed_usd"] + (spent if is_fail else 0.0), 6),
+            "succeeded_usd": round(current["succeeded_usd"] + (spent if succeeded else 0.0), 6),
+            "attempts": current["attempts"] + 1,
+            "failures": current["failures"] + (1 if is_fail else 0),
+            "daily_cap_usd": current["daily_cap_usd"],
+        }
+        if store is not None:
+            try:
+                store.set_feedback_state(_LESSONS_DAILY_AB_SPEND_KEY, json.dumps(updated, ensure_ascii=False), iso(moment))
+            except Exception:
+                pass
+        return updated
 
 
 def format_ab_table(
@@ -1513,11 +1680,68 @@ def _fetch_dataset_cases_raw(
     return cases
 
 
-def _get_untestable_lessons(store) -> dict[str, dict[str, Any]]:
+def _untestable_scope_recheck_days() -> float:
+    spec = load_lessons_ab_spec()
+    try:
+        val = float(spec.get("untestable_scope_recheck_days", DEFAULT_UNTESTABLE_SCOPE_RECHECK_DAYS))
+        if val > 0.0:
+            return val
+    except (TypeError, ValueError):
+        pass
+    return DEFAULT_UNTESTABLE_SCOPE_RECHECK_DAYS
+
+
+def _is_untestable_mark_active(
+    entry: Mapping[str, Any],
+    *,
+    moment: datetime,
+    current_dataset_revision: int | None = None,
+) -> bool:
+    """Return False once the mark expires or the dataset revision advances."""
+    recorded_rev = entry.get("dataset_revision")
+    if current_dataset_revision is not None and recorded_rev is not None:
+        try:
+            if int(current_dataset_revision) != int(recorded_rev):
+                return False
+        except (TypeError, ValueError):
+            pass
+    expires_raw = str(entry.get("expires_at") or "").strip()
+    if expires_raw:
+        try:
+            if moment >= parse_time(expires_raw):
+                return False
+        except ValueError:
+            pass
+    else:
+        marked_raw = str(entry.get("marked_at") or "").strip()
+        if marked_raw:
+            try:
+                if moment >= parse_time(marked_raw) + timedelta(days=_untestable_scope_recheck_days()):
+                    return False
+            except ValueError:
+                pass
+    return True
+
+
+def _get_untestable_lessons(
+    store,
+    *,
+    now: datetime | None = None,
+    current_dataset_revision: int | None = None,
+    active_only: bool = True,
+) -> dict[str, dict[str, Any]]:
     if store is None:
         return {}
     raw = _parse_json_blob(store.get_feedback_state(_LESSONS_UNTESTABLE_SCOPES_KEY))
-    return {str(k): dict(v) for k, v in raw.items() if isinstance(v, Mapping)}
+    entries = {str(k): dict(v) for k, v in raw.items() if isinstance(v, Mapping)}
+    if not active_only:
+        return entries
+    moment = now or datetime.now(UTC)
+    return {
+        k: v
+        for k, v in entries.items()
+        if _is_untestable_mark_active(v, moment=moment, current_dataset_revision=current_dataset_revision)
+    }
 
 
 def _mark_lesson_untestable(
@@ -1529,16 +1753,19 @@ def _mark_lesson_untestable(
     min_cases: int,
     dataset_revision: int | None,
     moment: datetime,
+    recheck_days: float | None = None,
 ) -> None:
     if store is None or not lesson_id:
         return
-    current = _get_untestable_lessons(store)
+    ttl_days = float(recheck_days if recheck_days is not None else _untestable_scope_recheck_days())
+    current = _get_untestable_lessons(store, active_only=False)
     current[lesson_id] = {
         "scope": scope,
         "eligible_cases": int(eligible_cases),
         "min_cases": int(min_cases),
         "dataset_revision": dataset_revision,
         "marked_at": iso(moment),
+        "expires_at": iso(moment + timedelta(days=max(0.0, ttl_days))),
     }
     try:
         store.set_feedback_state(_LESSONS_UNTESTABLE_SCOPES_KEY, json.dumps(current, ensure_ascii=False), iso(moment))
@@ -1549,7 +1776,7 @@ def _mark_lesson_untestable(
 def _clear_lesson_untestable(store, lesson_id: str, moment: datetime) -> None:
     if store is None or not lesson_id:
         return
-    current = _get_untestable_lessons(store)
+    current = _get_untestable_lessons(store, active_only=False)
     if lesson_id not in current:
         return
     current.pop(lesson_id, None)
@@ -1692,6 +1919,7 @@ def _record_ab_failure(
     moment: datetime,
     *,
     cost_usd: float = 0.0,
+    owner_token: str | None = None,
     base_backoff_hours: float = DEFAULT_LESSON_AB_FAILURE_BACKOFF_HOURS,
     max_backoff_hours: float = DEFAULT_LESSON_AB_MAX_FAILURE_BACKOFF_HOURS,
     detail: str = "",
@@ -1699,7 +1927,7 @@ def _record_ab_failure(
     """Record a failed A/B attempt with exponential backoff and daily spend accounting."""
     ts = iso(moment)
     spent = round(max(0.0, float(cost_usd or 0.0)), 6)
-    daily_spend = _record_daily_ab_spend(store, moment, cost_usd=spent, succeeded=False)
+    daily_spend = _record_daily_ab_spend(store, moment, cost_usd=spent, succeeded=False, owner_token=owner_token)
 
     prev_state = _parse_json_blob(store.get_feedback_state(_LESSONS_AB_FAILURE_STATE_KEY)) if store is not None else {}
     consecutive = max(0, int(prev_state.get("consecutive_failures") or 0)) + 1
@@ -1792,6 +2020,7 @@ def run_scheduled_lesson_ab(
     failure_backoff_hours: float | None = None,
     max_failure_backoff_hours: float | None = None,
     eval_quiet_minutes: float | None = None,
+    lease_seconds: float | None = None,
     max_cases: int | None = None,
     min_cases: int | None = None,
     trials: int | None = None,
@@ -1827,9 +2056,19 @@ def run_scheduled_lesson_ab(
         else spec.get("max_failure_backoff_hours", DEFAULT_LESSON_AB_MAX_FAILURE_BACKOFF_HOURS)
     )
     quiet_m = float(eval_quiet_minutes if eval_quiet_minutes is not None else eval_quiet_window_minutes())
+    lease_s = float(
+        lease_seconds
+        if lease_seconds is not None
+        else spec.get("ab_slot_lease_seconds", DEFAULT_AB_SLOT_LEASE_SECONDS)
+    )
+    if lease_s <= 0.0:
+        lease_s = DEFAULT_AB_SLOT_LEASE_SECONDS
     required_min = max(1, int(min_cases if min_cases is not None else spec.get("min_cases", DEFAULT_LESSON_AB_MIN_CASES)))
 
     slot_owner: str | None = _slot_owner
+    heartbeat_stop: threading.Event | None = None
+    heartbeat_thread: threading.Thread | None = None
+    spend_reserved = False
     try:
         if not lessons_enabled():
             _LOOP_COUNTERS["ab_skips"] += 1
@@ -1893,12 +2132,13 @@ def run_scheduled_lesson_ab(
 
         daily_spend = get_daily_ab_spend(store, now=moment)
         daily_cap = float(daily_spend["daily_cap_usd"])
-        daily_remaining = max(0.0, daily_cap - float(daily_spend["total_usd"]))
+        daily_remaining = float(daily_spend["remaining_usd"])
         if daily_cap > 0.0 and daily_remaining <= 1e-6:
             _LOOP_COUNTERS["ab_skips"] += 1
             log.warning(
-                "Lesson A/B job skipped: reason=daily_budget_exhausted spent=$%.4f cap=$%.2f",
+                "Lesson A/B job skipped: reason=daily_budget_exhausted spent=$%.4f reserved=$%.4f cap=$%.2f",
                 daily_spend["total_usd"],
+                daily_spend["reserved_usd"],
                 daily_cap,
             )
             out = {
@@ -1912,7 +2152,10 @@ def run_scheduled_lesson_ab(
             return out
 
         if slot_owner is None:
-            slot_owner, busy_reason = _try_acquire_ab_slot(eval_in_progress_fn=eval_in_progress_fn)
+            slot_owner, busy_reason = _try_acquire_ab_slot(
+                eval_in_progress_fn=eval_in_progress_fn,
+                lease_seconds=lease_s,
+            )
             if busy_reason:
                 _LOOP_COUNTERS["ab_skips"] += 1
                 log.info("Lesson A/B job skipped: reason=%s", busy_reason)
@@ -1921,7 +2164,8 @@ def run_scheduled_lesson_ab(
                 return out
 
         repo = str(getattr(config, "github_repository", "") or "BerriAI/litellm")
-        untestable_map = _get_untestable_lessons(store)
+        untestable_map = _get_untestable_lessons(store, now=moment)
+        all_untestable_map = _get_untestable_lessons(store, active_only=False)
         if lesson_id:
             target = store.get_lesson(lesson_id)
             if target is None:
@@ -1983,7 +2227,7 @@ def run_scheduled_lesson_ab(
                 default_repository=repo,
             )
             if len(selected) >= required_min:
-                if cid in untestable_map:
+                if cid in all_untestable_map:
                     _clear_lesson_untestable(store, cid, moment)
                 target = cand
                 subset = selected
@@ -2034,7 +2278,37 @@ def run_scheduled_lesson_ab(
             if max_total_cost_usd is not None
             else lesson_ab_max_cost_usd()
         )
-        effective_run_cap = min(requested_run_cap, daily_remaining) if daily_cap > 0.0 else requested_run_cap
+        effective_run_cap, reserved_daily = _reserve_daily_ab_spend(
+            store,
+            moment,
+            owner_token=slot_owner,
+            requested_usd=requested_run_cap,
+        )
+        if daily_cap > 0.0 and effective_run_cap <= 1e-6:
+            _LOOP_COUNTERS["ab_skips"] += 1
+            out = {
+                "ok": False,
+                "skipped": True,
+                "reason": "daily_budget_exhausted",
+                "daily_spend": reserved_daily,
+                "cost_usd": 0.0,
+            }
+            _record_ab_status(store, out, moment)
+            return out
+        spend_reserved = True
+        _record_ab_status(
+            store,
+            {
+                "ok": True,
+                "in_progress": True,
+                "lesson_id": target_id,
+                "owner": slot_owner,
+                "reserved_usd": effective_run_cap,
+                "started_at": iso(moment),
+            },
+            moment,
+        )
+        heartbeat_stop, heartbeat_thread = _start_ab_lease_heartbeat(slot_owner, lease_seconds=lease_s)
 
         try:
             decision, report = run_ab(
@@ -2049,12 +2323,22 @@ def run_scheduled_lesson_ab(
                 trials=trials,
                 max_total_cost_usd=effective_run_cap,
                 yield_check_fn=yield_check_fn or eval_in_progress_fn,
+                slot_owner=slot_owner,
+                lease_seconds=lease_s,
                 now=moment,
             )
         except ABYieldedForEvalError as err:
             _LOOP_COUNTERS["ab_skips"] += 1
             partial_cost = float(getattr(err, "cost_usd", 0.0) or 0.0)
-            updated_daily = _record_daily_ab_spend(store, moment, cost_usd=partial_cost, succeeded=False)
+            updated_daily = _record_daily_ab_spend(
+                store,
+                moment,
+                cost_usd=partial_cost,
+                succeeded=False,
+                owner_token=slot_owner,
+                count_as_failure=False,
+            )
+            spend_reserved = False
             log.info(
                 "Lesson A/B yielded for higher-priority /internal/eval: lesson_id=%s completed_cases=%d cost_usd=%.4f",
                 target_id,
@@ -2088,10 +2372,12 @@ def run_scheduled_lesson_ab(
                 target_id,
                 moment,
                 cost_usd=failed_cost,
+                owner_token=slot_owner,
                 base_backoff_hours=backoff_h,
                 max_backoff_hours=max_backoff_h,
                 detail=str(err),
             )
+            spend_reserved = False
             return {
                 **status_payload,
                 "detail": str(err),
@@ -2106,10 +2392,12 @@ def run_scheduled_lesson_ab(
                 target_id,
                 moment,
                 cost_usd=failed_cost,
+                owner_token=slot_owner,
                 base_backoff_hours=backoff_h,
                 max_backoff_hours=max_backoff_h,
                 detail=str(err),
             )
+            spend_reserved = False
             return {
                 **status_payload,
                 "detail": str(err),
@@ -2131,9 +2419,11 @@ def run_scheduled_lesson_ab(
                 target_id,
                 moment,
                 cost_usd=spent_usd,
+                owner_token=slot_owner,
                 base_backoff_hours=backoff_h,
                 max_backoff_hours=max_backoff_h,
             )
+            spend_reserved = False
             return {
                 **status_payload,
                 "completed_cases": decision.candidate_total,
@@ -2145,7 +2435,14 @@ def run_scheduled_lesson_ab(
         ts = iso(moment)
         store.set_feedback_state(_LESSONS_LAST_AB_RUN_KEY, ts, ts)
         _reset_ab_failure_state(store, moment)
-        updated_daily = _record_daily_ab_spend(store, moment, cost_usd=spent_usd, succeeded=True)
+        updated_daily = _record_daily_ab_spend(
+            store,
+            moment,
+            cost_usd=spent_usd,
+            succeeded=True,
+            owner_token=slot_owner,
+        )
+        spend_reserved = False
 
         auto_promoted = False
         should_auto = lesson_auto_promote_enabled() if auto_promote is None else bool(auto_promote)
@@ -2194,6 +2491,12 @@ def run_scheduled_lesson_ab(
         )
         return out
     finally:
+        if heartbeat_stop is not None:
+            heartbeat_stop.set()
+        if heartbeat_thread is not None:
+            heartbeat_thread.join(timeout=1.0)
+        if spend_reserved and slot_owner is not None:
+            _release_daily_ab_reservation(store, moment, owner_token=slot_owner)
         if slot_owner is not None:
             _release_ab_slot(slot_owner)
 
@@ -2206,19 +2509,28 @@ def launch_scheduled_lesson_ab_background(
     min_interval_hours: float | None = None,
     failure_backoff_hours: float | None = None,
     eval_quiet_minutes: float | None = None,
+    lease_seconds: float | None = None,
     eval_in_progress_fn: Callable[[], bool] | None = None,
     **kwargs: Any,
 ) -> threading.Thread | None:
     """Launch ``run_scheduled_lesson_ab`` on a daemon thread so the main poll loop never blocks.
 
-    Performs fast non-blocking precondition checks first (including Lens eval quiet window
-    and skipping scopes already marked untestable) and returns the started ``Thread`` (or ``None``).
+    Performs fast non-blocking precondition checks (including Lens eval quiet window,
+    committed+reserved daily budget, and active untestable-scope marks) and acquires the
+    owned A/B slot synchronously before spawning the worker thread.
     """
     spec = load_lessons_ab_spec()
     moment = now or datetime.now(UTC)
     interval_h = float(min_interval_hours if min_interval_hours is not None else spec.get("cooldown_hours", DEFAULT_LESSON_AB_INTERVAL_HOURS))
     backoff_h = float(failure_backoff_hours if failure_backoff_hours is not None else spec.get("failure_backoff_hours", DEFAULT_LESSON_AB_FAILURE_BACKOFF_HOURS))
     quiet_m = float(eval_quiet_minutes if eval_quiet_minutes is not None else eval_quiet_window_minutes())
+    lease_s = float(
+        lease_seconds
+        if lease_seconds is not None
+        else spec.get("ab_slot_lease_seconds", DEFAULT_AB_SLOT_LEASE_SECONDS)
+    )
+    if lease_s <= 0.0:
+        lease_s = DEFAULT_AB_SLOT_LEASE_SECONDS
 
     if not lessons_enabled() or store is None:
         return None
@@ -2252,15 +2564,16 @@ def launch_scheduled_lesson_ab_background(
         return None
 
     daily_spend = get_daily_ab_spend(store, now=moment)
-    if float(daily_spend["daily_cap_usd"]) > 0.0 and float(daily_spend["total_usd"]) >= float(daily_spend["daily_cap_usd"]):
+    if float(daily_spend["daily_cap_usd"]) > 0.0 and float(daily_spend["remaining_usd"]) <= 1e-6:
         log.info(
-            "Lesson A/B background launch skipped: reason=daily_budget_exhausted spent=$%.4f cap=$%.2f",
+            "Lesson A/B background launch skipped: reason=daily_budget_exhausted spent=$%.4f reserved=$%.4f cap=$%.2f",
             daily_spend["total_usd"],
+            daily_spend["reserved_usd"],
             daily_spend["daily_cap_usd"],
         )
         return None
 
-    untestable = _get_untestable_lessons(store)
+    untestable = _get_untestable_lessons(store, now=moment)
     candidates = store.list_lessons(status="candidate", limit=50)
     has_testable = any(
         (not _extract_ab_cases(row.get("eval_candidate")))
@@ -2276,6 +2589,14 @@ def launch_scheduled_lesson_ab_background(
         )
         return None
 
+    owner_token, busy_reason = _try_acquire_ab_slot(
+        eval_in_progress_fn=eval_in_progress_fn,
+        lease_seconds=lease_s,
+    )
+    if busy_reason or owner_token is None:
+        log.info("Lesson A/B background launch skipped: reason=%s", busy_reason or "ab_in_progress")
+        return None
+
     def _worker() -> None:
         try:
             run_scheduled_lesson_ab(
@@ -2285,14 +2606,22 @@ def launch_scheduled_lesson_ab_background(
                 min_interval_hours=interval_h,
                 failure_backoff_hours=backoff_h,
                 eval_quiet_minutes=quiet_m,
+                lease_seconds=lease_s,
                 eval_in_progress_fn=eval_in_progress_fn,
+                _slot_owner=owner_token,
                 **kwargs,
             )
         except Exception:
             log.exception("Background lesson A/B worker crashed")
+        finally:
+            _release_ab_slot(owner_token)
 
     thread = threading.Thread(target=_worker, name="aria-lesson-ab", daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except Exception:
+        _release_ab_slot(owner_token)
+        raise
     return thread
 
 
@@ -2527,7 +2856,7 @@ def handle_lesson_command(
         counts = status_snap["counts"]
         daily_spend = get_daily_ab_spend(store, now=now)
         cal = get_judge_calibration_status(store)
-        untestable = _get_untestable_lessons(store)
+        untestable = _get_untestable_lessons(store, now=now)
         candidates = store.list_lessons(status="candidate", limit=20)
         actives = store.list_lessons(status="active", limit=20)
         spend_note = (
@@ -2572,7 +2901,7 @@ def handle_lesson_command(
 
         moment = now or datetime.now(UTC)
         daily_spend = get_daily_ab_spend(store, now=moment)
-        if float(daily_spend["daily_cap_usd"]) > 0.0 and float(daily_spend["total_usd"]) >= float(daily_spend["daily_cap_usd"]):
+        if float(daily_spend["daily_cap_usd"]) > 0.0 and float(daily_spend["remaining_usd"]) <= 1e-6:
             return _ephemeral(
                 f"daily lesson A/B spend cap reached "
                 f"(${daily_spend['total_usd']:.2f}/${daily_spend['daily_cap_usd']:.2f} today, "

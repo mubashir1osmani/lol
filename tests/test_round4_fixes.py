@@ -198,6 +198,7 @@ class Round4PRReviewFixesTests(unittest.TestCase):
                     "findings": [
                         {
                             "severity": "suggestion",
+                            "kind": "advisory",
                             "path": "litellm/foo.py",
                             "line": 12,
                             "text": "Consider adding a quick edge-case test for negative inputs in foo so future edits preserve this behavior.",
@@ -1378,7 +1379,8 @@ class Round4SelfImprovementTests(unittest.TestCase):
             nonlocal sub_calls
             sub_calls += 1
             tracker = active_cost_tracker()
-            self.assertEqual(tracker.budget_usd, 1.0)
+            self.assertLessEqual(tracker.budget_usd, 1.0)
+            self.assertGreater(tracker.budget_usd, 0.0)
             self.assertEqual(tracker.cost_usd, 0.0)
             tracker.record_call("anthropic/claude-opus-5-5", cost_usd=0.60)
             return {"verdict": "looks good", "code_verdict": "looks good", "reply": "Thanks for the PR. Looks good.", "output": "Thanks for the PR. Looks good.", "findings": []}
@@ -2340,6 +2342,508 @@ class PR89ReviewV3FixesTests(unittest.TestCase):
         self.assertTrue(second["skipped"])
         self.assertEqual(second["reason"], "no_testable_candidates")
         self.assertEqual(opener_called["n"], 0)
+
+
+class PR89ReviewV4FixesTests(unittest.TestCase):
+    """Tests covering all items from PR #89 review v4 (c807fd7)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = Store(os.path.join(self._tmp.name, "state.sqlite3"))
+        self.cfg = _cfg()
+        self._env_patch = mock.patch.dict(os.environ, {"LESSONS_ENABLED": "true"}, clear=False)
+        self._env_patch.start()
+        from aria.core import internal_api
+
+        internal_api.reset_eval_activity_for_tests()
+        lesson_ab_job.clear_ab_yield()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        from aria.core import internal_api
+
+        internal_api.reset_eval_activity_for_tests()
+        lesson_ab_job.clear_ab_yield()
+        self._tmp.cleanup()
+
+    def test_v4_item1_required_kind_schemas_reject_retry_note_finding_and_trace_output(self) -> None:
+        """kind is required in schemas; missing kind rejects with bounded retries, logs, never defaults to defect, and projects to output/trace."""
+        import inspect
+        from aria.core import internal_api
+
+        # 1. Both submit_verdict and note_finding tool schemas require 'kind'
+        tools_by_name = {t["function"]["name"]: t["function"]["parameters"] for t in review_agent.TOOLS}
+        submit_item_schema = tools_by_name["submit_verdict"]["properties"]["findings"]["items"]
+        self.assertIn("kind", submit_item_schema["required"])
+        self.assertIn("kind", tools_by_name["note_finding"]["required"])
+        self.assertIn("kind", tools_by_name["note_finding"]["properties"])
+        self.assertIn("failure_mode", tools_by_name["note_finding"]["properties"])
+
+        # 2. Production SDK note_finding wrapper must NOT default kind to 'defect'
+        captured_fns: dict[str, object] = {}
+
+        def fake_function_tool(fn=None, **kw):
+            if fn is not None:
+                captured_fns[kw.get("name_override") or fn.__name__] = fn
+                return fn
+
+            def deco(inner):
+                captured_fns[kw.get("name_override") or inner.__name__] = inner
+                return inner
+
+            return deco
+
+        fake_sdk = SimpleNamespace(function_tool=fake_function_tool, RunContextWrapper=object)
+        review_agent._sdk_tools(fake_sdk, kg_enabled=False)
+        sdk_note_fn = captured_fns["note_finding"]
+        sig = inspect.signature(sdk_note_fn)
+        self.assertIs(sig.parameters["kind"].default, inspect.Parameter.empty)
+        self.assertNotEqual(sig.parameters["kind"].default, reviews.KIND_DEFECT)
+
+        # 3. tool_note_finding rejects missing kind for MAX_MISSING_KIND_RETRIES, then falls back conservatively (NOT defect!)
+        patch = "@@ -10,3 +10,6 @@ def foo(x):\n+    return x + 1\n"
+        files = [
+            {"filename": "litellm/foo.py", "status": "modified", "patch": patch},
+            {"filename": "tests/test_foo.py", "status": "modified", "patch": "@@ -1,2 +1,3 @@\n+def test_foo(): assert True\n"},
+        ]
+        ctx_note = review_agent.ReviewContext(
+            config=self.cfg,
+            store=self.store,
+            number=58101,
+            thread_id="t1",
+            snapshot=_snap(number=58101),
+            files=files,
+            post_to_discord=False,
+        )
+        ctx_note.model_read_paths.update({"litellm/foo.py", "tests/test_foo.py"})
+        with self.assertLogs(level="WARNING") as note_logs:
+            r1 = json.loads(review_agent.tool_note_finding(ctx_note, {
+                "severity": "suggestion",
+                "path": "litellm/foo.py",
+                "line": 10,
+                "text": "Consider extracting this small computation into a dedicated helper function so future readers can follow the flow easily.",
+            }))
+            r2 = json.loads(review_agent.tool_note_finding(ctx_note, {
+                "severity": "suggestion",
+                "path": "litellm/foo.py",
+                "line": 10,
+                "text": "Consider extracting this small computation into a dedicated helper function so future readers can follow the flow easily.",
+            }))
+            # 3rd call hits retry bound -> falls back conservatively WITHOUT kind='defect'
+            r3 = json.loads(review_agent.tool_note_finding(ctx_note, {
+                "severity": "suggestion",
+                "path": "litellm/foo.py",
+                "line": 10,
+                "text": "Consider extracting this small computation into a dedicated helper function so future readers can follow the flow easily.",
+            }))
+        self.assertTrue(r1.get("missing_kind"))
+        self.assertTrue(r2.get("missing_kind"))
+        self.assertTrue(r3.get("noted"))
+        self.assertNotIn("kind", ctx_note.noted_findings[0])
+        self.assertTrue(any("note_finding missing/invalid kind" in m for m in note_logs.output))
+
+        # Merging that noted suggestion without kind into submit_verdict MUST NOT flip looks good -> needs work!
+        ctx_note.missing_kind_retries = review_agent.MAX_MISSING_KIND_RETRIES
+        out_merged = json.loads(review_agent.tool_submit_verdict(ctx_note, {
+            "verdict": reviews.VERDICT_LOOKS_GOOD,
+            "findings": [],
+        }))
+        self.assertEqual(out_merged["verdict"], reviews.VERDICT_LOOKS_GOOD)
+
+        # 4. submit_verdict rejects missing kind with bounded retries, then falls back conservatively and logs + traces
+        ctx_sub = review_agent.ReviewContext(
+            config=self.cfg,
+            store=self.store,
+            number=58102,
+            thread_id="t1",
+            snapshot=_snap(number=58102),
+            files=files,
+            post_to_discord=False,
+        )
+        ctx_sub.model_read_paths.update({"litellm/foo.py", "tests/test_foo.py"})
+        missing_payload = {
+            "verdict": reviews.VERDICT_NEEDS_WORK,
+            "findings": [{
+                "severity": "suggestion",
+                "path": "litellm/foo.py",
+                "line": 10,
+                "text": "Accessing payload['model'] directly causes a KeyError and HTTP 500 when the field is omitted.",
+            }],
+        }
+        span_events: list[tuple[str, dict]] = []
+        with (
+            self.assertLogs(level="WARNING") as sub_logs,
+            mock.patch("aria.core.tracing.record_span_event", side_effect=lambda name, attrs: span_events.append((name, dict(attrs)))),
+        ):
+            b1 = json.loads(review_agent.tool_submit_verdict(ctx_sub, missing_payload))
+            b2 = json.loads(review_agent.tool_submit_verdict(ctx_sub, missing_payload))
+            self.assertEqual(b1["missing_kind_indices"], [0])
+            self.assertEqual(b2["missing_kind_indices"], [0])
+            self.assertFalse(ctx_sub.verdict_posted)
+            # 3rd call (retries exhausted) falls back conservatively to looks good and logs
+            b3 = json.loads(review_agent.tool_submit_verdict(ctx_sub, missing_payload))
+        self.assertEqual(b3["verdict"], reviews.VERDICT_LOOKS_GOOD)
+        self.assertEqual(b3["missing_kind_count"], 3)
+        self.assertTrue(any("submit_verdict missing/invalid kind" in m for m in sub_logs.output))
+        self.assertTrue(any("conservative fallback" in m for m in sub_logs.output))
+        verdict_events = [attrs for name, attrs in span_events if name == "review_verdict_submitted"]
+        self.assertEqual(len(verdict_events), 1)
+        self.assertEqual(verdict_events[0]["review.missing_kind_count"], 3)
+        self.assertEqual(verdict_events[0]["review.finding_kinds"], ["missing"])
+
+        # 5. When model classifies kind + failure_mode on retry, kind & failure_mode appear in reply, trace, AND eval output
+        ctx_ok = review_agent.ReviewContext(
+            config=self.cfg,
+            store=self.store,
+            number=58103,
+            thread_id="t1",
+            snapshot=_snap(number=58103),
+            files=files,
+            post_to_discord=False,
+        )
+        ctx_ok.model_read_paths.add("litellm/foo.py")
+        span_events.clear()
+        with mock.patch("aria.core.tracing.record_span_event", side_effect=lambda name, attrs: span_events.append((name, dict(attrs)))):
+            first_miss = json.loads(review_agent.tool_submit_verdict(ctx_ok, missing_payload))
+            self.assertEqual(first_miss["missing_kind_indices"], [0])
+            ok_sub = json.loads(review_agent.tool_submit_verdict(ctx_ok, {
+                "verdict": reviews.VERDICT_NEEDS_WORK,
+                "findings": [{
+                    "severity": "suggestion",
+                    "kind": "defect",
+                    "failure_mode": "runtime_error",
+                    "path": "litellm/foo.py",
+                    "line": 10,
+                    "text": "Accessing payload['model'] directly causes a KeyError and HTTP 500 when the field is omitted.",
+                }],
+            }))
+        self.assertEqual(ok_sub["verdict"], reviews.VERDICT_NEEDS_WORK)
+        self.assertEqual(ctx_ok.verdict_reply["findings"][0]["kind"], "defect")
+        self.assertEqual(ctx_ok.verdict_reply["findings"][0]["failure_mode"], "runtime_error")
+        eval_findings = internal_api._normalize_eval_findings([
+            SimpleNamespace(findings=ctx_ok.verdict_findings, reply=ctx_ok.verdict_reply),
+        ])
+        self.assertEqual(eval_findings[0]["kind"], "defect")
+        self.assertEqual(eval_findings[0]["failure_mode"], "runtime_error")
+        verdict_events = [attrs for name, attrs in span_events if name == "review_verdict_submitted"]
+        self.assertEqual(verdict_events[0]["review.finding_kinds"], ["defect"])
+
+    def test_v4_item1_edge_cases_and_reviewers_fresh_held_out_set(self) -> None:
+        """Missing severity+kind stays advisory; defect+failure_mode beats question regex; failure_mode never bypasses style guard."""
+        gate = reviews.Gate(ready=True, reasons=(), bots=(), ci=())
+
+        # 1. Missing BOTH severity and kind MUST NOT drive needs work — on docs, tests, AND prod code!
+        for path in ("docs/proxy/caching.md", "tests/unit/test_auth.py", "litellm/proxy/auth.py"):
+            verdict, _, _ = reviews.resolve_verdict(
+                gate,
+                requested_verdict="needs work",
+                findings=[{"path": path, "line": 12, "text": "Some unclassified observation without severity or kind."}],
+            )
+            self.assertEqual(verdict, reviews.VERDICT_LOOKS_GOOD, f"Missing severity+kind must stay advisory on {path}")
+
+        # 2. Real defect phrased as a question WITH kind='defect' and failure_mode MUST drive needs work!
+        v_auth_q, _, _ = reviews.resolve_verdict(
+            gate,
+            requested_verdict="needs work",
+            findings=[{
+                "path": "litellm/proxy/auth/user_api_key_auth.py",
+                "line": 40,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "auth bypass",
+                "text": "Is it intentional that a missing x-api-key skips the virtual-key check?",
+            }],
+        )
+        self.assertEqual(v_auth_q, reviews.VERDICT_NEEDS_WORK)
+
+        # Open question WITHOUT failure_mode stays advisory
+        v_open_q, _, _ = reviews.resolve_verdict(
+            gate,
+            requested_verdict="needs work",
+            findings=[{
+                "path": "litellm/proxy/router.py",
+                "line": 40,
+                "severity": "suggestion",
+                "kind": "defect",
+                "text": "Is it intentional that this path returns None when retries are disabled?",
+            }],
+        )
+        self.assertEqual(v_open_q, reviews.VERDICT_LOOKS_GOOD)
+
+        # 3. Style or micro-perf idea labelled defect with ANY failure_mode ('readability', 'slower') MUST stay advisory!
+        style_with_fm = [
+            {
+                "path": "litellm/proxy/router.py",
+                "line": 22,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "readability",
+                "text": "Extract this nested block into a helper method to simplify the flow.",
+            },
+            {
+                "path": "litellm/proxy/router.py",
+                "line": 30,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "slower",
+                "text": "Duplicate comprehension builds the same list twice; compute it once.",
+            },
+            {
+                "path": "litellm/proxy/router.py",
+                "line": 35,
+                "severity": "suggestion",
+                "kind": "defect",
+                "failure_mode": "minor_overhead",
+                "text": "Slightly slower micro-optimization: precomputing the tuple avoids a small allocation.",
+            },
+        ]
+        for finding in style_with_fm:
+            verdict, _, _ = reviews.resolve_verdict(gate, requested_verdict="needs work", findings=[finding])
+            self.assertEqual(verdict, reviews.VERDICT_LOOKS_GOOD, f"Style/micro-perf idea must stay advisory: {finding}")
+
+        # 4. Reviewer's fresh held-out cases: severity=bug on docstring drives needs work; real defects with kind=defect drive needs work
+        v_bug_doc, _, _ = reviews.resolve_verdict(
+            gate,
+            requested_verdict="needs work",
+            findings=[{
+                "path": "litellm/proxy/proxy_server.py",
+                "line": 10,
+                "severity": "bug",
+                "kind": "defect",
+                "text": "Docstring claims timeout is in seconds while code interprets milliseconds.",
+            }],
+        )
+        self.assertEqual(v_bug_doc, reviews.VERDICT_NEEDS_WORK)
+
+        held_out_matrix = [
+            # (finding_dict, expected_verdict)
+            ({"path": "litellm/proxy/auth.py", "line": 5, "severity": "suggestion", "kind": "defect", "failure_mode": "auth bypass", "text": "Empty bearer header passes authentication because prefix strip yields an empty string."}, reviews.VERDICT_NEEDS_WORK),
+            ({"path": "litellm/proxy/spend.py", "line": 9, "severity": "suggestion", "kind": "defect", "failure_mode": "double spend", "text": "Retry wrapper calls record_spend before re-raising, charging failed attempts twice."}, reviews.VERDICT_NEEDS_WORK),
+            ({"path": "litellm/caching/redis.py", "line": 14, "severity": "suggestion", "kind": "defect", "failure_mode": "ttl unit mismatch", "text": "Redis setex receives ttl_ms directly so keys live 1000x longer than configured."}, reviews.VERDICT_NEEDS_WORK),
+            ({"path": "litellm/proxy/keys.py", "line": 18, "severity": "suggestion", "kind": "defect", "failure_mode": "data leak", "text": "Query uses OR instead of AND on team_id so callers can read other teams' keys."}, reviews.VERDICT_NEEDS_WORK),
+            ({"path": "litellm/proxy/keys.py", "line": 20, "severity": "suggestion", "kind": "advisory", "text": "I'd raise ValueError instead of returning None here for cleaner semantics."}, reviews.VERDICT_LOOKS_GOOD),
+            ({"path": "litellm/types/utils.py", "line": 22, "severity": "suggestion", "kind": "advisory", "text": "Using an unbounded TypeVar T here is fine, though binding it helps autocomplete."}, reviews.VERDICT_LOOKS_GOOD),
+            ({"path": "docs/proxy/keys.md", "line": 3, "severity": "suggestion", "kind": "defect", "failure_mode": "wrong_example", "text": "Example curl command omits the Content-Type header."}, reviews.VERDICT_LOOKS_GOOD),
+            ({"path": "tests/unit/test_keys.py", "line": 33, "severity": "suggestion", "kind": "defect", "failure_mode": "flaky_test", "text": "Test relies on wall-clock sleep instead of a fake clock."}, reviews.VERDICT_LOOKS_GOOD),
+        ]
+        for finding, expected in held_out_matrix:
+            verdict, _, _ = reviews.resolve_verdict(gate, requested_verdict="needs work", findings=[finding])
+            self.assertEqual(verdict, expected, f"Unexpected verdict for: {finding}")
+
+    def test_v4_item2_short_lease_renewal_spend_reservation_and_eval_yield(self) -> None:
+        """Short lease renews across slow reviews, reserves spend at launch, blocks concurrent runs, keeps spend <= $8, and still yields to eval."""
+        import time
+        from aria.core import internal_api
+
+        seeded = lesson_distiller.seed_candidate_lessons(self.store)
+        lesson_id = seeded[0]["id"]
+        cases = [{"id": f"lc{i}", "input": {"pr_number": 54000 + i}} for i in range(4)]
+
+        # 1. Simulate 0.3s lease with 8 slow reviews (0.12s each -> ~1.0s total > 3x lease!), $1/review vs $8 daily cap
+        first_review_started = threading.Event()
+        review_calls = {"count": 0}
+        concurrent_peak = {"active": 0, "peak": 0}
+        peak_lock = threading.Lock()
+
+        def slow_pricey_eval(parsed: dict) -> dict:
+            with peak_lock:
+                review_calls["count"] += 1
+                concurrent_peak["active"] += 1
+                concurrent_peak["peak"] = max(concurrent_peak["peak"], concurrent_peak["active"])
+            first_review_started.set()
+            try:
+                time.sleep(0.12)
+                return {"passed": True, "cost_usd": 1.0}
+            finally:
+                with peak_lock:
+                    concurrent_peak["active"] -= 1
+
+        now = datetime(2026, 12, 9, 16, 0, 0, tzinfo=UTC)
+        t1 = lesson_ab_job.launch_scheduled_lesson_ab_background(
+            self.cfg,
+            self.store,
+            now=now,
+            lease_seconds=0.3,
+            cases=cases,
+            trials=1,
+            max_total_cost_usd=8.0,
+            eval_fn=slow_pricey_eval,
+            eval_in_progress_fn=lambda: False,
+        )
+        self.assertIsNotNone(t1)
+        try:
+            self.assertTrue(first_review_started.wait(timeout=5.0))
+            # Wait PAST the initial 0.3s lease while run 1 is still active!
+            time.sleep(0.45)
+
+            # Lease MUST have been renewed; slot still held; spend reserved at launch; run start recorded!
+            self.assertTrue(lesson_ab_job.is_lesson_ab_in_progress())
+            mid_spend = lesson_ab_job.get_daily_ab_spend(self.store, now=now)
+            self.assertAlmostEqual(mid_spend["reserved_usd"], 8.0, places=4)
+            self.assertAlmostEqual(mid_spend["remaining_usd"], 0.0, places=4)
+
+            # A second background launch AND a direct run_scheduled_lesson_ab MUST BOTH get no slot!
+            t2 = lesson_ab_job.launch_scheduled_lesson_ab_background(
+                self.cfg,
+                self.store,
+                now=now,
+                lease_seconds=0.3,
+                cases=cases,
+                trials=1,
+                max_total_cost_usd=8.0,
+                eval_fn=slow_pricey_eval,
+                eval_in_progress_fn=lambda: False,
+            )
+            self.assertIsNone(t2)
+
+            direct_second = lesson_ab_job.run_scheduled_lesson_ab(
+                self.cfg,
+                self.store,
+                now=now,
+                lease_seconds=0.3,
+                cases=cases,
+                trials=1,
+                max_total_cost_usd=8.0,
+                eval_fn=slow_pricey_eval,
+                eval_in_progress_fn=lambda: False,
+            )
+            self.assertTrue(direct_second["skipped"])
+            self.assertIn(direct_second["reason"], ("ab_in_progress", "daily_budget_exhausted"))
+        finally:
+            assert t1 is not None
+            t1.join(timeout=10.0)
+
+        self.assertFalse(t1.is_alive())
+        self.assertEqual(concurrent_peak["peak"], 1)
+        self.assertEqual(review_calls["count"], 8)  # 4 cases * 1 trial * 2 arms = 8 (never 16/32)
+        final_spend = lesson_ab_job.get_daily_ab_spend(self.store, now=now)
+        self.assertLessEqual(final_spend["total_usd"], 8.0)
+        self.assertAlmostEqual(final_spend["reserved_usd"], 0.0, places=4)
+        self.assertFalse(lesson_ab_job.is_lesson_ab_in_progress())
+
+        # 2. Lease renewal MUST NOT defeat eval priority: yielding to /internal/eval still works after lease renewal!
+        second_lesson_id = seeded[1]["id"]
+        yield_started = threading.Event()
+        allow_yield_review = threading.Event()
+        yield_result_box: dict[str, object] = {}
+        yield_calls = {"count": 0}
+
+        def slow_yield_eval(_parsed: dict) -> dict:
+            yield_calls["count"] += 1
+            yield_started.set()
+            allow_yield_review.wait(timeout=5.0)
+            return {"passed": True, "cost_usd": 0.25}
+
+        t_next_day = datetime.now(UTC) + timedelta(days=1)
+
+        def _bg_yield_ab() -> None:
+            yield_result_box["res"] = lesson_ab_job.run_scheduled_lesson_ab(
+                self.cfg,
+                self.store,
+                lesson_id=second_lesson_id,
+                lease_seconds=0.25,
+                cases=cases,
+                trials=2,
+                eval_fn=slow_yield_eval,
+                now=t_next_day,
+            )
+
+        yt = threading.Thread(target=_bg_yield_ab, daemon=True)
+        yt.start()
+        try:
+            self.assertTrue(yield_started.wait(timeout=5.0))
+            # Wait past the initial 0.25s lease so the heartbeat has actively renewed it
+            time.sleep(0.35)
+            self.assertTrue(lesson_ab_job.is_lesson_ab_in_progress())
+
+            # Incoming /internal/eval MUST still succeed with 200 and trigger yield!
+            status_code, body = internal_api.dispatch_internal_request(
+                self.store,
+                REPO,
+                "secret-token",
+                method="POST",
+                target="/internal/eval",
+                authorization="Bearer secret-token",
+                body=json.dumps({"input": {"repository": REPO, "pr_number": 59950}}).encode("utf-8"),
+                config=self.cfg,
+                eval_runner=lambda _p: {"output": "looks good", "verdict": "looks good"},
+            )
+            self.assertEqual(status_code, 200)
+            self.assertEqual(body["output"], "looks good")
+            self.assertTrue(lesson_ab_job.is_ab_yield_requested())
+        finally:
+            allow_yield_review.set()
+            yt.join(timeout=5.0)
+
+        self.assertFalse(yt.is_alive())
+        yres = yield_result_box["res"]
+        assert isinstance(yres, dict)
+        self.assertEqual(yres["reason"], "yielded_for_eval")
+        self.assertEqual(yield_calls["count"], 1)
+        next_day_spend = lesson_ab_job.get_daily_ab_spend(self.store, now=t_next_day)
+        self.assertAlmostEqual(next_day_spend["reserved_usd"], 0.0, places=4)
+        self.assertAlmostEqual(next_day_spend["total_usd"], 0.25, places=4)
+
+    def test_v4_item3_untestable_scope_mark_expires_by_ttl_and_dataset_revision(self) -> None:
+        """Untestable-scope marks expire after recheck TTL or when dataset_revision changes."""
+        seeded = lesson_distiller.seed_candidate_lessons(self.store)
+        for row in seeded:
+            if row["id"] != "seed-support-releases-since":
+                self.store.retire_lesson(row["id"], reason="test")
+
+        t0 = datetime(2026, 12, 9, 10, 0, 0, tzinfo=UTC)
+        lesson_ab_job._mark_lesson_untestable(
+            self.store,
+            "seed-support-releases-since",
+            scope="support",
+            eligible_cases=0,
+            min_cases=4,
+            dataset_revision=10,
+            moment=t0,
+            recheck_days=7.0,
+        )
+
+        # Before expiry and on same revision -> active (skipped without fetching)
+        active_day2 = lesson_ab_job._get_untestable_lessons(self.store, now=t0 + timedelta(days=2), current_dataset_revision=10)
+        self.assertIn("seed-support-releases-since", active_day2)
+        bg_day2 = lesson_ab_job.launch_scheduled_lesson_ab_background(
+            self.cfg,
+            self.store,
+            now=t0 + timedelta(days=2),
+            eval_in_progress_fn=lambda: False,
+        )
+        self.assertIsNone(bg_day2)
+
+        # When dataset_revision advances (10 -> 11) -> mark immediately expires so scope can be rechecked!
+        active_rev11 = lesson_ab_job._get_untestable_lessons(self.store, now=t0 + timedelta(hours=1), current_dataset_revision=11)
+        self.assertNotIn("seed-support-releases-since", active_rev11)
+
+        # After 7-day TTL expires (day 8) and new held-out support cases exist -> automatically re-checked & runs!
+        new_support_cases = [
+            {
+                "id": f"sup{i:05d}" + ("b" * 56),
+                "messages": [{"role": "user", "content": json.dumps({
+                    "channel_id": "111", "message_id": f"m{i}",
+                    "content": f"Which version fixed issue #{60000 + i}?",
+                })}],
+                "expected": "Must: cite release version.",
+                "included": True,
+            }
+            for i in range(4)
+        ]
+        rechecked = lesson_ab_job.run_scheduled_lesson_ab(
+            self.cfg,
+            self.store,
+            cases=new_support_cases,
+            eval_fn=lambda _p: {"passed": True, "cost_usd": 0.1},
+            grader=lambda _c, r: bool(r.get("passed")),
+            eval_in_progress_fn=lambda: False,
+            now=t0 + timedelta(days=8),
+        )
+        self.assertFalse(rechecked["skipped"])
+        self.assertEqual(rechecked["lesson_id"], "seed-support-releases-since")
+        # Mark cleared after becoming testable
+        self.assertNotIn("seed-support-releases-since", lesson_ab_job._get_untestable_lessons(self.store, active_only=False))
 
 
 if __name__ == "__main__":

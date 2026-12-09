@@ -997,12 +997,19 @@ def _normalize_eval_findings(outcomes: list[Any]) -> list[dict[str, Any]]:
             line_raw = item.get("line") if item.get("line") is not None else reply_match.get("line")
             line = int(line_raw) if isinstance(line_raw, int) and line_raw > 0 else None
             severity = str(item.get("severity") or reply_match.get("severity") or "").strip()
-            normalized.append({
+            kind = str(item.get("kind") or reply_match.get("kind") or "").strip()
+            failure_mode = str(item.get("failure_mode") or reply_match.get("failure_mode") or "").strip()
+            entry: dict[str, Any] = {
                 "path": path,
                 "line": line,
                 "severity": severity,
                 "text": text,
-            })
+            }
+            if kind:
+                entry["kind"] = kind
+            if failure_mode:
+                entry["failure_mode"] = failure_mode
+            normalized.append(entry)
     return normalized
 
 

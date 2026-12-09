@@ -292,6 +292,23 @@ def normalize_severity(value: object) -> str | None:
     return None
 
 
+def findings_missing_kind(findings: list | tuple | None) -> list[int]:
+    """Return 0-based indices of dict findings missing a valid structured ``kind``.
+
+    Deterministic house-rule findings (``rule == 'no_md_files'``) are exempt.
+    """
+    missing: list[int] = []
+    for index, item in enumerate(findings or ()):
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("rule") or "").strip().lower() == "no_md_files":
+            continue
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind not in VALID_KINDS:
+            missing.append(index)
+    return missing
+
+
 def findings_missing_suggestions(verdict: object, findings: list | tuple | None) -> list[int]:
     """Return 0-based indices of findings missing a concrete `suggestion` on a non-clean verdict.
 
@@ -2117,7 +2134,11 @@ def collect_status_notes(
 _MINOR_STYLE_FINDING_RE = re.compile(
     r"(?i)\b(?:duplicate\s+(?:comprehension|expression|loop)|type:\s*ignore|pyright:\s*ignore|"
     r"type\s+hints?|type\s+annotations?|mypy|pyright|"
-    r"naming|docstring|formatting|cosmetic|readability|verbose|minor\s+clean-?up|style\s+nit)\b"
+    r"naming|rename|renaming|docstring|formatting|cosmetic|readability|verbose|"
+    r"minor\s+clean-?up|style\s+(?:nit|only|preference)|micro-?optimiz\w*|slightly\s+slower)\b"
+)
+_MINOR_STYLE_FAILURE_MODE_RE = re.compile(
+    r"(?i)\b(?:readability|style|cosmetic|naming|formatting|docstring|slower|micro-?optimiz\w*|clean-?up|verbose|typing|type\s+hints?)\b"
 )
 _OPEN_DESIGN_QUESTION_RE = re.compile(
     r"(?i)(?:^\s*(?:optional|nit|minor|question|is\s+it\s+intentional|was\s+it\s+intentional|"
@@ -2162,12 +2183,15 @@ def is_verdict_driving_finding(item: object) -> bool:
     - Maintainer ``.md`` house-rule items and explicit ``blocker`` / ``bug`` findings always
       drive ``needs work``.
     - Explicit ``nit`` severity, ``maintainer_call=True``, advisory kinds (``advisory``,
-      ``reviewer_note``, ``maintainer_question``), docs/test-only notes, style-only notes,
-      and open design questions stay advisory regardless.
-    - A ``suggestion`` on production code drives ``needs work`` ONLY when the model explicitly
-      classified it as ``kind="defect"`` (and it is not a style-only note or open design question).
-    - If ``kind`` is missing on a ``suggestion``, falls back conservatively to advisory
-      (never promotes on missing fields).
+      ``reviewer_note``, ``maintainer_question``), docs/test-only notes, and style-only notes
+      stay advisory regardless.
+    - A ``suggestion`` (or missing-severity item) on production code drives ``needs work`` ONLY
+      when the model explicitly classified it as ``kind="defect"`` and it is not a style note.
+    - Open design questions stay advisory unless the model explicitly marked ``kind="defect"``
+      with a non-empty ``failure_mode`` explaining what breaks at runtime.
+    - A non-empty ``failure_mode`` alone NEVER disables the style guard.
+    - If ``kind`` is missing on a ``suggestion`` or missing-severity finding, falls back
+      conservatively to advisory (never promotes on missing fields, including on docs/test paths).
     """
     if isinstance(item, dict):
         if _is_blocking_md_house_rule(item):
@@ -2182,20 +2206,22 @@ def is_verdict_driving_finding(item: object) -> bool:
             return False
         if bool(item.get("maintainer_call")):
             return False
-        if sev == SEVERITY_SUGGESTION:
+        if sev in {SEVERITY_SUGGESTION, None}:
             if kind != KIND_DEFECT:
                 return False
             path = str(item.get("path") or item.get("file") or "").strip()
             if _is_doc_or_test_path(path):
                 return False
             problem_text = _finding_problem_text(item)
-            if problem_text and _OPEN_DESIGN_QUESTION_RE.search(problem_text):
-                return False
             failure_mode = str(item.get("failure_mode") or "").strip()
-            if not failure_mode and problem_text and _MINOR_STYLE_FINDING_RE.search(problem_text):
+            if not failure_mode and problem_text and _OPEN_DESIGN_QUESTION_RE.search(problem_text):
+                return False
+            if problem_text and _MINOR_STYLE_FINDING_RE.search(problem_text):
+                return False
+            if failure_mode and _MINOR_STYLE_FAILURE_MODE_RE.search(failure_mode):
                 return False
             return True
-        return True
+        return False
     if isinstance(item, str):
         return bool(item.strip())
     return False
