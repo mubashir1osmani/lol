@@ -2814,59 +2814,50 @@ def _format_md_list(md_paths: list[str]) -> str:
     return f" ({joined})"
 
 
-def _format_status_notes_clause(status_notes: list[str] | tuple[str, ...]) -> str:
-    """Turn status-only gate notes into a concise, plain-text waiting clause (no bold markdown).
+_NON_CODE_GATE_STATUS_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:failing\s+ci|ci\s+(?:is\s+)?(?:failing|pending|checks?|approval|status|error|not\s+green)|"
+    r"github\s+actions|no\s+github\s+actions|couldn['’]t\s+read\s+ci|"
+    r"workflow\s+approval|awaiting\s+maintainer\s+approval|action_required|"
+    r"status\s+checks?|check\s+suite|the\s+pr\s+checks)\b"
+    r"|\b(?:merge\s+conflicts?|mergeability|rebase\s+onto|needs?\s+(?:a\s+)?rebase)\b"
+    r"|\b(?:unresolved\s+(?:bot\s+)?(?:review\s+)?threads?|bot\s+reviews?|"
+    r"review-thread\s+resolution|has\s+not\s+(?:reviewed|re-reviewed))\b"
+    r"|\[bot\]"
+    r")"
+)
 
-    Returns ``""`` when no actionable waiting items remain (e.g. only ``already merged``).
+
+def _is_non_code_gate_status_note(text: str) -> bool:
+    """True when a note describes CI, workflow approval, merge conflicts, or bot status."""
+    cleaned = clean_review_text(str(text or ""), limit=200).replace("**", "").strip()
+    if not cleaned:
+        return True
+    if _is_actions_approval_bullet(cleaned) or _is_internal_status_bullet(cleaned):
+        return True
+    return bool(_NON_CODE_GATE_STATUS_RE.search(cleaned))
+
+
+def _format_status_notes_clause(status_notes: list[str] | tuple[str, ...]) -> str:
+    """Turn contributor-relevant status notes into a concise, plain-text clause.
+
+    CI checks, workflow approvals, merge conflicts, and bot review status stay
+    out of contributor-facing replies (tracked internally only).
     """
     parts: list[str] = []
-    ci_added = False
-    conflict_added = False
-    unresolved_added = False
-    bot_names: list[str] = []
     for raw in status_notes or ():
         cleaned = clean_review_text(str(raw), limit=160).replace("**", "").strip().rstrip(".")
         if not cleaned:
             continue
         low = cleaned.lower()
-        if "already merged" in low or "pr is closed" in low or "already closed" in low or "couldn't read review-thread" in low:
-            continue
-        if "mergeability isn't known yet" in low or "isn't known yet" in low or "isn\u2019t known yet" in low:
+        if "already merged" in low or "pr is closed" in low or "already closed" in low:
             continue
         if "draft" in low:
             continue
-        if "merge conflict" in low:
-            if not conflict_added:
-                parts.append("a rebase onto the latest main")
-                conflict_added = True
-            continue
-        if "unresolved" in low:
-            if not unresolved_added:
-                parts.append("unresolved bot review threads")
-                unresolved_added = True
-            continue
-        if low.startswith(("ci ", "github actions", "no github actions", "couldn't read ci")):
-            if not ci_added:
-                if "failing" in low:
-                    parts.append("failing CI checks")
-                elif "awaiting maintainer approval" in low or "action_required" in low:
-                    parts.append("CI approval")
-                else:
-                    parts.append("CI checks")
-                ci_added = True
-            continue
-        bot_match = re.match(r"(?i)^([^\s:]+)\[bot\]\s+has\s+not\s+(?:reviewed|re-reviewed)", cleaned)
-        if bot_match:
-            short = bot_match.group(1).split("-")[0]
-            if short and short not in bot_names:
-                bot_names.append(short)
-            continue
-        if _is_internal_status_bullet(cleaned):
+        if _is_non_code_gate_status_note(cleaned):
             continue
         if cleaned not in parts:
             parts.append(cleaned)
-    if bot_names:
-        parts.append(("bot reviews from " + " and ".join(bot_names)) if len(bot_names) <= 2 else "bot reviews")
     if not parts:
         return ""
     if len(parts) == 1:
@@ -3016,6 +3007,10 @@ def render_review(
         for n in (status_notes or ())
         if clean_review_text(str(n), limit=MAX_BULLET_CHARS).replace("**", "").strip()
     ]
+    contributor_status_notes = [
+        n for n in clean_status_notes
+        if not _is_non_code_gate_status_note(n)
+    ]
 
     for raw in bullets:
         bullet = _strip_severity_tag(clean_review_text(str(raw), limit=MAX_BULLET_CHARS)).replace("**", "").strip()
@@ -3026,7 +3021,12 @@ def render_review(
             if md_path not in md_paths:
                 md_paths.append(md_path)
             continue
-        if _is_actions_approval_bullet(bullet) or _is_internal_status_bullet(bullet) or is_reviewer_note_text(bullet):
+        if (
+            _is_actions_approval_bullet(bullet)
+            or _is_internal_status_bullet(bullet)
+            or _is_non_code_gate_status_note(bullet)
+            or is_reviewer_note_text(bullet)
+        ):
             continue
         is_non_actionable, maybe_praise = _classify_praise_or_summary(bullet)
         if is_non_actionable:
@@ -3072,7 +3072,7 @@ def render_review(
             "verdict": norm_verdict or verdict,
             "bullets": list(other_bullets),
             "md_paths": list(md_paths),
-            "status_notes": list(clean_status_notes),
+            "status_notes": list(contributor_status_notes),
             "praise": praise_note or "",
             "is_staff_author": is_staff_author,
         }

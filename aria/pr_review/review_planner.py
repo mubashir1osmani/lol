@@ -138,10 +138,10 @@ _COMPOSE_SYSTEM_PROMPT = (
     "and keep at most 5 complete, concise bullets per PR, most important first. Never truncate a bullet mid-sentence or "
     "end with '...'. Preserve every finding's `file:line` pointer, GitHub diff link "
     "(https://github.com/.../changes#diff-...) at the start of its bullet, and concrete fix. Ask a question when unsure instead of asserting.\n"
-    "- Phrase status notes such as merged, closed, draft, rebase needed, failing CI, or pending bot reviews naturally in your own words "
+    "- Only note PR lifecycle status (already merged, closed, or draft) when relevant in your own words "
     "(for example, note naturally that fixes on an already-merged PR would go in a follow-up PR, or that a PR is closed or still a draft). "
-    "When `merged` is true (or `pr_state` is 'merged'), NEVER call the PR closed ('shows as closed on my side', 'if it was merged through another branch') "
-    "and NEVER mention merge conflicts or rebasing; never mention merge conflicts on closed PRs either. "
+    "NEVER mention CI status, failing checks, GitHub Actions workflow approvals, merge conflicts or rebasing, or pending/unresolved bot reviews in contributor-facing replies — keep the review strictly about the code. "
+    "When `merged` is true (or `pr_state` is 'merged'), NEVER call the PR closed ('shows as closed on my side', 'if it was merged through another branch'). "
     "NEVER include raw internal bot/GitHub status lines ('couldn't read review-thread resolution from github', "
     "raw '- already merged' / '- pr is closed' bullets, raw 'github actions awaiting maintainer approval' / 'action_required'), "
     "reviewer tool-failure caveats ('I couldn't run search_code...'), unverified check leaks ('I didn't check...', 'I couldn't verify...'), "
@@ -150,14 +150,14 @@ _COMPOSE_SYSTEM_PROMPT = (
     "all-caps, harsh wording, bot-speak ('Great question', 'I hope this helps', 'Happy to help', 'Overall,', 'In summary,', "
     "'Let me know if you have any questions', 'Feel free to reach out'), emoji, markdown headings (# / ## / ###), or em-dashes (—).\n"
     "- Do NOT invent new findings or drop real findings. Preserve any non-reviewed failure, budget, or cooldown status accurately.\n"
-    "- The input's `reviews` list holds each PR's real `verdict`, `code_verdict`, `merged`, `pr_state`, `status_notes`, `gate_reasons`, `findings`, "
+    "- The input's `reviews` list holds each PR's real `verdict`, `code_verdict`, `merged`, `pr_state`, `status_notes`, `waiting_on_gate`, `findings`, "
     "`other_bullets`, `reviewer_notes`, `review_incomplete`, `reviewed_files`, `checked_files`, and optional `model_draft`. "
-    "The reply MUST match `verdict`: when `verdict` is 'looks good' and `status_notes`/`gate_reasons` are empty "
+    "The reply MUST match `verdict`: when `verdict` is 'looks good' and `waiting_on_gate` is false "
     "(with `review_incomplete` false and no blocking findings), write a short, warm, specific approval in your own words "
     "(never promise to approve CI workflows; if optional suggestion/nit findings are present, frame them clearly as optional notes); "
-    "when `verdict` is 'looks good' (or `code_verdict` is 'looks good' with no code findings) and status notes remain, say the code looks good "
-    "and naturally note what it is still waiting on or its merged/closed/draft state "
-    "(never claim full approval or ready-for-maintainer while status notes remain). "
+    "when `verdict` is 'looks good' (or `code_verdict` is 'looks good' with no code findings) and `waiting_on_gate` is true, say the code looks good "
+    "and only note merged/closed/draft lifecycle state if present in `status_notes` "
+    "(never mention CI, workflow approvals, merge conflicts, or bot reviews, and never claim full approval or ready-for-maintainer while `waiting_on_gate` is true). "
     "When `verdict` is 'needs work' or 'doesn't meet our standards' with findings, NEVER say 'looks good', 'everything looks good', "
     "'I didn't spot any code issues', 'no code issues', or 'the code change looks correct'. "
     "If `review_incomplete` is true, present any findings from what was reviewed, or naturally note the `reviewed_files` checked without claiming no code issues were spotted; "
@@ -219,6 +219,9 @@ class PRReviewOutcome:
     snapshot: object = None
     files: list = field(default_factory=list)
     reply: dict | None = None
+    trace_id: str = ""
+    session_id: str = ""
+    head_files: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -793,6 +796,14 @@ def _compose_review_facts(outcome: PRReviewOutcome) -> dict:
         from aria.pr_review.citations import is_gate_status
 
         other_bullets = [str(b) for b in outcome.bullets if str(b).strip() and not is_gate_status(str(b))]
+    from aria.pr_review.reviews import _is_non_code_gate_status_note
+
+    raw_status_notes = list(reply.get("status_notes") or ())
+    raw_gate_reasons = list(reply.get("gate_reasons") or ())
+    contributor_status_notes = [
+        str(n) for n in raw_status_notes
+        if str(n).strip() and not _is_non_code_gate_status_note(str(n))
+    ]
     facts: dict = {
         "pr_number": outcome.number,
         "title": outcome.title or str(reply.get("title") or ""),
@@ -804,9 +815,9 @@ def _compose_review_facts(outcome: PRReviewOutcome) -> dict:
         "review_incomplete": bool(reply.get("review_incomplete")),
         "reviewed_files": list(reply.get("reviewed_files") or ()),
         "checked_files": list(reply.get("checked") or ()),
-        "status_notes": list(reply.get("status_notes") or ()),
-        "gate_reasons": list(reply.get("gate_reasons") or ()),
-        "waiting_on_gate": bool(reply.get("status_notes") or reply.get("gate_reasons")),
+        "status_notes": contributor_status_notes,
+        "gate_reasons": [],
+        "waiting_on_gate": bool(raw_status_notes or raw_gate_reasons),
         "is_staff_author": bool(reply.get("is_staff_author")),
     }
     model_draft = str(reply.get("reply_text") or reply.get("draft") or "").strip()

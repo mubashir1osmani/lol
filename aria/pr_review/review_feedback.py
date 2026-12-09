@@ -1153,10 +1153,7 @@ def is_discord_maintainer(
         for m in (getattr(config, "maintainer_logins", None) or ())
         if isinstance(m, str) and m.strip()
     }
-    if linked_login and (
-        linked_login.lower() in maintainer_logins
-        or (linked_login.lower().endswith("-berri") and len(linked_login) > len("-berri"))
-    ):
+    if linked_login and linked_login.lower() in maintainer_logins:
         return True, _sanitize_maintainer_label(linked_login)
 
     return False, ""

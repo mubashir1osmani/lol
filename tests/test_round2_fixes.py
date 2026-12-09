@@ -182,8 +182,9 @@ class ReviewFixesR1ToR10Tests(unittest.TestCase):
             }
         )
         self.assertIn("looks good", reply.lower())
-        self.assertIn("rebase onto the latest main", reply.lower())
-        self.assertIn("unresolved bot review threads", reply.lower())
+        self.assertNotIn("rebase onto the latest main", reply.lower())
+        self.assertNotIn("unresolved bot review threads", reply.lower())
+        self.assertNotIn("waiting on", reply.lower())
 
     # R3: LIT### type-discipline checks scoped strictly to non-test litellm/ source files
     def test_r3_lint_delta_and_verifier_scope_lit_rules_to_litellm_source(self) -> None:

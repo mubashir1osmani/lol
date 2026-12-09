@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -545,15 +546,20 @@ def distill_lessons(
             rejected.append({"reason": "candidate_not_object"})
             continue
 
-        # Attach structured evidence from the referenced input signals (or explicit evidence).
+        # Attach structured evidence strictly from evidence_indices into real input signals
+        # (never accept LLM-invented evidence dicts).
         ev_list: list[dict] = []
-        raw_ev = entry.get("evidence")
-        if isinstance(raw_ev, list):
-            ev_list.extend(item for item in raw_ev if isinstance(item, dict))
+        seen_idx: set[int] = set()
         raw_indices = entry.get("evidence_indices")
         if isinstance(raw_indices, list):
             for raw_i in raw_indices:
-                if isinstance(raw_i, int) and 0 <= raw_i < len(usable_signals):
+                if (
+                    isinstance(raw_i, int)
+                    and not isinstance(raw_i, bool)
+                    and 0 <= raw_i < len(usable_signals)
+                    and raw_i not in seen_idx
+                ):
+                    seen_idx.add(raw_i)
                     ev_list.append(usable_signals[raw_i])
         if not ev_list and len(usable_signals) == 1:
             ev_list.append(usable_signals[0])
@@ -1163,12 +1169,15 @@ _HUMAN_CONFIRMED_OUTCOME_LABELS: dict[str, frozenset[str]] = {
 _BOT_AUTHOR_RE = re.compile(r"(?i)(?:\[bot\]$|^aria$|^github-actions$|^dependabot|^renovate|^veria|^greptile|^coderabbit|^cubic)")
 _LESSONS_LAST_RUN_KEY = "lessons_last_run"
 _LESSONS_PENDING_SIGNALS_KEY = "lessons_pending_signals"
+_LESSONS_PENDING_JUDGE_SIGNALS_KEY = "lessons_pending_judge_signals"
 _LESSONS_CONSUMED_REFS_KEY = "lessons_consumed_refs"
 _LESSONS_LAST_STATUS_KEY = "lessons_last_cycle_status"
 _LESSONS_LAST_AB_KEY = "lessons_last_ab_status"
 _LESSONS_WEEKLY_DIGEST_KEY = "lessons_last_weekly_digest"
 _MAX_PENDING_SIGNALS = 50
+_MAX_PENDING_JUDGE_SIGNALS = 50
 _MAX_CONSUMED_REFS = 500
+_PENDING_SIGNALS_LOCK = threading.Lock()
 DEFAULT_LESSON_CYCLE_HOURS = 6.0
 DEFAULT_LESSON_MIN_SIGNALS = 3
 DEFAULT_WEEKLY_DIGEST_DAYS = 7.0
@@ -1238,8 +1247,6 @@ def is_maintainer_login(
         return False
     maintainers = _configured_maintainers(config)
     if low in maintainers:
-        return True
-    if low.endswith("-berri") and len(low) > len("-berri"):
         return True
     if str(author_association or "").strip().upper() in {"OWNER", "MEMBER"}:
         return True
@@ -1458,11 +1465,28 @@ def _load_json_list_state(store, key: str) -> list:
         return []
 
 
-def get_pending_lesson_signals(store) -> list[dict]:
-    """Return all currently buffered pending lesson signals (human + judge)."""
+def get_pending_human_signals(store) -> list[dict]:
+    """Return buffered pending human maintainer signals."""
     if store is None:
         return []
     return [s for s in _load_json_list_state(store, _LESSONS_PENDING_SIGNALS_KEY) if isinstance(s, dict)]
+
+
+def get_pending_judge_signals(store) -> list[dict]:
+    """Return buffered pending automated trace-judge signals (stored separately from human signals)."""
+    if store is None:
+        return []
+    return [s for s in _load_json_list_state(store, _LESSONS_PENDING_JUDGE_SIGNALS_KEY) if isinstance(s, dict)]
+
+
+def get_pending_lesson_signals(store, *, include_judge: bool = True) -> list[dict]:
+    """Return currently buffered pending lesson signals (human first, then judge if requested)."""
+    if store is None:
+        return []
+    human = get_pending_human_signals(store)
+    if not include_judge:
+        return human
+    return [*human, *get_pending_judge_signals(store)]
 
 
 def record_judge_lesson_signal(
@@ -1480,11 +1504,10 @@ def record_judge_lesson_signal(
     mode: str = "review",
     now: datetime | None = None,
 ) -> int:
-    """Buffer an actionable automated trace-judge critique as a ``source='judge'`` signal.
+    """Buffer an actionable automated trace-judge critique in the dedicated judge signal queue.
 
-    Only records when ``verdict_correct`` is False or actionable issues were found.
-    Never modifies active lessons directly; repeated judge signals across >=3 distinct
-    PRs are distilled into candidate lessons and gated by the A/B runner.
+    Stored under ``_LESSONS_PENDING_JUDGE_SIGNALS_KEY`` under a lock so automated
+    judge signals can never evict maintainer signals or race on read-modify-write.
     """
     if store is None or not lessons_enabled() or pr_number <= 0:
         return 0
@@ -1519,12 +1542,6 @@ def record_judge_lesson_signal(
     ref_id = tid or sid or f"{source_pr}:{mode}"
     ref = f"judge:{ref_id}"
 
-    consumed = set(str(r) for r in _load_json_list_state(store, _LESSONS_CONSUMED_REFS_KEY) if str(r))
-    existing = get_pending_lesson_signals(store)
-    seen_refs = {str(s.get("ref") or s.get("case_id") or "") for s in existing}
-    if ref in consumed or ref in seen_refs:
-        return 0
-
     first_path = ""
     for p in file_paths or ():
         clean_p = str(p or "").strip()
@@ -1551,10 +1568,22 @@ def record_judge_lesson_signal(
     if first_path:
         signal["path"] = first_path
 
-    existing.append(signal)
-    bounded = existing[-_MAX_PENDING_SIGNALS:]
-    ts = iso(now or datetime.now(UTC))
-    store.set_feedback_state(_LESSONS_PENDING_SIGNALS_KEY, json.dumps(bounded, ensure_ascii=False), ts)
+    with _PENDING_SIGNALS_LOCK:
+        consumed = set(str(r) for r in _load_json_list_state(store, _LESSONS_CONSUMED_REFS_KEY) if str(r))
+        existing = [
+            s for s in _load_json_list_state(store, _LESSONS_PENDING_JUDGE_SIGNALS_KEY) if isinstance(s, dict)
+        ]
+        seen_refs = {str(s.get("ref") or s.get("case_id") or "") for s in existing}
+        if ref in consumed or ref in seen_refs:
+            return 0
+        existing.append(signal)
+        bounded = existing[-_MAX_PENDING_JUDGE_SIGNALS:]
+        ts = iso(now or datetime.now(UTC))
+        store.set_feedback_state(
+            _LESSONS_PENDING_JUDGE_SIGNALS_KEY,
+            json.dumps(bounded, ensure_ascii=False),
+            ts,
+        )
     return 1
 
 
@@ -1565,30 +1594,31 @@ def record_pending_lesson_signals(
     config=None,
     now: datetime | None = None,
 ) -> int:
-    """Convert ``feedback_queue`` rows into human signals and buffer them before queue deletion."""
+    """Convert ``feedback_queue`` rows into human signals and buffer them atomically before queue deletion."""
     if store is None or not rows:
         return 0
-    consumed = set(str(r) for r in _load_json_list_state(store, _LESSONS_CONSUMED_REFS_KEY) if str(r))
-    existing = [s for s in _load_json_list_state(store, _LESSONS_PENDING_SIGNALS_KEY) if isinstance(s, dict)]
-    seen_refs = {str(s.get("ref") or s.get("case_id") or "") for s in existing}
+    with _PENDING_SIGNALS_LOCK:
+        consumed = set(str(r) for r in _load_json_list_state(store, _LESSONS_CONSUMED_REFS_KEY) if str(r))
+        existing = [s for s in _load_json_list_state(store, _LESSONS_PENDING_SIGNALS_KEY) if isinstance(s, dict)]
+        seen_refs = {str(s.get("ref") or s.get("case_id") or "") for s in existing}
 
-    added = 0
-    for row in rows:
-        sig = signal_from_queue_row(row, config=config)
-        if sig is None:
-            continue
-        ref = str(sig.get("ref") or sig.get("case_id") or "").strip()
-        if ref and (ref in consumed or ref in seen_refs):
-            continue
-        existing.append(sig)
-        if ref:
-            seen_refs.add(ref)
-        added += 1
+        added = 0
+        for row in rows:
+            sig = signal_from_queue_row(row, config=config)
+            if sig is None:
+                continue
+            ref = str(sig.get("ref") or sig.get("case_id") or "").strip()
+            if ref and (ref in consumed or ref in seen_refs):
+                continue
+            existing.append(sig)
+            if ref:
+                seen_refs.add(ref)
+            added += 1
 
-    if added > 0:
-        bounded = existing[-_MAX_PENDING_SIGNALS:]
-        ts = iso(now or datetime.now(UTC))
-        store.set_feedback_state(_LESSONS_PENDING_SIGNALS_KEY, json.dumps(bounded, ensure_ascii=False), ts)
+        if added > 0:
+            bounded = existing[-_MAX_PENDING_SIGNALS:]
+            ts = iso(now or datetime.now(UTC))
+            store.set_feedback_state(_LESSONS_PENDING_SIGNALS_KEY, json.dumps(bounded, ensure_ascii=False), ts)
     return added
 
 
@@ -1856,14 +1886,18 @@ def run_lesson_cycle(
     except Exception as err:
         log.warning("Automatic lesson signal backfill failed (continuing): %s", err)
 
-    consumed = set(str(r) for r in _load_json_list_state(store, _LESSONS_CONSUMED_REFS_KEY) if str(r))
-    buffered = [s for s in _load_json_list_state(store, _LESSONS_PENDING_SIGNALS_KEY) if isinstance(s, dict)]
+    with _PENDING_SIGNALS_LOCK:
+        consumed = set(str(r) for r in _load_json_list_state(store, _LESSONS_CONSUMED_REFS_KEY) if str(r))
+        buffered_human = [s for s in _load_json_list_state(store, _LESSONS_PENDING_SIGNALS_KEY) if isinstance(s, dict)]
+        buffered_judge = [
+            s for s in _load_json_list_state(store, _LESSONS_PENDING_JUDGE_SIGNALS_KEY) if isinstance(s, dict)
+        ]
 
     # Also include any un-flushed rows currently sitting in feedback_queue (without deleting them).
     human_signals: list[dict] = []
     judge_signals: list[dict] = []
     seen_refs: set[str] = set()
-    for sig in buffered:
+    for sig in buffered_human:
         ref = str(sig.get("ref") or sig.get("case_id") or "").strip()
         if ref and (ref in consumed or ref in seen_refs):
             continue
@@ -1872,6 +1906,15 @@ def run_lesson_cycle(
             if ref:
                 seen_refs.add(ref)
         elif is_judge_signal(sig):
+            # Backwards compatibility for any pre-existing judge rows written before key split.
+            judge_signals.append(sig)
+            if ref:
+                seen_refs.add(ref)
+    for sig in buffered_judge:
+        ref = str(sig.get("ref") or sig.get("case_id") or "").strip()
+        if ref and (ref in consumed or ref in seen_refs):
+            continue
+        if is_judge_signal(sig):
             judge_signals.append(sig)
             if ref:
                 seen_refs.add(ref)
@@ -1981,27 +2024,41 @@ def run_lesson_cycle(
         _LOOP_COUNTERS["cycle_runs"] += 1
         ts = iso(moment)
         store.set_feedback_state(_LESSONS_LAST_RUN_KEY, ts, ts)
-        new_consumed = list(_load_json_list_state(store, _LESSONS_CONSUMED_REFS_KEY))
-        consumed_set = set(str(r) for r in new_consumed if str(r))
-        for sig in signals:
-            ref = str(sig.get("ref") or sig.get("case_id") or "").strip()
-            if ref and ref not in consumed_set:
-                new_consumed.append(ref)
-                consumed_set.add(ref)
-        store.set_feedback_state(
-            _LESSONS_CONSUMED_REFS_KEY,
-            json.dumps(new_consumed[-_MAX_CONSUMED_REFS:], ensure_ascii=False),
-            ts,
-        )
-        remaining_pending = [
-            s for s in buffered
-            if str(s.get("ref") or s.get("case_id") or "").strip() not in consumed_set
-        ]
-        store.set_feedback_state(
-            _LESSONS_PENDING_SIGNALS_KEY,
-            json.dumps(remaining_pending[-_MAX_PENDING_SIGNALS:], ensure_ascii=False),
-            ts,
-        )
+        with _PENDING_SIGNALS_LOCK:
+            new_consumed = list(_load_json_list_state(store, _LESSONS_CONSUMED_REFS_KEY))
+            consumed_set = set(str(r) for r in new_consumed if str(r))
+            for sig in signals:
+                ref = str(sig.get("ref") or sig.get("case_id") or "").strip()
+                if ref and ref not in consumed_set:
+                    new_consumed.append(ref)
+                    consumed_set.add(ref)
+            store.set_feedback_state(
+                _LESSONS_CONSUMED_REFS_KEY,
+                json.dumps(new_consumed[-_MAX_CONSUMED_REFS:], ensure_ascii=False),
+                ts,
+            )
+            latest_human = [s for s in _load_json_list_state(store, _LESSONS_PENDING_SIGNALS_KEY) if isinstance(s, dict)]
+            remaining_human = [
+                s for s in latest_human
+                if str(s.get("ref") or s.get("case_id") or "").strip() not in consumed_set
+            ]
+            store.set_feedback_state(
+                _LESSONS_PENDING_SIGNALS_KEY,
+                json.dumps(remaining_human[-_MAX_PENDING_SIGNALS:], ensure_ascii=False),
+                ts,
+            )
+            latest_judge = [
+                s for s in _load_json_list_state(store, _LESSONS_PENDING_JUDGE_SIGNALS_KEY) if isinstance(s, dict)
+            ]
+            remaining_judge = [
+                s for s in latest_judge
+                if str(s.get("ref") or s.get("case_id") or "").strip() not in consumed_set
+            ]
+            store.set_feedback_state(
+                _LESSONS_PENDING_JUDGE_SIGNALS_KEY,
+                json.dumps(remaining_judge[-_MAX_PENDING_JUDGE_SIGNALS:], ensure_ascii=False),
+                ts,
+            )
     created_count = len(res.get("created") or ())
     rejected_count = len(res.get("rejected") or ())
     log.info(

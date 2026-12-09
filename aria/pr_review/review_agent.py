@@ -138,7 +138,7 @@ _BASE_SYSTEM_PROMPT_BODY = (
     "Every finding MUST cite path plus a line inside a changed hunk: use a RIGHT-side (new file) line from the citable_lines.right ranges that read_file_diff/pr_hunks return, or side='LEFT' with a citable_lines.left line for a deleted line. "
     "Keep the explanation short and specific. For a judgment call (scope, folder placement, design preference) set maintainer_call=true; it may cite a folder or file without a line. "
     "NEVER submit needs work (or doesn't meet our standards) with zero cited changed-line findings — even when CI is failing or bot reviews are pending. Always read the diff and review the actual code first; CI/bot gate status is secondary, not a substitute for reviewing the code. Cite changed lines for concrete issues, or submit looks good only if you reviewed the diff and the code itself is clean.\n"
-    "6. Call submit_verdict once with verdict, findings (concrete PR defects only), reply_text (the full contributor-facing Discord reply written in your own words for this specific PR: open with a genuine thank-you of your choice, present each finding with its path:line and concrete fix, ask questions when unsure, gently mention any unnecessary .md files, note merged/closed/draft/pending-CI status naturally if relevant, and close naturally — no `**` bold markers, no verdict labels, no bot-speak, no internal status lines; "
+    "6. Call submit_verdict once with verdict, findings (concrete PR defects only), reply_text (the full contributor-facing Discord reply written in your own words for this specific PR: open with a genuine thank-you of your choice, present each finding with its path:line and concrete fix, ask questions when unsure, gently mention any unnecessary .md files, note merged/closed/draft status naturally if relevant — never mention CI status, failing checks, workflow approvals, merge conflicts/rebasing, or pending/unresolved bot reviews — and close naturally; no `**` bold markers, no verdict labels, no bot-speak, no internal status lines; "
     f"{BANNED_STOCK_PHRASES_GUIDANCE}), optional summary, and optional reviewer_notes (maintainer-only caveats such as tool errors or incomplete checks).\n"
     "   - For a new third-party provider, note plainly that we do not have credentials to test it and ask for e2e proof.\n"
     "   - For a follow-up question in the thread, answer concisely with post_message. Call submit_verdict on a follow-up only when explicitly asked to recheck (never re-review on pure thanks like 'thanks.' or maintainer instructions to the contributor like 'hey can you fix these comments ^').\n"
@@ -439,6 +439,9 @@ class AgentResult:
     checked: list = field(default_factory=list)
     plan: dict | None = None
     incomplete: bool = False
+    trace_id: str = ""
+    session_id: str = ""
+    head_files: dict = field(default_factory=dict)
 
 
 def _attr(obj, key):
@@ -3053,10 +3056,10 @@ def _is_skeptic_no_concern(raw: str) -> bool:
     if not normalized:
         return True
 
-    if re.match(r"(?i)^none(?:\b|[.!:\s,;—–\-]|$)", normalized):
+    if re.match(r"(?i)^none(?!\s+of\b)(?:\b|[.!:\s,;—–\-]|$)", normalized):
         return True
     if re.match(
-        r"(?i)^(?:final\s+)?(?:verdict|answer|result|conclusion|findings?|assessment|status|output)\s+none(?:\b|[.!:\s,;—–\-]|$)",
+        r"(?i)^(?:final\s+)?(?:verdict|answer|result|conclusion|findings?|assessment|status|output)\s+none(?!\s+of\b)(?:\b|[.!:\s,;—–\-]|$)",
         normalized,
     ):
         return True
@@ -3069,7 +3072,7 @@ def _is_skeptic_no_concern(raw: str) -> bool:
     non_empty_lines = [line for line in stripped_lines if line]
     if non_empty_lines:
         last_line = non_empty_lines[-1]
-        if re.match(r"(?i)^none(?:\b|[.!:\s,;—–\-]|$)", last_line):
+        if re.match(r"(?i)^none(?!\s+of\b)(?:\b|[.!:\s,;—–\-]|$)", last_line):
             return True
 
     if _SKEPTIC_INLINE_NONE_VERDICT_RE.search(normalized):
@@ -5454,6 +5457,58 @@ def _stamp(result: AgentResult, ctx: ReviewContext) -> AgentResult:
     return result
 
 
+def _extract_judge_head_files(
+    ctx: ReviewContext,
+    *,
+    max_files: int = 6,
+    max_chars_per_file: int = 2000,
+    max_total_chars: int = 6000,
+) -> dict[str, str]:
+    """Collect head-ref file contents already fetched during review for trace-judge context."""
+    cache = getattr(ctx, "raw_file_cache", None)
+    if not isinstance(cache, dict) or not cache:
+        return {}
+    changed_order: list[str] = []
+    seen: set[str] = set()
+    for item in (getattr(ctx, "files", None) or ()):
+        fname = ""
+        if isinstance(item, dict):
+            fname = str(item.get("filename") or "")
+        else:
+            fname = str(getattr(item, "filename", "") or "")
+        if fname and fname not in seen:
+            seen.add(fname)
+            changed_order.append(fname)
+
+    candidates: list[tuple[str, str]] = []
+    used_paths: set[str] = set()
+    for fname in changed_order:
+        entry = cache.get((fname, "head"))
+        if isinstance(entry, tuple) and entry and isinstance(entry[0], str) and entry[0].strip():
+            candidates.append((fname, entry[0]))
+            used_paths.add(fname)
+    for key, entry in cache.items():
+        if not (isinstance(key, tuple) and len(key) == 2 and key[1] == "head"):
+            continue
+        path = str(key[0] or "")
+        if not path or path in used_paths:
+            continue
+        if isinstance(entry, tuple) and entry and isinstance(entry[0], str) and entry[0].strip():
+            candidates.append((path, entry[0]))
+            used_paths.add(path)
+
+    out: dict[str, str] = {}
+    used_chars = 0
+    for path, content in candidates[:max_files]:
+        remaining = max_total_chars - used_chars
+        if remaining <= 200:
+            break
+        snippet = content[: min(max_chars_per_file, remaining)]
+        out[path] = snippet
+        used_chars += len(snippet)
+    return out
+
+
 def run_review_session(
     config,
     store,
@@ -5592,6 +5647,9 @@ def run_review_session(
                 result.posted_body = ctx.verdict_posted_body
                 result.snapshot = ctx.snapshot
                 result.files = list(ctx.files or ())
+                result.trace_id = captured_trace_id
+                result.session_id = captured_session_id
+                result.head_files = _extract_judge_head_files(ctx)
                 if ctx.snapshot is not None:
                     if isinstance(getattr(ctx.snapshot, "head_sha", ""), str):
                         result.head_sha = ctx.snapshot.head_sha
@@ -5704,6 +5762,7 @@ def run_review_session(
                 bullets=result.bullets,
                 reply_text=result.posted_body or result.text,
                 files=result.files,
+                head_files=result.head_files,
                 post_to_discord=bool(ctx.post_to_discord),
                 review_dry_run=bool(getattr(config, "review_dry_run", False)),
             )

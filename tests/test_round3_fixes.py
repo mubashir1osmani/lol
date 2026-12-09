@@ -353,7 +353,7 @@ class Round3SectionAFixesTests(unittest.TestCase):
         ])
         self.assertNotIn("known yet", clause.lower())
         self.assertNotIn("couldn't read", clause.lower())
-        self.assertIn("CI checks", clause)
+        self.assertEqual(clause, "")
 
         ok, problem = reviews.check_contributor_prose_rules(
             "Thanks for the PR! Code looks clean; still waiting on mergeability isn't known yet and CI approval."

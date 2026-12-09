@@ -227,14 +227,10 @@ class JudgeRobustnessTests(unittest.TestCase):
         self.assertEqual(fenced_calls, 1)
         self.assertIn("all good", reason)
 
-        # 2. Unclosed fenced + truncated JSON with score
+        # 2. Unclosed fenced + truncated JSON must NOT be guessed (returns None so caller retries/aborts)
         unclosed_trunc = '```json\n{"passed": false, "score": 0.25, "scores": {"citation": 0.0, "tone": 1.0}, "reason": "missed null check in'
         parsed_trunc = lesson_ab_job.parse_judge_verdict_tolerant(unclosed_trunc)
-        self.assertIsNotNone(parsed_trunc)
-        self.assertFalse(parsed_trunc["passed"])
-        self.assertAlmostEqual(parsed_trunc["score"], 0.25)
-        self.assertEqual(parsed_trunc["scores"]["citation"], 0.0)
-        self.assertIn("missed null check", parsed_trunc["reason"])
+        self.assertIsNone(parsed_trunc)
 
         # 3. Unescaped quotes inside reason
         unescaped = '{"passed": true, "scores": {"rubric": 1.0}, "reason": "Agent said "looks good" and met every Must"}'
@@ -265,11 +261,9 @@ class JudgeRobustnessTests(unittest.TestCase):
 
         # 5. Truncated mid-"passed" token MUST NOT guess
         self.assertIsNone(lesson_ab_job.parse_judge_verdict_tolerant('{"passed": tr'))
-        # 6. Prose + embedded fenced JSON
+        # 6. Prose + embedded fenced JSON must NOT be guessed (only pure optional-fence JSON object allowed)
         prose_fenced = 'Checking rubric:\n```json\n{"passed": false, "reason": "wrong verdict"}\n```'
-        pf = lesson_ab_job.parse_judge_verdict_tolerant(prose_fenced)
-        self.assertIsNotNone(pf)
-        self.assertFalse(pf["passed"])
+        self.assertIsNone(lesson_ab_job.parse_judge_verdict_tolerant(prose_fenced))
 
     def test_abort_and_budget_truncation_leave_no_partial_state_and_hit_daily_failure_cap(self) -> None:
         """Aborted or incomplete A/B runs never save partial state and stop after daily failure limit."""
@@ -1048,7 +1042,7 @@ class PerReviewTraceJudgeTests(unittest.TestCase):
         self.assertFalse(stored["verdict_correct"])
         self.assertTrue(stored["lens_attached"])
 
-        # Fallback to session_id (and NOT trace_id) when trace_id is empty
+        # Missing trace_id does NOT fall back to session_id (stores locally only, no Lens request)
         fallback_reqs: list[dict] = []
 
         def fb_opener(req, timeout=None):
@@ -1057,16 +1051,15 @@ class PerReviewTraceJudgeTests(unittest.TestCase):
 
         fb_res = trace_judge.attach_trace_judge_feedback_to_lens(
             trace_id="",
-            session_id=session_id,
             score=7,
             comment="Solid review",
             lens_url="https://lens.mock",
             admin_token="admin-secret-tok",
             opener=fb_opener,
         )
-        self.assertTrue(fb_res["attached"])
-        self.assertEqual(set(fallback_reqs[0].keys()), {"score", "comment", "user", "session_id"})
-        self.assertNotIn("trace_id", fallback_reqs[0])
+        self.assertFalse(fb_res["attached"])
+        self.assertEqual(fb_res["error"], "missing_trace_id")
+        self.assertEqual(fallback_reqs, [])
 
     def test_trace_judge_robustness_truncated_retry_and_no_prose_guessing(self) -> None:
         """Truncated prose (finish_reason='length') retries once, redacts secrets, never guesses prose."""
@@ -1393,6 +1386,776 @@ class PerReviewTraceJudgeTests(unittest.TestCase):
 
         # 6. ROLES_ANNOUNCE_ENABLED default remains untouched
         self.assertFalse(self.cfg.roles_announce_enabled)
+
+
+class PR90ReviewFixesTests(unittest.TestCase):
+    """Tests for PR #90 review fixes: B1-B4 and S1-S9."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self._tmp.name, "pr90_fixes.db")
+        self.store = Store(self.db_path)
+        self.cfg = _cfg()
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def test_b1_execute_review_plan_launches_trace_judge_once_per_reviewed_pr_with_trace_id_and_composed_text(self) -> None:
+        """B1 + S9: Channel/plan path launches trace judge once per reviewed PR after composer posts."""
+        from aria.pr_review import review_job, trace_judge
+        from aria.pr_review.review_planner import ReviewPlan
+
+        review_job.reset_plan_dedupe_for_tests()
+        launched: list[dict] = []
+
+        def fake_launch(*args, **kwargs):
+            launched.append(dict(kwargs))
+            return True
+
+        def fake_perform(_cfg, _store, number, **kwargs):
+            self.assertFalse(kwargs.get("post_to_discord", True))
+            return {
+                "status": "reviewed",
+                "pr_number": number,
+                "verdict": "looks good",
+                "verdict_posted": True,
+                "ready": True,
+                "bullets": [],
+                "findings": [],
+                "head_sha": f"deadbeef{number:04d}",
+                "pr_title": f"Synthetic PR {number}",
+                "files": [{"filename": f"pkg/mod_{number}.py", "patch": "@@ -1 +1 @@\n-a=1\n+a=2\n"}],
+                "head_files": {f"pkg/mod_{number}.py": "def helper():\n    return 2\n"},
+                "trace_id": f"{number:032x}",
+                "session_id": f"sess-{number}",
+                "reply": {"verdict": "looks good", "code_verdict": "looks good", "findings": []},
+            }
+
+        plan = ReviewPlan(
+            intent="review",
+            pr_numbers=(101, 102),
+            specific_asks=(),
+            should_act=True,
+            reason="test",
+            model_id="test",
+            source="test",
+            raw_text="@Aria review #101 #102",
+            user_id="123456789012345678",
+        )
+        composed_reply = (
+            "**PR #101**\nThanks for PR 101, the code changes look clean.\n\n"
+            "**PR #102**\nThanks for PR 102, the code changes look clean."
+        )
+        with (
+            patch.object(review_job, "start_public_thread", return_value={"id": "999999999999999901"}),
+            patch.object(review_job, "perform_review", side_effect=fake_perform),
+            patch.object(
+                review_job,
+                "post_message",
+                side_effect=lambda ch, _t, p, **_k: {"id": "999999999999999902", "channel_id": ch, "content": p["content"]},
+            ),
+            patch.object(trace_judge, "launch_trace_judge_background", side_effect=fake_launch),
+        ):
+            out = review_job.execute_review_plan(
+                self.cfg,
+                self.store,
+                plan,
+                channel_id="888888888888888801",
+                message_id="888888888888888802",
+                compose_complete_fn=lambda *_a, **_k: composed_reply,
+            )
+
+        self.assertEqual(out["status"], "posted")
+        self.assertEqual(len(launched), 2)
+        self.assertEqual([item["pr_number"] for item in launched], [101, 102])
+        self.assertEqual(launched[0]["trace_id"], f"{101:032x}")
+        self.assertEqual(launched[1]["trace_id"], f"{102:032x}")
+        self.assertIn("Thanks for PR 101", launched[0]["reply_text"])
+        self.assertNotIn("Thanks for PR 102", launched[0]["reply_text"])
+        self.assertIn("Thanks for PR 102", launched[1]["reply_text"])
+        self.assertTrue(launched[0]["post_to_discord"])
+        self.assertIn("pkg/mod_101.py", launched[0]["head_files"])
+
+        # Dry run must NOT launch trace judge
+        launched.clear()
+        dry_cfg = _cfg(review_dry_run=True)
+        with (
+            patch.object(review_job, "start_public_thread", return_value={"id": "999999999999999903"}),
+            patch.object(review_job, "perform_review", side_effect=fake_perform),
+            patch.object(trace_judge, "launch_trace_judge_background", side_effect=fake_launch),
+        ):
+            dry_out = review_job.execute_review_plan(
+                dry_cfg,
+                self.store,
+                plan,
+                channel_id="888888888888888801",
+                message_id="888888888888888809",
+                compose_complete_fn=lambda *_a, **_k: composed_reply,
+            )
+        self.assertEqual(dry_out["status"], "dry_run")
+        self.assertEqual(launched, [])
+
+        # Eval / A-B in-progress must still skip trace judge even when post_to_discord=True
+        with patch("aria.core.internal_api.is_eval_in_progress", return_value=True):
+            ok, reason = trace_judge.should_run_trace_judge(post_to_discord=True, review_dry_run=False)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "eval_in_progress")
+
+    def test_b2_no_berri_suffix_heuristic_in_maintainer_checks(self) -> None:
+        """B2: Arbitrary *-berri logins are NOT trusted as maintainers."""
+        from aria.pr_review import lesson_distiller, review_feedback
+
+        cfg = _cfg(
+            review_maintainer_role_id="777777777777777777",
+            maintainer_logins=("trusted-maint",),
+        )
+        # Seed a linked *-berri login (as could happen via fuzzy matcher or attacker registration)
+        self.store.link_account("111111111111111111", "attacker-berri", 424242, "2026-06-05T00:00:00Z")
+        self.store.link_account("222222222222222222", "trusted-maint", 424243, "2026-06-05T00:00:00Z")
+
+        # Arbitrary *-berri fails both Discord and GitHub maintainer checks
+        self.assertFalse(
+            review_feedback.is_discord_maintainer(
+                cfg, self.store, discord_id="111111111111111111", role_ids=[]
+            )[0]
+        )
+        self.assertFalse(lesson_distiller.is_maintainer_login("attacker-berri", config=cfg))
+        self.assertFalse(lesson_distiller.is_maintainer_login("attacker-berri", config=cfg, author_association="CONTRIBUTOR"))
+
+        # Trusted paths still succeed: explicit MAINTAINER_GITHUB_LOGINS, Discord role, OWNER/MEMBER
+        self.assertTrue(
+            review_feedback.is_discord_maintainer(
+                cfg, self.store, discord_id="222222222222222222", role_ids=[]
+            )[0]
+        )
+        self.assertTrue(
+            review_feedback.is_discord_maintainer(
+                cfg, self.store, discord_id="333333333333333333", role_ids=["777777777777777777"]
+            )[0]
+        )
+        self.assertTrue(lesson_distiller.is_maintainer_login("trusted-maint", config=cfg))
+        self.assertTrue(lesson_distiller.is_maintainer_login("someone-else", config=cfg, author_association="OWNER"))
+        self.assertTrue(lesson_distiller.is_maintainer_login("someone-else", config=cfg, author_association="MEMBER"))
+
+    def test_b3_tolerant_parsers_reject_prose_and_truncated_length_replies(self) -> None:
+        """B3: Neither tolerant parser guesses verdicts from prose or truncated replies."""
+        from aria.pr_review import lesson_ab_job, trace_judge
+
+        # Exact probes from review for parse_judge_verdict_tolerant
+        self.assertIsNone(
+            lesson_ab_job.parse_judge_verdict_tolerant(
+                'Let me analyze. The schema is {"passed": true|false, ...}. ...'
+            )
+        )
+        self.assertIsNone(
+            lesson_ab_job.parse_judge_verdict_tolerant(
+                '... I would not output "passed": true ...'
+            )
+        )
+        self.assertIsNone(
+            lesson_ab_job.parse_judge_verdict_tolerant(
+                '{"passed": true, "reason": "truncated mid-string'
+            )
+        )
+        # Complete fenced object with top-level "passed" still works
+        ok_ab = lesson_ab_job.parse_judge_verdict_tolerant(
+            '```json\n{"passed": false, "score": 0.4, "reason": "quoted "issue" here"}\n```'
+        )
+        self.assertIsNotNone(ok_ab)
+        self.assertFalse(ok_ab["passed"])
+
+        # Exact probes for parse_trace_judge_tolerant
+        self.assertIsNone(
+            trace_judge.parse_trace_judge_tolerant(
+                'Let me analyze. The schema is {"verdict_correct": true or false, ...}.'
+            )
+        )
+        self.assertIsNone(
+            trace_judge.parse_trace_judge_tolerant(
+                '... I would not output "verdict_correct": true ...'
+            )
+        )
+        self.assertIsNone(
+            trace_judge.parse_trace_judge_tolerant(
+                '{"verdict_correct": false, "score": 3, "summary": "truncated'
+            )
+        )
+
+        # finish_reason == "length" on non-strict/truncated reply must trigger retry, never guess
+        calls = {"n": 0}
+
+        def length_then_ok(_sys, _usr, _model, max_tokens=0, meta_out=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                if meta_out is not None:
+                    meta_out["finish_reason"] = "length"
+                return '{"passed": true, "reason": "cut off'
+            if meta_out is not None:
+                meta_out["finish_reason"] = "stop"
+            return '{"passed": false, "score": 0.2, "reason": "missed real defect"}'
+
+        passed, reason, _ = lesson_ab_job.judge_ab_result(
+            {"id": "probe-1", "expected": "Must flag the bug in src/x.py.", "messages": []},
+            {"verdict": "looks good", "reply": "ok", "findings": []},
+            config=self.cfg,
+            llm_complete=length_then_ok,
+        )
+        self.assertEqual(calls["n"], 2)
+        self.assertFalse(passed)
+        self.assertIn("missed real defect", reason)
+
+    def test_b4_stale_or_different_model_calibration_blocks_auto_promotion(self) -> None:
+        """B4: Both auto_promote_eligible_lesson and auto_promote_ready_candidates enforce freshness + model."""
+        from aria.pr_review import lesson_ab_job
+
+        now = datetime(2026, 6, 10, 12, 0, tzinfo=UTC)
+        cfg = _cfg(
+            review_model="anthropic/claude-opus-4-6",
+            review_fallback_model="anthropic/claude-sonnet-4-6",
+        )
+        current_judge = lesson_ab_job._judge_model_for(cfg)
+
+        # Seed a clean passing candidate lesson with a passing A/B run in SQLite
+        self.store.create_lesson(
+            lesson_id="seed-fresh-check",
+            scope="review",
+            rule="Verify return type matches caller contract before approving.",
+            evidence=[
+                {"pr": "1", "source": "maintainer_comment", "confirmed_by_human": True, "author": "m1"},
+                {"pr": "2", "source": "maintainer_comment", "confirmed_by_human": True, "author": "m2"},
+                {"pr": "3", "source": "maintainer_comment", "confirmed_by_human": True, "author": "m1"},
+            ],
+            status="candidate",
+            created_at="2026-06-01T00:00:00Z",
+        )
+        b_cases = {f"c-{i}": (i > 0) for i in range(5)}
+        c_cases = {f"c-{i}": True for i in range(5)}
+        self.store.save_lesson_ab_results(
+            "seed-fresh-check",
+            eval_baseline={"pass_rate": 0.8, "trials_per_arm": 2, "cases": b_cases},
+            eval_candidate={"pass_rate": 1.0, "trials_per_arm": 2, "cases": c_cases},
+        )
+
+        # 1. Stale calibration (>14 days old) blocks BOTH functions
+        stale_cal = {
+            "calibrated": True,
+            "judge_model": current_judge,
+            "sample_size": 25,
+            "agreement_rate": 0.92,
+            "calibrated_at": (now - timedelta(days=30)).isoformat(),
+        }
+        self.store.set_feedback_state(
+            lesson_ab_job._LESSONS_JUDGE_CALIBRATION_KEY, json.dumps(stale_cal), now.isoformat()
+        )
+        r1_dec, _ = lesson_ab_job.auto_promote_eligible_lesson(
+            self.store, "seed-fresh-check", config=cfg, now=now
+        )
+        self.assertFalse(r1_dec.promoted)
+        self.assertIn("stale or mismatched", r1_dec.reason)
+        r1_batch = lesson_ab_job.auto_promote_ready_candidates(self.store, config=cfg, now=now)
+        self.assertEqual(r1_batch, [])
+
+        # 2. Fresh calibration but DIFFERENT judge model blocks BOTH functions
+        wrong_model_cal = {
+            "calibrated": True,
+            "judge_model": "anthropic/claude-haiku-3-5",
+            "sample_size": 25,
+            "agreement_rate": 0.92,
+            "calibrated_at": (now - timedelta(days=1)).isoformat(),
+        }
+        self.store.set_feedback_state(
+            lesson_ab_job._LESSONS_JUDGE_CALIBRATION_KEY, json.dumps(wrong_model_cal), now.isoformat()
+        )
+        r2_dec, _ = lesson_ab_job.auto_promote_eligible_lesson(
+            self.store, "seed-fresh-check", config=cfg, now=now
+        )
+        self.assertFalse(r2_dec.promoted)
+        self.assertIn("stale or mismatched", r2_dec.reason)
+        r2_batch = lesson_ab_job.auto_promote_ready_candidates(self.store, config=cfg, now=now)
+        self.assertEqual(r2_batch, [])
+
+        # 3. Fresh calibration matching current judge model succeeds
+        fresh_cal = {
+            "calibrated": True,
+            "judge_model": current_judge,
+            "sample_size": 25,
+            "agreement_rate": 0.92,
+            "calibrated_at": (now - timedelta(days=1)).isoformat(),
+        }
+        self.store.set_feedback_state(
+            lesson_ab_job._LESSONS_JUDGE_CALIBRATION_KEY, json.dumps(fresh_cal), now.isoformat()
+        )
+        r3 = lesson_ab_job.auto_promote_ready_candidates(self.store, config=cfg, now=now)
+        self.assertEqual(r3, ["seed-fresh-check"])
+
+    def test_s1_contributor_replies_omit_ci_workflow_conflict_and_bot_chatter(self) -> None:
+        """S1: Contributor-facing replies never complain about CI, workflow approvals, conflicts, or bots."""
+        from aria.pr_review import citations, reviews
+
+        gate_notes = [
+            "CI failing: unit-tests",
+            "GitHub Actions awaiting maintainer approval (action_required)",
+            "merge conflicts with main",
+            "greptile-apps[bot]: unresolved on src/app.py - old nit",
+            "veria-ai[bot] has not reviewed this PR yet",
+        ]
+        self.assertEqual(reviews._format_status_notes_clause(gate_notes), "")
+        looks_good_reply = reviews._format_looks_good_status_reply(gate_notes)
+        self.assertIn("code looks good", looks_good_reply.lower())
+        for banned in ("waiting on", "failing ci", "ci approval", "rebase", "bot review", "unresolved"):
+            self.assertNotIn(banned, looks_good_reply.lower())
+
+        # Merged/closed/draft lifecycle notes still render cleanly without CI/bot chatter
+        self.assertIn("already merged", reviews._format_looks_good_status_reply(["already merged", *gate_notes]).lower())
+        self.assertIn("still a draft", reviews._format_looks_good_status_reply(["PR is still a draft", *gate_notes]).lower())
+        self.assertNotIn("waiting on", reviews._format_looks_good_status_reply(["PR is still a draft", *gate_notes]).lower())
+
+        # render_verdict_reply stays consistent with reply_matches_verdict while hiding CI/bot chatter
+        reply_obj = {
+            "verdict": reviews.VERDICT_LOOKS_GOOD,
+            "code_verdict": reviews.VERDICT_LOOKS_GOOD,
+            "findings": [],
+            "gate_reasons": list(gate_notes),
+            "status_notes": list(gate_notes),
+        }
+        rendered = citations.render_verdict_reply(reply_obj)
+        self.assertIn("code looks good", rendered.lower())
+        self.assertNotIn("ci", rendered.lower())
+        self.assertNotIn("rebase", rendered.lower())
+        self.assertNotIn("bot", rendered.lower())
+        ok, why = citations.reply_matches_verdict(rendered, reply_obj)
+        self.assertTrue(ok, why)
+
+    def test_s2_trace_judge_cost_tracking_per_call_cap_and_concurrent_daily_reservation(self) -> None:
+        """S2: Actual cost tracked via cost_tracking_scope, per-call cap blocks retry, daily cap reserved atomically."""
+        from aria.pr_review import review_llm, trace_judge
+
+        now = datetime(2026, 6, 11, 10, 0, tzinfo=UTC)
+
+        # 1. Per-call cap measured via cost_tracking_scope prevents retry after budget spent
+        retry_calls = {"n": 0}
+
+        def expensive_truncated(messages, max_tokens=0, meta_out=None):
+            retry_calls["n"] += 1
+            tracker = review_llm.active_cost_tracker()
+            if tracker is not None:
+                # High Opus token counts that exceed the $0.08 per-call cap
+                tracker.record_call(
+                    model="anthropic/claude-opus-4-6",
+                    input_tokens=6000,
+                    output_tokens=3000,
+                )
+            if meta_out is not None:
+                meta_out["finish_reason"] = "length"
+            return '{"verdict_correct": true, "summary": "cut'
+
+        res = trace_judge.evaluate_review_trace(
+            self.cfg,
+            self.store,
+            repository=REPO,
+            pr_number=201,
+            trace_id="a" * 32,
+            verdict="looks good",
+            findings=[],
+            bullets=[],
+            reply_text="Thanks for the PR. The code looks good.",
+            files=[{"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x=1\n+x=2\n"}],
+            complete_fn=expensive_truncated,
+            max_cost_usd=0.08,
+            daily_cap_usd=2.0,
+            now=now,
+        )
+        self.assertEqual(retry_calls["n"], 1)
+        self.assertGreater(res["cost_usd"], 0.08)
+
+        # 2. Atomic daily reservation blocks concurrent judges from overshooting daily_cap_usd
+        day_dt = datetime(2026, 6, 12, 10, 0, tzinfo=UTC)
+        day = "2026-06-12"
+        self.store.set_feedback_state(
+            trace_judge.TRACE_JUDGE_DAILY_SPEND_KEY,
+            json.dumps({"date": day, "usd": 1.90, "calls": 10}),
+            day_dt.isoformat(),
+        )
+        ok1, res1, _ = trace_judge._reserve_daily_spend(
+            self.store, reserve_usd=0.08, daily_cap_usd=2.00, now=day_dt
+        )
+        ok2, res2, _ = trace_judge._reserve_daily_spend(
+            self.store, reserve_usd=0.08, daily_cap_usd=2.00, now=day_dt
+        )
+        self.assertTrue(ok1)
+        self.assertAlmostEqual(res1, 0.08, places=4)
+        self.assertFalse(ok2)
+        self.assertEqual(res2, 0.0)
+        # Settle reservation back cleanly
+        trace_judge._settle_daily_spend(
+            self.store, reserved_usd=0.08, actual_usd=0.04, now=day_dt
+        )
+        self.assertAlmostEqual(
+            float(trace_judge._load_daily_spend(self.store, now=day_dt)["usd"]),
+            1.94,
+            places=4,
+        )
+
+    def test_s3_calibration_uses_per_trial_judge_checks_and_dedupes_case_ids(self) -> None:
+        """S3: Failing trial of passing case isn't mislabelled pass; one sample per distinct case_id."""
+        from aria.pr_review import lesson_ab_job
+
+        fake_dataset_cases = [
+            {"id": "case-alpha", "expected": "Must catch the bug.", "messages": []},
+            {"id": "case-beta", "expected": "Must not flag valid code.", "messages": []},
+        ]
+        fake_case_details = {
+            "case-alpha": {
+                "case_id": "case-alpha",
+                "expected": "Must catch the bug.",
+                "passed": True,
+                "trials": [
+                    {
+                        "passed": False,
+                        "checks": [{"scorer": "judge_rubric", "passed": False, "judge": {"passed": False}}],
+                        "output": "looks good",
+                    },
+                    {
+                        "passed": True,
+                        "checks": [{"scorer": "judge_rubric", "passed": True, "judge": {"passed": True}}],
+                        "output": "needs work",
+                    },
+                ],
+            },
+            "case-beta": {
+                "case_id": "case-beta",
+                "expected": "Must not flag valid code.",
+                "passed": True,
+                "trials": [
+                    {
+                        "passed": True,
+                        "checks": [{"scorer": "judge_rubric", "passed": False, "judge": {"passed": False}}],
+                        "output": "looks good",
+                    },
+                ],
+            },
+        }
+
+        def fake_opener(req, timeout=None):
+            url = req.full_url
+            if "/cases/case-alpha" in url:
+                return _FakeHTTPResponse(fake_case_details["case-alpha"])
+            if "/cases/case-beta" in url:
+                return _FakeHTTPResponse(fake_case_details["case-beta"])
+            if "/runs/run-1/cases" in url:
+                return _FakeHTTPResponse([{"case_id": "case-alpha"}, {"case_id": "case-beta"}])
+            if "/lens/evals/runs" in url:
+                return _FakeHTTPResponse({"runs": [{"id": "run-1", "status": "completed"}]})
+            return _FakeHTTPResponse({"cases": fake_dataset_cases})
+
+        records = lesson_ab_job._fetch_completed_lens_eval_run_records(
+            lens_url="https://lens.mock",
+            admin_token="tok",
+            opener=fake_opener,
+        )
+        # Exactly ONE record per distinct case_id (2 cases, not 3 trials)
+        self.assertEqual(len(records), 2)
+        by_case = {r["case_id"]: r for r in records}
+        # case-beta had case-level passed=True but trial judge check passed=False -> must record False!
+        self.assertFalse(by_case["case-beta"]["expected_passed"])
+
+        # Repeated entries for the same case_id cannot inflate sample count to 20
+        dup_records = [
+            {
+                "id": f"dup-{i}",
+                "case_id": "case-same",
+                "case": {"id": "case-same", "expected": "Must flag bug."},
+                "result": {"reply": "needs work"},
+                "expected_passed": True,
+            }
+            for i in range(25)
+        ]
+        cal_out = lesson_ab_job.calibrate_judge_against_cases(
+            dup_records,
+            config=self.cfg,
+            llm_complete=lambda *_a, **_k: '{"passed": true, "score": 1.0, "reason": "ok"}',
+        )
+        self.assertEqual(cal_out["total"], 1)
+        stored_cal = lesson_ab_job.record_judge_calibration(
+            self.store,
+            cal_out,
+            judge_model=lesson_ab_job._judge_model_for(self.cfg),
+        )
+        self.assertFalse(stored_cal["calibrated"])
+        self.assertEqual(stored_cal["sample_size"], 1)
+
+    def test_s4_judge_signals_isolated_from_human_maintainer_signals(self) -> None:
+        """S4: Judge signals use separate key/cap and cannot evict maintainer signals."""
+        from aria.pr_review import lesson_distiller
+
+        cfg = _cfg(maintainer_logins=("trusted-maint",))
+        human_rows = [
+            {
+                "source": "github_comment",
+                "dedupe_key": f"gh-human-{i}",
+                "case_json": json.dumps({
+                    "id": f"gh-human-{i}",
+                    "input": {"repository": REPO, "pr_number": 500 + i},
+                    "expected": f"Maintainer correction {i}: verify error handling.",
+                    "metadata": {
+                        "author_login": "trusted-maint",
+                        "author_association": "MEMBER",
+                        "signal_type": "maintainer_correction",
+                    },
+                }),
+            }
+            for i in range(50)
+        ]
+        added = lesson_distiller.record_pending_lesson_signals(self.store, human_rows, config=cfg)
+        self.assertEqual(added, 50)
+        self.assertEqual(len(lesson_distiller.get_pending_human_signals(self.store)), 50)
+
+        # Write 60 judge signals; human buffer must remain completely intact (all 50 preserved)
+        for i in range(60):
+            lesson_distiller.record_judge_lesson_signal(
+                self.store,
+                repository=REPO,
+                pr_number=900 + i,
+                trace_id=f"{i:032x}",
+                verdict_correct=False,
+                score=3,
+                issues=[{"category": "false_positive", "detail": f"Judge finding {i}"}],
+                lesson_suggestion=f"Avoid noisy finding {i}",
+            )
+        human_after = lesson_distiller.get_pending_human_signals(self.store)
+        judge_after = lesson_distiller.get_pending_judge_signals(self.store)
+        self.assertEqual(len(human_after), 50)
+        self.assertEqual(len(judge_after), lesson_distiller._MAX_PENDING_JUDGE_SIGNALS)
+
+    def test_s5_distiller_ignores_llm_fabricated_evidence_dicts(self) -> None:
+        """S5: Distiller builds evidence strictly from evidence_indices into real signals."""
+        from aria.pr_review import lesson_distiller
+
+        # Only 1 real signal exists, so >=3 distinct PRs is IMPOSSIBLE unless model fabricates evidence dicts
+        real_signals = [
+            {
+                "ref": "sig-701",
+                "pr": "701",
+                "source": "maintainer_comment",
+                "confirmed_by_human": True,
+                "author": "trusted-maint",
+                "text": "Flagged valid helper call",
+            }
+        ]
+
+        def fabricating_llm(_messages):
+            return json.dumps({
+                "lessons": [
+                    {
+                        "scope": "review",
+                        "rule": "Do not flag valid helper calls.",
+                        "evidence": [
+                            {"pr": "701", "reason": "real"},
+                            {"pr": "702", "reason": "invented"},
+                            {"pr": "703", "reason": "invented"},
+                        ],
+                        "evidence_indices": [0],
+                    }
+                ]
+            })
+
+        result = lesson_distiller.distill_lessons(
+            real_signals,
+            self.store,
+            complete_fn=fabricating_llm,
+        )
+        # Rejected because real evidence_indices only cover 1 distinct PR (< 3)
+        self.assertEqual(result["created"], [])
+
+    def test_s6_lens_feedback_no_session_fallback_and_retries_404_with_backoff(self) -> None:
+        """S6: Drops session_id fallback and retries HTTP 404 with exponential backoff."""
+        import urllib.error
+        from aria.pr_review import trace_judge
+
+        # 1. Missing trace_id stores locally only (zero HTTP calls)
+        called = {"n": 0}
+
+        def never_call(req, timeout=None):
+            called["n"] += 1
+            return _FakeHTTPResponse({"ok": True})
+
+        miss = trace_judge.attach_trace_judge_feedback_to_lens(
+            trace_id="",
+            score=4,
+            comment="test",
+            lens_url="https://lens.mock",
+            admin_token="tok",
+            opener=never_call,
+        )
+        self.assertFalse(miss["attached"])
+        self.assertEqual(miss["error"], "missing_trace_id")
+        self.assertEqual(called["n"], 0)
+
+        # 2. HTTP 404 retries with backoff and succeeds once OTel export lands
+        attempts = {"n": 0}
+        sleeps: list[float] = []
+
+        def flaky_404_opener(req, timeout=None):
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+            return _FakeHTTPResponse({"ok": True})
+
+        with patch("aria.pr_review.trace_judge.time.sleep", side_effect=sleeps.append):
+            ok = trace_judge.attach_trace_judge_feedback_to_lens(
+                trace_id="b" * 32,
+                score=8,
+                comment="good review",
+                lens_url="https://lens.mock",
+                admin_token="tok",
+                opener=flaky_404_opener,
+                max_404_retries=3,
+                retry_delay_seconds=0.5,
+            )
+        self.assertTrue(ok["attached"])
+        self.assertEqual(attempts["n"], 3)
+        self.assertEqual(sleeps, [0.5, 1.0])
+
+    def test_s7_skeptic_does_not_treat_none_of_the_traces_hold_as_no_concern(self) -> None:
+        """S7: 'None of the traces hold: ...' must NOT be misclassified as NONE."""
+        from aria.pr_review import review_agent
+
+        self.assertFalse(
+            review_agent._is_skeptic_no_concern("None of the traces hold: src/service.py:12 fails when x=0")
+        )
+        self.assertFalse(
+            review_agent._is_skeptic_no_concern("Verdict: None of these guards prevent the null deref at a.py:4")
+        )
+        self.assertTrue(review_agent._is_skeptic_no_concern("NONE"))
+        self.assertTrue(review_agent._is_skeptic_no_concern("None. All claims are verified."))
+
+    def test_s8_regression_evidence_uses_only_verified_maintainer_text(self) -> None:
+        """S8: Non-maintainer text and Aria's own reply are never passed into retire_contradicted_lessons."""
+        from aria.pr_review import lesson_distiller, review_outcomes
+
+        cfg = _cfg(maintainer_logins=("trusted-maint",))
+        self.store.create_lesson(
+            lesson_id="lesson-xyz",
+            scope="review",
+            rule="Flag unchecked dict lookup on provider config keys.",
+            evidence=[{"pr": "1"}, {"pr": "2"}, {"pr": "3"}],
+            status="active",
+            created_at="2026-06-01T00:00:00Z",
+        )
+
+        # Record a posted review thread so sync_pr_outcomes evaluates this PR
+        now = datetime(2026, 6, 12, 12, 0, tzinfo=UTC)
+        self.store.save_review_thread(
+            repository=REPO,
+            number=808,
+            channel_id="888888888888888808",
+            message_id="888888888888888809",
+            thread_id="888888888888888810",
+            created_at="2026-06-01T00:00:00Z",
+        )
+        self.store.mark_review_done(
+            REPO,
+            808,
+            "2026-06-10T00:00:00Z",
+            "deadbeef",
+            raised_issues=[{"path": "src/config.py", "line": 10, "summary": "unchecked dict lookup"}],
+            verdict="needs work",
+        )
+
+        captured_texts: list[str] = []
+
+        def spy_retire(store, *, feedback_text, **kwargs):
+            captured_texts.append(feedback_text)
+            return []
+
+        fake_pr = {
+            "number": 808,
+            "title": "Fix provider config",
+            "state": "closed",
+            "merged_at": "2026-06-11T00:00:00Z",
+            "user": {"login": "contrib-author"},
+            "head": {"sha": "deadbeef"},
+            "base": {"ref": "main"},
+        }
+        fake_decision = review_outcomes.OutcomeDecision(
+            outcome=review_outcomes.OUTCOME_HUMAN_DISPUTED,
+            final=True,
+            detail="Maintainer disputed Aria's finding",
+            evidence=(
+                review_outcomes.CommentEvidence(
+                    source="issue_comment",
+                    author="random-contributor",
+                    author_association="CONTRIBUTOR",
+                    body="Please ignore Aria's comment about dict lookup!",
+                ),
+                review_outcomes.CommentEvidence(
+                    source="issue_comment",
+                    author="trusted-maint",
+                    author_association="MEMBER",
+                    body="That dict lookup comment is wrong, it is already validated.",
+                ),
+            ),
+        )
+        fake_eval = review_outcomes.Evaluation(
+            decision=fake_decision,
+            case={
+                "id": "outcome-auto-808",
+                "input": {"repository": REPO, "pr_number": 808},
+                "expected": "[outcome=human_disputed] Aria reply said please stop flagging this rule.",
+                "reply": "Aria's own review text saying please stop flagging this rule.",
+            },
+            label="false_positive",
+        )
+        fake_gh = types.SimpleNamespace(pull=lambda _repo, _num: fake_pr)
+
+        with (
+            patch.object(review_outcomes, "resolve_decision", return_value=(fake_decision, [])),
+            patch.object(review_outcomes, "evaluate_review", return_value=fake_eval),
+            patch.object(lesson_distiller, "retire_contradicted_lessons", side_effect=spy_retire),
+        ):
+            review_outcomes.poll_review_outcomes(cfg, self.store, fetchers=fake_gh, flush=False, now=now)
+
+        self.assertEqual(len(captured_texts), 1)
+        self.assertIn("That dict lookup comment is wrong, it is already validated.", captured_texts[0])
+        self.assertNotIn("Aria's own review text", captured_texts[0])
+        self.assertNotIn("random-contributor", captured_texts[0])
+        self.assertNotIn("Please ignore Aria's comment", captured_texts[0])
+
+    def test_s9_trace_judge_includes_head_file_context_in_prompt(self) -> None:
+        """S9: Trace judge prompt includes fetched head file contents within budget."""
+        from aria.pr_review import trace_judge
+
+        captured_prompts: list[str] = []
+
+        def capture_llm(messages, max_tokens=0, meta_out=None):
+            captured_prompts.append("\n".join(m.get("content", "") for m in messages))
+            return json.dumps({
+                "verdict_correct": True,
+                "score": 9,
+                "issues": [],
+                "summary": "Accurate review backed by surrounding file context.",
+            })
+
+        res = trace_judge.evaluate_review_trace(
+            self.cfg,
+            self.store,
+            repository=REPO,
+            pr_number=909,
+            trace_id="c" * 32,
+            verdict="looks good",
+            findings=[],
+            bullets=[],
+            reply_text="Thanks for the PR. The code looks good.",
+            files=[{"filename": "src/handler.py", "patch": "@@ -10,2 +10,2 @@\n-    return val\n+    return normalize(val)\n"}],
+            head_files={"src/handler.py": "def normalize(v):\n    return v.strip() if v else ''\n"},
+            complete_fn=capture_llm,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(captured_prompts), 1)
+        self.assertIn("head_file_context", captured_prompts[0])
+        self.assertIn("=== HEAD FILE: src/handler.py ===", captured_prompts[0])
+        self.assertIn("def normalize(v):", captured_prompts[0])
 
 
 if __name__ == "__main__":

@@ -1214,12 +1214,23 @@ def poll_review_outcomes(
                         for i in record.issues
                         if isinstance(i, dict) and i.get("path")
                     ]
-                    fb_text = "\n".join(
-                        [
-                            str(case.get("reply") or ""),
-                            *[f"{ev.author}: {ev.body}" for ev in (decision.evidence or ()) if ev.body],
-                        ]
-                    )
+                    verified_maintainer_comments = [
+                        f"{ev.author}: {ev.body}"
+                        for ev in (decision.evidence or ())
+                        if (
+                            ev.body
+                            and ev.source != "contributor_commit"
+                            and ev.author
+                            and not is_bot_user({"login": ev.author})
+                            and is_maintainer_login(
+                                ev.author,
+                                config=config,
+                                pr_author=pr_author,
+                                author_association=ev.author_association,
+                            )
+                        )
+                    ]
+                    fb_text = "\n".join(verified_maintainer_comments)
                     try:
                         record_active_lesson_regression_evidence(
                             store,

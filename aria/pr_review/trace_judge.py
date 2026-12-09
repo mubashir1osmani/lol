@@ -1,20 +1,27 @@
 """Per-review asynchronous trace judge for Aria PR reviews and rechecks.
 
-After every production Aria PR review (first-pass or recheck) finishes and its
-Lens trace is recorded, this module runs one bounded LLM judge call in a
-background thread to evaluate whether Aria's verdict and comments were right.
+After every production Aria PR review (first-pass, channel/plan composed, or
+recheck) finishes and its Lens trace is recorded, this module runs one bounded
+LLM judge call in a background thread to evaluate whether Aria's verdict and
+comments were right.
 
 Key invariants:
 - Never delays, modifies, or breaks the posted PR review.
 - Never runs on eval/A-B internal runs, dry runs, or recursively inside itself.
 - Never posts to Discord or GitHub.
 - Attaches score + critique comment directly to Aria's trace in Lens via
-  ``PUT /lens/feedback`` (passing ``trace_id`` XOR ``session_id`` per Lens's
-  strict feedback contract), and always persists the full result locally in
-  SQLite keyed by ``trace_id`` (or ``session_id``).
-- Enqueues actionable judge critiques as ``source="judge"`` signals for the
-  lesson distiller, where repeated findings across distinct PRs can become
-  A/B-gated candidate lessons.
+  ``PUT /lens/feedback`` using the OTel ``trace_id`` (with exponential backoff
+  retries on HTTP 404 for OTel ingest lag; never sends ``session_id`` because
+  Lens hashes session IDs for Claude Code sessions). When no OTel ``trace_id``
+  is available, stores locally only.
+- Always persists the full result locally in SQLite keyed by ``trace_id``
+  (or ``session_id`` when no ``trace_id`` was captured).
+- Enforces per-call cost via ``cost_tracking_scope(..., reuse_existing=False)``
+  and atomically reserves against the daily spend cap before starting so
+  concurrent judge threads cannot overshoot the daily budget.
+- Enqueues actionable judge critiques into the dedicated judge signal queue
+  (``source="judge"``) for the lesson distiller, where repeated findings across
+  distinct PRs can become A/B-gated candidate lessons.
 - Pure stdlib at import time so offline unit tests run without third-party SDKs.
 """
 
@@ -35,7 +42,7 @@ from datetime import datetime
 from typing import Any
 
 from aria.core.schedule import UTC, iso
-from aria.pr_review.reviews import discord_safe, parse_json_object_tolerant, redact_secrets
+from aria.pr_review.reviews import discord_safe, redact_secrets
 
 log = logging.getLogger(__name__)
 
@@ -43,8 +50,10 @@ DEFAULT_TRACE_JUDGE_MAX_COST_USD = 0.08
 DEFAULT_TRACE_JUDGE_DAILY_MAX_COST_USD = 2.0
 DEFAULT_TRACE_JUDGE_MAX_TOKENS = 1000
 DEFAULT_TRACE_JUDGE_HTTP_TIMEOUT_SECONDS = 15.0
-DEFAULT_TRACE_JUDGE_RETRY_404_DELAY_SECONDS = 2.0
-DEFAULT_TRACE_JUDGE_DIFF_MAX_CHARS = 8000
+DEFAULT_TRACE_JUDGE_RETRY_404_BASE_SECONDS = 2.0
+DEFAULT_TRACE_JUDGE_RETRY_404_MAX_RETRIES = 3
+DEFAULT_TRACE_JUDGE_DIFF_MAX_CHARS = 7000
+DEFAULT_TRACE_JUDGE_HEAD_FILES_MAX_CHARS = 5000
 
 TRACE_JUDGE_LENS_USER = "aria-trace-judge"
 TRACE_JUDGE_DAILY_SPEND_KEY = "trace_judge_daily_spend"
@@ -64,11 +73,12 @@ _IN_TRACE_JUDGE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "aria_in_trace_judge", default=False
 )
 _SPEND_LOCK = threading.Lock()
+_IN_FLIGHT_RESERVED_BY_DAY: dict[str, float] = {}
 
 _TRACE_JUDGE_SYSTEM_PROMPT = (
     "You are an automated code review quality judge for Aria, LiteLLM's PR review bot. "
     "You evaluate a SINGLE completed Aria PR review (or recheck) trace against the PR diff, "
-    "code context, verdict, findings, and posted reply.\n\n"
+    "head file code context, verdict, findings, and posted reply.\n\n"
     "Judge Aria strictly on these four criteria:\n"
     "1. NO NON-CODE STATUS NOISE (category: non_code_status): Comments about CI failing, "
     "GitHub Actions workflows awaiting approval, merge conflicts, PR bots, branch status, "
@@ -127,9 +137,8 @@ _TRACE_JUDGE_TRUNCATED_RETRY_REMINDER = (
     '"lesson_suggestion": "..."}.'
 )
 
-_FENCE_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
-_VERDICT_CORRECT_RE = re.compile(r'"verdict_correct"\s*:\s*(true|false)\b', re.IGNORECASE)
-_SCORE_RE = re.compile(r'"score"\s*:\s*(\d{1,2})\b', re.IGNORECASE)
+_COMPLETE_FENCE_RE = re.compile(r"^```(?:json|JSON)?\s*\n?([\s\S]*?)\n?\s*```$")
+_SCORE_RE = re.compile(r'(?:^\{|,)\s*"score"\s*:\s*(\d{1,2})\s*(?:,|\}\s*$)', re.IGNORECASE)
 _LESSON_SUGGESTION_RE = re.compile(r'"lesson_suggestion"\s*:\s*"((?:\\.|[^"\\])*)"', re.IGNORECASE)
 _ISSUE_OBJ_RE = re.compile(
     r'\{[^{}]*"category"\s*:\s*"([^"]+)"[^{}]*"what_aria_did"\s*:\s*"((?:\\.|[^"\\])*)"'
@@ -250,10 +259,50 @@ def _normalize_parsed_judge(obj: Mapping[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _unwrap_complete_json_object(raw: str) -> str | None:
+    """Return a trimmed complete ``{...}`` JSON object (optionally inside one closed fence).
+
+    Rejects any prose before/after the object and rejects truncated objects (missing ``}``).
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    fence_match = _COMPLETE_FENCE_RE.match(text)
+    if fence_match:
+        text = fence_match.group(1).strip()
+    if not (text.startswith("{") and text.endswith("}")):
+        return None
+    if not re.match(r'^\{\s*"', text):
+        return None
+    return text
+
+
+def _extract_top_level_bool(candidate: str, key: str) -> bool | None:
+    """Extract a top-level boolean ``"key": true|false`` from a complete ``{...}`` object.
+
+    Rejects nested keys and schema echoes such as ``"verdict_correct": true|false``.
+    """
+    pat = re.compile(
+        rf'(?:^\{{\s*|,\s*)"{re.escape(key)}"\s*:\s*(true|false)\s*(?:,|\}}\s*$)',
+        re.IGNORECASE,
+    )
+    for match in pat.finditer(candidate):
+        prefix = candidate[: match.start() + (1 if candidate[match.start()] == "{" else 0)]
+        depth = 0
+        for ch in prefix:
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+        if depth == 1:
+            return match.group(1).strip().lower() == "true"
+    return None
+
+
 def parse_trace_judge_strict(raw: str) -> dict[str, Any] | None:
     """Strictly parse a raw JSON trace-judge response."""
     text = str(raw or "").strip()
-    if not text or not text.startswith("{"):
+    if not text or not (text.startswith("{") and text.endswith("}")):
         return None
     try:
         parsed = json.loads(text)
@@ -265,46 +314,29 @@ def parse_trace_judge_strict(raw: str) -> dict[str, Any] | None:
 
 
 def parse_trace_judge_tolerant(raw: str) -> dict[str, Any] | None:
-    """Tolerantly extract a structured verdict from fenced, embedded, or truncated JSON.
+    """Tolerantly extract a structured verdict from a complete ``{...}`` JSON object.
 
-    Never guesses ``verdict_correct`` from freeform prose sentiment; requires an
-    explicit JSON ``"verdict_correct": true|false`` field.
+    Accepts ONLY a reply that, after optional closed code fence and whitespace,
+    starts with ``{`` and ends with ``}`` with a top-level boolean ``verdict_correct``.
+    Refuses prose explanations, schema echoes (``true|false``), and truncated replies.
     """
-    text = str(raw or "").strip()
-    if not text:
+    candidate = _unwrap_complete_json_object(str(raw or ""))
+    if candidate is None:
         return None
 
-    strict = parse_trace_judge_strict(text)
+    strict = parse_trace_judge_strict(candidate)
     if strict is not None:
         return strict
 
-    candidates: list[str] = []
-    for match in _FENCE_BLOCK_RE.finditer(text):
-        inner = match.group(1).strip()
-        if inner:
-            candidates.append(inner)
-    candidates.append(text)
-
-    for cand in candidates:
-        obj = parse_json_object_tolerant(cand)
-        if isinstance(obj, dict):
-            norm = _normalize_parsed_judge(obj)
-            if norm is not None:
-                return norm
-
-    # Explicit JSON field fallback for truncated / unescaped-quote JSON objects only.
-    if "{" not in text:
+    vc = _extract_top_level_bool(candidate, "verdict_correct")
+    if vc is None:
         return None
-    vc_match = _VERDICT_CORRECT_RE.search(text)
-    if not vc_match:
-        return None
-    vc = vc_match.group(1).lower() == "true"
 
-    score_match = _SCORE_RE.search(text)
+    score_match = _SCORE_RE.search(candidate)
     raw_score: int | None = int(score_match.group(1)) if score_match else None
 
     lesson = ""
-    lesson_match = _LESSON_SUGGESTION_RE.search(text)
+    lesson_match = _LESSON_SUGGESTION_RE.search(candidate)
     if lesson_match:
         try:
             lesson = _clean_text(json.loads(f'"{lesson_match.group(1)}"'), 240)
@@ -312,7 +344,7 @@ def parse_trace_judge_tolerant(raw: str) -> dict[str, Any] | None:
             lesson = _clean_text(lesson_match.group(1), 240)
 
     issues: list[dict[str, str]] = []
-    for m in _ISSUE_OBJ_RE.finditer(text):
+    for m in _ISSUE_OBJ_RE.finditer(candidate):
         issues.append({
             "category": _normalize_category(m.group(1)),
             "what_aria_did": _clean_text(m.group(2), 280),
@@ -331,7 +363,7 @@ def _today_utc(now: datetime | None = None) -> str:
     return (now or datetime.now(UTC)).strftime("%Y-%m-%d")
 
 
-def _load_daily_spend(store, *, now: datetime | None = None) -> dict[str, Any]:
+def _load_daily_spend_unlocked(store, *, now: datetime | None = None) -> dict[str, Any]:
     day = _today_utc(now)
     if store is None:
         return {"date": day, "usd": 0.0, "calls": 0}
@@ -350,14 +382,67 @@ def _load_daily_spend(store, *, now: datetime | None = None) -> dict[str, Any]:
     return {"date": day, "usd": 0.0, "calls": 0}
 
 
-def _record_daily_spend(store, delta_usd: float, *, now: datetime | None = None) -> dict[str, Any]:
+def _load_daily_spend(store, *, now: datetime | None = None) -> dict[str, Any]:
+    with _SPEND_LOCK:
+        return _load_daily_spend_unlocked(store, now=now)
+
+
+def _reserve_daily_spend(
+    store,
+    *,
+    reserve_usd: float,
+    daily_cap_usd: float,
+    now: datetime | None = None,
+) -> tuple[bool, float, dict[str, Any]]:
+    """Atomically reserve ``reserve_usd`` against ``daily_cap_usd`` before starting a judge call.
+
+    Returns ``(allowed, reserved_amount, state)``. Prevents concurrent daemon threads
+    from overshooting the daily budget.
+    """
     moment = now or datetime.now(UTC)
     day = _today_utc(moment)
+    res_amt = max(0.0, float(reserve_usd))
+    cap = max(0.0, float(daily_cap_usd))
     with _SPEND_LOCK:
-        state = _load_daily_spend(store, now=moment)
+        state = _load_daily_spend_unlocked(store, now=moment)
+        # Drop stale day reservations in memory.
+        for old_day in list(_IN_FLIGHT_RESERVED_BY_DAY):
+            if old_day != day:
+                _IN_FLIGHT_RESERVED_BY_DAY.pop(old_day, None)
+        in_flight = float(_IN_FLIGHT_RESERVED_BY_DAY.get(day, 0.0))
+        committed = float(state.get("usd") or 0.0)
+        if cap > 0.0 and (committed + in_flight + res_amt > cap + 1e-9 or committed + in_flight >= cap):
+            return False, 0.0, {**state, "reserved_usd": round(in_flight, 6)}
+        _IN_FLIGHT_RESERVED_BY_DAY[day] = round(in_flight + res_amt, 6)
+        return True, res_amt, {**state, "reserved_usd": _IN_FLIGHT_RESERVED_BY_DAY[day]}
+
+
+def _settle_daily_spend(
+    store,
+    *,
+    reserved_usd: float,
+    actual_usd: float,
+    count_call: bool = True,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Release ``reserved_usd`` and commit ``actual_usd`` atomically."""
+    moment = now or datetime.now(UTC)
+    day = _today_utc(moment)
+    res_amt = max(0.0, float(reserved_usd))
+    act_amt = max(0.0, float(actual_usd))
+    with _SPEND_LOCK:
+        cur_res = float(_IN_FLIGHT_RESERVED_BY_DAY.get(day, 0.0))
+        new_res = max(0.0, round(cur_res - res_amt, 6))
+        if new_res <= 1e-9:
+            _IN_FLIGHT_RESERVED_BY_DAY.pop(day, None)
+        else:
+            _IN_FLIGHT_RESERVED_BY_DAY[day] = new_res
+
+        state = _load_daily_spend_unlocked(store, now=moment)
         state["date"] = day
-        state["usd"] = round(float(state.get("usd") or 0.0) + max(0.0, float(delta_usd)), 6)
-        state["calls"] = int(state.get("calls") or 0) + 1
+        state["usd"] = round(float(state.get("usd") or 0.0) + act_amt, 6)
+        if count_call:
+            state["calls"] = int(state.get("calls") or 0) + 1
         if store is not None:
             try:
                 store.set_feedback_state(
@@ -368,6 +453,10 @@ def _record_daily_spend(store, delta_usd: float, *, now: datetime | None = None)
             except Exception as err:
                 log.debug("Could not persist trace judge daily spend: %s", err)
         return state
+
+
+def _record_daily_spend(store, delta_usd: float, *, now: datetime | None = None) -> dict[str, Any]:
+    return _settle_daily_spend(store, reserved_usd=0.0, actual_usd=delta_usd, count_call=True, now=now)
 
 
 def should_run_trace_judge(
@@ -412,7 +501,7 @@ def build_trace_judge_diff_context(
     diff_context: str = "",
     max_chars: int = DEFAULT_TRACE_JUDGE_DIFF_MAX_CHARS,
 ) -> str:
-    """Build a bounded, secret-redacted diff/code excerpt for the trace judge."""
+    """Build a bounded, secret-redacted diff/patch excerpt for the trace judge."""
     parts: list[str] = []
     used = 0
     if diff_context and str(diff_context).strip():
@@ -438,6 +527,33 @@ def build_trace_judge_diff_context(
         parts.append(snippet)
         used += len(snippet) + 2
 
+    return "\n\n".join(parts)[:max_chars]
+
+
+def build_trace_judge_head_files_context(
+    head_files: Mapping[str, str] | None = None,
+    *,
+    max_chars: int = DEFAULT_TRACE_JUDGE_HEAD_FILES_MAX_CHARS,
+) -> str:
+    """Build a bounded, secret-redacted excerpt of fetched head file contents for surrounding context."""
+    if not isinstance(head_files, Mapping) or not head_files:
+        return ""
+    parts: list[str] = []
+    used = 0
+    for raw_path, raw_content in head_files.items():
+        if used >= max_chars:
+            break
+        path = str(raw_path or "").strip()
+        content = redact_secrets(str(raw_content or "").strip())
+        if not path or not content:
+            continue
+        header = f"=== HEAD FILE: {path} ===\n"
+        remaining = max_chars - used
+        if remaining <= len(header) + 32:
+            break
+        snippet = header + content[: remaining - len(header)]
+        parts.append(snippet)
+        used += len(snippet) + 2
     return "\n\n".join(parts)[:max_chars]
 
 
@@ -469,9 +585,7 @@ def format_trace_judge_lens_comment(result: Mapping[str, Any]) -> str:
     if lesson:
         lines.append(f"Lesson suggestion: {lesson}")
 
-    return _clean_text("\n".join(lines), 1800) if "\n" not in "\n".join(lines) else "\n".join(
-        discord_safe(redact_secrets(line)) for line in lines
-    )[:1800]
+    return "\n".join(discord_safe(redact_secrets(line)) for line in lines)[:1800]
 
 
 def _resolve_lens_feedback_config(
@@ -491,51 +605,63 @@ def _resolve_lens_feedback_config(
 def attach_trace_judge_feedback_to_lens(
     *,
     trace_id: str,
-    session_id: str,
     score: int,
     comment: str,
     lens_url: str | None = None,
     admin_token: str | None = None,
     opener: Callable[..., Any] | None = None,
     timeout: float = DEFAULT_TRACE_JUDGE_HTTP_TIMEOUT_SECONDS,
-    retry_on_404: bool = True,
-    retry_delay_seconds: float = DEFAULT_TRACE_JUDGE_RETRY_404_DELAY_SECONDS,
+    max_404_retries: int = DEFAULT_TRACE_JUDGE_RETRY_404_MAX_RETRIES,
+    retry_delay_seconds: float = DEFAULT_TRACE_JUDGE_RETRY_404_BASE_SECONDS,
 ) -> dict[str, Any]:
     """Attach score + judge critique comment natively to Aria's trace via ``PUT /lens/feedback``.
 
-    Per Lens's strict feedback contract (``#[serde(deny_unknown_fields)]``),
-    the request passes EXACTLY ONE of ``trace_id`` (preferred for OTel traces)
-    or ``session_id`` (fallback when no OTel trace id was captured).
+    Requires a real OTel ``trace_id`` (never falls back to ``session_id`` because Lens
+    hashes ``session_id`` using Claude Code's session namespace, which 404s for Aria's
+    OTel traces). Retries HTTP 404 with exponential backoff to handle OTel export lag.
     """
     resolved_url, resolved_token = _resolve_lens_feedback_config(
         lens_url=lens_url,
         admin_token=admin_token,
     )
     clean_tid = str(trace_id or "").strip()
-    clean_sid = str(session_id or "").strip()
 
-    if not clean_tid and not clean_sid:
-        return {"attached": False, "status_code": None, "target_key": "", "target_value": "", "error": "missing_trace_and_session_id"}
+    if not clean_tid:
+        return {
+            "attached": False,
+            "status_code": None,
+            "target_key": "",
+            "target_value": "",
+            "attempts": 0,
+            "error": "missing_trace_id",
+        }
     if not resolved_url or not resolved_token:
-        return {"attached": False, "status_code": None, "target_key": "trace_id" if clean_tid else "session_id", "target_value": clean_tid or clean_sid, "error": "lens_not_configured"}
+        return {
+            "attached": False,
+            "status_code": None,
+            "target_key": "trace_id",
+            "target_value": clean_tid,
+            "attempts": 0,
+            "error": "lens_not_configured",
+        }
 
-    target_key = "trace_id" if clean_tid else "session_id"
-    target_value = clean_tid if clean_tid else clean_sid
     payload: dict[str, Any] = {
         "score": max(0, min(10, int(score))),
         "comment": discord_safe(redact_secrets(str(comment or ""))),
         "user": TRACE_JUDGE_LENS_USER,
-        target_key: target_value,
+        "trace_id": clean_tid,
     }
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     endpoint = f"{resolved_url}/lens/feedback"
     open_fn = opener or urllib.request.urlopen
 
-    attempts = 2 if retry_on_404 else 1
+    total_attempts = 1 + max(0, int(max_404_retries))
     last_status: int | None = None
     last_error = ""
+    attempts_made = 0
 
-    for attempt in range(attempts):
+    for attempt in range(total_attempts):
+        attempts_made = attempt + 1
         req = urllib.request.Request(
             endpoint,
             data=encoded,
@@ -554,8 +680,9 @@ def attach_trace_judge_feedback_to_lens(
                     return {
                         "attached": True,
                         "status_code": status,
-                        "target_key": target_key,
-                        "target_value": target_value,
+                        "target_key": "trace_id",
+                        "target_value": clean_tid,
+                        "attempts": attempts_made,
                         "error": "",
                     }
                 last_status = status
@@ -568,9 +695,10 @@ def attach_trace_judge_feedback_to_lens(
             except Exception:
                 pass
             last_error = f"HTTP {last_status}: {_sanitize_snippet(body, 140)}" if body else f"HTTP {last_status}"
-            if last_status == 404 and attempt + 1 < attempts:
-                if retry_delay_seconds > 0:
-                    time.sleep(float(retry_delay_seconds))
+            if last_status == 404 and attempt + 1 < total_attempts:
+                delay = float(retry_delay_seconds) * (2 ** attempt)
+                if delay > 0:
+                    time.sleep(delay)
                 continue
             break
         except Exception as err:
@@ -580,8 +708,9 @@ def attach_trace_judge_feedback_to_lens(
     return {
         "attached": False,
         "status_code": last_status,
-        "target_key": target_key,
-        "target_value": target_value,
+        "target_key": "trace_id",
+        "target_value": clean_tid,
+        "attempts": attempts_made,
         "error": last_error,
     }
 
@@ -670,7 +799,21 @@ def _invoke_judge_llm(
     return str(complete_fn(messages) or "")
 
 
-def _estimate_judge_call_cost_usd(
+def _resolve_trace_judge_model(config) -> str:
+    """Prefer the cheaper/faster fallback model (Sonnet-class) for per-review judging when configured."""
+    env_model = os.environ.get("TRACE_JUDGE_MODEL", "").strip()
+    if env_model:
+        return env_model
+    cfg_fallback = str(getattr(config, "review_fallback_model", "") or "").strip()
+    if cfg_fallback:
+        return cfg_fallback
+    from aria.core.routing import select_review_model
+
+    route = select_review_model(config, "substep")
+    return str(route.primary or "").strip()
+
+
+def _fallback_call_cost_usd(
     model: str,
     messages: Sequence[Mapping[str, Any]],
     reply_text: str,
@@ -678,14 +821,13 @@ def _estimate_judge_call_cost_usd(
 ) -> float:
     if isinstance(meta.get("cost_usd"), (int, float)) and float(meta["cost_usd"]) >= 0.0:
         return float(meta["cost_usd"])
-    # Conservative fallback estimate when running without a live LiteLLM cost callback.
+    from aria.pr_review.review_llm import estimate_cost_usd
+
     in_chars = sum(len(str(m.get("content") or "")) for m in messages)
     out_chars = len(str(reply_text or ""))
     in_tok = max(1, in_chars // 4)
     out_tok = int(meta.get("output_tokens") or 0) or max(1, out_chars // 4)
-    # Sonnet-class conservative pricing ($3 / 1M in, $15 / 1M out)
-    _ = model
-    return round((in_tok * 3.0 + out_tok * 15.0) / 1_000_000.0, 6)
+    return round(float(estimate_cost_usd(model, input_tokens=in_tok, output_tokens=out_tok)), 6)
 
 
 def evaluate_review_trace(
@@ -703,6 +845,7 @@ def evaluate_review_trace(
     bullets: Sequence[str] = (),
     reply_text: str = "",
     files: Sequence[Mapping[str, Any]] = (),
+    head_files: Mapping[str, str] | None = None,
     diff_context: str = "",
     complete_fn: Callable[..., Any] | None = None,
     opener: Callable[..., Any] | None = None,
@@ -711,17 +854,22 @@ def evaluate_review_trace(
     max_tokens: int = DEFAULT_TRACE_JUDGE_MAX_TOKENS,
     max_cost_usd: float | None = None,
     daily_cap_usd: float | None = None,
-    retry_404_delay_seconds: float = DEFAULT_TRACE_JUDGE_RETRY_404_DELAY_SECONDS,
+    retry_404_delay_seconds: float = DEFAULT_TRACE_JUDGE_RETRY_404_BASE_SECONDS,
+    max_404_retries: int = DEFAULT_TRACE_JUDGE_RETRY_404_MAX_RETRIES,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Run one bounded judge evaluation on a single completed PR review or recheck trace.
 
-    1. Checks daily spend cap and recursion guard.
-    2. Calls the judge LLM (1 call, <=1 retry on truncation/unparseable JSON).
-    3. Attaches score + critique comment to Aria's trace in Lens via ``PUT /lens/feedback``.
+    1. Atomically reserves per-call budget against the daily cap before starting.
+    2. Runs the judge LLM inside ``cost_tracking_scope(per_call_cap, reuse_existing=False)``
+       to measure actual LiteLLM cost and enforce the per-call cap (<=1 retry).
+    3. Attaches score + critique comment to Aria's trace in Lens via ``PUT /lens/feedback``
+       when a real OTel ``trace_id`` is present (retrying 404 with exponential backoff).
     4. Stores the full structured result locally in SQLite keyed by ``trace_id``/``session_id``.
-    5. Records actionable findings into ``lessons_pending_signals`` with ``source="judge"``.
+    5. Enqueues actionable findings into the dedicated judge signal queue (``source="judge"``).
     """
+    from aria.pr_review.review_llm import cost_tracking_scope
+
     moment = now or datetime.now(UTC)
     if not trace_judge_enabled():
         return {"ok": True, "skipped": True, "reason": "disabled"}
@@ -731,33 +879,15 @@ def evaluate_review_trace(
 
     per_call_cap = float(max_cost_usd if max_cost_usd is not None else trace_judge_max_cost_usd())
     day_cap = float(daily_cap_usd if daily_cap_usd is not None else trace_judge_daily_cap_usd())
-    daily_state = _load_daily_spend(store, now=moment)
-    if day_cap > 0.0 and float(daily_state.get("usd") or 0.0) >= day_cap:
-        log.info(
-            "Trace judge skipped for %s#%s: daily spend cap reached ($%.4f / $%.4f)",
-            repository,
-            pr_number,
-            float(daily_state.get("usd") or 0.0),
-            day_cap,
-        )
-        return {
-            "ok": True,
-            "skipped": True,
-            "reason": "daily_cap_reached",
-            "daily_usd": float(daily_state.get("usd") or 0.0),
-            "daily_cap_usd": day_cap,
-        }
 
-    # Resolve model and LLM caller lazily so offline unit tests stay stdlib-only.
+    # Resolve model/credentials BEFORE reserving budget so misconfigured envs don't churn spend state.
     model_name = "mock-judge"
     fn = complete_fn
     if fn is None:
-        from aria.core.routing import select_review_model
         from aria.pr_review.review_llm import complete_litellm
         from aria.pr_review.review_planner import _has_model_credentials
 
-        route = select_review_model(config, "substep")
-        model_name = route.primary or ""
+        model_name = _resolve_trace_judge_model(config)
         if not model_name or not _has_model_credentials(model_name):
             log.info("Trace judge skipped for %s#%s: no model credentials", repository, pr_number)
             return {"ok": False, "skipped": True, "reason": "no_model_credentials"}
@@ -781,7 +911,32 @@ def evaluate_review_trace(
 
         fn = _default_complete
 
+    # Atomically reserve per_call_cap against daily_cap before calling the LLM so concurrent judges can't overshoot.
+    allowed, reserved_amt, daily_state = _reserve_daily_spend(
+        store,
+        reserve_usd=per_call_cap,
+        daily_cap_usd=day_cap,
+        now=moment,
+    )
+    if not allowed:
+        log.info(
+            "Trace judge skipped for %s#%s: daily spend cap reached ($%.4f + reserved $%.4f / $%.4f)",
+            repository,
+            pr_number,
+            float(daily_state.get("usd") or 0.0),
+            float(daily_state.get("reserved_usd") or 0.0),
+            day_cap,
+        )
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "daily_cap_reached",
+            "daily_usd": float(daily_state.get("usd") or 0.0),
+            "daily_cap_usd": day_cap,
+        }
+
     diff_excerpt = build_trace_judge_diff_context(files=files, diff_context=diff_context)
+    head_excerpt = build_trace_judge_head_files_context(head_files)
     file_paths = [
         str(f.get("filename") or f.get("path") or "").strip()
         for f in (files or ())
@@ -797,7 +952,7 @@ def evaluate_review_trace(
         for f in (findings or ())[:10]
         if isinstance(f, Mapping)
     ]
-    user_payload = {
+    user_payload: dict[str, Any] = {
         "repository": str(repository or ""),
         "pr_number": int(pr_number),
         "mode": str(mode or "review"),
@@ -809,6 +964,8 @@ def evaluate_review_trace(
         "aria_reply": _clean_text(reply_text, 2500),
         "diff_context": diff_excerpt,
     }
+    if head_excerpt:
+        user_payload["head_file_context"] = head_excerpt
     base_messages = [
         {"role": "system", "content": _TRACE_JUDGE_SYSTEM_PROMPT},
         {
@@ -818,63 +975,82 @@ def evaluate_review_trace(
     ]
 
     token = _IN_TRACE_JUDGE.set(True)
-    total_cost_usd = 0.0
+    actual_cost_usd = 0.0
+    call_attempted = False
     try:
-        meta1: dict[str, Any] = {}
-        try:
-            raw1 = _invoke_judge_llm(fn, base_messages, max_tokens=max_tokens, meta_out=meta1)
-        except Exception as err:
-            log.warning("Trace judge LLM call failed for %s#%s: %s", repository, pr_number, _sanitize_snippet(str(err)))
-            return {"ok": False, "error": f"judge_call_failed: {_sanitize_snippet(str(err), 120)}"}
+        with cost_tracking_scope(per_call_cap, reuse_existing=False) as judge_tracker:
+            meta1: dict[str, Any] = {}
+            call_attempted = True
+            try:
+                raw1 = _invoke_judge_llm(fn, base_messages, max_tokens=max_tokens, meta_out=meta1)
+            except Exception as err:
+                actual_cost_usd = float(judge_tracker.cost_usd)
+                log.warning(
+                    "Trace judge LLM call failed for %s#%s: %s",
+                    repository,
+                    pr_number,
+                    _sanitize_snippet(str(err)),
+                )
+                return {"ok": False, "error": f"judge_call_failed: {_sanitize_snippet(str(err), 120)}"}
 
-        cost1 = _estimate_judge_call_cost_usd(model_name, base_messages, raw1, meta1)
-        total_cost_usd += cost1
-        finish1 = str(meta1.get("finish_reason") or "unknown").strip().lower()
-        truncated1 = finish1 in {"length", "max_tokens"}
+            tracked_after_1 = float(judge_tracker.cost_usd)
+            if tracked_after_1 > 0.0:
+                actual_cost_usd = tracked_after_1
+            else:
+                actual_cost_usd += _fallback_call_cost_usd(model_name, base_messages, raw1, meta1)
 
-        parsed = parse_trace_judge_strict(raw1) if not truncated1 else None
-        if parsed is None and not truncated1:
-            parsed = parse_trace_judge_tolerant(raw1)
+            finish1 = str(meta1.get("finish_reason") or "unknown").strip().lower()
+            truncated1 = finish1 in {"length", "max_tokens"}
 
-        finish2 = ""
-        raw2 = ""
-        if parsed is None:
-            log.warning(
-                "Trace judge reply requires retry for %s#%s (model=%s, finish_reason=%s, snippet=%r); retrying once",
-                repository,
-                pr_number,
-                model_name,
-                finish1,
-                _sanitize_snippet(raw1),
-            )
-            if per_call_cap <= 0.0 or total_cost_usd < per_call_cap:
-                reminder = _TRACE_JUDGE_TRUNCATED_RETRY_REMINDER if truncated1 else _TRACE_JUDGE_RETRY_REMINDER
-                retry_messages = [
-                    *base_messages,
-                    {"role": "assistant", "content": raw1[:800]},
-                    {"role": "user", "content": reminder},
-                ]
-                meta2: dict[str, Any] = {}
-                try:
-                    raw2 = _invoke_judge_llm(fn, retry_messages, max_tokens=max_tokens, meta_out=meta2)
-                    cost2 = _estimate_judge_call_cost_usd(model_name, retry_messages, raw2, meta2)
-                    total_cost_usd += cost2
-                    finish2 = str(meta2.get("finish_reason") or "unknown").strip().lower()
-                    parsed = parse_trace_judge_strict(raw2)
-                    if parsed is None:
-                        parsed = parse_trace_judge_tolerant(raw2)
-                except Exception as err:
-                    log.warning(
-                        "Trace judge retry call failed for %s#%s: %s",
-                        repository,
-                        pr_number,
-                        _sanitize_snippet(str(err)),
-                    )
-            if parsed is None and truncated1:
-                # Last resort: if attempt 1 was truncated JSON that still contained explicit verdict_correct
+            # Only accept a complete JSON object; never parse truncated finish_reason='length' unless strict complete JSON.
+            parsed = parse_trace_judge_strict(raw1)
+            if parsed is None and not truncated1:
                 parsed = parse_trace_judge_tolerant(raw1)
 
-        _record_daily_spend(store, total_cost_usd, now=moment)
+            finish2 = ""
+            raw2 = ""
+            if parsed is None:
+                log.warning(
+                    "Trace judge reply requires retry for %s#%s (model=%s, finish_reason=%s, snippet=%r); retrying once",
+                    repository,
+                    pr_number,
+                    model_name,
+                    finish1,
+                    _sanitize_snippet(raw1),
+                )
+                within_per_call_budget = (
+                    (per_call_cap <= 0.0 or actual_cost_usd < per_call_cap)
+                    and not getattr(judge_tracker, "budget_exceeded", False)
+                )
+                if within_per_call_budget:
+                    reminder = _TRACE_JUDGE_TRUNCATED_RETRY_REMINDER if truncated1 else _TRACE_JUDGE_RETRY_REMINDER
+                    retry_messages = [
+                        *base_messages,
+                        {"role": "assistant", "content": raw1[:800]},
+                        {"role": "user", "content": reminder},
+                    ]
+                    meta2: dict[str, Any] = {}
+                    try:
+                        raw2 = _invoke_judge_llm(fn, retry_messages, max_tokens=max_tokens, meta_out=meta2)
+                        tracked_after_2 = float(judge_tracker.cost_usd)
+                        if tracked_after_2 > tracked_after_1:
+                            actual_cost_usd = tracked_after_2
+                        else:
+                            actual_cost_usd += _fallback_call_cost_usd(model_name, retry_messages, raw2, meta2)
+                        finish2 = str(meta2.get("finish_reason") or "unknown").strip().lower()
+                        truncated2 = finish2 in {"length", "max_tokens"}
+                        parsed = parse_trace_judge_strict(raw2)
+                        if parsed is None and not truncated2:
+                            parsed = parse_trace_judge_tolerant(raw2)
+                    except Exception as err:
+                        if float(judge_tracker.cost_usd) > actual_cost_usd:
+                            actual_cost_usd = float(judge_tracker.cost_usd)
+                        log.warning(
+                            "Trace judge retry call failed for %s#%s: %s",
+                            repository,
+                            pr_number,
+                            _sanitize_snippet(str(err)),
+                        )
 
         if parsed is None:
             log.warning(
@@ -893,21 +1069,21 @@ def evaluate_review_trace(
                 "error": "unparseable_trace_judge_json",
                 "finish_reason1": finish1,
                 "finish_reason2": finish2,
-                "cost_usd": round(total_cost_usd, 6),
+                "cost_usd": round(actual_cost_usd, 6),
             }
 
         comment_text = format_trace_judge_lens_comment(parsed)
         lens_res = attach_trace_judge_feedback_to_lens(
             trace_id=trace_id,
-            session_id=session_id,
             score=int(parsed["score"]),
             comment=comment_text,
             lens_url=lens_url,
             admin_token=admin_token,
             opener=opener,
+            max_404_retries=max_404_retries,
             retry_delay_seconds=retry_404_delay_seconds,
         )
-        if not lens_res.get("attached") and lens_res.get("error") not in {"lens_not_configured", "missing_trace_and_session_id"}:
+        if not lens_res.get("attached") and lens_res.get("error") not in {"lens_not_configured", "missing_trace_id"}:
             log.warning(
                 "Trace judge could not attach feedback to Lens for %s#%s (%s=%s): %s",
                 repository,
@@ -932,12 +1108,12 @@ def evaluate_review_trace(
             "lens_target_key": str(lens_res.get("target_key") or ""),
             "lens_target_value": str(lens_res.get("target_value") or ""),
             "lens_error": str(lens_res.get("error") or ""),
-            "cost_usd": round(total_cost_usd, 6),
+            "cost_usd": round(actual_cost_usd, 6),
             "judged_at": iso(moment),
         }
         storage_key = store_trace_judge_result(store, record, now=moment)
 
-        # Feed actionable judge findings into lessons_pending_signals with source="judge".
+        # Feed actionable judge findings into the dedicated judge signal queue with source="judge".
         signal_recorded = 0
         if (not parsed["verdict_correct"]) or parsed["issues"]:
             try:
@@ -970,7 +1146,7 @@ def evaluate_review_trace(
             len(parsed["issues"]),
             bool(lens_res.get("attached")),
             signal_recorded,
-            total_cost_usd,
+            actual_cost_usd,
         )
         return {
             "ok": True,
@@ -980,6 +1156,13 @@ def evaluate_review_trace(
             **record,
         }
     finally:
+        _settle_daily_spend(
+            store,
+            reserved_usd=reserved_amt,
+            actual_usd=actual_cost_usd,
+            count_call=call_attempted,
+            now=moment,
+        )
         _IN_TRACE_JUDGE.reset(token)
 
 
@@ -998,6 +1181,7 @@ def launch_trace_judge_background(
     bullets: Sequence[str] = (),
     reply_text: str = "",
     files: Sequence[Mapping[str, Any]] = (),
+    head_files: Mapping[str, str] | None = None,
     diff_context: str = "",
     post_to_discord: bool = True,
     review_dry_run: bool = False,
@@ -1005,7 +1189,8 @@ def launch_trace_judge_background(
     opener: Callable[..., Any] | None = None,
     lens_url: str | None = None,
     admin_token: str | None = None,
-    retry_404_delay_seconds: float = DEFAULT_TRACE_JUDGE_RETRY_404_DELAY_SECONDS,
+    retry_404_delay_seconds: float = DEFAULT_TRACE_JUDGE_RETRY_404_BASE_SECONDS,
+    max_404_retries: int = DEFAULT_TRACE_JUDGE_RETRY_404_MAX_RETRIES,
 ) -> threading.Thread | None:
     """Spawn a daemon thread to judge one completed production PR review or recheck.
 
@@ -1022,8 +1207,13 @@ def launch_trace_judge_background(
             log.debug("Trace judge skipped for %s#%s (%s): %s", repository, pr_number, mode, reason)
             return None
 
-        # Snapshot mutable sequences before handing off to the background thread.
+        # Snapshot mutable structures before handing off to the background thread.
         files_copy = [dict(f) for f in (files or ()) if isinstance(f, Mapping)]
+        head_files_copy = (
+            {str(k): str(v) for k, v in head_files.items() if str(k) and str(v)}
+            if isinstance(head_files, Mapping)
+            else {}
+        )
         findings_copy = [dict(f) for f in (findings or ()) if isinstance(f, Mapping)]
         bullets_copy = [str(b) for b in (bullets or ())]
 
@@ -1043,12 +1233,14 @@ def launch_trace_judge_background(
                     bullets=bullets_copy,
                     reply_text=reply_text,
                     files=files_copy,
+                    head_files=head_files_copy,
                     diff_context=diff_context,
                     complete_fn=complete_fn,
                     opener=opener,
                     lens_url=lens_url,
                     admin_token=admin_token,
                     retry_404_delay_seconds=retry_404_delay_seconds,
+                    max_404_retries=max_404_retries,
                 )
             except Exception as err:
                 log.warning(

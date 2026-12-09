@@ -161,7 +161,8 @@ class VerdictAwareRenderingTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("no code-grounded findings", reason)
 
-        # When code itself was reviewed and looks good, CI/bot gate status is shown as secondary note.
+        # When code itself was reviewed and looks good, CI/bot gate status stays out of contributor reply
+        # while internal gate tracking still prevents full-approval / ready-for-maintainer claims.
         clean_code_reply = {
             "verdict": VERDICT_NEEDS_WORK,
             "code_verdict": VERDICT_LOOKS_GOOD,
@@ -169,7 +170,9 @@ class VerdictAwareRenderingTests(unittest.TestCase):
         }
         clean_text = render_verdict_reply(clean_code_reply)
         self.assertIn("code looks fine", clean_text.lower())
-        self.assertIn("waiting on CI approval and bot reviews from greptile and veria", clean_text)
+        self.assertNotIn("waiting on", clean_text.lower())
+        self.assertNotIn("ci approval", clean_text.lower())
+        self.assertNotIn("bot reviews", clean_text.lower())
         self.assertFalse(contains_banned_stock_phrase(clean_text))
         self.assertTrue(reply_matches_verdict(clean_text, clean_code_reply)[0])
         self.assertFalse(
@@ -187,7 +190,9 @@ class VerdictAwareRenderingTests(unittest.TestCase):
         self.assertTrue(has_genuine_thank_you(text))
         self.assertIn("`litellm/router_rust/invoke/streaming.py`", text)
         self.assertIn("`litellm/router_utils/cooldown_handlers.py`", text)
-        self.assertIn("waiting on CI approval and bot reviews from greptile and veria", text)
+        self.assertNotIn("waiting on", text.lower())
+        self.assertNotIn("ci approval", text.lower())
+        self.assertNotIn("bot reviews", text.lower())
         self.assertFalse(contains_banned_stock_phrase(text))
         self.assertFalse(mentions_review_limits(text))
         self.assertNotIn("looks good", text.lower())
@@ -397,7 +402,9 @@ class SubmitVerdictCitationTests(unittest.TestCase):
         self.assertFalse(contains_banned_stock_phrase(body))
         self.assertIn("`litellm/router_rust/invoke/streaming.py`", body)
         self.assertIn("`litellm/router_utils/cooldown_handlers.py`", body)
-        self.assertIn("waiting on CI approval and bot reviews from greptile and veria", body)
+        self.assertNotIn("waiting on", body.lower())
+        self.assertNotIn("ci approval", body.lower())
+        self.assertNotIn("bot reviews", body.lower())
         self.assertFalse(mentions_review_limits(body))
         self.assertNotIn("didn't spot any code issues", body.lower())
         self.assertNotIn("health.py", body)
@@ -471,7 +478,8 @@ class FindingsCountTests(unittest.TestCase):
         self.assertNotIn("didn't spot any code issues", posted.lower())
         self.assertFalse(contains_banned_stock_phrase(posted))
         self.assertIn("follow-up pass", posted)
-        self.assertIn("waiting on CI approval", posted)
+        self.assertNotIn("waiting on", posted.lower())
+        self.assertNotIn("ci approval", posted.lower())
         self.assertEqual(result["status"], "posted")
 
 

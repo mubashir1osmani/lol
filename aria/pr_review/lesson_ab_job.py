@@ -622,12 +622,56 @@ def _coerce_strict_bool(value: Any) -> bool | None:
     return None
 
 
+_COMPLETE_FENCE_RE = re.compile(r"^```(?:json|JSON)?\s*\n?([\s\S]*?)\n?\s*```$")
+
+
+def _unwrap_complete_json_object(raw: str) -> str | None:
+    """Return a trimmed complete JSON object string ``{...}`` (optionally wrapped in one closed code fence).
+
+    Rejects prose before/after the object and rejects truncated objects (missing closing ``}``).
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    fence_match = _COMPLETE_FENCE_RE.match(text)
+    if fence_match:
+        text = fence_match.group(1).strip()
+    if not (text.startswith("{") and text.endswith("}")):
+        return None
+    if not re.match(r'^\{\s*"', text):
+        return None
+    return text
+
+
+def _extract_top_level_json_bool(candidate: str, key: str) -> bool | None:
+    """Extract a top-level boolean field ``"key": true|false`` from a complete ``{...}`` JSON object.
+
+    Refuses nested keys (brace depth != 1) and refuses schema/prose patterns like ``true|false``.
+    """
+    pat = re.compile(
+        rf'(?:^\{{\s*|,\s*)"{re.escape(key)}"\s*:\s*(true|false)\s*(?:,|\}}\s*$)',
+        re.IGNORECASE,
+    )
+    for match in pat.finditer(candidate):
+        # Verify the key sits at outer object depth == 1 (not inside a nested object/array).
+        prefix = candidate[: match.start() + (1 if candidate[match.start()] == "{" else 0)]
+        depth = 0
+        for ch in prefix:
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+        if depth == 1:
+            return match.group(1).strip().lower() == "true"
+    return None
+
+
 def _strip_optional_json_fence(raw: str) -> str:
     text = (raw or "").strip()
-    if text.startswith("```"):
-        text = _FENCE_START_RE.sub("", text, count=1)
-        text = _FENCE_END_RE.sub("", text, count=1)
-    return text.strip()
+    fence_match = _COMPLETE_FENCE_RE.match(text)
+    if fence_match:
+        return fence_match.group(1).strip()
+    return text
 
 
 def _normalize_parsed_verdict(parsed: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -681,54 +725,33 @@ def parse_judge_verdict_strict(raw: object) -> dict[str, Any] | None:
 def parse_judge_verdict_tolerant(raw: object) -> dict[str, Any] | None:
     """Tolerantly extract ``passed`` (and ``score``/``scores``/``reason`` if present).
 
-    Handles fenced JSON (closed or unclosed), unescaped quotes inside ``reason``,
-    and truncated JSON objects, while refusing to guess when ``passed`` is absent
-    or truncated mid-token.
+    Accepts ONLY a complete JSON object starting with ``{`` and ending with ``}``
+    (optionally wrapped in one closed code fence, with no surrounding prose).
+    Handles unescaped internal quotes inside ``reason`` while strictly refusing
+    prose explanations, schema echoes (``true|false``), and truncated objects.
     """
-    text = str(raw or "").strip()
-    if not text:
+    candidate = _unwrap_complete_json_object(str(raw or ""))
+    if candidate is None:
         return None
 
-    strict = parse_judge_verdict_strict(text)
+    strict = parse_judge_verdict_strict(candidate)
     if strict is not None:
         return strict
 
-    unfenced = _strip_optional_json_fence(text)
-    if unfenced != text:
-        strict_unfenced = parse_judge_verdict_strict(unfenced)
-        if strict_unfenced is not None:
-            return strict_unfenced
-    else:
-        fence_match = re.search(r"```(?:json|JSON)?\s*\n(.*?)(?:\n?\s*```|$)", text, re.DOTALL)
-        if fence_match:
-            fenced_body = fence_match.group(1).strip()
-            strict_embedded = parse_judge_verdict_strict(fenced_body)
-            if strict_embedded is not None:
-                return strict_embedded
-            if fenced_body:
-                unfenced = fenced_body
-
-    parsed_obj = parse_json_object_tolerant(unfenced)
-    if isinstance(parsed_obj, dict):
-        normalized = _normalize_parsed_verdict(parsed_obj)
-        if normalized is not None:
-            return normalized
-
-    m_pass = _JUDGE_PASSED_RE.search(unfenced) or _JUDGE_PASSED_QUOTED_RE.search(unfenced)
-    if not m_pass:
+    passed = _extract_top_level_json_bool(candidate, "passed")
+    if passed is None:
         return None
-    passed = m_pass.group(1).strip().lower() == "true"
 
     out: dict[str, Any] = {"passed": passed, "reason": ""}
 
-    m_score = _JUDGE_SCORE_RE.search(unfenced)
+    m_score = _JUDGE_SCORE_RE.search(candidate)
     if m_score:
         try:
             out["score"] = float(m_score.group(1))
         except ValueError:
             pass
 
-    m_scores = _JUDGE_SCORES_BLOCK_RE.search(unfenced)
+    m_scores = _JUDGE_SCORES_BLOCK_RE.search(candidate)
     if m_scores:
         block = m_scores.group(1)
         clean_scores: dict[str, float | bool] = {}
@@ -749,10 +772,10 @@ def parse_judge_verdict_tolerant(raw: object) -> dict[str, Any] | None:
         if clean_scores:
             out["scores"] = clean_scores
 
-    m_reason = _JUDGE_REASON_START_RE.search(unfenced)
+    m_reason = _JUDGE_REASON_START_RE.search(candidate)
     if m_reason:
-        tail = unfenced[m_reason.end():]
-        # Stop at the next top-level field or closing object brace if present; handles unescaped internal quotes and truncation.
+        tail = candidate[m_reason.end():]
+        # Stop at the next top-level field or closing object brace; handles unescaped internal quotes.
         next_field = re.search(
             r'"\s*,\s*"(?:passed|score|scores|verdict|notes?)"\s*:|"\s*\}\s*$',
             tail,
@@ -988,7 +1011,7 @@ def judge_ab_result(
 
     was_truncated_1 = finish_reason_1 in {"length", "max_tokens"}
     parsed = _parse_strict_or_clean_fence(raw_reply)
-    if parsed is not None and not was_truncated_1:
+    if parsed is not None:
         return bool(parsed["passed"]), _format_judge_reason(parsed), round(judge_cost, 6)
 
     log.warning(
@@ -1006,7 +1029,7 @@ def judge_ab_result(
     try:
         retry_reply, finish_reason_2 = _call_judge(retry_prompt)
     except JudgeUnavailableError:
-        fallback_first = parse_judge_verdict_tolerant(raw_reply)
+        fallback_first = None if was_truncated_1 else parse_judge_verdict_tolerant(raw_reply)
         if fallback_first is not None:
             log.info(
                 "Lesson A/B judge recovered verdict via tolerant fallback from initial reply for case %s "
@@ -1018,7 +1041,7 @@ def judge_ab_result(
             return bool(fallback_first["passed"]), _format_judge_reason(fallback_first), round(judge_cost, 6)
         raise
     except Exception as err:
-        fallback_first = parse_judge_verdict_tolerant(raw_reply)
+        fallback_first = None if was_truncated_1 else parse_judge_verdict_tolerant(raw_reply)
         if fallback_first is not None:
             log.warning(
                 "Lesson A/B judge retry failed (%s); recovered via tolerant fallback from initial reply for case %s "
@@ -1034,9 +1057,12 @@ def judge_ab_result(
     if parsed_retry is not None:
         return bool(parsed_retry["passed"]), _format_judge_reason(parsed_retry), round(judge_cost, 6)
 
-    # Tolerant fallback extracts ONLY explicit JSON "passed": true|false (and scores/reason if present);
-    # prose without explicit JSON "passed" returns None so we never guess from prose sentiment.
-    fallback = parse_judge_verdict_tolerant(retry_reply) or parse_judge_verdict_tolerant(raw_reply)
+    # Tolerant fallback accepts ONLY a complete JSON object starting with '{' and ending with '}';
+    # never parses truncated finish_reason='length' replies or prose.
+    was_truncated_2 = finish_reason_2 in {"length", "max_tokens"}
+    fallback = (None if was_truncated_2 else parse_judge_verdict_tolerant(retry_reply)) or (
+        None if was_truncated_1 else parse_judge_verdict_tolerant(raw_reply)
+    )
     if fallback is not None:
         log.warning(
             "Lesson A/B judge retry still non-strict for case %s (finish_reason=%s, snippet=%r); "
@@ -1076,10 +1102,16 @@ def calibrate_judge_against_cases(
     tp = tn = fp = fn = 0
     total_cost = 0.0
     disagreements: list[dict[str, Any]] = []
+    seen_case_ids: set[str] = set()
     for idx, rec in enumerate(records or ()):
         if not isinstance(rec, Mapping):
             continue
         case = rec.get("case") if isinstance(rec.get("case"), Mapping) else {}
+        cid = str(rec.get("case_id") or case.get("id") or "").strip().lower()
+        if cid:
+            if cid in seen_case_ids:
+                continue
+            seen_case_ids.add(cid)
         result = rec.get("result") if isinstance(rec.get("result"), Mapping) else {}
         truth = bool(rec.get("expected_passed"))
         pred, reason, cost = judge_ab_result(case, result, config=config, llm_complete=llm_complete)
@@ -1224,7 +1256,7 @@ def is_judge_calibration_fresh(
     if not cal.get("calibrated"):
         return False
     recorded_model = str(cal.get("judge_model") or "").strip()
-    if judge_model and recorded_model and recorded_model != judge_model.strip():
+    if judge_model and recorded_model != judge_model.strip():
         return False
     ts_raw = str(cal.get("calibrated_at") or "").strip()
     if not ts_raw:
@@ -1391,6 +1423,25 @@ def _extract_human_outcome_calibration_record(
     }
 
 
+def _trial_judge_passed(trial: Mapping[str, Any]) -> bool | None:
+    """Extract the per-trial judge pass/fail boolean from Lens ``TrialSteps.checks`` when present."""
+    checks = trial.get("checks")
+    if isinstance(checks, list):
+        judge_results: list[bool] = []
+        for chk in checks:
+            if not isinstance(chk, Mapping):
+                continue
+            scorer = str(chk.get("scorer") or "").strip().lower()
+            if scorer.startswith("judge") or chk.get("judge") is not None:
+                if isinstance(chk.get("passed"), bool):
+                    judge_results.append(bool(chk["passed"]))
+        if judge_results:
+            return all(judge_results)
+    if isinstance(trial.get("passed"), bool):
+        return bool(trial["passed"])
+    return None
+
+
 def _fetch_completed_lens_eval_run_records(
     *,
     lens_url: str | None = None,
@@ -1398,7 +1449,12 @@ def _fetch_completed_lens_eval_run_records(
     opener: Callable[..., object] | None = None,
     max_records: int = DEFAULT_CALIBRATION_MAX_CASES,
 ) -> list[dict[str, Any]]:
-    """Read completed Lens eval runs (read-only GET) and join with ``aria-pr-review-cases`` rubrics."""
+    """Read completed Lens eval runs (read-only GET) and join with ``aria-pr-review-cases`` rubrics.
+
+    Uses per-trial judge check results (``trials[].checks``) when Lens exposes them,
+    and deduplicates strictly to at most ONE record per distinct ``case_id`` so
+    correlated trials never inflate the calibration sample minimum.
+    """
     from aria.pr_review import review_feedback
 
     spec = load_lessons_ab_spec()
@@ -1489,7 +1545,7 @@ def _fetch_completed_lens_eval_run_records(
         return []
 
     records: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
+    seen_case_ids: set[str] = set()
     for run_obj in completed_runs[:5]:
         run_id = str(run_obj.get("id") or run_obj.get("run_id") or "").strip()
         if not run_id:
@@ -1503,7 +1559,7 @@ def _fetch_completed_lens_eval_run_records(
                     if not isinstance(summary_item, Mapping):
                         continue
                     scid = str(summary_item.get("case_id") or summary_item.get("id") or "").strip()
-                    if not scid:
+                    if not scid or scid.lower() in seen_case_ids:
                         continue
                     detail = _get_json(
                         f"/lens/evals/runs/{quote(run_id, safe='')}/cases/{quote(scid, safe='')}",
@@ -1535,7 +1591,7 @@ def _fetch_completed_lens_eval_run_records(
 
         for entry in entries:
             cid = str(entry.get("case_id") or entry.get("dataset_case_id") or entry.get("id") or "").strip().lower()
-            if not cid:
+            if not cid or cid in seen_case_ids:
                 continue
             case_obj = (
                 dict(entry["case"])
@@ -1549,37 +1605,57 @@ def _fetch_completed_lens_eval_run_records(
                     continue
             case_obj.setdefault("id", cid)
 
-            truth = entry.get("expected_passed")
-            if truth is None:
-                truth = entry.get("passed")
-            if truth is None and isinstance(entry.get("score"), (int, float)):
-                truth = float(entry["score"]) >= 1.0
-            if truth is None:
-                continue
+            case_truth = entry.get("expected_passed")
+            if case_truth is None:
+                case_truth = entry.get("passed")
+            if case_truth is None and isinstance(entry.get("score"), (int, float)):
+                case_truth = float(entry["score"]) >= 1.0
 
             trials_raw = entry.get("trials")
             trial_items = [t for t in trials_raw if isinstance(t, Mapping)] if isinstance(trials_raw, list) and trials_raw else [entry]
+
+            # Emit AT MOST ONE calibration record per distinct case_id.
+            # Prefer a trial with an explicit per-trial judge check (trials[].checks)
+            # so a failing trial of a majority-passing case is never mislabeled as pass.
+            chosen_item: Mapping[str, Any] | None = None
+            chosen_res: Mapping[str, Any] | None = None
+            chosen_truth: bool | None = None
+            chosen_trial_idx = 0
+
             for t_idx, item in enumerate(trial_items):
-                dedupe_key = f"lens:{run_id}:{cid}:{t_idx}"
-                if dedupe_key in seen_keys:
-                    continue
                 res_obj = item.get("result") if isinstance(item.get("result"), Mapping) else item
                 output_text = str(res_obj.get("reply") or res_obj.get("output") or "").strip()
                 if not output_text:
                     continue
-                t_truth = item.get("passed")
-                if t_truth is None:
-                    t_truth = truth
-                seen_keys.add(dedupe_key)
-                records.append({
-                    "id": dedupe_key,
-                    "source": "lens_eval_run",
-                    "case": case_obj,
-                    "result": dict(res_obj),
-                    "expected_passed": bool(t_truth),
-                })
-                if len(records) >= max_records * 2:
-                    return records
+                per_trial_truth = _trial_judge_passed(item)
+                if per_trial_truth is not None:
+                    chosen_item = item
+                    chosen_res = res_obj
+                    chosen_truth = per_trial_truth
+                    chosen_trial_idx = t_idx
+                    break
+                if chosen_item is None and case_truth is not None:
+                    # Only fall back to case-level truth when there is a single trial
+                    # (or no per-trial judge checks exist on any trial of this case).
+                    chosen_item = item
+                    chosen_res = res_obj
+                    chosen_truth = bool(case_truth)
+                    chosen_trial_idx = t_idx
+
+            if chosen_res is None or chosen_truth is None:
+                continue
+
+            seen_case_ids.add(cid)
+            records.append({
+                "id": f"lens:{run_id}:{cid}:{chosen_trial_idx}",
+                "case_id": cid,
+                "source": "lens_eval_run",
+                "case": case_obj,
+                "result": dict(chosen_res),
+                "expected_passed": bool(chosen_truth),
+            })
+            if len(records) >= max_records * 2:
+                return records
     return records
 
 
@@ -1697,16 +1773,24 @@ def collect_judge_calibration_records(
         max_records=max_cases,
     )
     combined: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    seen_ids: set[str] = set()
+    seen_case_ids: set[str] = set()
     sources_used: list[str] = []
     for label, bucket in (("lens_eval_runs", lens_records), ("human_pr_comments", human_records)):
         added = 0
         for rec in bucket:
             rid = str(rec.get("id") or "")
-            if rid and rid in seen:
+            cid = str(
+                rec.get("case_id")
+                or (rec.get("case") or {}).get("id")
+                or ""
+            ).strip().lower()
+            if (rid and rid in seen_ids) or (cid and cid in seen_case_ids):
                 continue
             if rid:
-                seen.add(rid)
+                seen_ids.add(rid)
+            if cid:
+                seen_case_ids.add(cid)
             combined.append(rec)
             added += 1
         if added > 0:
@@ -2408,6 +2492,9 @@ def auto_promote_eligible_lesson(
     store,
     lesson_id: str,
     *,
+    config=None,
+    judge_model: str | None = None,
+    max_calibration_age_days: float = DEFAULT_CALIBRATION_MAX_AGE_DAYS,
     min_cases: int = DEFAULT_AUTO_PROMOTE_MIN_CASES,
     require_calibrated_judge: bool = True,
     now: datetime | None = None,
@@ -2415,11 +2502,11 @@ def auto_promote_eligible_lesson(
     """Promote a candidate automatically ONLY under a strict safe gate:
 
     - ``lessons_enabled()`` is True
-    - LLM judge has been calibrated against real Lens run exports (when ``require_calibrated_judge=True``)
+    - LLM judge has a fresh calibration for the active judge model (when ``require_calibrated_judge=True``)
     - recorded A/B has >= ``min_cases`` overlapping held-out cases, >= 2 trials/arm,
       0 regressions, >= 1 consistent improvement
-    - all evidence items are verified human sources
-    - either a vetted ``seed-*`` lesson OR backed by >= 2 distinct human authors
+    - all evidence items are verified human sources (or repeated judge evidence across >=3 PRs)
+    - either a vetted ``seed-*`` lesson OR backed by >= 2 distinct human authors (or >=3 PRs for judge)
     """
     if not lessons_enabled():
         return PromotionDecision(False, False, "lessons_disabled", 0, 0, 0, 0), None
@@ -2430,20 +2517,23 @@ def auto_promote_eligible_lesson(
         return PromotionDecision(False, False, f"lesson status is {row['status']!r}", 0, 0, 0, 0), row
 
     if require_calibrated_judge:
-        cal = get_judge_calibration_status(store)
-        if not cal.get("calibrated"):
-            return (
-                PromotionDecision(
-                    False,
-                    False,
-                    "auto-promote blocked: LLM judge is uncalibrated (use /lesson approve for explicit maintainer promotion)",
-                    0,
-                    0,
-                    0,
-                    0,
-                ),
-                row,
-            )
+        resolved_model = judge_model if judge_model is not None else (_judge_model_for(config) if config is not None else None)
+        if not is_judge_calibration_fresh(
+            store,
+            judge_model=resolved_model,
+            max_age_days=max_calibration_age_days,
+            now=now,
+        ):
+            cal = get_judge_calibration_status(store)
+            if not cal.get("calibrated"):
+                reason = "auto-promote blocked: LLM judge is uncalibrated (use /lesson approve for explicit maintainer promotion)"
+            else:
+                reason = (
+                    f"auto-promote blocked: LLM judge calibration is stale or mismatched "
+                    f"(recorded_model={cal.get('judge_model') or 'none'}, expected_model={resolved_model or 'any'}, "
+                    f"calibrated_at={cal.get('calibrated_at') or 'unknown'})"
+                )
+            return PromotionDecision(False, False, reason, 0, 0, 0, 0), row
 
     b_blob = _parse_json_blob(row.get("eval_baseline"))
     c_blob = _parse_json_blob(row.get("eval_candidate"))
@@ -2530,13 +2620,22 @@ def auto_promote_eligible_lesson(
 def auto_promote_ready_candidates(
     store,
     *,
+    config=None,
+    judge_model: str | None = None,
+    max_calibration_age_days: float = DEFAULT_CALIBRATION_MAX_AGE_DAYS,
     min_cases: int = DEFAULT_AUTO_PROMOTE_MIN_CASES,
     now: datetime | None = None,
 ) -> list[str]:
-    """Promote any candidate lessons that already have passing A/B evidence once judge is calibrated."""
+    """Promote any candidate lessons that already have passing A/B evidence once judge calibration is fresh."""
     if not lessons_enabled() or not lesson_auto_promote_enabled() or store is None:
         return []
-    if not get_judge_calibration_status(store).get("calibrated"):
+    resolved_model = judge_model if judge_model is not None else (_judge_model_for(config) if config is not None else None)
+    if not is_judge_calibration_fresh(
+        store,
+        judge_model=resolved_model,
+        max_age_days=max_calibration_age_days,
+        now=now,
+    ):
         return []
     promoted_ids: list[str] = []
     for row in store.list_lessons(status="candidate", limit=50):
@@ -2548,6 +2647,9 @@ def auto_promote_ready_candidates(
         dec, _updated = auto_promote_eligible_lesson(
             store,
             lid,
+            config=config,
+            judge_model=resolved_model,
+            max_calibration_age_days=max_calibration_age_days,
             min_cases=min_cases,
             require_calibrated_judge=True,
             now=now,
@@ -2710,7 +2812,13 @@ def run_scheduled_judge_calibration(
             max_age_days=max_age_days,
             now=moment,
         ):
-            promoted_ids = auto_promote_ready_candidates(store, now=moment)
+            promoted_ids = auto_promote_ready_candidates(
+                store,
+                config=config,
+                judge_model=judge_model,
+                max_calibration_age_days=max_age_days,
+                now=moment,
+            )
             return {
                 "ok": True,
                 "skipped": True,
@@ -2873,7 +2981,13 @@ def run_scheduled_judge_calibration(
         )
         promoted_ids: list[str] = []
         if snapshot.get("calibrated"):
-            promoted_ids = auto_promote_ready_candidates(store, now=moment)
+            promoted_ids = auto_promote_ready_candidates(
+                store,
+                config=config,
+                judge_model=judge_model,
+                max_calibration_age_days=max_age_days,
+                now=moment,
+            )
 
         return {
             "ok": True,
@@ -2913,7 +3027,13 @@ def launch_scheduled_judge_calibration_background(
     moment = now or datetime.now(UTC)
     judge_model = _judge_model_for(config)
     if is_judge_calibration_fresh(store, judge_model=judge_model, max_age_days=max_age_days, now=moment):
-        auto_promote_ready_candidates(store, now=moment)
+        auto_promote_ready_candidates(
+            store,
+            config=config,
+            judge_model=judge_model,
+            max_calibration_age_days=max_age_days,
+            now=moment,
+        )
         return None
 
     in_retry, _next_iso = _calibration_in_retry_cooldown(store, moment=moment, retry_hours=retry_hours)
@@ -3562,7 +3682,13 @@ def run_scheduled_lesson_ab(
             candidate_queue = [target]
         else:
             if (lesson_auto_promote_enabled() if auto_promote is None else bool(auto_promote)):
-                auto_promote_ready_candidates(store, min_cases=required_min, now=moment)
+                auto_promote_ready_candidates(
+                    store,
+                    config=config,
+                    judge_model=_judge_model_for(config),
+                    min_cases=required_min,
+                    now=moment,
+                )
             candidates = store.list_lessons(status="candidate", limit=50)
             pending_candidates = [
                 row for row in candidates
@@ -3848,7 +3974,14 @@ def run_scheduled_lesson_ab(
         auto_promoted = False
         should_auto = lesson_auto_promote_enabled() if auto_promote is None else bool(auto_promote)
         if should_auto and decision.eligible:
-            auto_dec, _updated = auto_promote_eligible_lesson(store, target_id, min_cases=required_min, now=settle_moment)
+            auto_dec, _updated = auto_promote_eligible_lesson(
+                store,
+                target_id,
+                config=config,
+                judge_model=_judge_model_for(config),
+                min_cases=required_min,
+                now=settle_moment,
+            )
             auto_promoted = bool(auto_dec.promoted)
 
         log.info(
@@ -3984,7 +4117,12 @@ def launch_scheduled_lesson_ab_background(
         return None
 
     if lesson_auto_promote_enabled():
-        auto_promote_ready_candidates(store, now=moment)
+        auto_promote_ready_candidates(
+            store,
+            config=config,
+            judge_model=_judge_model_for(config),
+            now=moment,
+        )
 
     untestable = _get_untestable_lessons(store, now=moment)
     candidates = store.list_lessons(status="candidate", limit=50)
