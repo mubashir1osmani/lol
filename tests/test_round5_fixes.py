@@ -972,6 +972,15 @@ class PerReviewTraceJudgeTests(unittest.TestCase):
                 "auth": req.get_header("Authorization"),
                 "body": body,
             })
+            # Mirror Lens's real lens_feedback_target.sql: non-empty trace_ref that is not a SHA256 hash 404s.
+            if str(body.get("trace_ref") or "").strip():
+                raise urllib.error.HTTPError(
+                    req.full_url, 404, "Not Found", {}, io.BytesIO(b'{"error":"trace_not_found"}')
+                )
+            if len(str(body.get("user") or "")) > 256:
+                raise urllib.error.HTTPError(
+                    req.full_url, 422, "Unprocessable Entity", {}, io.BytesIO(b'{"error":"string_too_long"}')
+                )
             # First call simulates brief OTel ingest lag (404 TraceNotFound) -> retries once and succeeds!
             if lens_attempt["n"] == 1:
                 raise urllib.error.HTTPError(
@@ -1028,12 +1037,13 @@ class PerReviewTraceJudgeTests(unittest.TestCase):
         self.assertEqual(sent["method"], "PUT")
         self.assertEqual(sent["url"], "https://lens.mock/lens/feedback")
         self.assertEqual(sent["auth"], "Bearer admin-secret-tok")
-        self.assertEqual(set(sent["body"].keys()), {"score", "comment", "user", "trace_id", "trace_ref"})
+        self.assertEqual(set(sent["body"].keys()), {"score", "comment", "user", "trace_id"})
         self.assertNotIn("session_id", sent["body"])  # strictly trace_id XOR session_id
+        self.assertNotIn("trace_ref", sent["body"])  # trace_ref is Lens's internal SHA256 filter
         self.assertEqual(sent["body"]["trace_id"], trace_id)
-        self.assertEqual(sent["body"]["trace_ref"], f"{REPO}#97001")
         self.assertEqual(sent["body"]["score"], 2)
-        self.assertEqual(sent["body"]["user"], "aria-trace-judge")
+        self.assertEqual(sent["body"]["user"], f"aria-trace-judge:{REPO}#97001")
+        self.assertIn(f"{REPO}#97001", sent["body"]["comment"])
         self.assertIn("non_code_status", sent["body"]["comment"])
 
         # Stored locally keyed by trace_id
@@ -1423,6 +1433,24 @@ class PR90ReviewFixesTests(unittest.TestCase):
 
         orig_eval = trace_judge.evaluate_review_trace
 
+        lens_store: dict[tuple[str, str], dict] = {}
+
+        def fake_plan_lens_opener(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            lens_payloads.append(payload)
+            # Mirror Lens's real feedback endpoint: non-empty trace_ref 404s; uniqueness is (trace_id, user).
+            if str(payload.get("trace_ref") or "").strip():
+                raise urllib.error.HTTPError(
+                    req.full_url, 404, "Not Found", {}, io.BytesIO(b'{"error":"trace_not_found"}')
+                )
+            user_val = str(payload.get("user") or "")
+            if len(user_val) > 256:
+                raise urllib.error.HTTPError(
+                    req.full_url, 422, "Unprocessable Entity", {}, io.BytesIO(b'{"error":"string_too_long"}')
+                )
+            lens_store[(str(payload.get("trace_id") or ""), user_val)] = payload
+            return _FakeHTTPResponse({"ok": True})
+
         def spy_eval(*args, **kwargs):
             eval_calls.append(dict(kwargs))
             call_kwargs = dict(kwargs)
@@ -1439,9 +1467,7 @@ class PR90ReviewFixesTests(unittest.TestCase):
                     ],
                     "lesson_suggestion": "Always verify edge cases before approving.",
                 }),
-                opener=lambda req, timeout=None: (
-                    lens_payloads.append(json.loads(req.data.decode("utf-8"))) or _FakeHTTPResponse({"ok": True})
-                ),
+                opener=fake_plan_lens_opener,
                 lens_url="https://lens.mock",
                 admin_token="admin-tok",
             )
@@ -1525,18 +1551,31 @@ class PR90ReviewFixesTests(unittest.TestCase):
         self.assertIn("Thanks for PR 102", by_pr[102]["reply_text"])
         self.assertIn("pkg/mod_101.py", by_pr[101]["head_files"])
 
-        # SF1: Lens feedback sends distinct trace_ref="<repo>#<pr>" per PR sharing one trace_id
+        # Lens feedback omits trace_ref and uses per-PR user so shared trace keeps both comments
         self.assertEqual(len(lens_payloads), 2)
-        self.assertEqual({p["trace_id"] for p in lens_payloads}, {shared_plan_trace_id})
-        self.assertEqual({p["trace_ref"] for p in lens_payloads}, {f"{REPO}#101", f"{REPO}#102"})
+        for p in lens_payloads:
+            self.assertNotIn("trace_ref", p)
+            self.assertEqual(p["trace_id"], shared_plan_trace_id)
+            self.assertLessEqual(len(p["user"]), 256)
+        self.assertEqual(
+            {p["user"] for p in lens_payloads},
+            {f"aria-trace-judge:{REPO}#101", f"aria-trace-judge:{REPO}#102"},
+        )
+        self.assertEqual(len(lens_store), 2)
+        self.assertIn(f"{REPO}#101", lens_store[(shared_plan_trace_id, f"aria-trace-judge:{REPO}#101")]["comment"])
+        self.assertIn(f"{REPO}#102", lens_store[(shared_plan_trace_id, f"aria-trace-judge:{REPO}#102")]["comment"])
 
-        # SF1: Local SQLite storage keeps BOTH PRs without overwriting
+        # Local SQLite storage keeps BOTH PRs without overwriting
         stored_101 = trace_judge.get_trace_judge_result(self.store, shared_plan_trace_id, pr_number=101)
         stored_102 = trace_judge.get_trace_judge_result(self.store, shared_plan_trace_id, pr_number=102)
         self.assertIsNotNone(stored_101)
         self.assertIsNotNone(stored_102)
         self.assertEqual(stored_101["pr_number"], 101)
         self.assertEqual(stored_102["pr_number"], 102)
+        self.assertTrue(stored_101["lens_attached"])
+        self.assertTrue(stored_102["lens_attached"])
+        self.assertEqual(stored_101["lens_user"], f"aria-trace-judge:{REPO}#101")
+        self.assertEqual(stored_102["lens_user"], f"aria-trace-judge:{REPO}#102")
 
         # SF1: Judge lesson signals keep BOTH PRs (PR #102 is NOT dropped as duplicate!)
         judge_sigs = lesson_distiller.get_pending_judge_signals(self.store)

@@ -557,11 +557,39 @@ def build_trace_judge_head_files_context(
     return "\n\n".join(parts)[:max_chars]
 
 
-def format_trace_judge_lens_comment(result: Mapping[str, Any]) -> str:
+def trace_judge_lens_user(repository: str = "", pr_number: int = 0) -> str:
+    """Build a per-PR Lens feedback author so multi-PR plans sharing a trace keep distinct entries.
+
+    Lens enforces uniqueness on ``(TeamId, ApiKeyHash, TraceId, Author)`` and accepts any
+    UTF-8 string up to 256 characters for ``user``.
+    """
+    clean_repo = str(repository or "").strip()
+    pr_num = int(pr_number or 0)
+    if clean_repo and pr_num > 0:
+        return f"{TRACE_JUDGE_LENS_USER}:{clean_repo}#{pr_num}"[:256]
+    if pr_num > 0:
+        return f"{TRACE_JUDGE_LENS_USER}:#{pr_num}"[:256]
+    return TRACE_JUDGE_LENS_USER
+
+
+def format_trace_judge_lens_comment(
+    result: Mapping[str, Any],
+    *,
+    repository: str = "",
+    pr_number: int = 0,
+) -> str:
     """Format a compact, actionable critique comment to attach to Aria's trace in Lens."""
     vc = bool(result.get("verdict_correct"))
     score = int(result.get("score") or 0)
-    header = f"Trace Judge: verdict_correct={str(vc).lower()} score={score}/10"
+    clean_repo = str(repository or "").strip()
+    pr_num = int(pr_number or 0)
+    if clean_repo and pr_num > 0:
+        pr_label = f" ({clean_repo}#{pr_num})"
+    elif pr_num > 0:
+        pr_label = f" (#{pr_num})"
+    else:
+        pr_label = ""
+    header = f"Trace Judge{pr_label}: verdict_correct={str(vc).lower()} score={score}/10"
     lines = [header]
 
     issues = result.get("issues") or []
@@ -607,7 +635,7 @@ def attach_trace_judge_feedback_to_lens(
     trace_id: str,
     score: int,
     comment: str,
-    trace_ref: str = "",
+    user: str = TRACE_JUDGE_LENS_USER,
     lens_url: str | None = None,
     admin_token: str | None = None,
     opener: Callable[..., Any] | None = None,
@@ -619,16 +647,18 @@ def attach_trace_judge_feedback_to_lens(
 
     Requires a real OTel ``trace_id`` (never falls back to ``session_id`` because Lens
     hashes ``session_id`` using Claude Code's session namespace, which 404s for Aria's
-    OTel traces). Passes ``trace_ref`` (e.g. ``<repo>#<pr>``) so multi-PR plans sharing
-    one trace id keep distinct feedback entries per PR. Retries HTTP 404 with
-    exponential backoff to handle OTel export lag.
+    OTel traces). Never sends ``trace_ref`` because Lens uses ``trace_ref`` strictly as
+    a ``hex(SHA256(TeamId\\0ApiKeyHash\\0TraceId))`` lookup filter that 404s on arbitrary
+    strings. Uses a per-PR ``user`` (up to 256 chars) so multi-PR plans sharing one trace
+    keep distinct feedback rows under Lens's ``(TeamId, ApiKeyHash, TraceId, Author)`` key.
+    Retries HTTP 404 with exponential backoff to handle OTel export lag.
     """
     resolved_url, resolved_token = _resolve_lens_feedback_config(
         lens_url=lens_url,
         admin_token=admin_token,
     )
     clean_tid = str(trace_id or "").strip()
-    clean_trace_ref = str(trace_ref or "").strip()
+    resolved_user = (str(user or "").strip() or TRACE_JUDGE_LENS_USER)[:256]
 
     if not clean_tid:
         return {
@@ -636,7 +666,7 @@ def attach_trace_judge_feedback_to_lens(
             "status_code": None,
             "target_key": "",
             "target_value": "",
-            "trace_ref": clean_trace_ref,
+            "user": resolved_user,
             "attempts": 0,
             "error": "missing_trace_id",
         }
@@ -646,7 +676,7 @@ def attach_trace_judge_feedback_to_lens(
             "status_code": None,
             "target_key": "trace_id",
             "target_value": clean_tid,
-            "trace_ref": clean_trace_ref,
+            "user": resolved_user,
             "attempts": 0,
             "error": "lens_not_configured",
         }
@@ -654,11 +684,9 @@ def attach_trace_judge_feedback_to_lens(
     payload: dict[str, Any] = {
         "score": max(0, min(10, int(score))),
         "comment": discord_safe(redact_secrets(str(comment or ""))),
-        "user": TRACE_JUDGE_LENS_USER,
+        "user": resolved_user,
         "trace_id": clean_tid,
     }
-    if clean_trace_ref:
-        payload["trace_ref"] = clean_trace_ref
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     endpoint = f"{resolved_url}/lens/feedback"
     open_fn = opener or urllib.request.urlopen
@@ -690,7 +718,7 @@ def attach_trace_judge_feedback_to_lens(
                         "status_code": status,
                         "target_key": "trace_id",
                         "target_value": clean_tid,
-                        "trace_ref": clean_trace_ref,
+                        "user": resolved_user,
                         "attempts": attempts_made,
                         "error": "",
                     }
@@ -719,7 +747,7 @@ def attach_trace_judge_feedback_to_lens(
         "status_code": last_status,
         "target_key": "trace_id",
         "target_value": clean_tid,
-        "trace_ref": clean_trace_ref,
+        "user": resolved_user,
         "attempts": attempts_made,
         "error": last_error,
     }
@@ -1121,18 +1149,17 @@ def evaluate_review_trace(
                 "cost_usd": round(actual_cost_usd, 6),
             }
 
-        comment_text = format_trace_judge_lens_comment(parsed)
-        clean_repo = str(repository or "").strip()
-        trace_ref = (
-            f"{clean_repo}#{int(pr_number)}"
-            if clean_repo and int(pr_number) > 0
-            else (f"#{int(pr_number)}" if int(pr_number) > 0 else "")
+        comment_text = format_trace_judge_lens_comment(
+            parsed,
+            repository=repository,
+            pr_number=pr_number,
         )
+        lens_user = trace_judge_lens_user(repository=repository, pr_number=pr_number)
         lens_res = attach_trace_judge_feedback_to_lens(
             trace_id=trace_id,
             score=int(parsed["score"]),
             comment=comment_text,
-            trace_ref=trace_ref,
+            user=lens_user,
             lens_url=lens_url,
             admin_token=admin_token,
             opener=opener,
@@ -1163,7 +1190,7 @@ def evaluate_review_trace(
             "lens_attached": bool(lens_res.get("attached")),
             "lens_target_key": str(lens_res.get("target_key") or ""),
             "lens_target_value": str(lens_res.get("target_value") or ""),
-            "lens_trace_ref": str(lens_res.get("trace_ref") or trace_ref),
+            "lens_user": str(lens_res.get("user") or lens_user),
             "lens_error": str(lens_res.get("error") or ""),
             "cost_usd": round(actual_cost_usd, 6),
             "judged_at": iso(moment),
