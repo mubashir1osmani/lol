@@ -32,10 +32,16 @@ from aria.pr_review.reviews import (
     MAX_REVIEW_BULLETS,
     VERDICT_LOOKS_GOOD,
     VERDICT_NEEDS_WORK,
+    _BOLD_VERDICT_LABEL_RE,
+    _extract_matched_phrases,
+    _format_problem_with_phrases,
+    _has_substantive_draft_content,
     asks_for_review,
     clean_review_text,
     deterministic_risk_map,
     discord_safe,
+    drop_sentences_with_phrases,
+    extract_flagged_phrases,
     has_genuine_thank_you,
     mentions_bot_in_text,
     merge_risk_maps,
@@ -1018,12 +1024,67 @@ def _prepare_composed_candidate(
         cleaned = cleaned.replace(f"‹@{allowed_user_id}>", f"<@{allowed_user_id}>")
     cleaned = _strip_single_pr_artifacts(cleaned, multi_pr=multi_pr)
     repaired = _repair_missing_findings(cleaned, outcomes, multi_pr=multi_pr)
+    bold_labels = _extract_matched_phrases(_BOLD_VERDICT_LABEL_RE, raw_text or "")
+    if bold_labels:
+        return repaired, False, _format_problem_with_phrases("contains verdict label or severity tag", bold_labels)
     verdict_ok, verdict_problem = _verify_reply_matches_verdicts(repaired, outcomes)
     if not verdict_ok:
         return repaired, False, verdict_problem
     if not _verify_all_prs_covered(repaired, ordered_nums, multi_pr=multi_pr, failed_prs=failed_prs):
         return repaired, False, "missing or reordered PR sections"
     return repaired, True, ""
+
+
+def _try_repair_composed_candidate(
+    raw_text: str,
+    initial_problem: str,
+    outcomes: list[PRReviewOutcome],
+    ordered_nums: tuple[int, ...],
+    *,
+    multi_pr: bool,
+    failed_prs: tuple[int, ...],
+    allowed_user_id: str = "",
+) -> str | None:
+    """Deterministically drop sentence(s) containing flagged phrases and re-validate a composed reply."""
+    raw_current = raw_text or ""
+    current = sanitize_contributor_reply(
+        scrub_ai_tells(redact_secrets(discord_safe(raw_current)), preserve_thank_you=True),
+        multi_pr=multi_pr,
+    )
+    if allowed_user_id and allowed_user_id.isdigit() and f"<@{allowed_user_id}>" in raw_current:
+        current = current.replace(f"‹@{allowed_user_id}>", f"<@{allowed_user_id}>")
+    current = _strip_single_pr_artifacts(current, multi_pr=multi_pr)
+    problem = initial_problem
+    for _ in range(3):
+        phrases = extract_flagged_phrases(problem)
+        if not phrases:
+            return None
+        if any("**" in p for p in phrases):
+            repaired_raw = drop_sentences_with_phrases(raw_current, phrases)
+            repaired_prose = sanitize_contributor_reply(
+                scrub_ai_tells(redact_secrets(discord_safe(repaired_raw)), preserve_thank_you=True),
+                multi_pr=multi_pr,
+            )
+            if allowed_user_id and allowed_user_id.isdigit() and f"<@{allowed_user_id}>" in repaired_raw:
+                repaired_prose = repaired_prose.replace(f"‹@{allowed_user_id}>", f"<@{allowed_user_id}>")
+            repaired_prose = _strip_single_pr_artifacts(repaired_prose, multi_pr=multi_pr)
+            raw_current = repaired_raw
+        else:
+            repaired_prose = drop_sentences_with_phrases(current, phrases)
+        if repaired_prose == current or not _has_substantive_draft_content(repaired_prose):
+            return None
+        current = repaired_prose
+        repaired, ok, problem = _prepare_composed_candidate(
+            current,
+            outcomes,
+            ordered_nums,
+            multi_pr=multi_pr,
+            failed_prs=failed_prs,
+            allowed_user_id=allowed_user_id,
+        )
+        if ok:
+            return repaired
+    return None
 
 
 def compose_consolidated_review(
@@ -1190,6 +1251,13 @@ def compose_consolidated_review(
                     rewritten = True
                     self_check_passed = True
                 else:
+                    first_problem = problem
+                    flagged = extract_flagged_phrases(problem)
+                    rephrase_hint = (
+                        f"Specifically rephrase or remove these flagged phrase(s): {', '.join(json.dumps(p, ensure_ascii=False) for p in flagged)}. "
+                        if flagged
+                        else ""
+                    )
                     logging.warning(
                         "Compose self-check rejected draft for %s (%s); retrying once",
                         list(ordered_nums), problem,
@@ -1201,6 +1269,7 @@ def compose_consolidated_review(
                             "role": "user",
                             "content": (
                                 f"Self-check rejected that draft ({problem}). "
+                                f"{rephrase_hint}"
                                 "Rewrite the reply in your own natural words specific to this PR: open with a genuine thank-you, "
                                 "avoid all banned stock phrases, verdict labels, bot-speak, and internal status lines, "
                                 "match each PR's verified verdict and status notes naturally, keep every finding's file:line/diff link and concrete fix, "
@@ -1235,15 +1304,43 @@ def compose_consolidated_review(
                         rewritten = True
                         self_check_passed = True
                     else:
-                        logging.warning(
-                            "Compose self-check rejected retry for %s (%s); using minimal neutral fallback",
-                            list(ordered_nums), problem,
+                        repaired_candidate = _try_repair_composed_candidate(
+                            retry_raw,
+                            problem,
+                            outcomes,
+                            ordered_nums,
+                            multi_pr=multi_pr,
+                            failed_prs=failed_prs,
+                            allowed_user_id=plan.user_id,
                         )
-                        final_text = _strip_single_pr_artifacts(
-                            scrub_ai_tells(fallback_draft, preserve_thank_you=True), multi_pr=multi_pr,
-                        )
-                        rewritten = False
-                        self_check_passed = False
+                        if repaired_candidate is None and edited_raw:
+                            repaired_candidate = _try_repair_composed_candidate(
+                                edited_raw,
+                                first_problem,
+                                outcomes,
+                                ordered_nums,
+                                multi_pr=multi_pr,
+                                failed_prs=failed_prs,
+                                allowed_user_id=plan.user_id,
+                            )
+                        if repaired_candidate is not None:
+                            logging.warning(
+                                "Compose self-check repaired draft for %s by dropping flagged sentence(s) (%s)",
+                                list(ordered_nums), problem,
+                            )
+                            final_text = repaired_candidate
+                            rewritten = True
+                            self_check_passed = True
+                        else:
+                            logging.warning(
+                                "Compose self-check rejected retry for %s (%s); replacing model draft (%d chars) with minimal neutral fallback",
+                                list(ordered_nums), problem, len(retry_raw or edited_raw or ""),
+                            )
+                            final_text = _strip_single_pr_artifacts(
+                                scrub_ai_tells(fallback_draft, preserve_thank_you=True), multi_pr=multi_pr,
+                            )
+                            rewritten = False
+                            self_check_passed = False
             except Exception as error:
                 logging.warning("Compose drafting pass failed (%s); using minimal neutral fallback", error)
                 final_text = _strip_single_pr_artifacts(

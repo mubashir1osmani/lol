@@ -627,8 +627,16 @@ def render_minimal_neutral_reply(reply: dict) -> str:
 
 def _try_use_model_draft(draft: str, reply: dict) -> tuple[str | None, str]:
     """Sanitize a model draft, append any dropped findings, and validate against reply rules."""
-    from aria.pr_review.reviews import sanitize_contributor_reply
+    from aria.pr_review.reviews import (
+        _BOLD_VERDICT_LABEL_RE,
+        _extract_matched_phrases,
+        _format_problem_with_phrases,
+        sanitize_contributor_reply,
+    )
 
+    bold_labels = _extract_matched_phrases(_BOLD_VERDICT_LABEL_RE, draft)
+    if bold_labels:
+        return None, _format_problem_with_phrases("contains verdict label or severity tag", bold_labels)
     cleaned = sanitize_contributor_reply(draft, multi_pr=False)
     if not cleaned:
         return None, "empty draft"
@@ -639,21 +647,57 @@ def _try_use_model_draft(draft: str, reply: dict) -> tuple[str | None, str]:
     return None, problem
 
 
+def _try_repair_model_draft(draft: str, reply: dict, initial_problem: str) -> str | None:
+    """Deterministically drop only sentence(s) containing flagged phrases and re-validate."""
+    from aria.pr_review.reviews import (
+        _has_substantive_draft_content,
+        drop_sentences_with_phrases,
+        extract_flagged_phrases,
+        sanitize_contributor_reply,
+    )
+
+    raw_current = draft
+    current = sanitize_contributor_reply(draft, multi_pr=False)
+    problem = initial_problem
+    for _ in range(3):
+        phrases = extract_flagged_phrases(problem)
+        if not phrases:
+            return None
+        if any("**" in p for p in phrases):
+            repaired_raw = drop_sentences_with_phrases(raw_current, phrases)
+            repaired_prose = sanitize_contributor_reply(repaired_raw, multi_pr=False)
+            raw_current = repaired_raw
+        else:
+            repaired_prose = drop_sentences_with_phrases(current, phrases)
+        if repaired_prose == current or not _has_substantive_draft_content(repaired_prose):
+            return None
+        current = repaired_prose
+        usable, problem = _try_use_model_draft(current, reply)
+        if usable is not None:
+            return usable
+    return None
+
+
 def render_verdict_reply(reply: dict, *, legacy_bullets=None, draft_fn=None) -> str:
     """Contributor-facing reply sourced from the model's own draft.
 
     - Uses ``reply['reply_text']`` / ``reply['draft']`` when valid (appending any
       dropped finding rather than discarding the model's reply).
     - If missing or unusable and ``draft_fn`` is provided, drafts and retries once.
-    - Only if drafting is unavailable or both attempts fail does it return the
-      minimal neutral fallback (never any old canned wording).
+    - Before falling back to the minimal neutral reply, attempts a deterministic
+      repair that drops only the sentence(s) containing the flagged phrase(s) and
+      re-validates.
+    - Only if drafting is unavailable or both attempts and repair fail does it return
+      the minimal neutral fallback (never any old canned wording).
     """
     raw_draft = str(reply.get("reply_text") or reply.get("draft") or "").strip()
     last_problem = ""
+    failed_candidates: list[tuple[str, str]] = []
     if raw_draft:
         usable, last_problem = _try_use_model_draft(raw_draft, reply)
         if usable is not None:
             return usable
+        failed_candidates.append((raw_draft, last_problem))
 
     if draft_fn is not None:
         attempts = 1 if raw_draft else 2
@@ -666,8 +710,28 @@ def render_verdict_reply(reply: dict, *, legacy_bullets=None, draft_fn=None) -> 
                 usable, last_problem = _try_use_model_draft(generated, reply)
                 if usable is not None:
                     return usable
+                failed_candidates.append((generated, last_problem))
             else:
                 last_problem = "empty draft"
+
+    for failed_draft, failed_problem in reversed(failed_candidates):
+        repaired = _try_repair_model_draft(failed_draft, reply, failed_problem)
+        if repaired is not None:
+            logging.info(
+                "Repaired model draft for #%s by dropping flagged sentence(s) (%s)",
+                reply.get("number") or "?",
+                failed_problem,
+            )
+            return repaired
+
+    if failed_candidates:
+        logging.warning(
+            "Replacing model draft (%d chars, verdict=%s, pr=#%s) with minimal neutral fallback (%s)",
+            len(failed_candidates[-1][0]),
+            str(reply.get("verdict") or ""),
+            reply.get("number") or "?",
+            last_problem,
+        )
 
     return render_minimal_neutral_reply(reply)
 
@@ -688,14 +752,19 @@ def reply_matches_verdict(
         _MERGE_CONFLICT_CLAIM_RE,
         _MERGED_CLOSED_MISSTATE_RE,
         _NEEDS_WORK_PRAISE_RE,
+        _extract_matched_phrases,
         _extract_md_path_from_bullet,
+        _format_problem_with_phrases,
         check_contributor_prose_rules,
         normalize_verdict,
     )
 
     body = text or ""
-    if mentions_review_limits(body):
-        return False, "talks about review limits or hands files to a maintainer"
+    limit_matches = _extract_matched_phrases(_REVIEW_LIMIT_LANGUAGE_RE, body)
+    if limit_matches:
+        return False, _format_problem_with_phrases(
+            "talks about review limits or hands files to a maintainer", limit_matches,
+        )
     verdict = normalize_verdict(reply.get("verdict")) or ""
     code_verdict = normalize_verdict(reply.get("code_verdict")) or ""
     incomplete = bool(reply.get("review_incomplete")) or str(reply.get("verdict") or "").strip().lower() == "incomplete"
@@ -720,13 +789,22 @@ def reply_matches_verdict(
     if approved:
         pass
     elif looks_good_with_status or code_clean_gate_only:
-        if _FULL_APPROVAL_RE.search(body):
-            return False, "full approval tone when CI/bot gates are still blocking"
+        full_approval_matches = _extract_matched_phrases(_FULL_APPROVAL_RE, body)
+        if full_approval_matches:
+            return False, _format_problem_with_phrases(
+                "full approval tone when CI/bot gates are still blocking", full_approval_matches,
+            )
     else:
-        if APPROVAL_PHRASES_RE.search(body):
-            return False, "approval tone on a non-approved verdict"
-        if _NEEDS_WORK_PRAISE_RE.search(body):
-            return False, "includes praise next to a needs-work verdict"
+        approval_matches = _extract_matched_phrases(APPROVAL_PHRASES_RE, body)
+        if approval_matches:
+            return False, _format_problem_with_phrases(
+                "approval tone on a non-approved verdict", approval_matches,
+            )
+        praise_matches = _extract_matched_phrases(_NEEDS_WORK_PRAISE_RE, body)
+        if praise_matches:
+            return False, _format_problem_with_phrases(
+                "includes praise next to a needs-work verdict", praise_matches,
+            )
         if (
             verdict in {VERDICT_NEEDS_WORK, VERDICT_BELOW_STANDARDS}
             and not incomplete
@@ -745,12 +823,23 @@ def reply_matches_verdict(
 
     if merged and not re.search(r"(?i)\b(?:merged|follow[- ]?up)\b", body):
         return False, "dropped merged status note"
-    if merged and _MERGED_CLOSED_MISSTATE_RE.search(body):
-        return False, "describes an already-merged PR as closed"
-    if merged and _MERGE_CONFLICT_CLAIM_RE.search(body):
-        return False, "claims merge conflicts on an already-merged PR"
-    if closed and not merged and _MERGE_CONFLICT_CLAIM_RE.search(body):
-        return False, "claims merge conflicts on a closed PR"
+    if merged:
+        misstate_matches = _extract_matched_phrases(_MERGED_CLOSED_MISSTATE_RE, body)
+        if misstate_matches:
+            return False, _format_problem_with_phrases(
+                "describes an already-merged PR as closed", misstate_matches,
+            )
+        conflict_matches = _extract_matched_phrases(_MERGE_CONFLICT_CLAIM_RE, body)
+        if conflict_matches:
+            return False, _format_problem_with_phrases(
+                "claims merge conflicts on an already-merged PR", conflict_matches,
+            )
+    if closed and not merged:
+        conflict_matches = _extract_matched_phrases(_MERGE_CONFLICT_CLAIM_RE, body)
+        if conflict_matches:
+            return False, _format_problem_with_phrases(
+                "claims merge conflicts on a closed PR", conflict_matches,
+            )
     if closed and not re.search(r"(?i)\bclosed\b", body):
         return False, "dropped closed status note"
     if is_draft and not merged and not closed and not reply.get("findings") and not reply.get("other_bullets") and not re.search(r"(?i)\bdraft\b", body):
@@ -794,8 +883,11 @@ def reply_matches_verdict(
             continue
         md_path = _extract_md_path_from_bullet(str(other_bullet or ""))
         if md_path and md_path != ".md":
-            if _HARSH_MD_RE.search(body):
-                return False, f"harsh wording on .md house rule for {md_path}"
+            harsh_matches = _extract_matched_phrases(_HARSH_MD_RE, body)
+            if harsh_matches:
+                return False, _format_problem_with_phrases(
+                    f"harsh wording on .md house rule for {md_path}", harsh_matches,
+                )
             filename = md_path.rsplit("/", 1)[-1]
             if md_path not in body and filename not in body:
                 return False, f"dropped .md house-rule finding for {md_path}"

@@ -5,6 +5,7 @@ Nothing here approves, merges, or comments on GitHub.
 """
 
 import json
+import logging
 import os
 import re
 from collections.abc import Iterable
@@ -2633,13 +2634,20 @@ BANNED_STOCK_PHRASES_GUIDANCE = (
     "'It's still a draft, so let me know when it's ready for a full review.'."
 )
 
-_GENUINE_THANK_YOU_RE = re.compile(r"(?i)\b(?:thank\s+you|thanks|appreciate(?:d)?|grateful|cheers\s+for)\b")
+_GENUINE_THANK_YOU_RE = re.compile(
+    r"(?i)(?<!\bno\s)\b(?:thank\s+you|thanks|appreciate(?:d)?|grateful|cheers\s+for)\b"
+)
+_BOLD_VERDICT_LABEL_RE = re.compile(r"(?i)\*\*\s*(?:needs\s+work|rejected)\s*:?\s*\*\*")
 _FORBIDDEN_VERDICT_OR_TAG_RE = re.compile(
-    r"(?i)(?:"
+    r"(?im)(?:"
     r"doesn['\u2019]?t\s+meet\s+(?:our\s+)?standards"
-    r"|\bneeds\s+work\b"
-    r"|\brejected\b"
-    r"|\[(?:blocker|bug|suggestion|nit)\]"
+    r"|\*{0,2}\b(?:review\s+|final\s+)?verdict\b\*{0,2}\s*[:\-\u2014\u2013]\s*\*{0,2}"
+    r"(?:needs\s+work|rejected|below\s+standards|looks\s+good|approved|doesn['\u2019]?t\s+meet\s+(?:our\s+)?standards)\b\*{0,2}"
+    r"|\b(?:(?:this|the)\s+(?:pr|pull\s+request)|pr(?:\s+#?\d+)?)\s+(?:is|has\s+been|will\s+be)\s+rejected\b"
+    r"|\*\*\s*(?:needs\s+work|rejected)\s*:?\s*\*\*"
+    r"|(?:^|[.!?\n]\s*)(?:[-*•]\s*)?(?:needs\s+work|rejected)\s*(?:[:\-\u2014\u2013]|[.!](?=\s|$)|(?=\s*(?:\n|$)))"
+    r"|(?:(?<!\w)#\d+|\bpr\s*#?\d+)\*{0,2}\s*[:\-\u2014\u2013]\s*(?:needs\s+work|rejected)\b"
+    r"|\[(?:blocker|bug|suggestion|nit|needs\s+work|rejected)\]"
     r")"
 )
 _FORBIDDEN_BOT_SPEAK_RE = re.compile(
@@ -2769,6 +2777,145 @@ def sanitize_contributor_reply(text: str, *, multi_pr: bool = False) -> str:
     return result
 
 
+_PROBLEM_MATCHED_RE = re.compile(r"\(matched:\s*(.+)\)\s*$")
+_GENERIC_THANK_YOU_OPENING_RE = re.compile(
+    r"(?i)^\s*(?:big\s+|many\s+|much\s+)?"
+    r"(?:thank\s+you|thanks|appreciate(?:\s+you)?|grateful|cheers)"
+    r"(?:\s+(?:so\s+much|a\s+lot))?"
+    r"(?:\s+for\s+(?:the\s+|this\s+|opening\s+(?:the\s+|this\s+)?|putting\s+(?:the\s+|this\s+)?(?:together\s+)?)?"
+    r"(?:pr|pull\s+request|patch|contribution|update|change))?"
+    r"[!.,:\s]*"
+)
+
+
+def _extract_matched_phrases(pattern: re.Pattern[str], text: str, *, limit: int = 3) -> list[str]:
+    """Return deduplicated matched substrings, trimmed of leading sentence boundary punctuation."""
+    phrases: list[str] = []
+    seen: set[str] = set()
+    for match in pattern.finditer(text or ""):
+        raw = match.group(0).strip()
+        cleaned = re.sub(r"^[.!?;,\s]+", "", raw).strip() or raw
+        key = cleaned.lower()
+        if cleaned and key not in seen:
+            seen.add(key)
+            phrases.append(cleaned)
+            if len(phrases) >= limit:
+                break
+    return phrases
+
+
+def _format_problem_with_phrases(reason: str, phrases: list[str]) -> str:
+    if not phrases:
+        return reason
+    quoted = ", ".join(json.dumps(p, ensure_ascii=False) for p in phrases)
+    return f"{reason} (matched: {quoted})"
+
+
+def extract_flagged_phrases(problem: str) -> list[str]:
+    """Extract exact flagged phrase(s) from a validation problem string."""
+    match = _PROBLEM_MATCHED_RE.search(problem or "")
+    if not match:
+        return []
+    inner = match.group(1).strip()
+    try:
+        parsed = json.loads(f"[{inner}]")
+        if isinstance(parsed, list):
+            return [str(p) for p in parsed if isinstance(p, str) and p.strip()]
+    except ValueError:
+        pass
+    return [m.group(1) for m in re.finditer(r'"([^"]+)"', inner) if m.group(1).strip()]
+
+
+def _split_line_sentences(line: str) -> list[str]:
+    """Split a single prose line into sentences without breaking code spans, links, or filenames."""
+    if not line:
+        return []
+    sentences: list[str] = []
+    start = 0
+    n = len(line)
+    in_backtick = False
+    paren_depth = 0
+    bracket_depth = 0
+    i = 0
+    while i < n:
+        ch = line[i]
+        if ch == "`":
+            in_backtick = not in_backtick
+            i += 1
+            continue
+        if not in_backtick:
+            if ch == "[":
+                bracket_depth += 1
+            elif ch == "]" and bracket_depth > 0:
+                bracket_depth -= 1
+            elif ch == "(":
+                paren_depth += 1
+            elif ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+            elif ch in ".!?" and bracket_depth == 0 and paren_depth == 0:
+                end_punct = i
+                while end_punct + 1 < n and line[end_punct + 1] in ".!?":
+                    end_punct += 1
+                while end_punct + 1 < n and line[end_punct + 1] in "\"')":
+                    end_punct += 1
+                next_pos = end_punct + 1
+                if next_pos < n and line[next_pos].isspace():
+                    prefix = line[max(start, i - 4) : i + 1].lower()
+                    if not prefix.endswith(("e.g.", "i.e.", "etc.", "vs.")):
+                        ws_end = next_pos
+                        while ws_end < n and line[ws_end].isspace():
+                            ws_end += 1
+                        seg = line[start : end_punct + 1].strip()
+                        if seg:
+                            sentences.append(seg)
+                        start = ws_end
+                        i = ws_end
+                        continue
+                i = end_punct + 1
+                continue
+        i += 1
+    tail = line[start:].strip()
+    if tail:
+        sentences.append(tail)
+    return sentences
+
+
+def drop_sentences_with_phrases(text: str, phrases: Iterable[str]) -> str:
+    """Drop only the sentence(s) containing any flagged phrase, preserving surrounding paragraphs/bullets."""
+    needles = [str(p).strip().lower() for p in (phrases or ()) if str(p or "").strip()]
+    if not text or not needles:
+        return (text or "").strip()
+
+    out_lines: list[str] = []
+    for raw_line in text.split("\n"):
+        if not raw_line.strip():
+            if out_lines and out_lines[-1] != "":
+                out_lines.append("")
+            continue
+        bullet_match = re.match(r"^(\s*[-*•]\s+)(.*)$", raw_line)
+        prefix = bullet_match.group(1) if bullet_match else ""
+        content = bullet_match.group(2) if bullet_match else raw_line
+        sentences = _split_line_sentences(content)
+        kept = [s for s in sentences if not any(needle in s.lower() for needle in needles)]
+        if not kept:
+            continue
+        out_lines.append(f"{prefix}{' '.join(kept)}" if prefix else " ".join(kept))
+
+    result = "\n".join(out_lines).strip()
+    return re.sub(r"\n{3,}", "\n\n", result)
+
+
+def _has_substantive_draft_content(text: str) -> bool:
+    """True when a repaired draft retains meaningful review content beyond a bare thank-you."""
+    cleaned = (text or "").strip()
+    if len(cleaned) < 40:
+        return False
+    without_greeting = _GENERIC_THANK_YOU_OPENING_RE.sub("", cleaned, count=1).strip()
+    words = re.findall(r"[A-Za-z0-9_]+", without_greeting)
+    alnum_chars = sum(len(w) for w in words)
+    return len(words) >= 5 and alnum_chars >= 25
+
+
 def check_contributor_prose_rules(
     text: str,
     *,
@@ -2780,20 +2927,27 @@ def check_contributor_prose_rules(
     body = (text or "").strip()
     if not body:
         return False, "empty reply"
-    if contains_banned_stock_phrase(body):
-        return False, "uses banned stock phrasing"
+    banned = _extract_matched_phrases(BANNED_STOCK_PHRASES_RE, body)
+    if banned:
+        return False, _format_problem_with_phrases("uses banned stock phrasing", banned)
     if check_thank_you and not has_genuine_thank_you(body):
         return False, "missing genuine thank-you opening"
-    if _FORBIDDEN_VERDICT_OR_TAG_RE.search(body):
-        return False, "contains verdict label or severity tag"
-    if _FORBIDDEN_BOT_SPEAK_RE.search(body):
-        return False, "contains bot-speak"
-    if _INTERNAL_STATUS_TEXT_RE.search(body):
-        return False, "contains internal status or tool-failure line"
-    if not allow_partial_disclosure and _UNVERIFIED_CHECK_LEAK_RE.search(body):
-        return False, "leaks unverified check caveat"
-    if _CI_APPROVAL_PROMISE_RE.search(body):
-        return False, "promises to approve CI workflows"
+    verdict_tags = _extract_matched_phrases(_FORBIDDEN_VERDICT_OR_TAG_RE, body)
+    if verdict_tags:
+        return False, _format_problem_with_phrases("contains verdict label or severity tag", verdict_tags)
+    bot_speak = _extract_matched_phrases(_FORBIDDEN_BOT_SPEAK_RE, body)
+    if bot_speak:
+        return False, _format_problem_with_phrases("contains bot-speak", bot_speak)
+    internal_status = _extract_matched_phrases(_INTERNAL_STATUS_TEXT_RE, body)
+    if internal_status:
+        return False, _format_problem_with_phrases("contains internal status or tool-failure line", internal_status)
+    if not allow_partial_disclosure:
+        unverified = _extract_matched_phrases(_UNVERIFIED_CHECK_LEAK_RE, body)
+        if unverified:
+            return False, _format_problem_with_phrases("leaks unverified check caveat", unverified)
+    ci_promise = _extract_matched_phrases(_CI_APPROVAL_PROMISE_RE, body)
+    if ci_promise:
+        return False, _format_problem_with_phrases("promises to approve CI workflows", ci_promise)
     if not multi_pr and "**" in body:
         return False, "stray bold markdown in single-PR reply"
     if multi_pr:
@@ -2950,12 +3104,18 @@ def mentions_non_code_status_commentary(
         prose_lines.append(line)
     prose = "\n".join(prose_lines)
 
-    if not allow_ci and _DRAFT_CI_STATUS_RE.search(prose):
-        return True, "mentions non-code CI/workflow status"
-    if not allow_conflict and _DRAFT_CONFLICT_STATUS_RE.search(prose):
-        return True, "mentions non-code merge-conflict/rebase status"
-    if not allow_bot and _DRAFT_BOT_STATUS_RE.search(prose):
-        return True, "mentions non-code bot-review status"
+    if not allow_ci:
+        ci_matches = _extract_matched_phrases(_DRAFT_CI_STATUS_RE, prose)
+        if ci_matches:
+            return True, _format_problem_with_phrases("mentions non-code CI/workflow status", ci_matches)
+    if not allow_conflict:
+        conflict_matches = _extract_matched_phrases(_DRAFT_CONFLICT_STATUS_RE, prose)
+        if conflict_matches:
+            return True, _format_problem_with_phrases("mentions non-code merge-conflict/rebase status", conflict_matches)
+    if not allow_bot:
+        bot_matches = _extract_matched_phrases(_DRAFT_BOT_STATUS_RE, prose)
+        if bot_matches:
+            return True, _format_problem_with_phrases("mentions non-code bot-review status", bot_matches)
     return False, ""
 
 
@@ -3071,35 +3231,57 @@ def _validate_review_draft(
     is_staff_author: bool = False,
 ) -> tuple[str | None, str]:
     """Sanitize, append dropped findings, and validate a model-drafted review reply."""
-    from aria.pr_review.citations import APPROVAL_PHRASES_RE, _FULL_APPROVAL_RE, mentions_review_limits
+    from aria.pr_review.citations import (
+        APPROVAL_PHRASES_RE,
+        _FULL_APPROVAL_RE,
+        _REVIEW_LIMIT_LANGUAGE_RE,
+    )
 
+    bold_labels = _extract_matched_phrases(_BOLD_VERDICT_LABEL_RE, draft)
+    if bold_labels:
+        return None, _format_problem_with_phrases("contains verdict label or severity tag", bold_labels)
     cleaned = sanitize_contributor_reply(draft, multi_pr=False)
     if not cleaned:
         return None, "empty draft"
     repaired = _append_missing_review_bullets(
         cleaned, other_bullets, md_paths, is_staff_author=is_staff_author,
     )
-    if mentions_review_limits(repaired):
-        return None, "talks about review limits or hands files to a maintainer"
+    limit_matches = _extract_matched_phrases(_REVIEW_LIMIT_LANGUAGE_RE, repaired)
+    if limit_matches:
+        return None, _format_problem_with_phrases(
+            "talks about review limits or hands files to a maintainer", limit_matches,
+        )
     ok, problem = check_contributor_prose_rules(repaired, multi_pr=False, check_thank_you=True)
     if not ok:
         return None, problem
-    if md_paths and not is_staff_author and _HARSH_MD_RE.search(repaired):
-        return None, "harsh wording on .md house rule"
-    if is_non_approved and APPROVAL_PHRASES_RE.search(repaired):
-        return None, "approval tone on a non-approved verdict"
-    if is_non_approved and _NEEDS_WORK_PRAISE_RE.search(repaired):
-        return None, "includes praise next to a needs-work verdict"
-    if not is_non_approved and has_status_notes and _FULL_APPROVAL_RE.search(repaired):
-        return None, "full approval tone while status notes remain"
+    if md_paths and not is_staff_author:
+        harsh_matches = _extract_matched_phrases(_HARSH_MD_RE, repaired)
+        if harsh_matches:
+            return None, _format_problem_with_phrases("harsh wording on .md house rule", harsh_matches)
+    if is_non_approved:
+        approval_matches = _extract_matched_phrases(APPROVAL_PHRASES_RE, repaired)
+        if approval_matches:
+            return None, _format_problem_with_phrases("approval tone on a non-approved verdict", approval_matches)
+        praise_matches = _extract_matched_phrases(_NEEDS_WORK_PRAISE_RE, repaired)
+        if praise_matches:
+            return None, _format_problem_with_phrases("includes praise next to a needs-work verdict", praise_matches)
+    if not is_non_approved and has_status_notes:
+        full_approval_matches = _extract_matched_phrases(_FULL_APPROVAL_RE, repaired)
+        if full_approval_matches:
+            return None, _format_problem_with_phrases("full approval tone while status notes remain", full_approval_matches)
     if merged and not re.search(r"(?i)\b(?:merged|follow[- ]?up)\b", repaired):
         return None, "dropped merged status note"
-    if merged and _MERGED_CLOSED_MISSTATE_RE.search(repaired):
-        return None, "describes an already-merged PR as closed"
-    if merged and _MERGE_CONFLICT_CLAIM_RE.search(repaired):
-        return None, "claims merge conflicts on an already-merged PR"
-    if closed and not merged and _MERGE_CONFLICT_CLAIM_RE.search(repaired):
-        return None, "claims merge conflicts on a closed PR"
+    if merged:
+        misstate_matches = _extract_matched_phrases(_MERGED_CLOSED_MISSTATE_RE, repaired)
+        if misstate_matches:
+            return None, _format_problem_with_phrases("describes an already-merged PR as closed", misstate_matches)
+        conflict_matches = _extract_matched_phrases(_MERGE_CONFLICT_CLAIM_RE, repaired)
+        if conflict_matches:
+            return None, _format_problem_with_phrases("claims merge conflicts on an already-merged PR", conflict_matches)
+    if closed and not merged:
+        conflict_matches = _extract_matched_phrases(_MERGE_CONFLICT_CLAIM_RE, repaired)
+        if conflict_matches:
+            return None, _format_problem_with_phrases("claims merge conflicts on a closed PR", conflict_matches)
     if closed and not re.search(r"(?i)\bclosed\b", repaired):
         return None, "dropped closed status note"
     if is_draft_pr and not other_bullets and not md_paths and not re.search(r"(?i)\bdraft\b", repaired):
@@ -3188,6 +3370,7 @@ def render_review(
 
     candidate = (draft or "").strip()
     last_problem = ""
+    failed_candidates: list[tuple[str, str]] = []
     if candidate:
         validated, last_problem = _validate_review_draft(
             candidate,
@@ -3202,6 +3385,7 @@ def render_review(
         )
         if validated is not None:
             return validated
+        failed_candidates.append((candidate, last_problem))
 
     if draft_fn is not None:
         context = {
@@ -3232,8 +3416,48 @@ def render_review(
                 )
                 if validated is not None:
                     return validated
+                failed_candidates.append((generated, last_problem))
             else:
                 last_problem = "empty draft"
+
+    for failed_draft, failed_problem in reversed(failed_candidates):
+        problem = failed_problem
+        raw_current = failed_draft
+        current = sanitize_contributor_reply(failed_draft, multi_pr=False)
+        for _ in range(3):
+            phrases = extract_flagged_phrases(problem)
+            if not phrases:
+                break
+            if any("**" in p for p in phrases):
+                repaired_raw = drop_sentences_with_phrases(raw_current, phrases)
+                repaired_prose = sanitize_contributor_reply(repaired_raw, multi_pr=False)
+                raw_current = repaired_raw
+            else:
+                repaired_prose = drop_sentences_with_phrases(current, phrases)
+            if repaired_prose == current or not _has_substantive_draft_content(repaired_prose):
+                break
+            current = repaired_prose
+            validated, problem = _validate_review_draft(
+                current,
+                is_non_approved=is_non_approved,
+                other_bullets=other_bullets,
+                md_paths=md_paths,
+                merged=merged,
+                closed=closed,
+                is_draft_pr=is_draft_pr,
+                has_status_notes=bool(clean_status_notes),
+                is_staff_author=is_staff_author,
+            )
+            if validated is not None:
+                return validated
+
+    if failed_candidates:
+        logging.warning(
+            "Replacing model draft (%d chars, verdict=%s) with minimal neutral fallback (%s)",
+            len(failed_candidates[-1][0]),
+            norm_verdict or verdict,
+            last_problem,
+        )
 
     # Minimal neutral last-resort fallback (never uses old canned wording).
     praise_prefix = f" {praise_note}" if praise_note else ""

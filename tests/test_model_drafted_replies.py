@@ -13,8 +13,9 @@ from unittest import mock
 
 from aria.core.config import Config
 from aria.core.store import Store
-from aria.pr_review import citations, review_agent, review_planner
+from aria.pr_review import citations, review_agent, review_job, review_planner
 from aria.pr_review.citations import (
+    _try_use_model_draft,
     append_missing_findings,
     ensure_finding_links,
     pr_diff_link,
@@ -34,6 +35,8 @@ from aria.pr_review.reviews import (
     VERDICT_NEEDS_WORK,
     check_contributor_prose_rules,
     contains_banned_stock_phrase,
+    drop_sentences_with_phrases,
+    extract_flagged_phrases,
     has_genuine_thank_you,
     render_review,
     sanitize_contributor_reply,
@@ -751,6 +754,323 @@ class PromptAndRemovalRegressionTests(unittest.TestCase):
             self.assertIn("Happy to take another look once these are in!", prompt)
             self.assertIn("Everything looks good on my end, happy to pass this along to a maintainer.", prompt)
             self.assertIn("natural", prompt.lower())
+
+
+class ValidatorFalsePositiveAndRepairRegressionTests(unittest.TestCase):
+    def test_exact_59072_technical_prose_passes_validation_and_compose_instead_of_fallback(self) -> None:
+        """Exact #59072 scenario: looks-good reply saying a bad threshold gets rejected on write."""
+        full_review = (
+            "Thanks for putting this safeguard validation PR together! I checked `safeguards.py`, "
+            "`_types.py`, and `proxy_server.py` and the validation flow looks solid.\n\n"
+            "When `/config/field/update` receives an out-of-range safeguard value, a bad threshold "
+            "gets rejected on write before anything is persisted to the store. Malformed requests "
+            "get rejected cleanly with a 400 error, and rejected payloads never mutate the cached "
+            "proxy config. Even if some surrounding schema ergonomics still need work upstream in "
+            "the SDK (this needs work upstream in the SDK), the proxy-side bounds checking in "
+            "`safeguards.py`, `_types.py`, and `proxy_server.py` handles every boundary cleanly "
+            "and looks good to move forward."
+        )
+        reply = {
+            "repository": REPO,
+            "number": 59072,
+            "verdict": VERDICT_LOOKS_GOOD,
+            "code_verdict": VERDICT_LOOKS_GOOD,
+            "findings": [],
+            "checked": [
+                "litellm/proxy/safeguards.py",
+                "litellm/proxy/_types.py",
+                "litellm/proxy/proxy_server.py",
+            ],
+            "reply_text": full_review,
+        }
+
+        ok, problem = check_contributor_prose_rules(full_review)
+        self.assertTrue(ok, problem)
+        ok_reply, problem_reply = reply_matches_verdict(full_review, reply)
+        self.assertTrue(ok_reply, problem_reply)
+
+        rendered = render_verdict_reply(reply)
+        self.assertIn("a bad threshold gets rejected on write", rendered)
+        self.assertNotEqual(rendered, render_minimal_neutral_reply(reply))
+
+        # Non-empty specific_asks forces compose_consolidated_review to run instead of shortcutting.
+        outcome = PRReviewOutcome(
+            number=59072,
+            status="reviewed",
+            verdict=VERDICT_LOOKS_GOOD,
+            ready=False,
+            reply=reply,
+        )
+        plan = replace(
+            _single_plan(59072),
+            specific_asks=("check threshold validation on /config/field/update",),
+            raw_text="please review #59072 and check threshold validation",
+            user_id="12345",
+        )
+        with mock.patch.dict(os.environ, NO_KEYS):
+            composed = compose_consolidated_review(
+                SimpleNamespace(github_repository=REPO),
+                plan,
+                [outcome],
+                complete_fn=lambda *_a, **_k: full_review,
+            )
+        self.assertTrue(composed.self_check_passed)
+        self.assertTrue(composed.rewritten)
+        self.assertIn("a bad threshold gets rejected on write", composed.text)
+        self.assertNotEqual(composed.text, render_minimal_neutral_reply(reply))
+
+    def test_ordinary_technical_prose_variants_pass_validator(self) -> None:
+        prose_samples = (
+            "Thanks for the PR! Invalid thresholds are rejected on write before hitting Postgres.",
+            "Thanks for the PR! Unauthenticated requests get rejected with HTTP 401.",
+            "Thanks for the PR! Rejected requests are recorded in the audit log without leaking keys.",
+            "Thanks for the PR! Promise.allSettled collects rejected promises cleanly.",
+            "Thanks for the PR! This needs work upstream in the SDK, though the proxy guard here looks clean.",
+        )
+        for sample in prose_samples:
+            ok, problem = check_contributor_prose_rules(sample)
+            self.assertTrue(ok, f"False positive on {sample!r}: {problem}")
+
+    def test_real_verdict_labels_and_severity_tags_still_rejected_with_exact_phrase(self) -> None:
+        cases = (
+            ("Thanks for the PR! Verdict: rejected.", "Verdict: rejected"),
+            ("Thanks for the PR! Verdict: needs work on litellm/a.py:4.", "Verdict: needs work"),
+            ("Thanks for the PR! This PR is rejected.", "This PR is rejected"),
+            ("Thanks for the PR! The pull request is rejected.", "The pull request is rejected"),
+            ("Thanks for the PR! PR #59072 is rejected.", "PR #59072 is rejected"),
+            ("Thanks for the PR! **Needs work** on litellm/a.py:4.", "**Needs work**"),
+            ("Thanks for the PR! **Rejected**", "**Rejected**"),
+            ("Thanks for the PR!\n\nNeeds work: guard None in litellm/a.py:4.", "Needs work:"),
+            ("Thanks for the PR! Needs work: guard None in litellm/a.py:4.", "Needs work:"),
+            ("Thanks for the PR!\n\nNeeds work\n\n- litellm/a.py:4: guard None.", "Needs work"),
+            ("Thanks for the PR! - [nit] rename helper in litellm/a.py:4.", "[nit]"),
+            ("Thanks for the PR! - [blocker] litellm/a.py:4: guard None.", "[blocker]"),
+            ("Thanks for the PR! This doesn't meet our standards right now.", "doesn't meet our standards"),
+        )
+        for sample, expected_phrase in cases:
+            ok, problem = check_contributor_prose_rules(sample)
+            self.assertFalse(ok, f"Should have rejected: {sample!r}")
+            self.assertIn("verdict label", problem)
+            self.assertIn(expected_phrase, problem)
+            extracted = extract_flagged_phrases(problem)
+            self.assertTrue(
+                any(expected_phrase.lower() in p.lower() for p in extracted),
+                f"Expected {expected_phrase!r} in {extracted!r} (problem={problem!r})",
+            )
+
+        # Bold verdict label must still be caught by _try_use_model_draft before ** is stripped.
+        reply = {"verdict": VERDICT_LOOKS_GOOD, "code_verdict": VERDICT_LOOKS_GOOD, "findings": []}
+        usable, problem = _try_use_model_draft("Thanks for the PR! **Needs work** on litellm/a.py:4.", reply)
+        self.assertIsNone(usable)
+        self.assertIn("**Needs work**", problem)
+
+    def test_retry_feedback_names_exact_offending_phrase_and_instructs_rephrase(self) -> None:
+        reply = {
+            "repository": REPO,
+            "number": 59072,
+            "verdict": VERDICT_LOOKS_GOOD,
+            "code_verdict": VERDICT_LOOKS_GOOD,
+            "findings": [],
+        }
+        outcome = PRReviewOutcome(
+            number=59072,
+            status="reviewed",
+            verdict=VERDICT_LOOKS_GOOD,
+            ready=True,
+            reply=reply,
+        )
+        seen_messages: list[list[dict]] = []
+
+        def retry_after_phrase_hint(_model, messages, **_kw) -> str:
+            seen_messages.append(messages)
+            if len(seen_messages) == 1:
+                return (
+                    "Thanks for the PR! I checked safeguards.py and the threshold bounds look clean. "
+                    "Verdict: rejected."
+                )
+            return (
+                "Thanks for the PR! I checked safeguards.py and the threshold bounds look clean; "
+                "a bad threshold gets rejected on write before hitting the database."
+            )
+
+        with mock.patch.dict(os.environ, NO_KEYS):
+            composed = compose_consolidated_review(
+                SimpleNamespace(github_repository=REPO),
+                _single_plan(59072),
+                [outcome],
+                complete_fn=retry_after_phrase_hint,
+            )
+        self.assertEqual(len(seen_messages), 2)
+        retry_user_prompt = seen_messages[1][-1]["content"]
+        self.assertIn("Verdict: rejected", retry_user_prompt)
+        self.assertIn("rephrase", retry_user_prompt.lower())
+        self.assertTrue(composed.self_check_passed)
+        self.assertIn("a bad threshold gets rejected on write", composed.text)
+
+        # submit_verdict bounce note also names the exact offending phrase and instructs rephrasing.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = Store(Path(tmpdir) / "state.db")
+            self.addCleanup(store.close)
+            ctx = ReviewContext(
+                config=_cfg(os.path.join(tmpdir, "state.db")),
+                store=store,
+                number=59072,
+                thread_id="901",
+                post_to_discord=True,
+                strict_rubric_verifier=False,
+            )
+            ctx.snapshot = _snapshot(number=59072)
+            ctx.files = []
+            bounced = json.loads(tool_submit_verdict(ctx, {
+                "verdict": VERDICT_LOOKS_GOOD,
+                "findings": [],
+                "reply_text": "Thanks for the PR! Clean safeguard update. [nit] Consider renaming helper.",
+            }))
+            self.assertTrue(bounced.get("resubmit_required"))
+            self.assertIn("[nit]", bounced.get("draft_problem", ""))
+            self.assertIn("[nit]", bounced.get("note", ""))
+            self.assertIn("rephrase", bounced.get("note", "").lower())
+
+    def test_deterministic_sentence_drop_repair_salvages_draft_in_render_and_compose(self) -> None:
+        # 1. Direct sentence-drop helper preserves code filenames and surrounding sentences.
+        original = (
+            "Thanks for the PR! I checked `safeguards.py`, `_types.py`, and `proxy_server.py` "
+            "and a bad threshold gets rejected on write cleanly. Verdict: looks good. "
+            "All edge cases around zero and negative limits are covered."
+        )
+        dropped = drop_sentences_with_phrases(original, ["Verdict: looks good"])
+        self.assertNotIn("Verdict: looks good", dropped)
+        self.assertIn("`safeguards.py`, `_types.py`, and `proxy_server.py`", dropped)
+        self.assertIn("a bad threshold gets rejected on write cleanly.", dropped)
+        self.assertIn("All edge cases around zero and negative limits are covered.", dropped)
+
+        # 2. render_verdict_reply repairs a rich draft with one stray verdict-label sentence instead of fallback.
+        reply = {
+            "repository": REPO,
+            "number": 59072,
+            "verdict": VERDICT_LOOKS_GOOD,
+            "code_verdict": VERDICT_LOOKS_GOOD,
+            "findings": [],
+            "checked": [
+                "litellm/proxy/safeguards.py",
+                "litellm/proxy/_types.py",
+                "litellm/proxy/proxy_server.py",
+            ],
+            "reply_text": original,
+        }
+        rendered = render_verdict_reply(reply)
+        self.assertNotEqual(rendered, render_minimal_neutral_reply(reply))
+        self.assertNotIn("Verdict: looks good", rendered)
+        self.assertIn("a bad threshold gets rejected on write cleanly.", rendered)
+        self.assertIn("All edge cases around zero and negative limits are covered.", rendered)
+
+        # 3. compose_consolidated_review repairs after retry also repeats the flagged sentence.
+        outcome = PRReviewOutcome(
+            number=59072,
+            status="reviewed",
+            verdict=VERDICT_LOOKS_GOOD,
+            ready=False,
+            reply={**reply, "reply_text": ""},
+        )
+        plan = replace(
+            _single_plan(59072),
+            specific_asks=("verify threshold validation",),
+            raw_text="review #59072",
+            user_id="12345",
+        )
+        attempts = {"n": 0}
+
+        def repeats_stray_label(*_a, **_k) -> str:
+            attempts["n"] += 1
+            return original
+
+        with mock.patch.dict(os.environ, NO_KEYS):
+            composed = compose_consolidated_review(
+                SimpleNamespace(github_repository=REPO),
+                plan,
+                [outcome],
+                complete_fn=repeats_stray_label,
+            )
+        self.assertEqual(attempts["n"], 2)
+        self.assertTrue(composed.self_check_passed)
+        self.assertTrue(composed.rewritten)
+        self.assertNotIn("Verdict: looks good", composed.text)
+        self.assertIn("a bad threshold gets rejected on write cleanly.", composed.text)
+        self.assertNotEqual(composed.text, render_minimal_neutral_reply(reply))
+
+    def test_warning_logged_when_clean_model_draft_replaced_by_minimal_fallback(self) -> None:
+        # Unrepairable looks-good draft (missing genuine thank-you opening, no phrase to drop).
+        reply = {
+            "repository": REPO,
+            "number": 59072,
+            "verdict": VERDICT_LOOKS_GOOD,
+            "code_verdict": VERDICT_LOOKS_GOOD,
+            "findings": [],
+            "checked": ["litellm/proxy/safeguards.py"],
+            "reply_text": "Checked safeguards.py and the threshold validation looks clean.",
+        }
+        with self.assertLogs(level="WARNING") as cm:
+            rendered = render_verdict_reply(reply)
+        self.assertEqual(rendered, render_minimal_neutral_reply(reply))
+        self.assertTrue(
+            any("minimal neutral fallback" in msg and "59072" in msg for msg in cm.output),
+            cm.output,
+        )
+
+    def test_worker_log_reflects_actual_verdict_even_when_not_ready(self) -> None:
+        self.assertEqual(review_job._review_verdict_log_label(VERDICT_LOOKS_GOOD, ready=False), "looks-good")
+        self.assertEqual(review_job._review_verdict_log_label(VERDICT_LOOKS_GOOD, ready=True), "looks-good")
+        self.assertEqual(review_job._review_verdict_log_label(VERDICT_NEEDS_WORK, ready=False), "needs-work")
+        self.assertEqual(review_job._review_verdict_log_label(VERDICT_BELOW_STANDARDS, ready=False), "below-standards")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = Store(Path(tmpdir) / "state.db")
+            self.addCleanup(store.close)
+            cfg = _cfg(os.path.join(tmpdir, "state.db"))
+            fake_result = SimpleNamespace(
+                verdict_posted=True,
+                verdict=VERDICT_LOOKS_GOOD,
+                ready=False,
+                findings=[],
+                bullets=[],
+                posted_ids=[],
+                posted_body="Thanks for the PR! Threshold validation looks good.",
+                reply={"verdict": VERDICT_LOOKS_GOOD, "findings": []},
+                head_sha="abc1234",
+                author_id=42,
+                pr_title="Validate safeguard thresholds",
+                model_used="mock-model",
+                fallback_used=False,
+                escalated=False,
+                exhausted=None,
+                text="",
+                snapshot=None,
+                files=[],
+            )
+            logged: list[tuple] = []
+
+            def capture_decision(event, msg, *args, **kwargs):
+                logged.append((event, msg % args if args else msg, kwargs))
+
+            with (
+                mock.patch.object(review_job, "run_review_session", return_value=fake_result),
+                mock.patch.object(review_job, "fetch_recent_messages", return_value=[]),
+                mock.patch("aria.core.tracing.log_decision", side_effect=capture_decision),
+            ):
+                res = review_job.perform_review(
+                    cfg,
+                    store,
+                    59072,
+                    thread_id_override="1582814063061246128",
+                    source="plan",
+                    post_to_discord=False,
+                )
+            self.assertEqual(res["verdict"], VERDICT_LOOKS_GOOD)
+            self.assertFalse(res["ready"])
+            collected = [m for ev, m, _kw in logged if ev == "review_verdict_collected"]
+            self.assertEqual(len(collected), 1, logged)
+            self.assertIn("Collected a looks-good review for #59072", collected[0])
+            self.assertNotIn("needs-work", collected[0])
 
 
 if __name__ == "__main__":
