@@ -121,8 +121,14 @@ class DashboardLensLogicTests(unittest.TestCase):
         self.assertIn("ServiceName = 'aria-litellm-discord'", daily_sql)
         self.assertIn("gen_ai.cost.total_cost", daily_sql)
         self.assertIn("SpanAttributes['agent.name'] = 'aria-pr-review'", roots_sql)
+        self.assertIn("SpanAttributes['review.cost_usd']", roots_sql)
+        self.assertIn("SpanAttributes['discord.thread_id']", roots_sql)
+        self.assertIn("SpanAttributes['discord.channel_id']", roots_sql)
+        self.assertIn("SpanAttributes['tag.tags']", roots_sql)
+        self.assertIn("SpanAttributes['lens.original_trace_id']", roots_sql)
         self.assertIn("2026-11-06 00:00:00", roots_sql)
         self.assertIn("GROUP BY TraceId", traces_sql)
+        self.assertIn("LIMIT 5000", traces_sql)
 
     def test_aggregate_dashboard_handles_separate_llm_trace_ids(self) -> None:
         daily_rows = [
@@ -247,6 +253,257 @@ class DashboardLensLogicTests(unittest.TestCase):
         self.assertEqual(recent[1]["pr_number"], 54800)
         self.assertIsNone(recent[1]["cost_usd"])
         self.assertEqual(recent[1]["status"], "error")
+
+    def test_is_eval_run_span_detection_variants(self) -> None:
+        self.assertFalse(lens_client.is_eval_run_span({
+            "discord_thread_id": "1406459939375022130",
+            "discord_channel_id": "1123360753068540065",
+            "tags": '["pr:54722","channel:1406459939375022130","mode:review"]',
+            "metadata": '{"channel_id": "1406459939375022130", "pr_numbers": [54722]}',
+            "session_id": "aria-pr-review:BerriAI/litellm#54722:1111",
+        }))
+        self.assertTrue(lens_client.is_eval_run_span({"discord_thread_id": "eval-54147"}))
+        self.assertTrue(lens_client.is_eval_run_span({"discord_channel_id": "eval-channel"}))
+        self.assertTrue(lens_client.is_eval_run_span({"tags": '["pr:54147","channel:eval-54147","mode:review"]'}))
+        self.assertTrue(lens_client.is_eval_run_span({"tags": ["pr:56530", "channel:eval-56530"]}))
+        self.assertTrue(lens_client.is_eval_run_span({"tags": "pr:51752, channel:eval-51752"}))
+        self.assertTrue(lens_client.is_eval_run_span({"metadata": '{"channel_id": "eval-54147"}'}))
+        self.assertTrue(lens_client.is_eval_run_span({"metadata": {"thread_id": "eval-56530"}}))
+        self.assertTrue(lens_client.is_eval_run_span({"session_id": "aria-pr-review:eval-channel:eval-discord-msg"}))
+
+    def test_shared_trace_id_never_multiplies_cost_by_run_count(self) -> None:
+        daily_rows = [
+            {"day": "2026-11-10", "spend_usd": 13.05, "cost_spans": 24},
+        ]
+        review_rows: list[dict[str, object]] = []
+        # 8 real review spans sharing one TraceId ($6.69 total) without review.cost_usd
+        for i in range(8):
+            review_rows.append({
+                "trace_id": "shared-trace-54147",
+                "span_id": f"sp-54147-{i}",
+                "original_trace_id": f"orig-54147-{i}",
+                "timestamp": f"2026-11-10 10:0{i}:00.000000000",
+                "duration_ns": 10_000_000_000,
+                "status_code": "STATUS_CODE_OK",
+                "pr_number": "54147",
+                "discord_thread_id": "1406459939375022130",
+                "review_cost_usd": 0.0,
+                "root_cost_usd": 0.0,
+            })
+        # 12 real review spans sharing one TraceId ($2.40 total) without review.cost_usd
+        for i in range(12):
+            review_rows.append({
+                "trace_id": "shared-trace-56530",
+                "span_id": f"sp-56530-{i}",
+                "original_trace_id": f"orig-56530-{i}",
+                "timestamp": f"2026-11-10 11:{i:02d}:00.000000000",
+                "duration_ns": 10_000_000_000,
+                "status_code": "STATUS_CODE_OK",
+                "pr_number": "56530",
+                "discord_thread_id": "1406459939375022131",
+                "review_cost_usd": 0.0,
+                "root_cost_usd": 0.0,
+            })
+        # 4 real review spans sharing one TraceId ($3.96 total) with per-span review.cost_usd
+        for i, span_cost in enumerate((0.90, 1.00, 1.06, 1.00)):
+            review_rows.append({
+                "trace_id": "shared-trace-51752",
+                "span_id": f"sp-51752-{i}",
+                "original_trace_id": f"orig-51752-{i}",
+                "timestamp": f"2026-11-10 12:0{i}:00.000000000",
+                "duration_ns": 10_000_000_000,
+                "status_code": "STATUS_CODE_OK",
+                "pr_number": "51752",
+                "discord_thread_id": "1406459939375022132",
+                "review_cost_usd": span_cost,
+                "root_cost_usd": 0.0,
+            })
+
+        trace_cost_rows = [
+            {"trace_id": "shared-trace-54147", "trace_cost_usd": 6.69, "models": ["anthropic/claude-sonnet-4-5"]},
+            {"trace_id": "shared-trace-56530", "trace_cost_usd": 2.40, "models": ["anthropic/claude-sonnet-4-5"]},
+            {"trace_id": "shared-trace-51752", "trace_cost_usd": 3.96, "models": ["anthropic/claude-sonnet-4-5"]},
+        ]
+
+        result = lens_client.aggregate_dashboard_data(
+            daily_spend_rows=daily_rows,
+            review_root_rows=review_rows,
+            trace_cost_rows=trace_cost_rows,
+            start_date=date(2026, 11, 10),
+            end_date=date(2026, 11, 10),
+            preset="custom",
+        )
+
+        # Headline total spend remains unchanged.
+        self.assertEqual(result["summary"]["total_spend_usd"], 13.05)
+        self.assertEqual(result["summary"]["attributed_spend_usd"], 13.05)
+        self.assertEqual(result["summary"]["unattributed_spend_usd"], 0.0)
+
+        by_pr = {row["pr_number"]: row for row in result["cost_per_pr"]}
+        self.assertEqual(by_pr[54147]["review_count"], 8)
+        self.assertAlmostEqual(by_pr[54147]["attributed_cost_usd"], 6.69, places=5)
+        self.assertEqual(by_pr[56530]["review_count"], 12)
+        self.assertAlmostEqual(by_pr[56530]["attributed_cost_usd"], 2.40, places=5)
+        self.assertEqual(by_pr[51752]["review_count"], 4)
+        self.assertAlmostEqual(by_pr[51752]["attributed_cost_usd"], 3.96, places=5)
+
+    def test_eval_channel_runs_split_out_and_headline_total_unchanged(self) -> None:
+        daily_rows = [
+            {"day": "2026-11-10", "spend_usd": 14.85, "cost_spans": 30},
+        ]
+        review_rows: list[dict[str, object]] = [
+            # Real Discord review on PR #54147 ($0.80)
+            {
+                "trace_id": "real-trace-54147",
+                "span_id": "sp-real-1",
+                "timestamp": "2026-11-10 09:00:00.000000000",
+                "duration_ns": 20_000_000_000,
+                "status_code": "STATUS_CODE_OK",
+                "pr_number": "54147",
+                "discord_thread_id": "1406459939375022130",
+                "tags": '["pr:54147","channel:1406459939375022130","mode:review"]',
+                "review_verdict": "looks good",
+                "review_cost_usd": 0.80,
+                "root_cost_usd": 0.0,
+            },
+        ]
+        # 8 eval/A-B runs on PR #54147 sharing one Lens TraceId ($6.69)
+        for i in range(8):
+            review_rows.append({
+                "trace_id": "eval-shared-54147",
+                "span_id": f"sp-eval-54147-{i}",
+                "original_trace_id": f"orig-eval-54147-{i}",
+                "timestamp": f"2026-11-10 03:0{i}:00.000000000",
+                "duration_ns": 15_000_000_000,
+                "status_code": "STATUS_CODE_OK",
+                "pr_number": "54147",
+                "discord_thread_id": "eval-54147",
+                "tags": '["pr:54147","channel:eval-54147","mode:review"]',
+                "review_cost_usd": 0.0,
+                "root_cost_usd": 0.0,
+            })
+        # 12 eval-only runs on PR #56530 sharing one TraceId ($2.40)
+        for i in range(12):
+            review_rows.append({
+                "trace_id": "eval-shared-56530",
+                "span_id": f"sp-eval-56530-{i}",
+                "original_trace_id": f"orig-eval-56530-{i}",
+                "timestamp": f"2026-11-10 04:{i:02d}:00.000000000",
+                "duration_ns": 12_000_000_000,
+                "status_code": "STATUS_CODE_OK",
+                "pr_number": "56530",
+                "metadata": '{"channel_id": "eval-56530", "pr_numbers": [56530]}',
+                "tags": '["pr:56530","channel:eval-56530"]',
+                "review_cost_usd": 0.0,
+                "root_cost_usd": 0.0,
+            })
+        # 4 eval-only runs on PR #51752 with per-span review.cost_usd totaling $3.96
+        for i in range(4):
+            review_rows.append({
+                "trace_id": "eval-shared-51752",
+                "span_id": f"sp-eval-51752-{i}",
+                "original_trace_id": f"orig-eval-51752-{i}",
+                "timestamp": f"2026-11-10 05:0{i}:00.000000000",
+                "duration_ns": 18_000_000_000,
+                "status_code": "STATUS_CODE_ERROR" if i == 0 else "STATUS_CODE_OK",
+                "pr_number": "51752",
+                "discord_channel_id": "eval-51752",
+                "review_cost_usd": 0.99,
+                "root_cost_usd": 0.0,
+            })
+
+        trace_cost_rows = [
+            {"trace_id": "real-trace-54147", "trace_cost_usd": 0.80, "models": ["anthropic/claude-sonnet-4-5"]},
+            {"trace_id": "eval-shared-54147", "trace_cost_usd": 6.69, "models": ["anthropic/claude-sonnet-4-5"]},
+            {"trace_id": "eval-shared-56530", "trace_cost_usd": 2.40, "models": ["anthropic/claude-sonnet-4-5"]},
+            {"trace_id": "eval-shared-51752", "trace_cost_usd": 3.96, "models": ["anthropic/claude-opus-4-5"]},
+        ]
+
+        result = lens_client.aggregate_dashboard_data(
+            daily_spend_rows=daily_rows,
+            review_root_rows=review_rows,
+            trace_cost_rows=trace_cost_rows,
+            start_date=date(2026, 11, 10),
+            end_date=date(2026, 11, 10),
+            preset="mtd",
+        )
+
+        summary = result["summary"]
+        # Headline total spend is completely unchanged ($14.85 = $0.80 real + $13.05 eval + $1.00 other).
+        self.assertEqual(summary["total_spend_usd"], 14.85)
+        self.assertEqual(summary["attributed_spend_usd"], 0.80)
+        self.assertEqual(summary["eval_spend_usd"], 13.05)
+        self.assertEqual(summary["unattributed_spend_usd"], 1.00)
+        self.assertEqual(summary["review_count"], 1)
+        self.assertEqual(summary["unique_prs_reviewed"], 1)
+        self.assertEqual(summary["eval_run_count"], 24)
+        self.assertEqual(summary["eval_unique_prs"], 3)
+
+        # Real cost_per_pr contains ONLY PR #54147 with real count & cost, plus its eval run count.
+        self.assertEqual(len(result["cost_per_pr"]), 1)
+        real_row = result["cost_per_pr"][0]
+        self.assertEqual(real_row["pr_number"], 54147)
+        self.assertEqual(real_row["review_count"], 1)
+        self.assertAlmostEqual(real_row["attributed_cost_usd"], 0.80, places=5)
+        self.assertEqual(real_row["eval_run_count"], 8)
+        self.assertAlmostEqual(real_row["eval_cost_usd"], 6.69, places=5)
+
+        # Eval runs are tracked separately with accurate non-inflated costs.
+        eval_by_pr = {row["pr_number"]: row for row in result["eval_cost_per_pr"]}
+        self.assertEqual(set(eval_by_pr), {54147, 56530, 51752})
+        self.assertEqual(eval_by_pr[54147]["eval_run_count"], 8)
+        self.assertAlmostEqual(eval_by_pr[54147]["attributed_cost_usd"], 6.69, places=5)
+        self.assertEqual(eval_by_pr[56530]["eval_run_count"], 12)
+        self.assertAlmostEqual(eval_by_pr[56530]["attributed_cost_usd"], 2.40, places=5)
+        self.assertEqual(eval_by_pr[51752]["eval_run_count"], 4)
+        self.assertAlmostEqual(eval_by_pr[51752]["attributed_cost_usd"], 3.96, places=5)
+        self.assertEqual(eval_by_pr[51752]["error_count"], 1)
+
+        # Recent reviews only shows real Discord reviews; daily_spend separates counts.
+        self.assertEqual(len(result["recent_reviews"]), 1)
+        self.assertEqual(result["recent_reviews"][0]["pr_number"], 54147)
+        self.assertEqual(result["daily_spend"][0]["review_count"], 1)
+        self.assertEqual(result["daily_spend"][0]["eval_run_count"], 24)
+        self.assertEqual(result["daily_spend"][0]["spend_usd"], 14.85)
+
+    def test_mixed_review_cost_and_fallback_within_same_trace(self) -> None:
+        # 1 span has review.cost_usd = 1.00, 1 span has review.cost_usd = 0.0, shared trace_cost = 1.50.
+        review_rows = [
+            {
+                "trace_id": "tr-mix",
+                "span_id": "sp-1",
+                "timestamp": "2026-11-10 10:00:00.000000000",
+                "duration_ns": 10_000_000_000,
+                "status_code": "STATUS_CODE_OK",
+                "pr_number": "55000",
+                "review_cost_usd": 1.00,
+                "root_cost_usd": 0.0,
+            },
+            {
+                "trace_id": "tr-mix",
+                "span_id": "sp-2",
+                "timestamp": "2026-11-10 10:05:00.000000000",
+                "duration_ns": 10_000_000_000,
+                "status_code": "STATUS_CODE_ERROR",
+                "pr_number": "55000",
+                "review_cost_usd": 0.0,
+                "root_cost_usd": 0.0,
+            },
+        ]
+        trace_cost_rows = [
+            {"trace_id": "tr-mix", "trace_cost_usd": 1.50, "models": ["anthropic/claude-sonnet-4-5"]},
+        ]
+        result = lens_client.aggregate_dashboard_data(
+            daily_spend_rows=[{"day": "2026-11-10", "spend_usd": 1.50, "cost_spans": 4}],
+            review_root_rows=review_rows,
+            trace_cost_rows=trace_cost_rows,
+            start_date=date(2026, 11, 10),
+            end_date=date(2026, 11, 10),
+            preset="custom",
+        )
+        self.assertEqual(result["cost_per_pr"][0]["attributed_cost_usd"], 1.50)
+        self.assertEqual(result["summary"]["total_spend_usd"], 1.50)
+        self.assertEqual(result["summary"]["attributed_spend_usd"], 1.50)
 
     def test_dataset_summary_computes_feedback_approval_rate(self) -> None:
         payload = {
@@ -534,6 +791,117 @@ class DashboardLensLogicTests(unittest.TestCase):
         with self.assertRaises(lens_client.LensQueryError) as ctx:
             client.query_traces("SELECT 1")
         self.assertNotIn(secret, str(ctx.exception))
+
+    def test_trace_costs_retries_once_on_503_reader_limit_and_caches_60s(self) -> None:
+        now = [1000.0]
+        sleeps: list[float] = []
+        trace_cost_calls = [0]
+
+        def fake_opener(req, timeout=15.0):
+            body = json.loads(req.data.decode("utf-8"))
+            sql = body["sql"]
+            if "GROUP BY TraceId" in sql:
+                trace_cost_calls[0] += 1
+                if trace_cost_calls[0] == 1:
+                    raise HTTPError(
+                        req.full_url,
+                        503,
+                        "Service Unavailable",
+                        {},
+                        io.BytesIO(
+                            b'{"detail":"Trace SQL query failed or exceeded reader limits"}'
+                        ),
+                    )
+                return _FakeHTTPResponse({
+                    "data": [
+                        {
+                            "trace_id": "t1",
+                            "trace_cost_usd": 1.25,
+                            "models": ["anthropic/claude-sonnet-4-5"],
+                            "cost_spans": 3,
+                        }
+                    ]
+                })
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+        settings = lens_client.LensSettings(
+            lens_url="https://lens-f7cz.onrender.com",
+            admin_token="tok-retry-cache",
+        )
+        client = lens_client.LensClient(
+            settings,
+            opener=fake_opener,
+            clock=lambda: now[0],
+            sleep=sleeps.append,
+        )
+
+        # First call hits 503 reader limits once, sleeps briefly, retries, and succeeds.
+        rows1 = client.query_trace_costs(date(2026, 11, 1), date(2026, 11, 30))
+        self.assertEqual(len(rows1), 1)
+        self.assertEqual(rows1[0]["trace_cost_usd"], 1.25)
+        self.assertEqual(trace_cost_calls[0], 2)
+        self.assertEqual(len(sleeps), 1)
+        self.assertGreater(sleeps[0], 0.0)
+
+        # Mutating caller's result must not corrupt the cached entry.
+        rows1[0]["trace_cost_usd"] = 999.0
+
+        # Refresh within 60s hits cache without calling Lens again.
+        now[0] += 30.0
+        rows2 = client.query_trace_costs(date(2026, 11, 1), date(2026, 11, 30))
+        self.assertEqual(trace_cost_calls[0], 2)
+        self.assertEqual(rows2[0]["trace_cost_usd"], 1.25)
+
+        # After 60s TTL expires, re-queries Lens.
+        now[0] += 31.0
+        rows3 = client.query_trace_costs(date(2026, 11, 1), date(2026, 11, 30))
+        self.assertEqual(trace_cost_calls[0], 3)
+        self.assertEqual(rows3[0]["trace_cost_usd"], 1.25)
+
+    def test_trace_costs_only_retries_once_and_does_not_retry_other_errors(self) -> None:
+        sleeps: list[float] = []
+        calls = [0]
+
+        def always_503_limit(req, timeout=15.0):
+            calls[0] += 1
+            raise HTTPError(
+                req.full_url,
+                503,
+                "Service Unavailable",
+                {},
+                io.BytesIO(b'{"detail":"Trace SQL query failed or exceeded reader limits"}'),
+            )
+
+        settings = lens_client.LensSettings(
+            lens_url="https://lens-f7cz.onrender.com",
+            admin_token="tok-limit-fail",
+        )
+        client = lens_client.LensClient(settings, opener=always_503_limit, sleep=sleeps.append)
+        with self.assertRaises(lens_client.LensQueryError):
+            client.query_trace_costs(date(2026, 11, 1), date(2026, 11, 30))
+        # Exactly 1 initial attempt + 1 retry.
+        self.assertEqual(calls[0], 2)
+        self.assertEqual(len(sleeps), 1)
+
+        # A 503 with a different detail must not retry.
+        other_calls = [0]
+        other_sleeps: list[float] = []
+
+        def other_503(req, timeout=15.0):
+            other_calls[0] += 1
+            raise HTTPError(
+                req.full_url,
+                503,
+                "Service Unavailable",
+                {},
+                io.BytesIO(b'{"detail":"upstream maintenance"}'),
+            )
+
+        other_client = lens_client.LensClient(settings, opener=other_503, sleep=other_sleeps.append)
+        with self.assertRaises(lens_client.LensQueryError):
+            other_client.query_trace_costs(date(2026, 11, 1), date(2026, 11, 30))
+        self.assertEqual(other_calls[0], 1)
+        self.assertEqual(other_sleeps, [])
 
 
 class DashboardTodoTests(unittest.TestCase):

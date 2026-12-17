@@ -65,6 +65,9 @@ type alias Summary =
     , successRatePct : Float
     , errorRatePct : Float
     , avgDurationMs : Float
+    , evalRunCount : Int
+    , evalSpendUsd : Float
+    , evalUniquePrs : Int
     }
 
 
@@ -83,8 +86,22 @@ type alias PrCostRow =
     , attributedCostUsd : Float
     , attributedReviews : Int
     , errorCount : Int
+    , evalRunCount : Int
+    , evalCostUsd : Float
     , models : List String
     , lastReviewedAt : String
+    }
+
+
+type alias EvalPrCostRow =
+    { prNumber : Int
+    , prUrl : String
+    , evalRunCount : Int
+    , attributedCostUsd : Float
+    , attributedRuns : Int
+    , errorCount : Int
+    , models : List String
+    , lastRunAt : String
     }
 
 
@@ -151,6 +168,7 @@ type alias DashboardData =
     , summary : Summary
     , dailySpend : List DailySpend
     , costPerPr : List PrCostRow
+    , evalCostPerPr : List EvalPrCostRow
     , recentReviews : List RecentReview
     , dataset : DatasetStats
     }
@@ -1401,15 +1419,21 @@ expectApiJson toMsg decoder =
 
 dashboardDecoder : Decoder DashboardData
 dashboardDecoder =
-    Decode.map8 DashboardData
-        (Decode.field "range" dateRangeDecoder)
-        (Decode.field "repository" Decode.string)
-        (Decode.field "service_name" Decode.string)
-        (Decode.field "summary" summaryDecoder)
-        (Decode.field "daily_spend" (Decode.list dailySpendDecoder))
-        (Decode.field "cost_per_pr" (Decode.list prCostDecoder))
-        (Decode.field "recent_reviews" (Decode.list recentReviewDecoder))
-        (Decode.field "dataset" datasetDecoder)
+    Decode.succeed DashboardData
+        |> andMap (Decode.field "range" dateRangeDecoder)
+        |> andMap (Decode.field "repository" Decode.string)
+        |> andMap (Decode.field "service_name" Decode.string)
+        |> andMap (Decode.field "summary" summaryDecoder)
+        |> andMap (Decode.field "daily_spend" (Decode.list dailySpendDecoder))
+        |> andMap (Decode.field "cost_per_pr" (Decode.list prCostDecoder))
+        |> andMap
+            (Decode.oneOf
+                [ Decode.field "eval_cost_per_pr" (Decode.list evalPrCostDecoder)
+                , Decode.succeed []
+                ]
+            )
+        |> andMap (Decode.field "recent_reviews" (Decode.list recentReviewDecoder))
+        |> andMap (Decode.field "dataset" datasetDecoder)
 
 
 dateRangeDecoder : Decoder DateRange
@@ -1434,6 +1458,9 @@ summaryDecoder =
         |> andMap (Decode.field "success_rate_pct" Decode.float)
         |> andMap (Decode.field "error_rate_pct" Decode.float)
         |> andMap (Decode.field "avg_duration_ms" Decode.float)
+        |> andMap (Decode.oneOf [ Decode.field "eval_run_count" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "eval_spend_usd" Decode.float, Decode.succeed 0.0 ])
+        |> andMap (Decode.oneOf [ Decode.field "eval_unique_prs" Decode.int, Decode.succeed 0 ])
 
 
 dailySpendDecoder : Decoder DailySpend
@@ -1447,15 +1474,30 @@ dailySpendDecoder =
 
 prCostDecoder : Decoder PrCostRow
 prCostDecoder =
-    Decode.map8 PrCostRow
+    Decode.succeed PrCostRow
+        |> andMap (Decode.field "pr_number" Decode.int)
+        |> andMap (Decode.field "pr_url" Decode.string)
+        |> andMap (Decode.field "review_count" Decode.int)
+        |> andMap (Decode.field "attributed_cost_usd" Decode.float)
+        |> andMap (Decode.field "attributed_reviews" Decode.int)
+        |> andMap (Decode.field "error_count" Decode.int)
+        |> andMap (Decode.oneOf [ Decode.field "eval_run_count" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "eval_cost_usd" Decode.float, Decode.succeed 0.0 ])
+        |> andMap (Decode.field "models" (Decode.list Decode.string))
+        |> andMap (Decode.field "last_reviewed_at" Decode.string)
+
+
+evalPrCostDecoder : Decoder EvalPrCostRow
+evalPrCostDecoder =
+    Decode.map8 EvalPrCostRow
         (Decode.field "pr_number" Decode.int)
         (Decode.field "pr_url" Decode.string)
-        (Decode.field "review_count" Decode.int)
+        (Decode.field "eval_run_count" Decode.int)
         (Decode.field "attributed_cost_usd" Decode.float)
-        (Decode.field "attributed_reviews" Decode.int)
+        (Decode.field "attributed_runs" Decode.int)
         (Decode.field "error_count" Decode.int)
         (Decode.field "models" (Decode.list Decode.string))
-        (Decode.field "last_reviewed_at" Decode.string)
+        (Decode.field "last_run_at" Decode.string)
 
 
 recentReviewDecoder : Decoder RecentReview
@@ -3434,9 +3476,24 @@ presetButton active key labelText =
 
 viewLoadedDashboard : Model -> DashboardData -> Html Msg
 viewLoadedDashboard model data =
+    let
+        showSpendBanner =
+            data.summary.unattributedSpendUsd > 0.0001 || data.summary.evalRunCount > 0
+
+        evalBreakdownText =
+            if data.summary.evalRunCount > 0 then
+                ", "
+                    ++ formatUsd data.summary.evalSpendUsd
+                    ++ " across "
+                    ++ String.fromInt data.summary.evalRunCount
+                    ++ " eval/A-B runs."
+
+            else
+                "."
+    in
     div []
         [ viewHeroPanel data
-        , if data.summary.unattributedSpendUsd > 0.0001 then
+        , if showSpendBanner then
             div [ class "banner banner-info" ]
                 [ span []
                     [ text
@@ -3446,7 +3503,8 @@ viewLoadedDashboard model data =
                             ++ data.serviceName
                             ++ " spans in this window; "
                             ++ formatUsd data.summary.attributedSpendUsd
-                            ++ " matched review TraceIds directly."
+                            ++ " matched real reviews directly"
+                            ++ evalBreakdownText
                         )
                     ]
                 ]
@@ -3455,6 +3513,7 @@ viewLoadedDashboard model data =
             text ""
         , viewDailySpendCard model.hoveredDayIndex data.dailySpend
         , viewCostPerPrCard model.prFilter data.costPerPr
+        , viewEvalCostPerPrCard model.prFilter data.summary data.evalCostPerPr
         , viewRecentReviewsCard data.recentReviews
         , viewDatasetCard data.dataset
         ]
@@ -3548,7 +3607,23 @@ viewHeroPanel data =
                         , text " avg per review"
                         ]
                     , div [ class "kpi-sub-secondary" ]
-                        [ span [] [ text (String.fromInt s.reviewCount ++ " reviews in window") ] ]
+                        [ span []
+                            [ text
+                                (String.fromInt s.reviewCount
+                                    ++ " reviews in window"
+                                    ++ (if s.evalRunCount > 0 then
+                                            " · "
+                                                ++ String.fromInt s.evalRunCount
+                                                ++ " eval/A-B ("
+                                                ++ formatUsd s.evalSpendUsd
+                                                ++ ")"
+
+                                        else
+                                            ""
+                                       )
+                                )
+                            ]
+                        ]
                     ]
                 ]
             , div [ class "kpi-card" ]
@@ -3880,13 +3955,16 @@ viewCostPerPrCard filterText rows =
                             || String.contains needle (String.toLower (String.join " " r.models))
                     )
                     rows
+
+        showEvalCol =
+            List.any (\r -> r.evalRunCount > 0) filtered
     in
     section [ class "card" ]
         [ div [ class "card-header" ]
             [ div []
                 [ h3 [ class "card-title" ] [ text "Cost per PR" ]
                 , p [ class "card-subtitle" ]
-                    [ text "Trace-attributed review spend grouped by pull request" ]
+                    [ text "Real Discord PR reviews grouped by pull request (excludes eval-* / A-B replays)" ]
                 ]
             , input
                 [ class "search-input"
@@ -3905,25 +3983,151 @@ viewCostPerPrCard filterText rows =
                 [ table [ class "data-table" ]
                     [ thead []
                         [ tr []
-                            [ th [] [ text "PR" ]
-                            , th [ class "num" ] [ text "Reviews" ]
-                            , th [ class "num" ] [ text "Attributed Cost" ]
-                            , th [] [ text "Model" ]
-                            , th [ class "num" ] [ text "Errors" ]
-                            , th [ class "num" ] [ text "Last Reviewed (UTC)" ]
-                            ]
+                            ([ th [] [ text "PR" ]
+                             , th [ class "num" ] [ text "Reviews" ]
+                             , th [ class "num" ] [ text "Attributed Cost" ]
+                             ]
+                                ++ (if showEvalCol then
+                                        [ th [ class "num" ] [ text "Eval/A-B runs" ] ]
+
+                                    else
+                                        []
+                                   )
+                                ++ [ th [] [ text "Model" ]
+                                   , th [ class "num" ] [ text "Errors" ]
+                                   , th [ class "num" ] [ text "Last Reviewed (UTC)" ]
+                                   ]
+                            )
                         ]
-                    , tbody [] (List.map viewPrCostRow filtered)
+                    , tbody [] (List.map (viewPrCostRow showEvalCol) filtered)
                     ]
                 ]
         ]
 
 
-viewPrCostRow : PrCostRow -> Html Msg
-viewPrCostRow row =
+viewPrCostRow : Bool -> PrCostRow -> Html Msg
+viewPrCostRow showEvalCol row =
     let
         costText =
             if row.attributedReviews > 0 then
+                formatUsd row.attributedCostUsd
+
+            else
+                "—"
+
+        modelText =
+            if List.isEmpty row.models then
+                "—"
+
+            else
+                String.join ", " (List.take 2 row.models)
+
+        evalCell =
+            if showEvalCol then
+                [ td [ class "num" ]
+                    [ if row.evalRunCount > 0 then
+                        span [ class "pill pill-neutral" ] [ text (String.fromInt row.evalRunCount) ]
+
+                      else
+                        span [ class "muted" ] [ text "0" ]
+                    ]
+                ]
+
+            else
+                []
+    in
+    tr []
+        ([ td []
+            [ a [ href row.prUrl, target "_blank", rel "noopener noreferrer" ]
+                [ text ("#" ++ String.fromInt row.prNumber) ]
+            ]
+         , td [ class "num" ] [ text (String.fromInt row.reviewCount) ]
+         , td [ class "num" ]
+            [ if row.attributedReviews > 0 then
+                span [ class "kpi-strong" ] [ text costText ]
+
+              else
+                span [ class "muted" ] [ text costText ]
+            ]
+         ]
+            ++ evalCell
+            ++ [ td [] [ span [ class "mono" ] [ text modelText ] ]
+               , td [ class "num" ]
+                    [ if row.errorCount > 0 then
+                        span [ class "pill pill-err" ] [ text (String.fromInt row.errorCount) ]
+
+                      else
+                        span [ class "muted" ] [ text "0" ]
+                    ]
+               , td [ class "num muted" ] [ text (formatTimestamp row.lastReviewedAt) ]
+               ]
+        )
+
+
+viewEvalCostPerPrCard : String -> Summary -> List EvalPrCostRow -> Html Msg
+viewEvalCostPerPrCard filterText summary rows =
+    if List.isEmpty rows then
+        text ""
+
+    else
+        let
+            needle =
+                String.toLower (String.trim filterText)
+
+            filtered =
+                if String.isEmpty needle then
+                    rows
+
+                else
+                    List.filter
+                        (\r ->
+                            String.contains needle (String.fromInt r.prNumber)
+                                || String.contains needle (String.toLower (String.join " " r.models))
+                        )
+                        rows
+        in
+        section [ class "card" ]
+            [ div [ class "card-header" ]
+                [ div []
+                    [ h3 [ class "card-title" ] [ text "Eval / A-B runs" ]
+                    , p [ class "card-subtitle" ]
+                        [ text "Nightly lesson A/B and eval-* channel replays, tracked separately from real Discord reviews" ]
+                    ]
+                , span [ class "pill pill-neutral" ]
+                    [ text
+                        (String.fromInt summary.evalRunCount
+                            ++ " runs · "
+                            ++ formatUsd summary.evalSpendUsd
+                        )
+                    ]
+                ]
+            , if List.isEmpty filtered then
+                div [ class "empty-state" ] [ text "No matching eval / A-B runs in this date range." ]
+
+              else
+                div [ class "table-scroll" ]
+                    [ table [ class "data-table" ]
+                        [ thead []
+                            [ tr []
+                                [ th [] [ text "PR" ]
+                                , th [ class "num" ] [ text "Eval/A-B runs" ]
+                                , th [ class "num" ] [ text "Attributed Cost" ]
+                                , th [] [ text "Model" ]
+                                , th [ class "num" ] [ text "Errors" ]
+                                , th [ class "num" ] [ text "Last Run (UTC)" ]
+                                ]
+                            ]
+                        , tbody [] (List.map viewEvalPrCostRow filtered)
+                        ]
+                    ]
+            ]
+
+
+viewEvalPrCostRow : EvalPrCostRow -> Html Msg
+viewEvalPrCostRow row =
+    let
+        costText =
+            if row.attributedRuns > 0 then
                 formatUsd row.attributedCostUsd
 
             else
@@ -3941,9 +4145,9 @@ viewPrCostRow row =
             [ a [ href row.prUrl, target "_blank", rel "noopener noreferrer" ]
                 [ text ("#" ++ String.fromInt row.prNumber) ]
             ]
-        , td [ class "num" ] [ text (String.fromInt row.reviewCount) ]
+        , td [ class "num" ] [ text (String.fromInt row.evalRunCount) ]
         , td [ class "num" ]
-            [ if row.attributedReviews > 0 then
+            [ if row.attributedRuns > 0 then
                 span [ class "kpi-strong" ] [ text costText ]
 
               else
@@ -3957,7 +4161,7 @@ viewPrCostRow row =
               else
                 span [ class "muted" ] [ text "0" ]
             ]
-        , td [ class "num muted" ] [ text (formatTimestamp row.lastReviewedAt) ]
+        , td [ class "num muted" ] [ text (formatTimestamp row.lastRunAt) ]
         ]
 
 
