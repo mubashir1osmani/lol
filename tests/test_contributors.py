@@ -2334,5 +2334,743 @@ class ContributorPart2GitHubCrawlTests(unittest.TestCase):
         self.assertEqual(cfg_custom.contributor_github_sync_seconds, 43200)
 
 
+class StaffAndWeakEvidenceInferenceRegressionTests(unittest.TestCase):
+    """Regression suite for the Anubhav -> kenneth-berri false inference bug and purge migration."""
+
+    def test_anubhav_to_kenneth_berri_regression_is_rejected(self) -> None:
+        """2 messages (loose first-person wording + review-thread PR link), COLLABORATOR, litellm fork, zero name overlap."""
+        resolver = _StubResolver(
+            entities={
+                "pr:berriai/litellm#22901": GitHubEntityInfo(
+                    kind="pr",
+                    entity_key="pr:berriai/litellm#22901",
+                    author_login="kenneth-berri",
+                    author_id=4123456,
+                    author_association="COLLABORATOR",
+                ),
+                "pr:berriai/litellm#22902": GitHubEntityInfo(
+                    kind="pr",
+                    entity_key="pr:berriai/litellm#22902",
+                    author_login="kenneth-berri",
+                    author_id=4123456,
+                    author_association="COLLABORATOR",
+                ),
+            },
+            users={
+                "kenneth-berri": GitHubUserNode(
+                    login="kenneth-berri",
+                    github_id=4123456,
+                    name="Kenneth",
+                    bio="Litellm core",
+                    repos=({"name": "litellm", "fork": True},),
+                    author_association="COLLABORATOR",
+                ),
+            },
+        )
+        user = DiscordUserNode(
+            discord_user_id="910000000000000001",
+            username="anewbhav",
+            display_name="Anubhav Jain",
+        )
+        messages = [
+            MessageNode(
+                message_id="1001",
+                content=(
+                    "Hey team I submitted a fix and was wondering if this covers it: "
+                    "https://github.com/BerriAI/litellm/pull/22901"
+                ),
+            ),
+            MessageNode(
+                message_id="1002",
+                content="Can someone review my change? https://github.com/BerriAI/litellm/pull/22902",
+                synthetic_pr_link=True,
+            ),
+        ]
+        result = infer_contributor_identity(
+            user,
+            messages,
+            resolver=resolver,
+            tracked_repository="BerriAI/litellm",
+        )
+        self.assertIsNone(result.accepted_login)
+        self.assertEqual(len(result.candidates), 1)
+        cand = result.candidates[0]
+        self.assertEqual(cand.github_login, "kenneth-berri")
+        self.assertTrue(cand.is_maintainer)
+        self.assertLessEqual(cand.score, 0.30)
+        self.assertTrue(
+            any("maintainer_or_staff" in (e.get("modifiers") or ()) for e in cand.evidence)
+        )
+
+    def test_berri_suffix_logins_without_association_are_blocked(self) -> None:
+        from aria.engagement.coauthors import expand_rows_with_coauthors_with_status
+        from aria.engagement.github_crawl import _is_staff_or_maintainer
+        from aria.engagement.identity_graph import is_staff_login
+        from aria.engagement.weekly import _org_staff_login
+
+        for login in ("kenneth-berri", "alice-berriai", "bob_berri", "BerriAI"):
+            self.assertTrue(is_staff_login(login), f"Expected {login} to be treated as staff")
+            self.assertTrue(_is_staff_or_maintainer(login, "", frozenset()))
+            self.assertTrue(_org_staff_login(login, "BerriAI"))
+
+        # coauthors helper excludes _berri / -berri logins via shared is_staff_login for BerriAI.
+        pr_row = {
+            "number": 801,
+            "title": "feat: test",
+            "html_url": "https://github.com/BerriAI/litellm/pull/801",
+            "author_association": "CONTRIBUTOR",
+            "user": {"login": "outside-dev", "id": 111},
+        }
+        def fake_graphql(_token, _query, _variables):
+            return {
+                "data": {
+                    "repository": {
+                        "p0": {
+                            "number": 801,
+                            "commits": {
+                                "nodes": [
+                                    {
+                                        "commit": {
+                                            "message": (
+                                                "feat\n\n"
+                                                "Co-authored-by: Bob <222+bob_berri@users.noreply.github.com>\n"
+                                                "Co-authored-by: Out <333+outside-coauthor@users.noreply.github.com>"
+                                            ),
+                                            "authors": {
+                                                "nodes": [
+                                                    {
+                                                        "email": "222+bob_berri@users.noreply.github.com",
+                                                        "user": {"login": "bob_berri", "databaseId": 222},
+                                                    },
+                                                    {
+                                                        "email": "333+outside-coauthor@users.noreply.github.com",
+                                                        "user": {"login": "outside-coauthor", "databaseId": 333},
+                                                    },
+                                                ]
+                                            },
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        expanded, _rl = expand_rows_with_coauthors_with_status(
+            [pr_row],
+            "BerriAI/litellm",
+            "tok",
+            graphql_caller=fake_graphql,
+            org="BerriAI",
+        )
+        coauthor_logins = [r.get("login") for r in expanded if r.get("is_coauthor")]
+        self.assertNotIn("bob_berri", coauthor_logins)
+        self.assertIn("outside-coauthor", coauthor_logins)
+        self.assertTrue(_is_staff_or_maintainer("private-staff", "COLLABORATOR", frozenset()))
+
+        # Even with zero author_association, -berri login cannot auto-accept without self-claim + verified back-edge.
+        resolver = _StubResolver(
+            entities={
+                "pr:berriai/litellm#301": GitHubEntityInfo(
+                    kind="pr",
+                    entity_key="pr:berriai/litellm#301",
+                    author_login="someone-berri",
+                    author_id=881001,
+                    author_association="",
+                ),
+            },
+            users={
+                "someone-berri": GitHubUserNode(
+                    login="someone-berri",
+                    github_id=881001,
+                    name="Someone Berri",
+                ),
+            },
+        )
+        user = DiscordUserNode(
+            discord_user_id="910000000000000002",
+            username="random_dev",
+            display_name="Random Dev",
+        )
+        messages = [
+            MessageNode(
+                message_id="2001",
+                content="here is my PR https://github.com/BerriAI/litellm/pull/301",
+            ),
+        ]
+        result = infer_contributor_identity(
+            user,
+            messages,
+            resolver=resolver,
+            tracked_repository="BerriAI/litellm",
+        )
+        self.assertIsNone(result.accepted_login)
+        self.assertEqual(len(result.candidates), 1)
+        self.assertTrue(result.candidates[0].is_maintainer)
+        self.assertLessEqual(result.candidates[0].score, 0.30)
+        self.assertTrue(
+            any("maintainer_or_staff" in (e.get("modifiers") or ()) for e in result.candidates[0].evidence)
+        )
+
+    def test_staff_candidate_with_self_claim_and_verified_back_edge_still_accepted(self) -> None:
+        resolver = _StubResolver(
+            entities={
+                "profile:kenneth-berri": GitHubEntityInfo(
+                    kind="profile",
+                    entity_key="profile:kenneth-berri",
+                    author_login="kenneth-berri",
+                    author_id=4123456,
+                    author_association="COLLABORATOR",
+                ),
+            },
+            users={
+                "kenneth-berri": GitHubUserNode(
+                    login="kenneth-berri",
+                    github_id=4123456,
+                    name="Kenneth",
+                    bio="discord: 910000000000000003",
+                    author_association="COLLABORATOR",
+                ),
+            },
+        )
+        user = DiscordUserNode(
+            discord_user_id="910000000000000003",
+            username="kenneth_dc",
+            display_name="Kenneth",
+        )
+        messages = [
+            MessageNode(
+                message_id="2101",
+                content="my github is https://github.com/kenneth-berri",
+            ),
+        ]
+        result = infer_contributor_identity(
+            user,
+            messages,
+            resolver=resolver,
+            tracked_repository="BerriAI/litellm",
+        )
+        self.assertEqual(result.accepted_login, "kenneth-berri")
+
+    def test_legitimate_outside_contributor_with_matching_handle_still_accepted(self) -> None:
+        resolver = _StubResolver(
+            entities={
+                "pr:berriai/litellm#44501": GitHubEntityInfo(
+                    kind="pr",
+                    entity_key="pr:berriai/litellm#44501",
+                    author_login="priya-sharma",
+                    author_id=990044,
+                    author_association="CONTRIBUTOR",
+                ),
+            },
+            users={
+                "priya-sharma": GitHubUserNode(
+                    login="priya-sharma",
+                    github_id=990044,
+                    name="Priya Sharma",
+                    author_association="CONTRIBUTOR",
+                ),
+            },
+        )
+        user = DiscordUserNode(
+            discord_user_id="910000000000000004",
+            username="priyasharma",
+            display_name="Priya Sharma",
+        )
+        messages = [
+            MessageNode(
+                message_id="3001",
+                content="here's my PR https://github.com/BerriAI/litellm/pull/44501",
+            ),
+        ]
+        result = infer_contributor_identity(
+            user,
+            messages,
+            resolver=resolver,
+            tracked_repository="BerriAI/litellm",
+        )
+        self.assertEqual(result.accepted_login, "priya-sharma")
+        self.assertGreaterEqual(result.accepted_score, 0.70)
+
+    def test_proximity_synthetic_and_weak_evidence_gates(self) -> None:
+        # 1. Multi-link message: first-person wording far (>60 chars) from second URL must not trigger first_person_pr on second URL.
+        resolver = _StubResolver(
+            entities={
+                "pr:berriai/litellm#501": GitHubEntityInfo(
+                    kind="pr",
+                    entity_key="pr:berriai/litellm#501",
+                    author_login="author-one",
+                    author_id=50101,
+                    author_association="CONTRIBUTOR",
+                ),
+                "pr:berriai/litellm#502": GitHubEntityInfo(
+                    kind="pr",
+                    entity_key="pr:berriai/litellm#502",
+                    author_login="author-two",
+                    author_id=50102,
+                    author_association="CONTRIBUTOR",
+                ),
+            },
+            users={
+                "author-one": GitHubUserNode(login="author-one", github_id=50101, name="Author One"),
+                "author-two": GitHubUserNode(login="author-two", github_id=50102, name="Author Two"),
+            },
+        )
+        user = DiscordUserNode(
+            discord_user_id="910000000000000005",
+            username="unrelated_user",
+            display_name="Unrelated User",
+        )
+        msg = MessageNode(
+            message_id="4001",
+            content=(
+                "I opened https://github.com/BerriAI/litellm/pull/501 and also wanted to note a bunch of unrelated "
+                "context here about another change that someone else put up recently "
+                "https://github.com/BerriAI/litellm/pull/502"
+            ),
+        )
+        res = infer_contributor_identity(user, [msg], resolver=resolver, tracked_repository="BerriAI/litellm")
+        by_login = {c.github_login: c for c in res.candidates}
+        self.assertTrue(any(e.get("signal") == "pr_authored_first_person" for e in by_login["author-one"].evidence))
+        self.assertFalse(any(e.get("signal") == "pr_authored_first_person" for e in by_login["author-two"].evidence))
+
+        # 2. Zero identity back-edge + 2 PR links (even with litellm_fork) must be capped at 0.60 and NOT accepted.
+        resolver_weak = _StubResolver(
+            entities={
+                "pr:berriai/litellm#601": GitHubEntityInfo(
+                    kind="pr", entity_key="pr:berriai/litellm#601", author_login="unrelated-gh", author_id=60101, author_association="CONTRIBUTOR",
+                ),
+                "pr:berriai/litellm#602": GitHubEntityInfo(
+                    kind="pr", entity_key="pr:berriai/litellm#602", author_login="unrelated-gh", author_id=60101, author_association="CONTRIBUTOR",
+                ),
+            },
+            users={
+                "unrelated-gh": GitHubUserNode(
+                    login="unrelated-gh",
+                    github_id=60101,
+                    name="Totally Different",
+                    repos=({"name": "litellm", "fork": True},),
+                )
+            },
+        )
+        res_weak = infer_contributor_identity(
+            user,
+            [
+                MessageNode(message_id="4101", content="my PR https://github.com/BerriAI/litellm/pull/601"),
+                MessageNode(message_id="4102", content="also my PR https://github.com/BerriAI/litellm/pull/602"),
+            ],
+            resolver=resolver_weak,
+            tracked_repository="BerriAI/litellm",
+        )
+        self.assertIsNone(res_weak.accepted_login)
+        self.assertEqual(len(res_weak.candidates), 1)
+        self.assertLessEqual(res_weak.candidates[0].score, 0.60)
+        self.assertTrue(
+            any("weak_evidence_gate" in (e.get("modifiers") or ()) for e in res_weak.candidates[0].evidence)
+        )
+
+        # 3. Candidate with >= 50 PRs in contributor_prs and zero identity back-edge is refused auto-accept even across 3 PRs.
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        store.upsert_contributor_identity(
+            discord_user_id=None,
+            github_login="prolific-dev",
+            github_id=70101,
+            mapping_source="github_only",
+            confidence=1.0,
+        )
+        for idx in range(1, 51):
+            store.upsert_contributor_pr(
+                repository="BerriAI/litellm",
+                pr_number=7000 + idx,
+                contributor_key="gh:70101",
+                role="author",
+                title=f"PR {idx}",
+                state="merged",
+                created_at="2026-03-01T00:00:00+00:00",
+                merged_at="2026-03-01T01:00:00+00:00",
+                url=f"https://github.com/BerriAI/litellm/pull/{7000 + idx}",
+            )
+        resolver_50 = _StubResolver(
+            entities={
+                f"pr:berriai/litellm#{7000 + n}": GitHubEntityInfo(
+                    kind="pr",
+                    entity_key=f"pr:berriai/litellm#{7000 + n}",
+                    author_login="prolific-dev",
+                    author_id=70101,
+                    author_association="CONTRIBUTOR",
+                )
+                for n in (1, 2, 3)
+            },
+            users={"prolific-dev": GitHubUserNode(login="prolific-dev", github_id=70101, name="Prolific Dev")},
+        )
+        res_50 = infer_contributor_identity(
+            user,
+            [
+                MessageNode(message_id=f"420{n}", content=f"my PR https://github.com/BerriAI/litellm/pull/{7000 + n}")
+                for n in (1, 2, 3)
+            ],
+            resolver=resolver_50,
+            tracked_repository="BerriAI/litellm",
+            store=store,
+        )
+        self.assertIsNone(res_50.accepted_login)
+        self.assertLessEqual(res_50.candidates[0].score, 0.60)
+        self.assertTrue(
+            any("weak_evidence_gate" in (e.get("modifiers") or ()) for e in res_50.candidates[0].evidence)
+        )
+
+        # 4. Synthetic review-thread PR link scores at most 0.32 and never counts as pr_authored_first_person.
+        resolver_synth = _StubResolver(
+            entities={
+                "pr:berriai/litellm#601": GitHubEntityInfo(
+                    kind="pr", entity_key="pr:berriai/litellm#601", author_login="unrelated-gh", author_id=60101, author_association="CONTRIBUTOR",
+                ),
+            },
+            users={"unrelated-gh": GitHubUserNode(login="unrelated-gh", github_id=60101, name="Totally Different")},
+        )
+        res_synth = infer_contributor_identity(
+            user,
+            [
+                MessageNode(
+                    message_id="4301",
+                    content="I submitted my PR https://github.com/BerriAI/litellm/pull/601",
+                    synthetic_pr_link=True,
+                ),
+            ],
+            resolver=resolver_synth,
+            tracked_repository="BerriAI/litellm",
+        )
+        self.assertIsNone(res_synth.accepted_login)
+        self.assertLessEqual(res_synth.candidates[0].score, 0.32)
+        self.assertFalse(
+            any(e.get("signal") == "pr_authored_first_person" for e in res_synth.candidates[0].evidence)
+        )
+        self.assertTrue(
+            any(
+                e.get("signal") == "pr_paste_neutral" and float(e.get("score") or 0.0) <= 0.32
+                for e in res_synth.candidates[0].evidence
+            )
+        )
+
+    def test_v4_migration_and_purge_reset_bad_inferred_and_preserve_manual_and_oauth(self) -> None:
+        from aria.engagement.contributors import purge_invalid_inferred_mappings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "purge_test.db")
+            store = Store(db_path)
+            repo = "BerriAI/litellm"
+            now_iso = "2026-12-10T00:00:00+00:00"
+
+            # 1. Bad inferred mapping: Anubhav -> kenneth-berri (with preserved GitHub metrics on gh:4123456).
+            anubhav_did = "920000000000000001"
+            store.upsert_contributor_identity(
+                discord_user_id=None,
+                github_login="kenneth-berri",
+                github_id=4123456,
+                mapping_source="github_only",
+                confidence=1.0,
+                is_maintainer_or_staff=True,
+                updated_at=now_iso,
+            )
+            store.upsert_contributor_metrics(
+                "gh:4123456",
+                repo,
+                {"merged_prs": 115, "open_prs": 5, "refreshed_at": now_iso},
+            )
+            store.upsert_contributor_identity(
+                discord_user_id=anubhav_did,
+                discord_username="anewbhav",
+                discord_display_name="Anubhav Jain",
+                github_login="kenneth-berri",
+                github_id=4123456,
+                mapping_source="inferred",
+                confidence=0.94,
+                evidence=[
+                    {"signal": "pr_authored_first_person", "score": 0.72, "entity_key": "pr:berriai/litellm#22901"},
+                    {"signal": "back_edge:litellm_fork", "score": 0.10, "detail": "has litellm fork"},
+                ],
+                seen_at=now_iso,
+                updated_at=now_iso,
+            )
+            store.upsert_contributor_candidate(
+                discord_user_id=anubhav_did,
+                github_login="kenneth-berri",
+                github_id=4123456,
+                score=0.94,
+                status="accepted",
+                evidence=[{"signal": "first_person_pr", "score": 0.65}],
+                updated_at=now_iso,
+            )
+            store.save_confirmed_match(
+                "kenneth-berri",
+                anubhav_did,
+                method="dfs",
+                confidence=0.94,
+                matched_at=now_iso,
+                github_user_id=4123456,
+            )
+
+            # 2. Bad weak zero-overlap inferred mapping to a non-staff login.
+            weak_did = "920000000000000002"
+            store.upsert_contributor_identity(
+                discord_user_id=weak_did,
+                discord_username="weak_user",
+                discord_display_name="Weak User",
+                github_login="someone-else",
+                github_id=550002,
+                mapping_source="inferred",
+                confidence=0.80,
+                evidence=[
+                    {"signal": "pr_authored_first_person", "score": 0.72, "entity_key": "pr:berriai/litellm#999"},
+                    {"signal": "back_edge:litellm_fork", "score": 0.10, "detail": "has litellm fork"},
+                ],
+                seen_at=now_iso,
+                updated_at=now_iso,
+            )
+            store.save_confirmed_match(
+                "someone-else",
+                weak_did,
+                method="dfs",
+                confidence=0.80,
+                matched_at=now_iso,
+                github_user_id=550002,
+            )
+
+            # 3. Manual staff mapping MUST NOT be touched.
+            manual_did = "920000000000000003"
+            store.upsert_contributor_identity(
+                discord_user_id=manual_did,
+                discord_username="ishaan",
+                discord_display_name="Ishaan",
+                github_login="ishaan-berri",
+                github_id=550003,
+                mapping_source="manual",
+                confidence=1.0,
+                evidence=[{"signal": "manual", "score": 1.0}],
+                seen_at=now_iso,
+                updated_at=now_iso,
+            )
+
+            # 4. Verified OAuth staff mapping MUST NOT be touched.
+            oauth_did = "920000000000000004"
+            store.upsert_contributor_identity(
+                discord_user_id=oauth_did,
+                discord_username="krrish",
+                discord_display_name="Krrish",
+                github_login="krrish-berri",
+                github_id=550004,
+                mapping_source="verified_oauth",
+                confidence=1.0,
+                evidence=[{"signal": "verified_oauth", "score": 1.0}],
+                seen_at=now_iso,
+                updated_at=now_iso,
+            )
+
+            # 5. Valid inferred outside contributor with handle back-edge MUST NOT be touched.
+            good_did = "920000000000000005"
+            store.upsert_contributor_identity(
+                discord_user_id=good_did,
+                discord_username="priyasharma",
+                discord_display_name="Priya Sharma",
+                github_login="priya-sharma",
+                github_id=550005,
+                mapping_source="inferred",
+                confidence=0.88,
+                evidence=[
+                    {"signal": "pr_authored_first_person", "score": 0.72, "entity_key": "pr:berriai/litellm#44501"},
+                    {"signal": "back_edge:exact_handle", "score": 0.25, "detail": "exact handle"},
+                ],
+                seen_at=now_iso,
+                updated_at=now_iso,
+            )
+
+            # Simulate an older DB that hasn't run contributors_repair_v4_staff_weak yet, then reopen Store.
+            with store._lock:
+                store._conn.execute(
+                    "DELETE FROM schema_migrations WHERE name = 'contributors_repair_v4_staff_weak'"
+                )
+                store._conn.commit()
+            store.close()
+
+            reopened = Store(db_path)
+            self.addCleanup(reopened.close)
+
+            # Migration v4 purged both bad inferred rows!
+            anubhav = reopened.get_contributor_by_discord(anubhav_did)
+            self.assertIsNotNone(anubhav)
+            self.assertEqual(anubhav["contributor_key"], f"discord:{anubhav_did}")
+            self.assertEqual(anubhav["mapping_source"], "unmapped")
+            self.assertIsNone(anubhav["github_login"])
+            self.assertIsNone(anubhav["github_id"])
+            self.assertEqual(anubhav["confidence"], 0.0)
+            self.assertEqual(anubhav["evidence"], [])
+
+            # GitHub-only row gh:4123456 and its metrics are preserved intact!
+            gh_kenneth = reopened.get_contributor("gh:4123456")
+            self.assertIsNotNone(gh_kenneth)
+            self.assertEqual(gh_kenneth["github_login"], "kenneth-berri")
+            self.assertIsNone(gh_kenneth["discord_user_id"])
+            self.assertEqual(gh_kenneth["mapping_source"], "github_only")
+            metrics = reopened.get_contributor_metrics("gh:4123456", repo)
+            self.assertIsNotNone(metrics)
+            self.assertEqual(metrics["merged_prs"], 115)
+
+            # Candidate marked rejected and github_discord_matches cleared!
+            cands = reopened.list_contributor_candidates(discord_user_id=anubhav_did)
+            self.assertTrue(
+                any(c["github_login"] == "kenneth-berri" and c["status"] == "rejected" for c in cands)
+            )
+            self.assertIsNone(reopened.get_confirmed_match("kenneth-berri"))
+
+            # Weak zero-overlap inferred row also reset to unmapped and match cleared!
+            weak_row = reopened.get_contributor_by_discord(weak_did)
+            self.assertIsNotNone(weak_row)
+            self.assertEqual(weak_row["mapping_source"], "unmapped")
+            self.assertIsNone(weak_row["github_login"])
+            self.assertIsNone(reopened.get_confirmed_match("someone-else"))
+
+            # Manual, verified_oauth, and valid inferred rows are untouched!
+            self.assertEqual(reopened.get_contributor_by_discord(manual_did)["mapping_source"], "manual")
+            self.assertEqual(reopened.get_contributor_by_discord(manual_did)["github_login"], "ishaan-berri")
+            self.assertEqual(reopened.get_contributor_by_discord(oauth_did)["mapping_source"], "verified_oauth")
+            self.assertEqual(reopened.get_contributor_by_discord(oauth_did)["github_login"], "krrish-berri")
+            self.assertEqual(reopened.get_contributor_by_discord(good_did)["mapping_source"], "inferred")
+            self.assertEqual(reopened.get_contributor_by_discord(good_did)["github_login"], "priya-sharma")
+
+            # Also verify runtime purge_invalid_inferred_mappings catches newly discovered org_members!
+            org_staff_did = "920000000000000006"
+            reopened.upsert_contributor_identity(
+                discord_user_id=org_staff_did,
+                discord_username="stealth_staff",
+                discord_display_name="Stealth Staff",
+                github_login="stealth-org-member",
+                github_id=550006,
+                mapping_source="inferred",
+                confidence=0.88,
+                evidence=[
+                    {"signal": "pr_authored_first_person", "score": 0.72, "entity_key": "pr:berriai/litellm#888"},
+                    {"signal": "back_edge:exact_handle", "score": 0.25},
+                ],
+                seen_at=now_iso,
+                updated_at=now_iso,
+            )
+            reopened.save_confirmed_match(
+                "stealth-org-member",
+                org_staff_did,
+                method="dfs",
+                confidence=0.88,
+                matched_at=now_iso,
+                github_user_id=550006,
+            )
+            purged = purge_invalid_inferred_mappings(
+                reopened,
+                None,
+                frozenset({"stealth-org-member"}),
+            )
+            self.assertEqual(purged, 1)
+            self.assertEqual(reopened.get_contributor_by_discord(org_staff_did)["mapping_source"], "unmapped")
+            self.assertIsNone(reopened.get_confirmed_match("stealth-org-member"))
+
+    def test_review_thread_backfill_and_local_matcher_scan_block_staff(self) -> None:
+        from aria.engagement.links_backfill import backfill_pr_link_posters_from_review_threads
+        from aria.engagement.matcher import scan_member_message_evidence
+
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        repo = "BerriAI/litellm"
+        did = "930000000000000001"
+        ch_id = "111000000000000001"
+        msg_id = "555000000000000001"
+        thr_id = "555000000000000002"
+        now_iso = "2026-12-10T00:00:00+00:00"
+        cfg = Config(
+            "discord-tok",
+            ch_id,
+            "222000000000000001",
+            github_repository=repo,
+            discord_guild_id="333444555666777888",
+        )
+
+        # Seed a review thread for PR #7777 and backfill into pr_link_posters.
+        store.save_review_thread(
+            repository=repo,
+            number=7777,
+            channel_id=ch_id,
+            message_id=msg_id,
+            thread_id=thr_id,
+            created_at=now_iso,
+        )
+        def fake_fetch_msg(_cid: str, _mid: str, _tok: str) -> dict:
+            return {
+                "id": msg_id,
+                "channel_id": ch_id,
+                "author": {"id": did, "bot": False},
+                "content": f"please review my PR https://github.com/{repo}/pull/7777",
+                "timestamp": now_iso,
+            }
+
+        scanned, recorded, _rl = backfill_pr_link_posters_from_review_threads(
+            cfg,
+            store,
+            message_fetcher=fake_fetch_msg,
+        )
+        self.assertEqual((scanned, recorded), (1, 1))
+        rows = store.pr_link_posters_for_discord(repo, did)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["source"], "review_thread")
+        self.assertTrue(rows[0]["from_review_thread"])
+
+        # Seed local staff contributor for PR #7777 and run scan_member_message_evidence with org_members/maintainer_logins.
+        store.upsert_contributor_identity(
+            discord_user_id=None,
+            github_login="private-staff-gh",
+            github_id=777701,
+            mapping_source="github_only",
+            confidence=1.0,
+            is_maintainer_or_staff=True,
+            updated_at=now_iso,
+        )
+        store.upsert_contributor_identity(
+            discord_user_id=did,
+            discord_username="outside_dc",
+            discord_display_name="Outside DC",
+            mapping_source="unmapped",
+            updated_at=now_iso,
+        )
+
+        def fake_search(_gid: str, _uid: str, _offset: int) -> dict:
+            return {
+                "total_results": 1,
+                "messages": [
+                    [
+                        {
+                            "id": msg_id,
+                            "channel_id": ch_id,
+                            "author": {"id": did},
+                            "content": f"please review my PR https://github.com/{repo}/pull/7777",
+                        }
+                    ]
+                ],
+            }
+
+        scan_member_message_evidence(
+            did,
+            "333444555666777888",
+            "discord-tok",
+            repo,
+            store=store,
+            pr_number_to_author={7777: "private-staff-gh"},
+            pr_link_messages_for_member=rows,
+            maintainer_logins=("private-staff-gh",),
+            org_members=frozenset({"private-staff-gh"}),
+            message_searcher=fake_search,
+        )
+        contrib = store.get_contributor_by_discord(did)
+        self.assertIsNotNone(contrib)
+        self.assertEqual(contrib["mapping_source"], "unmapped")
+        self.assertIsNone(contrib["github_login"])
+
+
 if __name__ == "__main__":
     unittest.main()

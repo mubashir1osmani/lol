@@ -50,6 +50,12 @@ class GitHubCrawlMappingRefreshTests(unittest.TestCase):
         self.store = Store(str(Path(self.temp.name) / "roles.db"))
         self.addCleanup(self.store.close)
         self.cfg = _make_config()
+        patcher = mock.patch(
+            "aria.engagement.weekly.fetch_org_public_members",
+            return_value=frozenset(),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_boot_runs_once_persists_crawl_state_and_skips_on_restart(self) -> None:
         events: list[str] = []
@@ -301,11 +307,77 @@ class GitHubCrawlMappingRefreshTests(unittest.TestCase):
         release.set()
         self.assertFalse(history_called.wait(timeout=0.1))
 
+    def test_refresh_purges_invalid_inferred_staff_and_forwards_org_members(self) -> None:
+        anubhav_id = "900000000000000099"
+        self.store.upsert_contributor_identity(
+            discord_user_id=None,
+            github_login="kenneth-berri",
+            github_id=777001,
+            mapping_source="github_only",
+            confidence=1.0,
+            is_maintainer_or_staff=True,
+        )
+        self.store.upsert_contributor_identity(
+            discord_user_id=anubhav_id,
+            discord_username="anewbhav",
+            discord_display_name="Anubhav Jain",
+            github_login="kenneth-berri",
+            github_id=777001,
+            mapping_source="inferred",
+            confidence=0.94,
+            evidence=[{"signal": "first_person_pr", "score": 0.65, "entity": "pr:berriai/litellm#100"}],
+        )
+        self.store.save_confirmed_match(
+            "kenneth-berri",
+            anubhav_id,
+            method="dfs",
+            confidence=0.94,
+            matched_at="2026-12-01T00:00:00+00:00",
+            github_user_id=777001,
+        )
+        seen_org_members: list[frozenset[str]] = []
+
+        def fake_links(cfg, store, **_kw):
+            return LinksBackfillResult(0, 0, 0, 0, 0, 0)
+
+        def fake_history(cfg, store, *, org_members=frozenset(), **_kw):
+            seen_org_members.append(frozenset(org_members))
+            return {"manual_synced": 0, "users_scanned": 0, "inferred_accepted": 0, "candidates_recorded": 0}
+
+        with (
+            mock.patch("aria.engagement.links_backfill.run_links_backfill", side_effect=fake_links),
+            mock.patch("aria.engagement.contributors.backfill_contributors_from_history", side_effect=fake_history),
+        ):
+            res = github_crawl.run_contributor_mapping_refresh(
+                self.cfg,
+                self.store,
+                org_members=frozenset({"org-staff-dev"}),
+                reason="boot",
+            )
+
+        self.assertEqual(seen_org_members, [frozenset({"org-staff-dev"})])
+        self.assertGreaterEqual(int(res.get("purged_invalid") or 0), 1)
+        discord_row = self.store.get_contributor_by_discord(anubhav_id)
+        self.assertIsNotNone(discord_row)
+        self.assertEqual(discord_row["mapping_source"], "unmapped")
+        self.assertIsNone(discord_row["github_login"])
+        self.assertIsNone(self.store.get_confirmed_match("kenneth-berri"))
+        gh_row = self.store.get_contributor("gh:777001")
+        self.assertIsNotNone(gh_row)
+        self.assertEqual(gh_row["github_login"], "kenneth-berri")
+        self.assertIsNone(gh_row["discord_user_id"])
+
 
 class WeeklyPrePostRefreshTests(unittest.TestCase):
     def setUp(self) -> None:
         weekly.reset_org_members_cache()
         weekly.reset_weekly_scheduler_state()
+        patcher = mock.patch(
+            "aria.engagement.weekly.fetch_org_public_members",
+            return_value=frozenset(),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.store = Store(str(Path(self.temp.name) / "roles.db"))
