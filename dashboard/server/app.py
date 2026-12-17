@@ -316,7 +316,7 @@ def create_app(
         )
 
     def _render_contributors_card(params: Mapping[str, Any]) -> tuple[bytes, str] | None:
-        from aria.engagement.card import DEFAULT_CACHE_DIR, render_monthly_contributors_card_from_data
+        from aria.engagement.card import render_monthly_contributors_card_from_data
 
         env_map = _current_env()
         repo = repository_from_env(env_map)
@@ -344,11 +344,7 @@ def create_app(
         _data, png_bytes, filename = render_monthly_contributors_card_from_data(
             card_data,
             size=params["size"],
-            openai_api_key=(env_map.get("OPENAI_API_KEY") or "").strip() or None,
-            image_model=(env_map.get("CONTRIBUTOR_CARD_IMAGE_MODEL") or "").strip() or None,
-            cache_dir=(env_map.get("CONTRIBUTOR_CARD_CACHE_DIR") or "").strip() or DEFAULT_CACHE_DIR,
             avatar_fetcher=card_avatar_fetcher,
-            background_fetcher=card_background_fetcher,
         )
         return png_bytes, filename
 

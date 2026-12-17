@@ -1,36 +1,39 @@
-"""Monthly 'Top Contributors' PNG card generator for Aria.
+"""Monthly 'Top Contributors' editorial poster PNG card generator for Aria.
 
 Pure logic and data queries stay stdlib-only; Pillow (``PIL``) is imported lazily
-inside the high-fidelity rasterizer so offline stdlib-only unit tests run with
-zero third-party packages installed.
+inside the rasterizer so offline stdlib-only unit tests run with zero
+third-party packages installed.
+
+Design language:
+- Printed zine / indie poster aesthetic on warm archival paper (``#F4EFE6``)
+  with subtle organic grain, near-black ink (``#141414``), and vermilion
+  (``#E8452C``) used sparingly as the single accent color.
+- Bundled OFL fonts (``Fraunces``, ``Space Grotesk``, ``Space Mono``) in
+  ``aria/engagement/fonts/`` so output is identical across Linux, macOS, and CI.
+- Asymmetric yearbook square photo-grid (1–12 contributors, ``1080x1350`` and
+  ``1080x1920``) with a 2x2 hero tile for the top contributor.
 
 Safety invariants:
 - Strictly read-only: never posts publicly, never DMs anyone, never writes to GitHub.
 - All untrusted GitHub/Discord strings pass through ``discord_safe()`` and ``redact_secrets()``.
 - Avatar fetches send zero credentials and only follow HTTPS redirects to
   ``github.com`` or ``avatars.githubusercontent.com``.
-- OpenAI Images API requests are pinned to ``https://api.openai.com/v1/images/generations``
-  with redirects disabled and secret redaction on all errors/logs.
 """
 
 from __future__ import annotations
 
-import base64
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import io
-import json
 import logging
 import math
-import os
 from pathlib import Path
 import random
 import re
 import struct
-import tempfile
 import threading
 import time
 from typing import Any
@@ -58,19 +61,31 @@ CARD_SIZES: dict[str, tuple[int, int]] = {
 DEFAULT_CARD_SIZE = "portrait"
 DEFAULT_CARD_LIMIT = 8
 MAX_CARD_LIMIT = 12
-DEFAULT_IMAGE_MODEL = "gpt-image-1"
 DEFAULT_CACHE_DIR = ".data/contributor_cards"
-OPENAI_IMAGES_URL = "https://api.openai.com/v1/images/generations"
+
+CARD_HEADLINE = "Thank you to our contributors!"
+TOP_STICKER_LABEL = "MOST MERGED"
+
+# Printed poster palette (warm paper, near-black ink, single vermilion accent)
+PAPER_RGB: tuple[int, int, int] = (244, 239, 230)       # #F4EFE6
+PAPER_WARM_RGB: tuple[int, int, int] = (231, 223, 210)  # #E7DFD2 (subtle monogram / empty box)
+INK_RGB: tuple[int, int, int] = (20, 20, 20)            # #141414
+INK_MUTED_RGB: tuple[int, int, int] = (74, 69, 62)      # #4A453E (crisp secondary print ink)
+RULE_LIGHT_RGB: tuple[int, int, int] = (196, 187, 173)  # #C4BBAD
+ACCENT_RGB: tuple[int, int, int] = (232, 69, 44)        # #E8452C (vermilion)
+
+_FONTS_DIR = Path(__file__).resolve().parent / "fonts"
+_FONT_DISPLAY_PATH = _FONTS_DIR / "Fraunces.ttf"
+_FONT_SANS_PATH = _FONTS_DIR / "SpaceGrotesk.ttf"
+_FONT_MONO_REGULAR_PATH = _FONTS_DIR / "SpaceMono-Regular.ttf"
+_FONT_MONO_BOLD_PATH = _FONTS_DIR / "SpaceMono-Bold.ttf"
 
 _MONTH_RE = re.compile(r"^([0-9]{4})-(0[1-9]|1[0-2])$")
 _SAFE_GITHUB_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
-_SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
 _AVATAR_ALLOWED_HOSTS = frozenset({"github.com", "avatars.githubusercontent.com"})
 _MAX_AVATAR_BYTES = 2 * 1024 * 1024
-_MAX_BG_IMAGE_BYTES = 16 * 1024 * 1024
 _AVATAR_CACHE_TTL_SECONDS = 6 * 3600
 _AVATAR_CACHE_MAX_ENTRIES = 256
-_BG_MEM_CACHE_MAX_ENTRIES = 16
 
 _ROLE_PRIORITY: tuple[str, ...] = (
     "oss_champion",
@@ -94,42 +109,6 @@ _MONTH_NAMES: tuple[str, ...] = (
     "November",
     "December",
 )
-
-_FONT_BOLD_CANDIDATES: tuple[str, ...] = (
-    "/usr/share/fonts/truetype/macos/Inter-Bold.ttf",
-    "/usr/share/fonts/truetype/macos/PublicSans-Bold.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/croscore/Arimo-Bold.ttf",
-)
-_FONT_SEMIBOLD_CANDIDATES: tuple[str, ...] = (
-    "/usr/share/fonts/truetype/macos/Inter-SemiBold.ttf",
-    "/usr/share/fonts/truetype/macos/Inter-Medium.ttf",
-    "/usr/share/fonts/truetype/macos/Inter-Bold.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-)
-_FONT_REGULAR_CANDIDATES: tuple[str, ...] = (
-    "/usr/share/fonts/truetype/macos/Inter-Regular.ttf",
-    "/usr/share/fonts/truetype/macos/PublicSans-Regular.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/truetype/croscore/Arimo-Regular.ttf",
-)
-_FONT_MONO_BOLD_CANDIDATES: tuple[str, ...] = (
-    "/usr/share/fonts/truetype/macos/JetBrainsMono-Bold.ttf",
-    "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-SemiBold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
-)
-
-
-class _NoRedirects(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise RuntimeError("Redirects are disabled for credentialed image API requests")
 
 
 class _SafeAvatarRedirects(HTTPRedirectHandler):
@@ -157,19 +136,16 @@ class _SafeAvatarRedirects(HTTPRedirectHandler):
         return Request(newurl, headers=clean_headers, method="GET")
 
 
-_OPENAI_OPENER = build_opener(ProxyHandler({}), _NoRedirects()).open
 _AVATAR_OPENER = build_opener(ProxyHandler({}), _SafeAvatarRedirects()).open
 
 _CACHE_LOCK = threading.Lock()
 _AVATAR_MEM_CACHE: dict[str, tuple[float, bytes | None]] = {}
-_BG_MEM_CACHE: dict[str, bytes] = {}
 
 
 def reset_card_caches_for_tests() -> None:
-    """Clear in-memory avatar and background caches (for deterministic tests)."""
+    """Clear in-memory avatar cache (for deterministic tests)."""
     with _CACHE_LOCK:
         _AVATAR_MEM_CACHE.clear()
-        _BG_MEM_CACHE.clear()
 
 
 def _safe_text(raw: object, *, limit: int = 80) -> str:
@@ -181,14 +157,8 @@ def _safe_text(raw: object, *, limit: int = 80) -> str:
     return text
 
 
-def _sanitize_error(raw: object, *, secret: str = "") -> str:
-    text = redact_secrets(str(raw or ""))
-    if secret and len(secret) >= 4 and secret in text:
-        text = text.replace(secret, "[redacted]")
-    env_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
-    if len(env_key) >= 6 and env_key in text:
-        text = text.replace(env_key, "[redacted]")
-    return _safe_text(text, limit=200)
+def _sanitize_error(raw: object) -> str:
+    return _safe_text(redact_secrets(str(raw or "")), limit=200)
 
 
 @dataclass(frozen=True)
@@ -282,6 +252,13 @@ def card_filename(month: str, *, size_name: str = "portrait") -> str:
     return f"litellm-top-contributors-{safe_month}.png"
 
 
+def format_footer_total(total_merged_prs: int, total_contributors: int) -> str:
+    """Format the one-line editorial footer summary."""
+    pr_word = "merged PR" if total_merged_prs == 1 else "merged PRs"
+    people_word = "person" if total_contributors == 1 else "people"
+    return f"{total_merged_prs:,} {pr_word} from {total_contributors:,} {people_word} this month"
+
+
 def _select_role_badge(
     earned_roles: set[str],
     *,
@@ -289,7 +266,7 @@ def _select_role_badge(
     lifetime_merged: int,
     role_names: Mapping[str, str] | None = None,
 ) -> tuple[str, str]:
-    """Choose the highest-prestige earned role badge, applying qualifies_oss_champion rules."""
+    """Choose the highest-prestige earned role, applying qualifies_oss_champion rules."""
     effective = set(earned_roles)
     if month_merged >= OSS_CHAMPION_MIN_IN_MONTH or lifetime_merged >= OSS_CHAMPION_MIN_MERGED:
         effective.add("oss_champion")
@@ -336,7 +313,6 @@ def build_monthly_card_data(
     role_grants_by_discord: dict[str, list[str]] = snap["role_grants_by_discord"]
     role_snapshots_by_login: dict[str, list[str]] = snap["role_snapshots_by_login"]
 
-    # Bucket distinct PR numbers per canonical lowercased GitHub login.
     buckets: dict[str, dict[str, Any]] = {}
     all_human_pr_numbers: set[int] = set()
 
@@ -620,7 +596,7 @@ def fetch_github_avatar(
             if cached is not None and (now_mono - cached[0]) < _AVATAR_CACHE_TTL_SECONDS:
                 return cached[1]
 
-    url = f"https://github.com/{clean}.png?size=160"
+    url = f"https://github.com/{clean}.png?size=460"
     req = Request(
         url,
         headers={
@@ -682,552 +658,156 @@ def fetch_avatars_for_card(
     return results
 
 
-def _background_prompt_for_month(month: str) -> str:
-    """Build an abstract text-free dark cosmic gradient background prompt varied subtly by month."""
-    month_num = int(month.split("-")[1]) if _MONTH_RE.fullmatch(month or "") else 1
-    accents = (
-        "deep royal violet, electric periwinkle, and faint sunlit gold mist",
-        "midnight indigo, iridescent lavender, and soft holographic cyan shimmer",
-        "deep obsidian plum, luminous cobalt blue, and pale pearl stardust",
-        "dark velvet violet, cool aurora blue, and subtle champagne light leak",
-    )
-    palette = accents[(month_num - 1) % len(accents)]
-    return (
-        "Abstract dark cosmic gradient backdrop art. "
-        f"Deep matte obsidian black center with smooth atmospheric corner gradients in {palette}, "
-        "subtle iridescent holographic light glow along the edges, and delicate fine cosmic sparkle "
-        "and stardust particle texture. Minimalist, clean, high-contrast studio graphic design. "
-        "STRICTLY abstract background texture only: absolutely NO text, NO letters, NO numbers, "
-        "NO words, NO logos, NO symbols, NO people, NO faces, NO borders, NO cards, NO UI elements."
-    )
+# ---------------------------------------------------------------------------
+# Pure layout math for the asymmetric yearbook grid (tested offline without PIL)
+# ---------------------------------------------------------------------------
 
 
-def _atomic_write_bytes(path: Path, payload: bytes) -> None:
-    """Atomically write bytes without following pre-planted symlinks."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-        if path.is_symlink():
-            raise OSError("Refusing to overwrite symlink cache file")
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+@dataclass(frozen=True)
+class GridTileSpec:
+    index: int
+    col: int
+    row: int
+    col_span: int
+    row_span: int
+    is_hero: bool
 
 
-def get_or_generate_card_background(
-    month: str,
-    size: tuple[int, int],
-    *,
-    openai_api_key: str | None = None,
-    image_model: str | None = None,
-    cache_dir: str | Path | None = None,
-    opener: Callable[..., Any] | None = None,
-    timeout: float = 45.0,
-) -> bytes | None:
-    """Return cached or freshly generated abstract dark gradient background art via OpenAI Images API.
+def compute_yearbook_grid(count: int) -> tuple[int, int, tuple[GridTileSpec, ...]]:
+    """Compute an asymmetric yearbook grid ``(cols, rows, tiles)`` for ``0..12`` contributors.
 
-    Returns ``None`` when ``OPENAI_API_KEY`` is unset or when the API fails so
-    the caller seamlessly falls back to the procedural gradient + sparkle background.
+    Contributor #1 gets a featured larger tile (2x2 for N >= 3, 2-col for N == 2,
+    hero single for N == 1).
     """
-    if not _MONTH_RE.fullmatch(month or ""):
-        return None
-    model = (image_model or DEFAULT_IMAGE_MODEL).strip() or DEFAULT_IMAGE_MODEL
-    if not _SAFE_MODEL_RE.fullmatch(model):
-        model = DEFAULT_IMAGE_MODEL
-    model_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", model).strip("_") or "img"
-    w, h = int(size[0]), int(size[1])
-    cache_key = f"bg_{month}_{w}x{h}_{model_slug}"
-
-    with _CACHE_LOCK:
-        mem_hit = _BG_MEM_CACHE.get(cache_key)
-        if mem_hit is not None:
-            return mem_hit
-
-    disk_path: Path | None = None
-    if cache_dir:
-        disk_path = Path(cache_dir) / f"{cache_key}.png"
-        try:
-            if disk_path.is_file() and not disk_path.is_symlink():
-                raw_disk = disk_path.read_bytes()
-                if 64 <= len(raw_disk) <= _MAX_BG_IMAGE_BYTES:
-                    with _CACHE_LOCK:
-                        _BG_MEM_CACHE[cache_key] = raw_disk
-                    return raw_disk
-        except OSError as err:
-            log.warning("Could not read cached contributor card background %s: %s", disk_path, err)
-
-    api_key = (openai_api_key or "").strip()
-    if not api_key:
-        return None
-
-    prompt = _background_prompt_for_month(month)
-    body_obj: dict[str, Any] = {
-        "model": model,
-        "prompt": prompt,
-        "n": 1,
-    }
-    if model.lower().startswith("gpt-image"):
-        body_obj["size"] = "1024x1536"
-        body_obj["quality"] = "medium"
-    else:
-        body_obj["size"] = "1024x1792"
-        body_obj["response_format"] = "b64_json"
-
-    req = Request(
-        OPENAI_IMAGES_URL,
-        data=json.dumps(body_obj, separators=(",", ":")).encode(),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": "aria-litellm-contributor-card",
-        },
-        method="POST",
-    )
-    open_fn = opener or _OPENAI_OPENER
-    try:
-        response = open_fn(req, timeout=timeout)
-        with response:
-            status = getattr(response, "status", None) or response.getcode()
-            raw = response.read(_MAX_BG_IMAGE_BYTES + 1)
-    except (HTTPError, URLError, TimeoutError, OSError, RuntimeError, ValueError) as err:
-        log.warning(
-            "OpenAI Images API background generation failed for %s (%s); using procedural fallback",
-            month,
-            _sanitize_error(err, secret=api_key),
+    n = max(0, min(MAX_CARD_LIMIT, int(count)))
+    if n == 0:
+        return 1, 1, ()
+    if n == 1:
+        return 1, 1, (GridTileSpec(0, 0, 0, 1, 1, True),)
+    if n == 2:
+        return 3, 1, (
+            GridTileSpec(0, 0, 0, 2, 1, True),
+            GridTileSpec(1, 2, 0, 1, 1, False),
         )
-        return None
+    if n <= 6:
+        # 3 columns: #1 is 2x2 at (0..1, 0..1), #2 & #3 stacked at col 2, #4..#6 on row 2
+        tiles: list[GridTileSpec] = [
+            GridTileSpec(0, 0, 0, 2, 2, True),
+            GridTileSpec(1, 2, 0, 1, 1, False),
+            GridTileSpec(2, 2, 1, 1, 1, False),
+        ]
+        for idx in range(3, n):
+            tiles.append(GridTileSpec(idx, idx - 3, 2, 1, 1, False))
+        rows = 2 if n == 3 else 3
+        return 3, rows, tuple(tiles)
 
-    if status != 200 or len(raw) > _MAX_BG_IMAGE_BYTES:
-        log.warning(
-            "OpenAI Images API returned HTTP %s (bytes=%d) for %s; using procedural fallback",
-            status,
-            len(raw),
-            month,
-        )
-        return None
-
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-        items = parsed.get("data") if isinstance(parsed, dict) else None
-        first = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else None
-        b64_str = first.get("b64_json") if isinstance(first, dict) else None
-        if not isinstance(b64_str, str) or not b64_str.strip():
-            raise ValueError("Missing data[0].b64_json in OpenAI Images API response")
-        img_bytes = base64.b64decode(b64_str, validate=True)
-        if not (64 <= len(img_bytes) <= _MAX_BG_IMAGE_BYTES):
-            raise ValueError("Decoded background image size out of bounds")
-    except (UnicodeDecodeError, ValueError) as err:
-        log.warning(
-            "Invalid OpenAI Images API payload for %s (%s); using procedural fallback",
-            month,
-            _sanitize_error(err, secret=api_key),
-        )
-        return None
-
-    with _CACHE_LOCK:
-        if len(_BG_MEM_CACHE) >= _BG_MEM_CACHE_MAX_ENTRIES:
-            first_key = next(iter(_BG_MEM_CACHE))
-            _BG_MEM_CACHE.pop(first_key, None)
-        _BG_MEM_CACHE[cache_key] = img_bytes
-
-    if disk_path is not None:
-        try:
-            _atomic_write_bytes(disk_path, img_bytes)
-        except OSError as err:
-            log.warning("Could not cache contributor card background to %s: %s", disk_path, err)
-
-    return img_bytes
+    # 7..12 contributors: 4-column asymmetric grid
+    # Rows 0..1: #1 is 2x2 at (0..1, 0..1); #2,#3 at row 0 cols 2..3; #4,#5 at row 1 cols 2..3
+    # Row 2: #6..#9 across cols 0..3
+    # Row 3: #10..#12 across cols 0..2 (col 3 left open as editorial breathing room)
+    tiles = [
+        GridTileSpec(0, 0, 0, 2, 2, True),
+        GridTileSpec(1, 2, 0, 1, 1, False),
+        GridTileSpec(2, 3, 0, 1, 1, False),
+        GridTileSpec(3, 2, 1, 1, 1, False),
+        GridTileSpec(4, 3, 1, 1, 1, False),
+    ]
+    for idx in range(5, min(n, 9)):
+        tiles.append(GridTileSpec(idx, idx - 5, 2, 1, 1, False))
+    for idx in range(9, n):
+        tiles.append(GridTileSpec(idx, idx - 9, 3, 1, 1, False))
+    rows = 3 if n <= 9 else 4
+    return 4, rows, tuple(tiles)
 
 
-def _load_font(candidates: tuple[str, ...], size: int) -> Any:
-    from PIL import ImageFont
-
-    for path in candidates:
-        if Path(path).is_file():
-            try:
-                return ImageFont.truetype(path, size=size)
-            except OSError:
-                continue
-    try:
-        return ImageFont.load_default(size=size)
-    except TypeError:
-        return ImageFont.load_default()
-
-
-def _lerp_color(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> tuple[int, int, int]:
-    clamped = max(0.0, min(1.0, t))
-    return (
-        int(round(c1[0] + (c2[0] - c1[0]) * clamped)),
-        int(round(c1[1] + (c2[1] - c1[1]) * clamped)),
-        int(round(c1[2] + (c2[2] - c1[2]) * clamped)),
-    )
-
-
-def _sample_gradient(stops: list[tuple[float, tuple[int, int, int]]], t: float) -> tuple[int, int, int]:
-    if t <= stops[0][0]:
-        return stops[0][1]
-    for i in range(len(stops) - 1):
-        t0, c0 = stops[i]
-        t1, c1 = stops[i + 1]
-        if t <= t1:
-            span = max(1e-6, t1 - t0)
-            return _lerp_color(c0, c1, (t - t0) / span)
-    return stops[-1][1]
+# ---------------------------------------------------------------------------
+# Bundled OFL font loaders & Pillow editorial poster renderer
+# ---------------------------------------------------------------------------
 
 
 def _seed_for_month(month: str) -> int:
-    digest = hashlib.sha256(f"litellm-card-{month}".encode()).digest()
-    return int.from_bytes(digest[:8], "big")
+    digest = hashlib.sha256(f"litellm-poster:{month}".encode()).digest()
+    return int.from_bytes(digest[:4], "big")
 
 
-def _build_procedural_backdrop_pillow(width: int, height: int, month: str) -> Any:
-    """Create a rich dark procedural gradient + glow + stardust backdrop."""
-    from PIL import Image, ImageDraw, ImageFilter
+def _load_display_font(size: int, *, weight: int = 880, opsz: int = 144, soft: int = 35, wonk: int = 1) -> Any:
+    from PIL import ImageFont
+
+    if _FONT_DISPLAY_PATH.is_file():
+        font = ImageFont.truetype(str(_FONT_DISPLAY_PATH), size)
+        try:
+            # Fraunces axis order: [Optical Size, Weight, Softness, Wonky]
+            font.set_variation_by_axes([opsz, weight, soft, wonk])
+        except Exception:
+            pass
+        return font
+    return ImageFont.load_default()
+
+
+def _load_sans_font(size: int, *, weight: int = 700) -> Any:
+    from PIL import ImageFont
+
+    if _FONT_SANS_PATH.is_file():
+        font = ImageFont.truetype(str(_FONT_SANS_PATH), size)
+        try:
+            font.set_variation_by_axes([weight])
+        except Exception:
+            pass
+        return font
+    return ImageFont.load_default()
+
+
+def _load_mono_font(size: int, *, bold: bool = False) -> Any:
+    from PIL import ImageFont
+
+    path = _FONT_MONO_BOLD_PATH if bold else _FONT_MONO_REGULAR_PATH
+    if path.is_file():
+        return ImageFont.truetype(str(path), size)
+    return ImageFont.load_default()
+
+
+def _build_paper_canvas_pillow(width: int, height: int, month: str) -> Any:
+    """Render warm archival paper (#F4EFE6) with very subtle deterministic cotton-paper grain."""
+    from PIL import Image, ImageDraw
 
     rng = random.Random(_seed_for_month(month))
-    month_idx = (int(month.split("-")[1]) - 1) if _MONTH_RE.fullmatch(month or "") else 0
-    glow_palettes = (
-        ((96, 78, 224), (72, 118, 214), (112, 74, 198)),
-        ((106, 84, 232), (62, 134, 224), (132, 82, 206)),
-        ((88, 86, 226), (78, 128, 218), (98, 72, 192)),
-        ((114, 80, 218), (68, 122, 210), (124, 92, 196)),
-    )
-    c_tl, c_tr, c_br = glow_palettes[month_idx % len(glow_palettes)]
+    base = Image.new("RGB", (width, height), PAPER_RGB)
 
-    # Render smooth base gradient at 1/4 resolution then upscale cleanly with BICUBIC.
-    gw, gh = max(64, width // 4), max(64, height // 4)
-    base = Image.new("RGB", (gw, gh))
-    px = base.load()
-    for y in range(gh):
-        ny = y / max(1, gh - 1)
-        for x in range(gw):
-            nx = x / max(1, gw - 1)
-            # Obsidian core with subtle diagonal royal-violet corner luminescence.
-            d_tl = math.hypot(nx * 1.15, ny * 1.05)
-            d_tr = math.hypot((1.0 - nx) * 1.25, ny * 1.25)
-            d_br = math.hypot((1.0 - nx) * 1.10, (1.0 - ny) * 1.05)
-            w_tl = max(0.0, 1.0 - d_tl / 0.92) ** 2.1 * 0.42
-            w_tr = max(0.0, 1.0 - d_tr / 0.85) ** 2.4 * 0.22
-            w_br = max(0.0, 1.0 - d_br / 0.95) ** 2.0 * 0.38
-            r = 10 + c_tl[0] * w_tl + c_tr[0] * w_tr + c_br[0] * w_br
-            g = 11 + c_tl[1] * w_tl + c_tr[1] * w_tr + c_br[1] * w_br
-            b = 17 + c_tl[2] * w_tl + c_tr[2] * w_tr + c_br[2] * w_br
-            px[x, y] = (min(255, int(r)), min(255, int(g)), min(255, int(b)))
+    # Fine, low-contrast paper grain tile (180x180 tiled seamlessly across the poster).
+    tile_s = 180
+    tile = Image.new("RGB", (tile_s, tile_s), PAPER_RGB)
+    px = tile.load()
+    pr, pg, pb = PAPER_RGB
+    for y in range(tile_s):
+        for x in range(tile_s):
+            delta = rng.randint(-4, 4)
+            # Occasional subtle warm paper fiber fleck
+            if rng.random() < 0.014:
+                delta -= rng.randint(4, 9)
+            px[x, y] = (
+                max(0, min(255, pr + delta)),
+                max(0, min(255, pg + delta - (1 if delta < -5 else 0))),
+                max(0, min(255, pb + delta - (2 if delta < -5 else 0))),
+            )
 
-    canvas = base.resize((width, height), Image.Resampling.BICUBIC).convert("RGBA")
+    for ty in range(0, height, tile_s):
+        for tx in range(0, width, tile_s):
+            base.paste(tile, (tx, ty))
 
-    # Soft atmospheric radial blooms
-    bloom = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    bdraw = ImageDraw.Draw(bloom)
-    bdraw.ellipse(
-        (-int(width * 0.25), -int(height * 0.14), int(width * 0.65), int(height * 0.38)),
-        fill=(*c_tl, 72),
-    )
-    bdraw.ellipse(
-        (int(width * 0.42), int(height * 0.66), int(width * 1.22), int(height * 1.16)),
-        fill=(*c_br, 64),
-    )
-    bloom = bloom.filter(ImageFilter.GaussianBlur(radius=95))
-    canvas.alpha_composite(bloom)
-
-    # Fine outer cosmic dust
-    dust = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    ddraw = ImageDraw.Draw(dust)
-    for _ in range(220):
-        sx = rng.randint(0, width - 1)
-        sy = rng.randint(0, height - 1)
-        alpha = rng.randint(25, 110)
-        radius = 1 if rng.random() < 0.82 else 2
-        tint = rng.choice(((230, 232, 255), (186, 190, 255), (255, 240, 210)))
-        if radius == 1:
-            ddraw.point((sx, sy), fill=(*tint, alpha))
-        else:
-            ddraw.ellipse((sx - 1, sy - 1, sx + 1, sy + 1), fill=(*tint, alpha))
-    canvas.alpha_composite(dust)
+    canvas = base.convert("RGBA")
+    # Tiny faint cotton-fiber hairlines at 5% ink opacity for print tactility
+    fibers = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    fdraw = ImageDraw.Draw(fibers)
+    for _ in range(140):
+        fx = rng.randint(0, width - 1)
+        fy = rng.randint(0, height - 1)
+        flen = rng.randint(4, 14)
+        angle = rng.uniform(0, math.pi)
+        fx2 = int(round(fx + math.cos(angle) * flen))
+        fy2 = int(round(fy + math.sin(angle) * flen))
+        fdraw.line((fx, fy, fx2, fy2), fill=(110, 98, 82, rng.randint(10, 20)), width=1)
+    canvas.alpha_composite(fibers)
     return canvas
-
-
-def _build_card_mask_pillow(card_w: int, card_h: int, *, top_left_r: int = 112, corner_r: int = 38) -> Any:
-    """Create a 2x-supersampled asymmetric rounded rectangle mask with a sweeping top-left curve."""
-    from PIL import Image, ImageDraw
-
-    scale = 2
-    sw, sh = card_w * scale, card_h * scale
-    tl = top_left_r * scale
-    cr = corner_r * scale
-
-    mask = Image.new("L", (sw, sh), 0)
-    draw = ImageDraw.Draw(mask)
-    # Main rounded rect with standard corner radius
-    draw.rounded_rectangle((0, 0, sw - 1, sh - 1), radius=cr, fill=255)
-    # Carve out top-left square and replace with sweeping circular arc of radius `tl`
-    draw.rectangle((0, 0, tl, tl), fill=0)
-    draw.pieslice((0, 0, tl * 2, tl * 2), start=180, end=270, fill=255)
-    return mask.resize((card_w, card_h), Image.Resampling.LANCZOS)
-
-
-def _draw_sparkle_field_pillow(layer: Any, width: int, height: int, *, seed: int) -> None:
-    """Scatter organic stardust clusters and subtle 4-point star glints onto an RGBA layer."""
-    from PIL import ImageDraw
-
-    rng = random.Random(seed)
-    draw = ImageDraw.Draw(layer)
-
-    # Organic clusters around card perimeter and diagonal band (mirroring the reference card)
-    centers = [
-        (int(width * 0.14), int(height * 0.14), 170),
-        (int(width * 0.72), int(height * 0.12), 140),
-        (int(width * 0.16), int(height * 0.58), 190),
-        (int(width * 0.28), int(height * 0.74), 165),
-        (int(width * 0.68), int(height * 0.86), 150),
-    ]
-    for cx, cy, spread in centers:
-        for _ in range(95):
-            px = int(rng.gauss(cx, spread * 0.52))
-            py = int(rng.gauss(cy, spread * 0.52))
-            if not (4 <= px < width - 4 and 4 <= py < height - 4):
-                continue
-            alpha = rng.randint(35, 165)
-            tint = rng.choice(((255, 255, 255), (210, 214, 255), (185, 230, 255), (255, 238, 198)))
-            r = 1 if rng.random() < 0.78 else 2
-            if r == 1:
-                draw.point((px, py), fill=(*tint, alpha))
-            else:
-                draw.ellipse((px - 1, py - 1, px + 1, py + 1), fill=(*tint, alpha))
-
-    # Ambient fine dust across whole card
-    for _ in range(240):
-        px = rng.randint(8, width - 8)
-        py = rng.randint(8, height - 8)
-        alpha = rng.randint(18, 95)
-        draw.point((px, py), fill=(236, 238, 255, alpha))
-
-    # A handful of crisp 4-point star glints
-    for _ in range(14):
-        sx = rng.randint(24, width - 24)
-        sy = rng.randint(24, height - 24)
-        arm = rng.randint(3, 6)
-        alpha = rng.randint(110, 200)
-        col = (242, 245, 255, alpha)
-        draw.line((sx - arm, sy, sx + arm, sy), fill=col, width=1)
-        draw.line((sx, sy - arm, sx, sy + arm), fill=col, width=1)
-        draw.ellipse((sx - 1, sy - 1, sx + 1, sy + 1), fill=(255, 255, 255, min(255, alpha + 45)))
-
-
-def _strip_text_parts(month_label: str, total_prs: int) -> tuple[str, str, str]:
-    """Return the exact text labels rendered on the holographic side strip."""
-    return (month_label.strip().upper(), f"{total_prs:,}", "PRs")
-
-
-def _build_holographic_strip_pillow(
-    card_w: int,
-    card_h: int,
-    *,
-    month_label: str,
-    total_prs: int,
-    seed: int,
-    strip_w: int = 96,
-) -> tuple[Any, int]:
-    """Build the right-side holographic vertical gradient strip with centered month & PR total.
-
-    Returns ``(rgba_layer, strip_left_x)`` in card-local coordinates.
-    """
-    from PIL import Image, ImageDraw
-
-    stops = [
-        (0.00, (124, 114, 248)),  # electric periwinkle-violet
-        (0.22, (126, 152, 252)),  # bright cornflower
-        (0.46, (140, 198, 252)),  # holographic sky blue
-        (0.70, (214, 228, 232)),  # pearl silver
-        (0.86, (238, 221, 182)),  # champagne
-        (1.00, (244, 188, 86)),   # sunlit gold
-    ]
-
-    strip_left = card_w - strip_w
-
-    # Build vertical gradient strip image of width `strip_w`
-    strip_rgba = Image.new("RGBA", (strip_w, card_h), (0, 0, 0, 0))
-    gdraw = ImageDraw.Draw(strip_rgba)
-    for y in range(card_h):
-        t = y / max(1, card_h - 1)
-        col = _sample_gradient(stops, t)
-        gdraw.line((0, y, strip_w - 1, y), fill=(*col, 255))
-
-    # Subtle iridescent sparkle specks across the gradient strip
-    rng = random.Random(seed ^ 0x5A17)
-    sheen = Image.new("RGBA", (strip_w, card_h), (0, 0, 0, 0))
-    sdraw = ImageDraw.Draw(sheen)
-    for _ in range(95):
-        sx = rng.randint(4, strip_w - 4)
-        sy = rng.randint(8, card_h - 8)
-        alpha = rng.randint(35, 145)
-        r = 1 if rng.random() < 0.78 else 2
-        if r == 1:
-            sdraw.point((sx, sy), fill=(255, 255, 255, alpha))
-        else:
-            sdraw.ellipse((sx - 1, sy - 1, sx + 1, sy + 1), fill=(255, 255, 255, alpha))
-    strip_rgba.alpha_composite(sheen)
-
-    # Subtle luminous left-edge highlight separating the strip from the dark card body
-    edraw = ImageDraw.Draw(strip_rgba)
-    edraw.line((0, 0, 0, card_h - 1), fill=(255, 255, 255, 64), width=1)
-
-    ink = (15, 16, 26, 245)
-    ink_soft = (24, 26, 38, 222)
-
-    def _render_vertical_text(
-        text: str,
-        font: Any,
-        *,
-        fill: tuple[int, int, int, int],
-        letter_spacing: int = 0,
-    ) -> Any:
-        probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
-        if letter_spacing > 0:
-            widths = [max(1, int(probe.textlength(ch, font=font))) for ch in text]
-            tw = sum(widths) + letter_spacing * max(0, len(text) - 1)
-        else:
-            tw = max(1, int(math.ceil(probe.textlength(text, font=font))))
-        bbox = probe.textbbox((0, 0), text, font=font)
-        th = max(1, bbox[3] - bbox[1])
-        pad = 8
-        txt_img = Image.new("RGBA", (tw + pad * 2, th + pad * 2), (0, 0, 0, 0))
-        tdraw = ImageDraw.Draw(txt_img)
-        if letter_spacing > 0:
-            cx_cur = pad
-            for ch in text:
-                tdraw.text((cx_cur, pad - bbox[1]), ch, font=font, fill=fill)
-                cx_cur += int(probe.textlength(ch, font=font)) + letter_spacing
-        else:
-            tdraw.text((pad, pad - bbox[1]), text, font=font, fill=fill)
-        return txt_img.rotate(-90, expand=True, resample=Image.Resampling.BICUBIC)
-
-    month_text, total_text, unit_text = _strip_text_parts(month_label, total_prs)
-    font_month = _load_font(_FONT_BOLD_CANDIDATES, 24)
-    font_num = _load_font(_FONT_BOLD_CANDIDATES, 36)
-    font_unit = _load_font(_FONT_SEMIBOLD_CANDIDATES, 15)
-
-    month_rot = _render_vertical_text(month_text, font_month, fill=ink, letter_spacing=3)
-    num_rot = _render_vertical_text(total_text, font_num, fill=ink)
-    unit_rot = _render_vertical_text(unit_text, font_unit, fill=ink_soft, letter_spacing=2)
-
-    gap_above_rule = 36
-    rule_h = 2
-    gap_below_rule = 34
-    gap_unit = 8
-    total_block_h = (
-        month_rot.height
-        + gap_above_rule
-        + rule_h
-        + gap_below_rule
-        + num_rot.height
-        + gap_unit
-        + unit_rot.height
-    )
-
-    cx = strip_w // 2
-    cur_y = max(24, (card_h - total_block_h) // 2)
-
-    strip_rgba.alpha_composite(month_rot, (int(round(cx - month_rot.width / 2)), cur_y))
-    cur_y += month_rot.height + gap_above_rule
-
-    edraw.line(
-        (cx - 20, cur_y, cx + 20, cur_y),
-        fill=(20, 22, 34, 145),
-        width=rule_h,
-    )
-    cur_y += rule_h + gap_below_rule
-
-    strip_rgba.alpha_composite(num_rot, (int(round(cx - num_rot.width / 2)), cur_y))
-    cur_y += num_rot.height + gap_unit
-
-    strip_rgba.alpha_composite(unit_rot, (int(round(cx - unit_rot.width / 2)), cur_y))
-
-    layer = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
-    layer.alpha_composite(strip_rgba, (strip_left, 0))
-    return layer, strip_left
-
-
-def _circle_avatar_pillow(
-    raw_bytes: bytes | None,
-    *,
-    diameter: int,
-    display_name: str,
-    login: str,
-    ring_color: tuple[int, int, int, int],
-) -> Any:
-    """Circle-crop GitHub avatar bytes with anti-aliased ring, or render a crisp monogram fallback."""
-    from PIL import Image, ImageDraw, ImageOps
-
-    scale = 2
-    sd = diameter * scale
-    ring_w = max(2, int(round(diameter * 0.045))) * scale
-    inner_d = sd - ring_w * 2
-
-    avatar_img = None
-    if raw_bytes:
-        try:
-            with Image.open(io.BytesIO(raw_bytes)) as opened:
-                avatar_img = ImageOps.fit(
-                    opened.convert("RGBA"),
-                    (inner_d, inner_d),
-                    method=Image.Resampling.LANCZOS,
-                )
-        except Exception:
-            avatar_img = None
-
-    if avatar_img is None:
-        # Deterministic pleasant gradient monogram avatar fallback
-        digest = hashlib.sha256(login.lower().encode()).digest()
-        palettes = (
-            ((124, 108, 255), (72, 168, 255)),
-            ((236, 132, 92), (246, 198, 92)),
-            ((74, 198, 174), (88, 146, 255)),
-            ((196, 112, 248), (118, 128, 255)),
-            ((238, 114, 162), (162, 114, 248)),
-            ((94, 184, 246), (134, 232, 194)),
-        )
-        c1, c2 = palettes[digest[0] % len(palettes)]
-        avatar_img = Image.new("RGBA", (inner_d, inner_d), (0, 0, 0, 0))
-        adraw = ImageDraw.Draw(avatar_img)
-        for y in range(inner_d):
-            col = _lerp_color(c1, c2, y / max(1, inner_d - 1))
-            adraw.line((0, y, inner_d - 1, y), fill=(*col, 255))
-        words = [w for w in re.split(r"[\s_-]+", (display_name or login).strip()) if w]
-        if len(words) >= 2:
-            initials = (words[0][0] + words[1][0]).upper()
-        elif words:
-            initials = words[0][:2].upper()
-        else:
-            initials = "?"
-        mfont = _load_font(_FONT_BOLD_CANDIDATES, int(inner_d * 0.40))
-        bbox = adraw.textbbox((0, 0), initials, font=mfont)
-        tw = bbox[2] - bbox[0]
-        th = bbox[3] - bbox[1]
-        adraw.text(
-            ((inner_d - tw) / 2 - bbox[0], (inner_d - th) / 2 - bbox[1]),
-            initials,
-            font=mfont,
-            fill=(16, 18, 28, 245),
-        )
-
-    out = Image.new("RGBA", (sd, sd), (0, 0, 0, 0))
-    odraw = ImageDraw.Draw(out)
-    odraw.ellipse((0, 0, sd - 1, sd - 1), fill=ring_color)
-
-    circle_mask = Image.new("L", (inner_d, inner_d), 0)
-    ImageDraw.Draw(circle_mask).ellipse((0, 0, inner_d - 1, inner_d - 1), fill=255)
-    out.paste(avatar_img, (ring_w, ring_w), circle_mask)
-    return out.resize((diameter, diameter), Image.Resampling.LANCZOS)
 
 
 def _truncate_to_width(draw: Any, text: str, font: Any, max_width: float) -> str:
@@ -1250,62 +830,184 @@ def _truncate_to_width(draw: Any, text: str, font: Any, max_width: float) -> str
     return text[:lo].rstrip() + ellipsis if lo > 0 else ""
 
 
-def _draw_gradient_text_pillow(
-    target: Any,
-    xy: tuple[int, int],
+def _draw_tracked_text(
+    draw: Any,
+    xy: tuple[float, float],
     text: str,
     font: Any,
-    c_left: tuple[int, int, int],
-    c_right: tuple[int, int, int],
-) -> tuple[int, int]:
-    """Render bold headline text filled with a horizontal iridescent gradient."""
+    *,
+    fill: tuple[int, int, int, int],
+    tracking: float = 0.0,
+) -> float:
+    """Draw single-line text with optional letter-spacing; returns final x."""
+    x, y = xy
+    if tracking <= 0.0:
+        draw.text((x, y), text, font=font, fill=fill)
+        return x + float(draw.textlength(text, font=font))
+    cur = x
+    for ch in text:
+        draw.text((cur, y), ch, font=font, fill=fill)
+        cur += float(draw.textlength(ch, font=font)) + tracking
+    return cur - tracking
+
+
+def _square_avatar_pillow(
+    raw_bytes: bytes | None,
+    *,
+    size: int,
+    display_name: str,
+    login: str,
+    is_hero: bool,
+    border_width: int = 2,
+) -> Any:
+    """Render a crisp square GitHub avatar photo with an ink border, or an editorial monogram square."""
+    from PIL import Image, ImageDraw, ImageOps
+
+    inner = max(8, size - border_width * 2)
+    photo = None
+    if raw_bytes:
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as opened:
+                photo = ImageOps.fit(
+                    opened.convert("RGB"),
+                    (inner, inner),
+                    method=Image.Resampling.LANCZOS,
+                )
+        except Exception:
+            photo = None
+
+    if photo is None:
+        # Print-palette monogram square (keep #1 ink so its vermilion offset block pops cleanly)
+        digest = hashlib.sha256(login.lower().encode()).digest()
+        if is_hero:
+            bg, fg = INK_RGB, PAPER_RGB
+        else:
+            swatches = (
+                (INK_RGB, PAPER_RGB),
+                (PAPER_WARM_RGB, INK_RGB),
+            )
+            bg, fg = swatches[digest[0] % len(swatches)]
+
+        photo = Image.new("RGB", (inner, inner), bg)
+        mdraw = ImageDraw.Draw(photo)
+
+        # Subtle inner hairline frame inside monogram square for print craft
+        inset = max(8, inner // 14)
+        frame_col = (
+            (244, 239, 230) if bg != PAPER_WARM_RGB else (20, 20, 20)
+        )
+        # Blend subtle inner frame toward background
+        soft_frame = tuple(int(bg[i] * 0.72 + frame_col[i] * 0.28) for i in range(3))
+        mdraw.rectangle((inset, inset, inner - 1 - inset, inner - 1 - inset), outline=soft_frame, width=1)
+
+        words = [w for w in re.split(r"[\s_-]+", (display_name or login).strip()) if w]
+        if len(words) >= 2:
+            initials = (words[0][0] + words[1][0]).upper()
+        elif words:
+            initials = words[0][:2].upper()
+        else:
+            initials = "?"
+        mfont = _load_display_font(max(24, int(inner * 0.40)), weight=860, opsz=72, soft=40, wonk=1)
+        bbox = mdraw.textbbox((0, 0), initials, font=mfont)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        mdraw.text(
+            ((inner - tw) / 2 - bbox[0], (inner - th) / 2 - bbox[1]),
+            initials,
+            font=mfont,
+            fill=fg,
+        )
+
+    out = Image.new("RGBA", (size, size), (*INK_RGB, 255))
+    out.paste(photo.convert("RGBA"), (border_width, border_width))
+    return out
+
+
+def _draw_top_sticker_pillow(canvas: Any, *, anchor_right: int, anchor_top: int, scale_factor: float = 1.0) -> None:
+    """Paste a small rotated vermilion print sticker ('MOST MERGED') on the #1 tile only."""
     from PIL import Image, ImageDraw
 
+    font_size = max(13, int(round(15 * scale_factor)))
+    font = _load_mono_font(font_size, bold=True)
     probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    text = TOP_STICKER_LABEL
+    tracking = 1.2
+    tw = sum(float(probe.textlength(ch, font=font)) for ch in text) + tracking * max(0, len(text) - 1)
     bbox = probe.textbbox((0, 0), text, font=font)
-    tw = max(1, bbox[2] - bbox[0] + 6)
-    th = max(1, bbox[3] - bbox[1] + 6)
+    th = bbox[3] - bbox[1]
 
-    mask = Image.new("L", (tw, th), 0)
-    ImageDraw.Draw(mask).text((2 - bbox[0], 2 - bbox[1]), text, font=font, fill=255)
+    pad_x = int(round(14 * scale_factor))
+    pad_y = int(round(8 * scale_factor))
+    bw = int(math.ceil(tw)) + pad_x * 2
+    bh = th + pad_y * 2
 
-    grad = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
-    gdraw = ImageDraw.Draw(grad)
-    for x in range(tw):
-        col = _lerp_color(c_left, c_right, x / max(1, tw - 1))
-        gdraw.line((x, 0, x, th - 1), fill=(*col, 255))
+    # Render at 2x for crisp anti-aliased rotation
+    ss = 2
+    sticker = Image.new("RGBA", (bw * ss, bh * ss), (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(sticker)
+    sfont = _load_mono_font(font_size * ss, bold=True)
+    sbbox = sdraw.textbbox((0, 0), text, font=sfont)
 
-    txt_layer = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
-    txt_layer.paste(grad, (0, 0), mask)
-    target.alpha_composite(txt_layer, (xy[0], xy[1]))
-    return tw, th
+    # Flat ink offset shadow + vermilion rectangular sticker with sharp ink border
+    off = 3 * ss
+    tag_w = bw * ss - off
+    tag_h = bh * ss - off
+    sdraw.rectangle((off, off, bw * ss - 1, bh * ss - 1), fill=(*INK_RGB, 255))
+    sdraw.rectangle((0, 0, tag_w - 1, tag_h - 1), fill=(*ACCENT_RGB, 255), outline=(*INK_RGB, 255), width=2 * ss)
+
+    # Center text inside tag_w x tag_h
+    stw = sum(float(sdraw.textlength(ch, font=sfont)) for ch in text) + (tracking * ss) * max(0, len(text) - 1)
+    sth = sbbox[3] - sbbox[1]
+    tx = (tag_w - stw) / 2
+    ty = (tag_h - sth) / 2 - sbbox[1]
+    _draw_tracked_text(sdraw, (tx, ty), text, sfont, fill=(*PAPER_RGB, 255), tracking=tracking * ss)
+
+    rotated_hi = sticker.rotate(-4.5, expand=True, resample=Image.Resampling.BICUBIC)
+    rotated = rotated_hi.resize(
+        (max(1, rotated_hi.width // ss), max(1, rotated_hi.height // ss)),
+        Image.Resampling.LANCZOS,
+    )
+    px = anchor_right - rotated.width + int(round(12 * scale_factor))
+    py = anchor_top - int(round(14 * scale_factor))
+    canvas.alpha_composite(rotated, (px, py))
 
 
-def _role_badge_style(role_key: str) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]]:
-    """Return ``(fill_rgba, border_rgba, text_rgba)`` for a contributor role pill."""
-    styles = {
-        "oss_champion": (
-            (244, 190, 82, 34),
-            (246, 202, 108, 128),
-            (252, 217, 134, 255),
-        ),
-        "provider_wizard": (
-            (96, 192, 255, 32),
-            (126, 212, 255, 120),
-            (160, 224, 255, 255),
-        ),
-        "agent_builder": (
-            (166, 136, 255, 34),
-            (190, 166, 255, 124),
-            (212, 194, 255, 255),
-        ),
-        "contributor": (
-            (108, 224, 174, 28),
-            (134, 236, 192, 110),
-            (162, 242, 208, 255),
-        ),
-    }
-    return styles.get(role_key, styles["contributor"])
+def _draw_handle_and_prs_line(
+    draw: Any,
+    *,
+    x: int,
+    y: int,
+    max_width: int,
+    login: str,
+    merged_prs: int,
+    font_reg: Any,
+    font_bold: Any,
+    accent_prs: bool,
+) -> int:
+    """Draw ``@handle · N PRs`` in baseline-locked monospace; never clips ``N PRs``."""
+    pr_unit = "PR" if merged_prs == 1 else "PRs"
+    pr_str = f"{merged_prs} {pr_unit}"
+    sep = " · "
+
+    pr_w = float(draw.textlength(pr_str, font=font_bold))
+    sep_w = float(draw.textlength(sep, font=font_reg))
+    handle_budget = max_width - pr_w - sep_w
+    handle_text = _truncate_to_width(draw, f"@{login}", font_reg, handle_budget)
+
+    # Lock Regular and Bold onto the exact same typographic baseline
+    ascent, descent = font_bold.getmetrics()
+    baseline_y = y + ascent
+
+    cur_x = float(x)
+    if handle_text:
+        draw.text((cur_x, baseline_y), handle_text, font=font_reg, fill=(*INK_MUTED_RGB, 255), anchor="ls")
+        cur_x += float(draw.textlength(handle_text, font=font_reg))
+        draw.text((cur_x, baseline_y), sep, font=font_reg, fill=(*INK_MUTED_RGB, 255), anchor="ls")
+        cur_x += sep_w
+
+    pr_fill = (*ACCENT_RGB, 255) if accent_prs else (*INK_RGB, 255)
+    draw.text((cur_x, baseline_y), pr_str, font=font_bold, fill=pr_fill, anchor="ls")
+    return y + ascent + max(2, descent // 2)
 
 
 def _render_card_pillow(
@@ -1313,467 +1015,313 @@ def _render_card_pillow(
     *,
     width: int,
     height: int,
-    background_bytes: bytes | None = None,
     avatars: Mapping[str, bytes | None] | None = None,
 ) -> bytes:
-    """Render the monthly Top Contributors card using Pillow."""
-    from PIL import Image, ImageDraw, ImageFilter, ImageOps
+    """Render the printed poster / yearbook grid card using Pillow and bundled OFL fonts."""
+    from PIL import ImageDraw
 
     is_story = height >= 1700
-    seed = _seed_for_month(data.month)
-
-    # 1. Outer backdrop (OpenAI generated abstract art if present, else procedural)
-    canvas = None
-    if background_bytes:
-        try:
-            with Image.open(io.BytesIO(background_bytes)) as bg_img:
-                fitted = ImageOps.fit(
-                    bg_img.convert("RGBA"),
-                    (width, height),
-                    method=Image.Resampling.LANCZOS,
-                )
-            # Subtle dark veil ensures lavender header/footer text stays crisp over any AI art
-            veil = Image.new("RGBA", (width, height), (8, 9, 16, 105))
-            fitted.alpha_composite(veil)
-            canvas = fitted
-        except Exception as err:
-            log.warning("Could not decode cached/API background image (%s); using procedural fallback", err)
-            canvas = None
-
-    if canvas is None:
-        canvas = _build_procedural_backdrop_pillow(width, height, data.month)
-
+    canvas = _build_paper_canvas_pillow(width, height, data.month)
     draw = ImageDraw.Draw(canvas)
 
-    # 2. Outer top header above the card
-    top_label = f"LiteLLM Top Contributors  ·  {data.month_label}"
-    top_font = _load_font(_FONT_BOLD_CANDIDATES, 30 if is_story else 26)
-    top_w = draw.textlength(top_label, font=top_font)
-    top_y = 62 if is_story else 34
+    margin_x = 64
+    content_w = width - margin_x * 2
+    top_y = 58 if is_story else 42
+
+    # 1. Masthead rule + secondary line (Month · BerriAI/litellm)
+    draw.line((margin_x, top_y, width - margin_x, top_y), fill=(*INK_RGB, 255), width=2)
+
+    kicker_y = top_y + 14
+    kicker_font_bold = _load_mono_font(17 if is_story else 16, bold=True)
+    kicker_font_reg = _load_mono_font(17 if is_story else 16, bold=False)
+
+    month_upper = data.month_label.upper()
+    _draw_tracked_text(
+        draw,
+        (margin_x, kicker_y),
+        month_upper,
+        kicker_font_bold,
+        fill=(*INK_RGB, 255),
+        tracking=1.4,
+    )
+    repo_label = data.repository
+    repo_w = float(draw.textlength(repo_label, font=kicker_font_reg))
     draw.text(
-        ((width - top_w) / 2, top_y),
-        top_label,
-        font=top_font,
-        fill=(182, 178, 255, 255),
+        (width - margin_x - repo_w, kicker_y),
+        repo_label,
+        font=kicker_font_reg,
+        fill=(*INK_MUTED_RGB, 255),
     )
 
-    # 3. Main floating card geometry
-    card_margin_x = 52
-    card_x = card_margin_x
-    card_y = 132 if is_story else 88
-    card_w = width - card_margin_x * 2
-    card_h = (height - 270) if is_story else (height - 178)
+    # 2. Big, confident 2-line display headline set in Fraunces Black
+    # Exact headline text: "Thank you to our contributors!"
+    line1 = "Thank you to"
+    line2 = "our contributors!"
+    headline_size = 114 if is_story else 104
+    headline_font = _load_display_font(headline_size, weight=880, opsz=144, soft=35, wonk=1)
 
-    card_mask = _build_card_mask_pillow(
-        card_w,
-        card_h,
-        top_left_r=118 if is_story else 104,
-        corner_r=38,
+    # Shrink gracefully only if wider than printable column
+    while headline_size > 56 and max(
+        draw.textlength(line1, font=headline_font),
+        draw.textlength(line2, font=headline_font),
+    ) > content_w:
+        headline_size -= 2
+        headline_font = _load_display_font(headline_size, weight=880, opsz=144, soft=35, wonk=1)
+
+    h_y1 = kicker_y + (42 if is_story else 30)
+    b1 = draw.textbbox((0, 0), line1, font=headline_font)
+    b2 = draw.textbbox((0, 0), line2, font=headline_font)
+    draw.text((margin_x - b1[0], h_y1 - b1[1]), line1, font=headline_font, fill=(*INK_RGB, 255))
+
+    line_step = int(round(headline_size * 0.92))
+    h_y2 = h_y1 + line_step
+    draw.text((margin_x - b2[0], h_y2 - b2[1]), line2, font=headline_font, fill=(*INK_RGB, 255))
+
+    # Crisp vermilion editorial underline strictly under "contributors!"
+    our_prefix = "our "
+    prefix_w = float(draw.textlength(our_prefix, font=headline_font))
+    line2_w = float(draw.textlength(line2, font=headline_font))
+    underline_y = h_y2 + (b2[3] - b2[1]) + (7 if is_story else 5)
+    draw.rectangle(
+        (
+            int(round(margin_x + prefix_w)),
+            underline_y,
+            int(round(margin_x + line2_w)),
+            underline_y + (8 if is_story else 7),
+        ),
+        fill=(*ACCENT_RGB, 255),
     )
 
-    # Soft outer drop shadow under the floating card
-    shadow_pad = 36
-    shadow = Image.new("RGBA", (card_w + shadow_pad * 2, card_h + shadow_pad * 2), (0, 0, 0, 0))
-    shadow_fill = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 170))
-    shadow.paste(shadow_fill, (shadow_pad, shadow_pad + 10), card_mask)
-    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=22))
-    canvas.alpha_composite(shadow, (card_x - shadow_pad, card_y - shadow_pad))
+    header_rule_y = underline_y + (34 if is_story else 24)
+    draw.line((margin_x, header_rule_y, width - margin_x, header_rule_y), fill=(*INK_RGB, 255), width=2)
 
-    # Build card interior surface (carbon-obsidian vertical gradient + sparkle texture)
-    card_img = Image.new("RGBA", (card_w, card_h), (14, 15, 21, 255))
-    cdraw = ImageDraw.Draw(card_img)
-    for y in range(card_h):
-        col = _lerp_color((20, 21, 30), (11, 12, 17), y / max(1, card_h - 1))
-        cdraw.line((0, y, card_w - 1, y), fill=(*col, 255))
+    # 3. Footer geometry reserved cleanly at the bottom
+    footer_bottom_margin = 52 if is_story else 40
+    footer_h = 84 if is_story else 76
+    footer_rule_y = height - footer_bottom_margin - footer_h
 
-    # Subtle radial glow inside top-left of card
-    inner_glow = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
-    igdraw = ImageDraw.Draw(inner_glow)
-    igdraw.ellipse((-120, -140, 520, 360), fill=(116, 108, 250, 28))
-    igdraw.ellipse((140, card_h - 320, 760, card_h + 160), fill=(104, 182, 248, 18))
-    inner_glow = inner_glow.filter(ImageFilter.GaussianBlur(radius=70))
-    card_img.alpha_composite(inner_glow)
-
-    sparkle_layer = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
-    _draw_sparkle_field_pillow(sparkle_layer, card_w, card_h, seed=seed)
-    card_img.alpha_composite(sparkle_layer)
-
-    # 4. Right-side holographic gradient strip with centered month & PR total
-    strip_layer, strip_left_x = _build_holographic_strip_pillow(
-        card_w,
-        card_h,
-        month_label=data.month_label,
-        total_prs=data.total_merged_prs,
-        seed=seed,
-        strip_w=96,
-    )
-    card_img.alpha_composite(strip_layer)
-
-    cdraw = ImageDraw.Draw(card_img)
-    content_left = 44
-    upper_content_right = strip_left_x - 24
-
-    # 5. Card hero title & subtitle
-    title_y = 50 if is_story else 38
-    title_font = _load_font(_FONT_BOLD_CANDIDATES, 54 if is_story else 46)
-    _tw, title_h = _draw_gradient_text_pillow(
-        card_img,
-        (content_left, title_y),
-        "Top Contributors",
-        title_font,
-        (255, 255, 255),
-        (194, 232, 255),
-    )
-
-    sub_font = _load_font(_FONT_REGULAR_CANDIDATES, 22 if is_story else 19)
-    sub_y = title_y + title_h + 10
-    sub_text = _truncate_to_width(
-        cdraw,
-        f"{data.month_label}  ·  {data.repository}",
-        sub_font,
-        upper_content_right - content_left,
-    )
-    cdraw.text((content_left + 2, sub_y), sub_text, font=sub_font, fill=(176, 180, 214, 235))
-
-    # 6. Contributor list rows (scaled dynamically for N=1..12 on 1080x1350 and 1080x1920)
-    footer_height = 148 if is_story else 124
-    list_top = sub_y + (50 if is_story else 38)
-    list_bottom = card_h - footer_height - 16
-    list_avail_h = max(120, list_bottom - list_top)
+    # 4. Yearbook square photo-grid (1..12 contributors, asymmetric layout)
+    grid_top = header_rule_y + (34 if is_story else 26)
+    grid_bottom = footer_rule_y - (32 if is_story else 24)
+    grid_avail_h = max(160, grid_bottom - grid_top)
 
     contribs = data.contributors
     count = len(contribs)
     avatar_map = avatars or {}
 
     if count == 0:
-        empty_font = _load_font(_FONT_SEMIBOLD_CANDIDATES, 26)
-        empty_sub_font = _load_font(_FONT_REGULAR_CANDIDATES, 19)
-        msg1 = f"No merged human PRs recorded for {data.month_label}"
-        msg2 = "Run /contributor action:refresh or check another month."
-        box_y = list_top + list_avail_h // 2 - 58
-        cdraw.rounded_rectangle(
-            (content_left, box_y, upper_content_right, box_y + 116),
-            radius=20,
-            fill=(255, 255, 255, 12),
-            outline=(180, 186, 255, 42),
-            width=1,
+        box_h = 180
+        box_y = grid_top + (grid_avail_h - box_h) // 2
+        draw.rectangle(
+            (margin_x, box_y, width - margin_x, box_y + box_h),
+            fill=(*PAPER_WARM_RGB, 255),
+            outline=(*INK_RGB, 255),
+            width=2,
         )
-        m1 = _truncate_to_width(cdraw, msg1, empty_font, upper_content_right - content_left - 48)
-        m2 = _truncate_to_width(cdraw, msg2, empty_sub_font, upper_content_right - content_left - 48)
-        cdraw.text(
-            (content_left + (upper_content_right - content_left - cdraw.textlength(m1, font=empty_font)) / 2, box_y + 26),
-            m1,
-            font=empty_font,
-            fill=(240, 242, 255, 245),
-        )
-        cdraw.text(
-            (content_left + (upper_content_right - content_left - cdraw.textlength(m2, font=empty_sub_font)) / 2, box_y + 68),
-            m2,
-            font=empty_sub_font,
-            fill=(164, 168, 202, 225),
-        )
+        efont = _load_sans_font(28, weight=700)
+        esub = _load_mono_font(16, bold=False)
+        msg1 = f"No merged human PRs recorded for {data.month_label}."
+        msg2 = "Check another UTC month or run /contributor action:refresh."
+        m1 = _truncate_to_width(draw, msg1, efont, content_w - 64)
+        m2 = _truncate_to_width(draw, msg2, esub, content_w - 64)
+        draw.text((margin_x + 32, box_y + 48), m1, font=efont, fill=(*INK_RGB, 255))
+        draw.text((margin_x + 32, box_y + 102), m2, font=esub, fill=(*INK_MUTED_RGB, 255))
     else:
-        # Cap max row height so cards with only 2-3 contributors still look sleek and well-proportioned
-        max_row_h = 132 if is_story else 104
-        gap = 14 if (is_story or count <= 8) else (10 if count <= 10 else 8)
-        row_h = min(max_row_h, max(54, (list_avail_h - gap * (count - 1)) // count))
-        total_list_h = row_h * count + gap * (count - 1)
-        start_y = list_top + max(0, (list_avail_h - total_list_h) // 2)
+        cols, rows, tile_specs = compute_yearbook_grid(count)
+        gutter_x = 28 if cols <= 3 else 24
+        gutter_y = (32 if is_story else 24) if rows <= 3 else (28 if is_story else 16)
 
-        # Scale typography and avatar size proportionally to row height
-        avatar_d = max(40, min(72 if is_story else 62, int(row_h * 0.68)))
-        name_size = max(18, min(28 if is_story else 24, int(row_h * 0.27)))
-        sub_size = max(13, min(19 if is_story else 16, int(row_h * 0.19)))
-        badge_size = max(11, min(15, int(row_h * 0.155)))
-        rank_size = max(16, min(23, int(row_h * 0.23)))
-        pr_num_size = max(22, min(36 if is_story else 31, int(row_h * 0.35)))
-        pr_lbl_size = max(10, min(12, int(row_h * 0.125)))
+        if cols == 1:
+            col_w = content_w
+        else:
+            col_w = (content_w - gutter_x * (cols - 1)) // cols
 
-        font_name = _load_font(_FONT_BOLD_CANDIDATES, name_size)
-        font_sub = _load_font(_FONT_REGULAR_CANDIDATES, sub_size)
-        font_badge = _load_font(_FONT_SEMIBOLD_CANDIDATES, badge_size)
-        font_rank = _load_font(_FONT_MONO_BOLD_CANDIDATES, rank_size)
-        font_pr_num = _load_font(_FONT_BOLD_CANDIDATES, pr_num_size)
-        font_pr_lbl = _load_font(_FONT_SEMIBOLD_CANDIDATES, pr_lbl_size)
+        row_h = (grid_avail_h - gutter_y * (rows - 1)) // rows
 
-        rank_colors = {
-            1: (250, 210, 108, 255),
-            2: (206, 226, 255, 255),
-            3: (236, 174, 128, 255),
+        # Regular tile typography block height scales cleanly with density
+        compact_portrait = (not is_story) and rows >= 4
+        reg_text_h = 62 if compact_portrait else (74 if cols == 4 else 84)
+        reg_photo_s = max(96, min(col_w, row_h - reg_text_h))
+        actual_row_h = reg_photo_s + reg_text_h
+
+        # Center the grid vertically inside grid_avail_h with generous whitespace
+        if count == 1:
+            hero_box_w = min(content_w, 540 if is_story else 480)
+            hero_photo_s = min(hero_box_w, grid_avail_h - 150)
+            total_grid_h = hero_photo_s + 140
+        else:
+            total_grid_h = actual_row_h * rows + gutter_y * (rows - 1)
+
+        origin_y = grid_top + max(0, (grid_avail_h - total_grid_h) // 2)
+
+        # Render tiles (draw regular tiles first, hero tile last so sticker overlaps cleanly)
+        ordered_specs = sorted(tile_specs, key=lambda s: (1 if s.is_hero else 0, s.index))
+        for spec in ordered_specs:
+            item = contribs[spec.index]
+            tile_x = margin_x + spec.col * (col_w + gutter_x)
+            tile_w = col_w * spec.col_span + gutter_x * (spec.col_span - 1)
+
+            if count == 1:
+                tile_y = origin_y
+                tile_h = total_grid_h
+                photo_s = hero_photo_s
+            else:
+                tile_y = origin_y + spec.row * (actual_row_h + gutter_y)
+                tile_h = actual_row_h * spec.row_span + gutter_y * (spec.row_span - 1)
+                if spec.is_hero:
+                    hero_text_reserve = 112 if compact_portrait else (138 if cols == 4 else 150)
+                    photo_s = max(140, min(tile_w, tile_h - hero_text_reserve))
+                else:
+                    photo_s = reg_photo_s
+
+            # Photo placement (left-aligned to the architectural column line)
+            photo_x = tile_x
+            photo_y = tile_y
+
+            if spec.is_hero:
+                # Flat screenprint vermilion offset block behind #1 square photo (zero blur/glow)
+                off = 8 if photo_s >= 320 else 6
+                draw.rectangle(
+                    (photo_x + off, photo_y + off, photo_x + photo_s + off, photo_y + photo_s + off),
+                    fill=(*ACCENT_RGB, 255),
+                )
+
+            avatar_img = _square_avatar_pillow(
+                avatar_map.get(item.github_login),
+                size=photo_s,
+                display_name=item.display_name,
+                login=item.github_login,
+                is_hero=spec.is_hero,
+                border_width=3 if spec.is_hero else 2,
+            )
+            canvas.alpha_composite(avatar_img, (photo_x, photo_y))
+
+            if spec.is_hero:
+                _draw_top_sticker_pillow(
+                    canvas,
+                    anchor_right=photo_x + photo_s,
+                    anchor_top=photo_y,
+                    scale_factor=1.0 if photo_s >= 360 else 0.88,
+                )
+
+            # Typography block directly beneath the square photo
+            text_top = photo_y + photo_s + (14 if spec.is_hero else (8 if compact_portrait else 11))
+            text_w = max(photo_s, tile_w)
+
+            if spec.is_hero:
+                name_size = 38 if photo_s >= 380 else (30 if photo_s >= 300 else 25)
+                meta_size = 19 if photo_s >= 380 else 15
+                role_size = 13 if photo_s >= 380 else 12
+                gap_1 = 9 if photo_s >= 380 else 6
+                gap_2 = 8 if photo_s >= 380 else 5
+            elif compact_portrait:
+                name_size = 16
+                meta_size = 11
+                role_size = 10
+                gap_1 = 4
+                gap_2 = 4
+            elif cols == 4:
+                name_size = 20 if is_story else 19
+                meta_size = 13
+                role_size = 12 if is_story else 11
+                gap_1 = 5
+                gap_2 = 5
+            else:
+                name_size = 24 if is_story else 21
+                meta_size = 14
+                role_size = 12
+                gap_1 = 6
+                gap_2 = 5
+
+            font_name = _load_sans_font(name_size, weight=700)
+            font_meta_reg = _load_mono_font(meta_size, bold=False)
+            font_meta_bold = _load_mono_font(meta_size, bold=True)
+            font_role = _load_mono_font(role_size, bold=False)
+
+            name_str = _truncate_to_width(draw, item.display_name, font_name, text_w)
+            nb = draw.textbbox((0, 0), name_str or "Ag", font=font_name)
+            draw.text((photo_x, text_top - nb[1]), name_str, font=font_name, fill=(*INK_RGB, 255))
+
+            meta_y = text_top + (nb[3] - nb[1]) + gap_1
+            after_meta_y = _draw_handle_and_prs_line(
+                draw,
+                x=photo_x,
+                y=meta_y,
+                max_width=text_w,
+                login=item.github_login,
+                merged_prs=item.merged_prs,
+                font_reg=font_meta_reg,
+                font_bold=font_meta_bold,
+                accent_prs=spec.is_hero,
+            )
+
+            # Optional plain small-caps role (never a pill!) + Discord handle if linked
+            role_parts: list[str] = []
+            if item.role_badge and item.role_key != "contributor":
+                role_parts.append(item.role_badge.upper())
+            if item.discord_name and item.discord_name.lower() != item.github_login.lower():
+                if spec.is_hero or not role_parts:
+                    role_parts.append(f"DC @{item.discord_name.upper()}")
+            if role_parts:
+                role_line = _truncate_to_width(draw, " · ".join(role_parts), font_role, text_w)
+                role_y = after_meta_y + gap_2
+                if role_y + role_size <= tile_y + tile_h + 6:
+                    _draw_tracked_text(
+                        draw,
+                        (photo_x, role_y),
+                        role_line,
+                        font_role,
+                        fill=(*INK_MUTED_RGB, 255),
+                        tracking=0.5,
+                    )
+
+        # Subtle unboxed editorial colophon note in the open bottom-right cell when asymmetric (e.g. N=8, N=12)
+        occupied = {
+            (c, r)
+            for s in tile_specs
+            for c in range(s.col, s.col + s.col_span)
+            for r in range(s.row, s.row + s.row_span)
         }
-        ring_colors = {
-            1: (246, 202, 102, 235),
-            2: (166, 206, 255, 210),
-            3: (230, 166, 122, 200),
-        }
-
-        for idx, contrib in enumerate(contribs):
-            ry = start_y + idx * (row_h + gap)
-            row_right = upper_content_right
-            row_radius = min(18, row_h // 3)
-
-            if contrib.rank == 1:
-                row_fill = (138, 130, 255, 32)
-                row_outline = (176, 172, 255, 92)
-            elif contrib.rank <= 3:
-                row_fill = (255, 255, 255, 16)
-                row_outline = (182, 192, 255, 48)
-            else:
-                row_fill = (255, 255, 255, 10)
-                row_outline = (165, 172, 224, 30)
-
-            cdraw.rounded_rectangle(
-                (content_left, ry, row_right, ry + row_h),
-                radius=row_radius,
-                fill=row_fill,
-                outline=row_outline,
-                width=1,
+        empty_corner = (cols - 1, rows - 1)
+        if cols >= 3 and count >= 4 and empty_corner not in occupied:
+            ex = margin_x + empty_corner[0] * (col_w + gutter_x)
+            ey = origin_y + empty_corner[1] * (actual_row_h + gutter_y)
+            cfont_b = _load_mono_font(12, bold=True)
+            cfont_r = _load_mono_font(12, bold=False)
+            year_s, mon_s = data.month.split("-")
+            # Align quietly near bottom of open cell, matching the row's photo bottom edge
+            colophon_y = ey + reg_photo_s - 66
+            draw.rectangle((ex, colophon_y, ex + 28, colophon_y + 3), fill=(*ACCENT_RGB, 255))
+            _draw_tracked_text(
+                draw,
+                (ex, colophon_y + 14),
+                f"NO. {mon_s} / {year_s}",
+                cfont_b,
+                fill=(*INK_RGB, 255),
+                tracking=1.0,
             )
+            draw.text((ex, colophon_y + 34), "HUMANS ONLY", font=cfont_r, fill=(*INK_MUTED_RGB, 255))
+            draw.text((ex, colophon_y + 52), "CO-AUTHORS INCL.", font=cfont_r, fill=(*INK_MUTED_RGB, 255))
 
-            # Rank label (#1..#12), centered cleanly in a fixed-width rank gutter
-            rank_text = f"#{contrib.rank}"
-            rank_col = rank_colors.get(contrib.rank, (144, 149, 188, 230))
-            rbbox = cdraw.textbbox((0, 0), rank_text, font=font_rank)
-            r_w = rbbox[2] - rbbox[0]
-            r_h = rbbox[3] - rbbox[1]
-            rank_gutter_w = 58
-            rank_x = content_left + 10 + (rank_gutter_w - r_w) / 2 - rbbox[0]
-            cdraw.text(
-                (rank_x, ry + (row_h - r_h) / 2 - rbbox[1]),
-                rank_text,
-                font=font_rank,
-                fill=rank_col,
-            )
+    # 5. Editorial footer below crisp ink rule
+    draw.line((margin_x, footer_rule_y, width - margin_x, footer_rule_y), fill=(*INK_RGB, 255), width=2)
 
-            # Circle-cropped GitHub avatar
-            av_x = content_left + 72
-            av_y = ry + (row_h - avatar_d) // 2
-            av_ring = ring_colors.get(contrib.rank, (148, 154, 212, 130))
-            av_img = _circle_avatar_pillow(
-                avatar_map.get(contrib.github_login),
-                diameter=avatar_d,
-                display_name=contrib.display_name,
-                login=contrib.github_login,
-                ring_color=av_ring,
-            )
-            card_img.alpha_composite(av_img, (av_x, av_y))
+    total_font = _load_sans_font(21 if is_story else 19, weight=600)
+    total_line = format_footer_total(data.total_merged_prs, data.total_contributors)
+    total_y = footer_rule_y + (16 if is_story else 14)
+    draw.text((margin_x, total_y), total_line, font=total_font, fill=(*INK_RGB, 255))
 
-            # Right-aligned PR stat block
-            pr_num_text = f"{contrib.merged_prs:,}"
-            pr_lbl_text = "PR" if contrib.merged_prs == 1 else "PRs"
-            pn_bbox = cdraw.textbbox((0, 0), pr_num_text, font=font_pr_num)
-            pn_w = pn_bbox[2] - pn_bbox[0]
-            pn_h = pn_bbox[3] - pn_bbox[1]
-            pl_bbox = cdraw.textbbox((0, 0), pr_lbl_text, font=font_pr_lbl)
-            pl_w = pl_bbox[2] - pl_bbox[0]
-            pl_h = pl_bbox[3] - pl_bbox[1]
+    bottom_row_y = total_y + (36 if is_story else 32)
+    wordmark_font = _load_display_font(22 if is_story else 20, weight=850, opsz=36, soft=25, wonk=0)
+    repo_footer_font = _load_mono_font(15 if is_story else 14, bold=False)
 
-            stat_col_w = max(72, int(max(pn_w, pl_w)) + 12)
-            stat_right = row_right - 18
-            stat_left = stat_right - stat_col_w
-            stat_gap = 6
-            stat_stack_h = pn_h + stat_gap + pl_h
-            stat_top = ry + (row_h - stat_stack_h) / 2
-            pr_color = (254, 224, 140, 255) if contrib.rank == 1 else (246, 248, 255, 255)
-            cdraw.text(
-                (stat_right - pn_w - pn_bbox[0], stat_top - pn_bbox[1]),
-                pr_num_text,
-                font=font_pr_num,
-                fill=pr_color,
-            )
-            cdraw.text(
-                (stat_right - pl_w - pl_bbox[0], stat_top + pn_h + stat_gap - pl_bbox[1]),
-                pr_lbl_text,
-                font=font_pr_lbl,
-                fill=(152, 158, 194, 225),
-            )
-
-            # Text block: display name + role badge pill on line 1; @github + Discord on line 2
-            text_x = av_x + avatar_d + 16
-            text_max_right = stat_left - 14
-            text_avail_w = max(80, text_max_right - text_x)
-
-            # Measure role badge pill first so display name never collides with it
-            badge_text = contrib.role_badge
-            bb = cdraw.textbbox((0, 0), badge_text, font=font_badge)
-            badge_tw = bb[2] - bb[0]
-            badge_th = bb[3] - bb[1]
-            badge_pad_x = 10
-            badge_pad_y = 4
-            badge_w = badge_tw + badge_pad_x * 2
-            badge_h = badge_th + badge_pad_y * 2
-            badge_gap = 10
-
-            name_max_w = max(60, text_avail_w - badge_w - badge_gap)
-            name_str = _truncate_to_width(cdraw, contrib.display_name, font_name, name_max_w)
-            nb = cdraw.textbbox((0, 0), name_str or "A", font=font_name)
-            name_h = nb[3] - nb[1]
-            name_w = cdraw.textlength(name_str, font=font_name)
-
-            # Subtitle line: @github + Discord name when linked
-            gh_part = f"@{contrib.github_login}"
-            if contrib.discord_name:
-                sub_raw = f"{gh_part}  ·  Discord: {contrib.discord_name}"
-            else:
-                sub_raw = gh_part
-            sub_str = _truncate_to_width(cdraw, sub_raw, font_sub, text_avail_w)
-            sb = cdraw.textbbox((0, 0), sub_str or "@", font=font_sub)
-            sub_h = sb[3] - sb[1]
-
-            line_gap = max(5, int(row_h * 0.08))
-            block_h = max(name_h, badge_h) + line_gap + sub_h
-            line1_y = ry + (row_h - block_h) / 2
-            line2_y = line1_y + max(name_h, badge_h) + line_gap
-
-            cdraw.text(
-                (text_x, line1_y + (max(name_h, badge_h) - name_h) / 2 - nb[1]),
-                name_str,
-                font=font_name,
-                fill=(248, 250, 255, 255),
-            )
-
-            # Draw role badge pill right after display name
-            b_fill, b_border, b_text = _role_badge_style(contrib.role_key)
-            bx0 = int(round(text_x + name_w + badge_gap))
-            by0 = int(round(line1_y + (max(name_h, badge_h) - badge_h) / 2))
-            if bx0 + badge_w <= text_max_right + 2:
-                cdraw.rounded_rectangle(
-                    (bx0, by0, bx0 + badge_w, by0 + badge_h),
-                    radius=badge_h // 2,
-                    fill=b_fill,
-                    outline=b_border,
-                    width=1,
-                )
-                cdraw.text(
-                    (bx0 + badge_pad_x - bb[0], by0 + badge_pad_y - bb[1]),
-                    badge_text,
-                    font=font_badge,
-                    fill=b_text,
-                )
-
-            # Draw subtitle (@github in silver-blue, Discord handle highlighted softly if present)
-            if contrib.discord_name and "  ·  Discord: " in sub_str:
-                left_seg, right_seg = sub_str.split("  ·  ", 1)
-                cdraw.text(
-                    (text_x, line2_y - sb[1]),
-                    left_seg,
-                    font=font_sub,
-                    fill=(176, 182, 214, 230),
-                )
-                lx = text_x + cdraw.textlength(left_seg, font=font_sub)
-                cdraw.text(
-                    (lx, line2_y - sb[1]),
-                    "  ·  ",
-                    font=font_sub,
-                    fill=(116, 122, 158, 200),
-                )
-                rx = lx + cdraw.textlength("  ·  ", font=font_sub)
-                cdraw.text(
-                    (rx, line2_y - sb[1]),
-                    right_seg,
-                    font=font_sub,
-                    fill=(166, 162, 248, 235),
-                )
-            else:
-                cdraw.text(
-                    (text_x, line2_y - sb[1]),
-                    sub_str,
-                    font=font_sub,
-                    fill=(176, 182, 214, 230),
-                )
-
-    # 7. Bottom summary stat row inside the card
-    stat_rule_y = card_h - footer_height
-    cdraw.line(
-        (content_left, stat_rule_y, upper_content_right, stat_rule_y),
-        fill=(235, 238, 255, 195),
-        width=2,
-    )
-
-    top_prs_sum = sum(c.merged_prs for c in contribs)
-    share_pct = int(round(min(100.0, (top_prs_sum / data.total_merged_prs) * 100.0))) if data.total_merged_prs > 0 else 0
-
-    stat_lbl_font = _load_font(_FONT_BOLD_CANDIDATES, 15 if is_story else 14)
-    stat_val_font = _load_font(_FONT_BOLD_CANDIDATES, 42 if is_story else 36)
-    pill_font = _load_font(_FONT_BOLD_CANDIDATES, 11)
-
-    stat_cols = [
-        ("MERGED PRs", f"{data.total_merged_prs:,}", None),
-        ("CONTRIBUTORS", f"{data.total_contributors:,}", None),
-        (f"TOP {max(1, len(contribs))} SHARE", f"{share_pct}%", "CO-AUTHORS INCL."),
-    ]
-    col_span = (upper_content_right - content_left) // 3
-    for i, (lbl, val, pill_txt) in enumerate(stat_cols):
-        cx = content_left + i * col_span
-        ly = stat_rule_y + (22 if is_story else 16)
-        vy = ly + (26 if is_story else 22)
-        cdraw.text((cx, ly), lbl, font=stat_lbl_font, fill=(212, 216, 240, 235))
-        cdraw.text((cx, vy), val, font=stat_val_font, fill=(252, 253, 255, 255))
-        if pill_txt:
-            pb = cdraw.textbbox((0, 0), pill_txt, font=pill_font)
-            pw = (pb[2] - pb[0]) + 14
-            ph = (pb[3] - pb[1]) + 8
-            py = vy + (50 if is_story else 42)
-            cdraw.rounded_rectangle(
-                (cx, py, cx + pw, py + ph),
-                radius=ph // 2,
-                fill=(248, 250, 255, 240),
-            )
-            cdraw.text(
-                (cx + 7 - pb[0], py + 4 - pb[1]),
-                pill_txt,
-                font=pill_font,
-                fill=(14, 15, 22, 255),
-            )
-
-    # Subtle specular hairline border around the rounded card
-    border_img = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
-    border_edge = Image.new("RGBA", (card_w, card_h), (210, 214, 255, 42))
-    inner_mask = _build_card_mask_pillow(
-        card_w - 2,
-        card_h - 2,
-        top_left_r=(118 if is_story else 104) - 1,
-        corner_r=37,
-    )
-    outer_only = card_mask.copy()
-    inner_padded = Image.new("L", (card_w, card_h), 0)
-    inner_padded.paste(inner_mask, (1, 1))
-    # Subtract inner from outer to form 1px crisp card rim
-    rim_px = outer_only.load()
-    in_px = inner_padded.load()
-    for y in range(card_h):
-        for x in range(card_w):
-            v = rim_px[x, y] - in_px[x, y]
-            rim_px[x, y] = v if v > 0 else 0
-    border_img.paste(border_edge, (0, 0), outer_only)
-    card_img.alpha_composite(border_img)
-
-    # Composite masked card onto main canvas
-    clipped_card = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
-    clipped_card.paste(card_img, (0, 0), card_mask)
-    canvas.alpha_composite(clipped_card, (card_x, card_y))
-
-    # 8. Bottom footer below card
-    footer_cy = card_y + card_h + ((height - (card_y + card_h)) // 2)
-    brand_font = _load_font(_FONT_BOLD_CANDIDATES, 22)
-    bb = draw.textbbox((0, 0), "LITELLM", font=brand_font)
-    draw.text(
-        (card_x + 6 - bb[0], footer_cy - (bb[3] - bb[1]) / 2 - bb[1]),
-        "LITELLM",
-        font=brand_font,
-        fill=(182, 178, 255, 245),
-    )
-
-    url_text = f"GITHUB.COM/{data.repository.upper()}"
-    url_font = _load_font(_FONT_BOLD_CANDIDATES, 22)
-    ub = draw.textbbox((0, 0), url_text, font=url_font)
-    uw = ub[2] - ub[0]
-    draw.text(
-        (card_x + card_w - uw - 6 - ub[0], footer_cy - (ub[3] - ub[1]) / 2 - ub[1]),
-        url_text,
-        font=url_font,
-        fill=(182, 178, 255, 245),
-    )
+    draw.text((margin_x, bottom_row_y), "LiteLLM", font=wordmark_font, fill=(*INK_RGB, 255))
+    footer_url = f"github.com/{data.repository}"
+    fu_w = float(draw.textlength(footer_url, font=repo_footer_font))
+    wb = draw.textbbox((0, 0), "LiteLLM", font=wordmark_font)
+    fb = draw.textbbox((0, 0), footer_url, font=repo_footer_font)
+    url_y = bottom_row_y + max(0, ((wb[3] - wb[1]) - (fb[3] - fb[1])) // 2)
+    draw.text((width - margin_x - fu_w, url_y), footer_url, font=repo_footer_font, fill=(*INK_MUTED_RGB, 255))
 
     out_buf = io.BytesIO()
     canvas.convert("RGB").save(out_buf, format="PNG", optimize=True)
@@ -1786,96 +1334,66 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
 
 
 def _render_card_stdlib(data: MonthlyCardData, *, width: int, height: int) -> bytes:
-    """Zero-dependency stdlib PNG fallback when Pillow is not installed (e.g. offline CI)."""
-    card_x0 = 52
-    card_x1 = width - 52
-    card_y0 = 88 if height < 1700 else 132
-    card_y1 = height - (90 if height < 1700 else 138)
-    strip_x = card_x1 - 110
+    """Zero-dependency stdlib PNG fallback when Pillow is not installed (offline CI)."""
+    margin_x = 64
+    top_rule_y = 58 if height >= 1700 else 42
+    header_rule_y = 330 if height >= 1700 else 284
+    footer_rule_y = height - (136 if height >= 1700 else 116)
+    hero_x0 = margin_x
+    hero_x1 = min(width - margin_x, margin_x + 420)
+    hero_y0 = header_rule_y + 30
+    hero_y1 = min(footer_rule_y - 40, hero_y0 + 420)
 
-    # Precompute holographic strip RGB per row
-    strip_stops = [
-        (0.00, (124, 114, 248)),
-        (0.45, (140, 198, 252)),
-        (0.75, (218, 228, 224)),
-        (1.00, (244, 188, 86)),
-    ]
+    paper_bytes = bytes(PAPER_RGB)
+    ink_bytes = bytes(INK_RGB)
+    accent_bytes = bytes(ACCENT_RGB)
+    warm_bytes = bytes(PAPER_WARM_RGB)
 
-    rng = random.Random(_seed_for_month(data.month))
-    sparkles: dict[int, list[int]] = {}
-    for _ in range(180):
-        sy = rng.randint(card_y0 + 12, card_y1 - 12)
-        sx = rng.randint(card_x0 + 12, strip_x - 12)
-        sparkles.setdefault(sy, []).append(sx)
+    full_paper_row = b"\x00" + paper_bytes * width
+    rule_row = (
+        b"\x00"
+        + paper_bytes * margin_x
+        + ink_bytes * (width - margin_x * 2)
+        + paper_bytes * margin_x
+    )
 
-    # Row-band highlights representing ranked contributor rows
-    n_rows = max(1, len(data.contributors))
-    list_top = card_y0 + 160
-    list_bottom = card_y1 - 140
-    step = max(24, (list_bottom - list_top) // n_rows)
-    row_bands: set[int] = set()
-    for i in range(len(data.contributors)):
-        ry0 = list_top + i * step
-        ry1 = min(list_bottom, ry0 + max(16, step - 12))
-        for ry in range(ry0, ry1):
-            row_bands.add(ry)
-
-    raw_rows = bytearray()
+    raw_rows: list[bytes] = []
     for y in range(height):
-        ny = y / max(1, height - 1)
-        bg_r = int(16 + 22 * (1.0 - abs(ny - 0.15)))
-        bg_g = int(15 + 16 * (1.0 - abs(ny - 0.25)))
-        bg_b = int(34 + 36 * (1.0 - abs(ny - 0.20)))
-        bg_pixel = bytes((bg_r, bg_g, bg_b))
-
-        row = bytearray(1 + width * 3)
-        row[0] = 0  # PNG filter type 0 (None)
-        if card_y0 <= y < card_y1:
-            t_strip = (y - card_y0) / max(1, card_y1 - card_y0 - 1)
-            sc = _sample_gradient(strip_stops, t_strip)
-            card_col = b"\x1a\x1c\x2a" if y in row_bands else b"\x0f\x10\x16"
-            left_pad = bg_pixel * card_x0
-            card_body = card_col * (strip_x - card_x0)
-            strip_body = bytes(sc) * (card_x1 - strip_x)
-            right_pad = bg_pixel * (width - card_x1)
-            row[1:] = left_pad + card_body + strip_body + right_pad
-            for sx in sparkles.get(y, ()):
-                pos = 1 + sx * 3
-                row[pos : pos + 3] = b"\xdc\xe0\xff"
-        else:
-            row[1:] = bg_pixel * width
-        raw_rows.extend(row)
+        if y in {top_rule_y, top_rule_y + 1, header_rule_y, header_rule_y + 1, footer_rule_y, footer_rule_y + 1}:
+            raw_rows.append(rule_row)
+            continue
+        if header_rule_y - 26 <= y <= header_rule_y - 20:
+            # Vermilion headline underline
+            ul_x0 = margin_x + 150
+            ul_x1 = min(width - margin_x, margin_x + 760)
+            row = bytearray(full_paper_row)
+            row[1 + ul_x0 * 3 : 1 + ul_x1 * 3] = accent_bytes * (ul_x1 - ul_x0)
+            raw_rows.append(bytes(row))
+            continue
+        if data.contributors and hero_y0 <= y <= hero_y1 + 8:
+            row = bytearray(full_paper_row)
+            # Vermilion offset block + warm square placeholder with ink border
+            if hero_y0 + 8 <= y <= hero_y1 + 8:
+                sx0, sx1 = hero_x0 + 8, hero_x1 + 8
+                row[1 + sx0 * 3 : 1 + sx1 * 3] = accent_bytes * (sx1 - sx0)
+            if hero_y0 <= y <= hero_y1:
+                if y in {hero_y0, hero_y0 + 1, hero_y1 - 1, hero_y1}:
+                    row[1 + hero_x0 * 3 : 1 + hero_x1 * 3] = ink_bytes * (hero_x1 - hero_x0)
+                else:
+                    row[1 + hero_x0 * 3 : 1 + (hero_x0 + 2) * 3] = ink_bytes * 2
+                    row[1 + (hero_x0 + 2) * 3 : 1 + (hero_x1 - 2) * 3] = warm_bytes * (hero_x1 - hero_x0 - 4)
+                    row[1 + (hero_x1 - 2) * 3 : 1 + hero_x1 * 3] = ink_bytes * 2
+            raw_rows.append(bytes(row))
+            continue
+        raw_rows.append(full_paper_row)
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    compressed = zlib.compress(bytes(raw_rows), level=6)
+    idat = zlib.compress(b"".join(raw_rows), level=6)
     return (
         b"\x89PNG\r\n\x1a\n"
         + _png_chunk(b"IHDR", ihdr)
-        + _png_chunk(b"IDAT", compressed)
+        + _png_chunk(b"IDAT", idat)
         + _png_chunk(b"IEND", b"")
-    )
-
-
-def render_top_contributors_card(
-    data: MonthlyCardData,
-    *,
-    size: str = DEFAULT_CARD_SIZE,
-    background_bytes: bytes | None = None,
-    avatars: Mapping[str, bytes | None] | None = None,
-) -> bytes:
-    """Render a monthly Top Contributors card PNG (uses Pillow when available, stdlib PNG fallback otherwise)."""
-    _size_name, (width, height) = parse_card_size(size)
-    try:
-        import PIL  # noqa: F401
-    except ImportError:
-        log.warning("Pillow is not installed; rendering fallback stdlib PNG for contributor card")
-        return _render_card_stdlib(data, width=width, height=height)
-    return _render_card_pillow(
-        data,
-        width=width,
-        height=height,
-        background_bytes=background_bytes,
-        avatars=avatars,
     )
 
 
@@ -1886,16 +1404,12 @@ def generate_monthly_contributors_card(
     month: str | None = None,
     limit: int = DEFAULT_CARD_LIMIT,
     size: str = DEFAULT_CARD_SIZE,
-    openai_api_key: str | None = None,
-    image_model: str | None = None,
-    cache_dir: str | Path | None = DEFAULT_CACHE_DIR,
     role_names: Mapping[str, str] | None = None,
     now: datetime | None = None,
     avatar_fetcher: Callable[[str], bytes | None] | None = None,
-    background_fetcher: Callable[[str, tuple[int, int]], bytes | None] | None = None,
+    **_legacy_kwargs: Any,
 ) -> tuple[MonthlyCardData, bytes, str]:
-    """End-to-end helper: query DB, fetch avatars + cached/AI background, and render PNG bytes."""
-    size_name, dims = parse_card_size(size)
+    """Query the store, fetch avatars, and render the monthly poster PNG card."""
     data = build_monthly_card_data(
         store,
         repository=repository,
@@ -1906,12 +1420,8 @@ def generate_monthly_contributors_card(
     )
     return render_monthly_contributors_card_from_data(
         data,
-        size=size_name,
-        openai_api_key=openai_api_key,
-        image_model=image_model,
-        cache_dir=cache_dir,
+        size=size,
         avatar_fetcher=avatar_fetcher,
-        background_fetcher=background_fetcher,
     )
 
 
@@ -1919,29 +1429,29 @@ def render_monthly_contributors_card_from_data(
     data: MonthlyCardData,
     *,
     size: str = DEFAULT_CARD_SIZE,
-    openai_api_key: str | None = None,
-    image_model: str | None = None,
-    cache_dir: str | Path | None = DEFAULT_CACHE_DIR,
     avatar_fetcher: Callable[[str], bytes | None] | None = None,
-    background_fetcher: Callable[[str, tuple[int, int]], bytes | None] | None = None,
+    **_legacy_kwargs: Any,
 ) -> tuple[MonthlyCardData, bytes, str]:
     """Render PNG bytes from an already-assembled ``MonthlyCardData`` (used by dashboard & bot)."""
     size_name, dims = parse_card_size(size)
-    if background_fetcher is not None:
-        bg_bytes = background_fetcher(data.month, dims)
-    else:
-        bg_bytes = get_or_generate_card_background(
-            data.month,
-            dims,
-            openai_api_key=openai_api_key,
-            image_model=image_model,
-            cache_dir=cache_dir,
-        )
     avatars = fetch_avatars_for_card(data.contributors, avatar_fetcher=avatar_fetcher)
-    png_bytes = render_top_contributors_card(
-        data,
-        size=size_name,
-        background_bytes=bg_bytes,
-        avatars=avatars,
-    )
-    return data, png_bytes, card_filename(data.month, size_name=size_name)
+
+    try:
+        import PIL  # noqa: F401
+        has_pillow = True
+    except ImportError:
+        has_pillow = False
+
+    if has_pillow:
+        png_bytes = _render_card_pillow(
+            data,
+            width=dims[0],
+            height=dims[1],
+            avatars=avatars,
+        )
+    else:
+        log.warning("Pillow is not installed; rendering fallback stdlib PNG for contributor card")
+        png_bytes = _render_card_stdlib(data, width=dims[0], height=dims[1])
+
+    filename = card_filename(data.month, size_name=size_name)
+    return data, png_bytes, filename
