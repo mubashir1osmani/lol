@@ -6,10 +6,13 @@ All Lens credentials stay server-side and are redacted from any error messages.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
 import re
+import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -26,6 +29,10 @@ DEFAULT_DATASET_NAME = "aria-pr-review-cases"
 DEFAULT_DATASET_ID = "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc"
 DEFAULT_GITHUB_REPO = "BerriAI/litellm"
 DEFAULT_HTTP_TIMEOUT_SECONDS = 15.0
+DEFAULT_TRACE_COST_CACHE_TTL_SECONDS = 60.0
+DEFAULT_TRACE_COST_RETRY_BACKOFF_SECONDS = 0.5
+_TRACE_COST_CACHE_MAX_ENTRIES = 64
+_TRACE_LIMIT_ERROR_DETAIL = "trace sql query failed or exceeded reader limits"
 MAX_RANGE_DAYS = 366
 
 _USER_AGENT = "aria-dashboard-server"
@@ -61,6 +68,8 @@ _CORRECTION_TEXT_RE = re.compile(
     r"(?i)(?:\bfalse\s+positive\b|\bcorrection\s*:|\bdisagree\b|\bnot\s+a\s+(?:real\s+)?(?:bug|issue)\b|\bmissed\b|\boverlooked\b)"
 )
 _MODEL_DATE_SUFFIX_RE = re.compile(r"-(?:20\d{6}|20\d{2}-\d{2}-\d{2})$")
+_EVAL_CHANNEL_TAG_RE = re.compile(r"(?i)(?:^|[\s,;\[\]\"'])channel:eval-")
+_EVAL_THREAD_PR_RE = re.compile(r"(?i)^eval-([1-9][0-9]*)$")
 
 
 class _NoRedirects(HTTPRedirectHandler):
@@ -77,6 +86,65 @@ class LensConfigError(ValueError):
 
 class LensQueryError(RuntimeError):
     """Raised when an upstream Lens API request fails."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _is_retryable_trace_limit_error(err: LensQueryError) -> bool:
+    is_503 = err.status_code == 503 or "HTTP 503" in str(err)
+    return is_503 and _TRACE_LIMIT_ERROR_DETAIL in str(err).lower()
+
+
+class TraceCostCache:
+    """Thread-safe TTL cache for trace-level cost/model ClickHouse query results."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = DEFAULT_TRACE_COST_CACHE_TTL_SECONDS,
+        clock: Callable[[], float] | None = None,
+        max_entries: int = _TRACE_COST_CACHE_MAX_ENTRIES,
+    ) -> None:
+        self.ttl_seconds = max(0.0, float(ttl_seconds))
+        self._clock = clock or time.monotonic
+        self._max_entries = max(1, int(max_entries))
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, str, str, str], tuple[float, list[dict[str, object]]]] = {}
+
+    def get(self, key: tuple[str, str, str, str]) -> list[dict[str, object]] | None:
+        if self.ttl_seconds <= 0.0:
+            return None
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            expires_at, rows = entry
+            if now >= expires_at:
+                self._entries.pop(key, None)
+                return None
+            return copy.deepcopy(rows)
+
+    def set(self, key: tuple[str, str, str, str], rows: list[dict[str, object]]) -> None:
+        if self.ttl_seconds <= 0.0:
+            return
+        now = self._clock()
+        expires_at = now + self.ttl_seconds
+        stored = copy.deepcopy(rows)
+        with self._lock:
+            expired_keys = [k for k, (exp, _) in self._entries.items() if now >= exp]
+            for k in expired_keys:
+                self._entries.pop(k, None)
+            if key not in self._entries and len(self._entries) >= self._max_entries:
+                oldest_key = min(self._entries, key=lambda k: self._entries[k][0])
+                self._entries.pop(oldest_key, None)
+            self._entries[key] = (expires_at, stored)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
 
 
 @dataclass(frozen=True)
@@ -249,10 +317,15 @@ def build_review_roots_sql(
         "SpanAttributes['session.id'] AS session_id, "
         "SpanAttributes['agent.source.title'] AS source_title, "
         "SpanAttributes['metadata'] AS metadata, "
+        "SpanAttributes['discord.thread_id'] AS discord_thread_id, "
+        "SpanAttributes['discord.channel_id'] AS discord_channel_id, "
+        "SpanAttributes['tag.tags'] AS tags, "
+        "SpanAttributes['lens.original_trace_id'] AS original_trace_id, "
         "SpanAttributes['review.status'] AS review_status, "
         "SpanAttributes['review.verdict'] AS review_verdict, "
         "SpanAttributes['review.exhausted'] AS review_exhausted, "
         "SpanAttributes['llm.model_name'] AS llm_model_name, "
+        "toFloat64OrZero(SpanAttributes['review.cost_usd']) AS review_cost_usd, "
         "toFloat64OrZero(SpanAttributes['gen_ai.cost.total_cost']) AS root_cost_usd "
         "FROM otel_traces "
         f"WHERE ServiceName = {svc} "
@@ -361,6 +434,75 @@ def _extract_day(timestamp_iso: str) -> str:
     return ""
 
 
+def _parse_metadata_dict(raw: object) -> dict[str, object] | None:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip().startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _is_eval_channel_value(value: object) -> bool:
+    return isinstance(value, str) and value.strip().lower().startswith("eval-")
+
+
+def _has_eval_channel_tag(raw_tags: object) -> bool:
+    if isinstance(raw_tags, (list, tuple)):
+        return any(str(tag or "").strip().lower().startswith("channel:eval-") for tag in raw_tags)
+    if isinstance(raw_tags, str):
+        text = raw_tags.strip()
+        if not text:
+            return False
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list):
+                return any(str(tag or "").strip().lower().startswith("channel:eval-") for tag in parsed)
+        return _EVAL_CHANNEL_TAG_RE.search(text) is not None
+    return False
+
+
+def is_eval_run_span(row: Mapping[str, object]) -> bool:
+    """Return True when a review root span came from an ``eval-*`` channel or lesson A/B replay."""
+    for field in (
+        "discord_thread_id",
+        "discord.thread_id",
+        "discord_channel_id",
+        "discord.channel_id",
+        "channel_id",
+        "thread_id",
+    ):
+        if _is_eval_channel_value(row.get(field)):
+            return True
+
+    for tag_field in ("tags", "tag.tags"):
+        if _has_eval_channel_tag(row.get(tag_field)):
+            return True
+
+    meta = _parse_metadata_dict(row.get("metadata"))
+    if meta is not None:
+        for key in ("channel_id", "thread_id", "channel"):
+            if _is_eval_channel_value(meta.get(key)):
+                return True
+        if _has_eval_channel_tag(meta.get("tags")):
+            return True
+
+    session_id = str(row.get("session_id") or "").strip()
+    if ":" in session_id:
+        for segment in session_id.split(":")[1:]:
+            cleaned = segment.strip().lower()
+            if cleaned.startswith("eval-") and "/" not in cleaned:
+                return True
+
+    return False
+
+
 def extract_pr_number_from_span(row: Mapping[str, object]) -> int | None:
     """Extract a positive GitHub PR number from review root span fields."""
     raw_pr = row.get("pr_number")
@@ -369,27 +511,30 @@ def extract_pr_number_from_span(row: Mapping[str, object]) -> int | None:
         if num > 0:
             return num
 
-    metadata_raw = row.get("metadata")
-    if isinstance(metadata_raw, str) and metadata_raw.strip().startswith("{"):
-        try:
-            meta = json.loads(metadata_raw)
-        except ValueError:
-            meta = None
-        if isinstance(meta, dict):
-            for key in ("pr_number", "number"):
-                val = _to_int(meta.get(key), 0)
+    meta = _parse_metadata_dict(row.get("metadata"))
+    if meta is not None:
+        for key in ("pr_number", "number"):
+            val = _to_int(meta.get(key), 0)
+            if val > 0:
+                return val
+        pr_nums = meta.get("pr_numbers")
+        if isinstance(pr_nums, list):
+            for item in pr_nums:
+                val = _to_int(item, 0)
                 if val > 0:
                     return val
-            pr_nums = meta.get("pr_numbers")
-            if isinstance(pr_nums, list):
-                for item in pr_nums:
-                    val = _to_int(item, 0)
-                    if val > 0:
-                        return val
 
     for field in ("session_id", "source_title"):
         text = str(row.get(field) or "")
         match = _PR_HASH_RE.search(text) or _PR_WORD_RE.search(text)
+        if match:
+            num = int(match.group(1))
+            if num > 0:
+                return num
+
+    for field in ("discord_thread_id", "discord.thread_id", "discord_channel_id", "discord.channel_id"):
+        text = str(row.get(field) or "").strip()
+        match = _EVAL_THREAD_PR_RE.match(text)
         if match:
             num = int(match.group(1))
             if num > 0:
@@ -941,17 +1086,7 @@ def aggregate_dashboard_data(
         daily_spend_map[day_str] = (prev_spend + spend, prev_spans + cost_spans)
 
     seen_spans: set[tuple[str, str]] = set()
-    recent_reviews: list[dict[str, object]] = []
-    daily_review_counts: dict[str, int] = {}
-    pr_buckets: dict[int, dict[str, object]] = {}
-    unique_prs: set[int] = set()
-
-    total_reviews = 0
-    error_count = 0
-    duration_sum_ms = 0.0
-    attributed_spend_total = 0.0
-    attributed_trace_ids: set[str] = set()
-
+    deduped_rows: list[dict[str, object]] = []
     for row in review_root_rows:
         tid = str(row.get("trace_id") or "").strip()
         sid = str(row.get("span_id") or "").strip()
@@ -960,38 +1095,113 @@ def aggregate_dashboard_data(
             continue
         if tid and sid:
             seen_spans.add(dedupe_key)
+        deduped_rows.append(row)
 
-        total_reviews += 1
+    # Pass 1: per-run own cost (`review.cost_usd`) and fallback span counts per TraceId.
+    # Multiple eval/A-B runs of the same case share one Lens TraceId, so any trace-level
+    # fallback cost must be allocated once across the spans sharing that TraceId rather
+    # than multiplied by the run count.
+    resolved_rows: list[tuple[dict[str, object], str, float, float]] = []
+    review_cost_sum_by_tid: dict[str, float] = {}
+    fallback_spans_by_tid: dict[str, int] = {}
+
+    for row in deduped_rows:
+        tid = str(row.get("trace_id") or "").strip()
+        orig_tid = str(row.get("original_trace_id") or "").strip()
+        effective_tid = tid if tid in trace_info else (orig_tid if orig_tid and orig_tid in trace_info else tid)
+        review_cost = max(0.0, _to_float(row.get("review_cost_usd"), 0.0))
+        root_cost = max(0.0, _to_float(row.get("root_cost_usd"), 0.0))
+        resolved_rows.append((row, effective_tid, review_cost, root_cost))
+        if effective_tid:
+            if review_cost > 0.0:
+                review_cost_sum_by_tid[effective_tid] = review_cost_sum_by_tid.get(effective_tid, 0.0) + review_cost
+            else:
+                fallback_spans_by_tid[effective_tid] = fallback_spans_by_tid.get(effective_tid, 0) + 1
+
+    recent_reviews: list[dict[str, object]] = []
+    daily_review_counts: dict[str, int] = {}
+    daily_eval_counts: dict[str, int] = {}
+    pr_buckets: dict[int, dict[str, object]] = {}
+    eval_pr_buckets: dict[int, dict[str, object]] = {}
+    unique_prs: set[int] = set()
+    eval_unique_prs: set[int] = set()
+
+    total_reviews = 0
+    eval_run_count = 0
+    error_count = 0
+    duration_sum_ms = 0.0
+    attributed_spend_raw = 0.0
+    eval_spend_raw = 0.0
+
+    for row, effective_tid, review_cost, root_cost in resolved_rows:
+        tid = str(row.get("trace_id") or "").strip()
         timestamp = _normalize_timestamp(row.get("timestamp"))
         day_key = _extract_day(timestamp)
-        if day_key:
-            daily_review_counts[day_key] = daily_review_counts.get(day_key, 0) + 1
-
         duration_ns = max(0, _to_int(row.get("duration_ns"), 0))
         duration_ms = round(duration_ns / 1_000_000.0, 1)
-        duration_sum_ms += duration_ms
-
         is_err = _is_error_span(row)
-        if is_err:
-            error_count += 1
-
         pr_number = extract_pr_number_from_span(row)
-        if pr_number is not None:
-            unique_prs.add(pr_number)
+        is_eval = is_eval_run_span(row)
 
-        trace_cost, trace_models = trace_info.get(tid, (0.0, []))
-        root_cost = max(0.0, _to_float(row.get("root_cost_usd"), 0.0))
-        matched_cost = trace_cost if trace_cost > 0.0 else root_cost
+        trace_cost, trace_models = trace_info.get(effective_tid, (0.0, []))
+        if review_cost > 0.0:
+            matched_cost = review_cost
+        elif trace_cost > 0.0 and effective_tid:
+            remaining_trace_cost = max(0.0, trace_cost - review_cost_sum_by_tid.get(effective_tid, 0.0))
+            fallback_count = fallback_spans_by_tid.get(effective_tid, 1)
+            matched_cost = remaining_trace_cost / fallback_count if fallback_count > 0 else 0.0
+        else:
+            matched_cost = root_cost
         cost_attributed = matched_cost > 0.0
-        if cost_attributed and tid and tid not in attributed_trace_ids:
-            attributed_trace_ids.add(tid)
-            attributed_spend_total += matched_cost
-        elif cost_attributed and not tid:
-            attributed_spend_total += matched_cost
 
         model = trace_models[0] if trace_models else _normalize_model(
             row.get("llm_model_name") or row.get("model")
         )
+
+        if is_eval:
+            eval_run_count += 1
+            if day_key:
+                daily_eval_counts[day_key] = daily_eval_counts.get(day_key, 0) + 1
+            if cost_attributed:
+                eval_spend_raw += matched_cost
+            if pr_number is not None:
+                eval_unique_prs.add(pr_number)
+                ebucket = eval_pr_buckets.get(pr_number)
+                if ebucket is None:
+                    ebucket = {
+                        "pr_number": pr_number,
+                        "pr_url": _pr_url(github_repository, pr_number),
+                        "eval_run_count": 0,
+                        "attributed_cost_raw": 0.0,
+                        "attributed_runs": 0,
+                        "error_count": 0,
+                        "models": [],
+                        "last_run_at": timestamp,
+                    }
+                    eval_pr_buckets[pr_number] = ebucket
+                ebucket["eval_run_count"] = int(ebucket["eval_run_count"]) + 1
+                if cost_attributed:
+                    ebucket["attributed_cost_raw"] = float(ebucket["attributed_cost_raw"]) + matched_cost
+                    ebucket["attributed_runs"] = int(ebucket["attributed_runs"]) + 1
+                if is_err:
+                    ebucket["error_count"] = int(ebucket["error_count"]) + 1
+                if model and model not in ebucket["models"]:
+                    ebucket["models"].append(model)
+                if timestamp and (not ebucket["last_run_at"] or timestamp > str(ebucket["last_run_at"])):
+                    ebucket["last_run_at"] = timestamp
+            continue
+
+        total_reviews += 1
+        if day_key:
+            daily_review_counts[day_key] = daily_review_counts.get(day_key, 0) + 1
+        duration_sum_ms += duration_ms
+        if is_err:
+            error_count += 1
+        if pr_number is not None:
+            unique_prs.add(pr_number)
+        if cost_attributed:
+            attributed_spend_raw += matched_cost
+
         verdict = str(row.get("review_verdict") or "").strip()
         if not verdict and is_err:
             verdict = "error"
@@ -1019,7 +1229,7 @@ def aggregate_dashboard_data(
                     "pr_number": pr_number,
                     "pr_url": _pr_url(github_repository, pr_number),
                     "review_count": 0,
-                    "attributed_cost_usd": 0.0,
+                    "attributed_cost_raw": 0.0,
                     "attributed_reviews": 0,
                     "error_count": 0,
                     "models": [],
@@ -1028,9 +1238,7 @@ def aggregate_dashboard_data(
                 pr_buckets[pr_number] = bucket
             bucket["review_count"] = int(bucket["review_count"]) + 1
             if cost_attributed:
-                bucket["attributed_cost_usd"] = round(
-                    float(bucket["attributed_cost_usd"]) + matched_cost, 6
-                )
+                bucket["attributed_cost_raw"] = float(bucket["attributed_cost_raw"]) + matched_cost
                 bucket["attributed_reviews"] = int(bucket["attributed_reviews"]) + 1
             if is_err:
                 bucket["error_count"] = int(bucket["error_count"]) + 1
@@ -1050,26 +1258,57 @@ def aggregate_dashboard_data(
             "date": day_str,
             "spend_usd": round(day_spend, 6),
             "review_count": daily_review_counts.get(day_str, 0),
+            "eval_run_count": daily_eval_counts.get(day_str, 0),
             "cost_spans": cost_spans,
         })
         cursor += timedelta(days=1)
 
     total_spend_usd = round(total_spend_usd, 6)
-    attributed_spend_total = round(min(attributed_spend_total, total_spend_usd) if total_spend_usd > 0 else attributed_spend_total, 6)
-    unattributed_spend_usd = round(max(0.0, total_spend_usd - attributed_spend_total), 6)
+    attributed_spend_total = round(
+        min(attributed_spend_raw, total_spend_usd) if total_spend_usd > 0 else attributed_spend_raw,
+        6,
+    )
+    eval_spend_total = round(eval_spend_raw, 6)
+    unattributed_spend_usd = round(
+        max(0.0, total_spend_usd - attributed_spend_total - eval_spend_total),
+        6,
+    )
 
     success_count = max(0, total_reviews - error_count)
     error_rate_pct = round((error_count / total_reviews) * 100.0, 1) if total_reviews > 0 else 0.0
     success_rate_pct = round((success_count / total_reviews) * 100.0, 1) if total_reviews > 0 else 0.0
-    avg_cost = round(total_spend_usd / total_reviews, 6) if total_reviews > 0 else 0.0
+    real_spend_for_avg = max(0.0, total_spend_usd - eval_spend_total)
+    avg_cost = round(real_spend_for_avg / total_reviews, 6) if total_reviews > 0 else 0.0
     avg_duration_ms = round(duration_sum_ms / total_reviews, 1) if total_reviews > 0 else 0.0
 
+    finalized_eval_buckets: dict[int, dict[str, object]] = {}
+    for pr_num, ebucket in eval_pr_buckets.items():
+        ebucket["attributed_cost_usd"] = round(float(ebucket.pop("attributed_cost_raw")), 6)
+        finalized_eval_buckets[pr_num] = ebucket
+
+    finalized_pr_buckets: list[dict[str, object]] = []
+    for pr_num, bucket in pr_buckets.items():
+        bucket["attributed_cost_usd"] = round(float(bucket.pop("attributed_cost_raw")), 6)
+        eval_info = finalized_eval_buckets.get(pr_num)
+        bucket["eval_run_count"] = int(eval_info["eval_run_count"]) if eval_info is not None else 0
+        bucket["eval_cost_usd"] = float(eval_info["attributed_cost_usd"]) if eval_info is not None else 0.0
+        finalized_pr_buckets.append(bucket)
+
     cost_per_pr = sorted(
-        pr_buckets.values(),
+        finalized_pr_buckets,
         key=lambda item: (
             -float(item["attributed_cost_usd"]),
             -int(item["review_count"]),
             str(item["last_reviewed_at"]),
+        ),
+    )
+
+    eval_cost_per_pr = sorted(
+        finalized_eval_buckets.values(),
+        key=lambda item: (
+            -float(item["attributed_cost_usd"]),
+            -int(item["eval_run_count"]),
+            str(item["last_run_at"]),
         ),
     )
 
@@ -1095,9 +1334,13 @@ def aggregate_dashboard_data(
             "success_rate_pct": success_rate_pct,
             "error_rate_pct": error_rate_pct,
             "avg_duration_ms": avg_duration_ms,
+            "eval_run_count": eval_run_count,
+            "eval_spend_usd": eval_spend_total,
+            "eval_unique_prs": len(eval_unique_prs),
         },
         "daily_spend": daily_spend,
         "cost_per_pr": cost_per_pr,
+        "eval_cost_per_pr": eval_cost_per_pr,
         "recent_reviews": recent_reviews[: max(1, int(recent_limit))],
         "dataset": dataset_summary or unavailable_dataset_payload("Dataset not requested."),
     }
@@ -1111,9 +1354,21 @@ class LensClient:
         settings: LensSettings,
         *,
         opener: Callable[..., object] | None = None,
+        trace_cost_cache: TraceCostCache | None = None,
+        trace_cost_cache_ttl_seconds: float = DEFAULT_TRACE_COST_CACHE_TTL_SECONDS,
+        trace_cost_retry_backoff_seconds: float = DEFAULT_TRACE_COST_RETRY_BACKOFF_SECONDS,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], None] | None = None,
     ) -> None:
         self.settings = settings
         self._opener = opener or _DEFAULT_OPENER
+        self._sleep = sleep or time.sleep
+        self._trace_cost_retry_backoff_seconds = max(0.0, float(trace_cost_retry_backoff_seconds))
+        self._trace_cost_cache = (
+            trace_cost_cache
+            if trace_cost_cache is not None
+            else TraceCostCache(ttl_seconds=trace_cost_cache_ttl_seconds, clock=clock)
+        )
 
     def _request_json(self, method: str, path: str, *, body: dict | None = None) -> object:
         url = f"{self.settings.lens_url}{path}"
@@ -1138,7 +1393,8 @@ class LensClient:
                 detail = ""
             safe_detail = sanitize_error_text(detail, secrets=(self.settings.admin_token,))
             raise LensQueryError(
-                f"Lens returned HTTP {err.code}" + (f": {safe_detail}" if safe_detail else "")
+                f"Lens returned HTTP {err.code}" + (f": {safe_detail}" if safe_detail else ""),
+                status_code=err.code,
             ) from err
         except (URLError, TimeoutError, OSError, RuntimeError) as err:
             safe_msg = sanitize_error_text(str(err), secrets=(self.settings.admin_token,))
@@ -1160,6 +1416,35 @@ class LensClient:
         """Execute a read-only ClickHouse SQL query via ``POST /v1/traces/query``."""
         payload = self._request_json("POST", "/v1/traces/query", body={"sql": sql})
         return _extract_rows(payload)
+
+    def query_trace_costs(self, start_date: date, end_date: date) -> list[dict[str, object]]:
+        """Fetch per-TraceId cost/model rows with a 60s TTL cache and single retry on ClickHouse 503 limits."""
+        cache_key = (
+            self.settings.lens_url,
+            self.settings.service_name,
+            start_date.isoformat(),
+            end_date.isoformat(),
+        )
+        cached = self._trace_cost_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        sql = build_trace_costs_sql(self.settings.service_name, start_date, end_date)
+        try:
+            rows = self.query_traces(sql)
+        except LensQueryError as err:
+            if not _is_retryable_trace_limit_error(err):
+                raise
+            log.warning(
+                "Lens trace cost query hit HTTP 503 reader limits; retrying once after %.2fs",
+                self._trace_cost_retry_backoff_seconds,
+            )
+            if self._trace_cost_retry_backoff_seconds > 0.0:
+                self._sleep(self._trace_cost_retry_backoff_seconds)
+            rows = self.query_traces(sql)
+
+        self._trace_cost_cache.set(cache_key, rows)
+        return copy.deepcopy(rows)
 
     def fetch_dataset(self) -> dict[str, object]:
         """Fetch and summarize the ``aria-pr-review-cases`` dataset from Lens."""
@@ -1218,9 +1503,7 @@ class LensClient:
                 agent_name=self.settings.agent_name,
             )
         )
-        trace_cost_rows = self.query_traces(
-            build_trace_costs_sql(self.settings.service_name, start_date, end_date)
-        )
+        trace_cost_rows = self.query_trace_costs(start_date, end_date)
 
         try:
             dataset_summary = self.fetch_dataset()
