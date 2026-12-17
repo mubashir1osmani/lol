@@ -2060,6 +2060,32 @@ def dispatch_internal_request(
                 offset=offset,
             )
 
+        if path == "/internal/contributors/monthly-top":
+            if verb != "GET":
+                return 405, {"error": "method not allowed"}
+            from aria.engagement.card import (
+                build_monthly_card_data,
+                monthly_card_data_to_dict,
+                parse_card_limit,
+            )
+
+            repo = _validate_repository(
+                _single_query_param(query, "repo"),
+                default=default_repository,
+            )
+            month_param = _single_query_param(query, "month")
+            limit = parse_card_limit(_single_query_param(query, "n") or _single_query_param(query, "limit"))
+            role_names = config.role_names if config is not None else None
+            card_data = build_monthly_card_data(
+                store,
+                repository=repo,
+                month=month_param,
+                limit=limit,
+                role_names=role_names,
+                now=now_fn(),
+            )
+            return 200, monthly_card_data_to_dict(card_data)
+
         if path == "/internal/contributors/lookup":
             if verb != "GET":
                 return 405, {"error": "method not allowed"}

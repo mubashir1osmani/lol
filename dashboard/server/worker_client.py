@@ -423,3 +423,24 @@ class WorkerApiClient:
         if not isinstance(payload.get("prs"), list):
             raise WorkerApiError("Worker API returned a malformed contributor PRs payload.")
         return payload
+
+    def fetch_monthly_top_contributors(
+        self,
+        repository: str,
+        *,
+        month: str = "",
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        repo = (repository or "").strip()
+        if not _REPO_RE.fullmatch(repo):
+            raise ValueError("Invalid repository")
+        params = [
+            f"repo={quote(repo, safe='')}",
+            f"n={int(limit)}",
+        ]
+        if (month or "").strip():
+            params.append(f"month={quote(month.strip(), safe='')}")
+        payload = self._request_json("GET", f"/internal/contributors/monthly-top?{'&'.join(params)}")
+        if not isinstance(payload.get("contributors"), list) or not isinstance(payload.get("month"), str):
+            raise WorkerApiError("Worker API returned a malformed monthly top contributors payload.")
+        return payload

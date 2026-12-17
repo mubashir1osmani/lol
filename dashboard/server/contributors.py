@@ -12,6 +12,15 @@ from collections.abc import Mapping
 from typing import Any
 
 from aria.core.store import Store
+from aria.engagement.card import (
+    DEFAULT_CARD_LIMIT,
+    MonthlyCardData,
+    build_monthly_card_data,
+    monthly_card_data_from_dict,
+    parse_card_limit,
+    parse_card_month,
+    parse_card_size,
+)
 from aria.engagement.contributors import (
     VALID_ACTIVITY_TIERS,
     VALID_MAPPING_SOURCES,
@@ -485,3 +494,56 @@ def load_contributor_prs_from_store(
         offset=offset,
     )
     return normalize_contributor_prs_payload(raw, fallback_repository=repository)
+
+
+def parse_contributor_card_query(
+    *,
+    month: str | None = None,
+    n: str | int | None = None,
+    size: str | None = None,
+    download: str | None = None,
+    now: Any = None,
+) -> dict[str, Any]:
+    """Validate and normalize query parameters for ``GET /api/contributors/card.png``."""
+    month_str, _start, _end, _label = parse_card_month(month, now=now)
+    limit = parse_card_limit(n, default=DEFAULT_CARD_LIMIT)
+    size_name, _dims = parse_card_size(size)
+    dl = (download or "").strip().lower() in {"1", "true", "yes"}
+    return {
+        "month": month_str,
+        "n": limit,
+        "size": size_name,
+        "download": dl,
+    }
+
+
+def load_monthly_card_data_from_worker(
+    worker_client: WorkerApiClient,
+    repository: str,
+    *,
+    month: str,
+    limit: int = DEFAULT_CARD_LIMIT,
+) -> MonthlyCardData:
+    raw = worker_client.fetch_monthly_top_contributors(
+        repository,
+        month=month,
+        limit=limit,
+    )
+    return monthly_card_data_from_dict(raw, fallback_repository=repository)
+
+
+def load_monthly_card_data_from_store(
+    store: Store,
+    repository: str,
+    *,
+    month: str,
+    limit: int = DEFAULT_CARD_LIMIT,
+    now: Any = None,
+) -> MonthlyCardData:
+    return build_monthly_card_data(
+        store,
+        repository=repository,
+        month=month,
+        limit=limit,
+        now=now,
+    )

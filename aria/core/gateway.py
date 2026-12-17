@@ -1284,18 +1284,24 @@ def _bind_command_tree(discord, client, config: Config, store: Store | None):
 
         async def contributor(
             interaction,
-            action: Literal["lookup", "candidates", "refresh"] | None = None,
+            action: Literal["lookup", "candidates", "refresh", "card"] | None = None,
             query: str | None = None,
             max_confidence: float | None = None,
+            month: str | None = None,
+            n: int | None = None,
+            size: Literal["portrait", "story"] | None = None,
         ):
             await _dispatch_command(discord, interaction, config, store, client=client)
 
         describe = getattr(app, "describe", None)
         if callable(describe):
             described_contrib = describe(
-                action="lookup (default), candidates (low-confidence list), or refresh (backfill + metrics)",
+                action="lookup (default), candidates, refresh, or card (monthly Top Contributors PNG)",
                 query="Discord user ID, @mention, Discord username, or GitHub login (for lookup)",
                 max_confidence="Upper score threshold for candidates (default 0.70)",
+                month="UTC month YYYY-MM for card (defaults to current UTC month)",
+                n="Number of contributors on the card (1-12, default 8)",
+                size="Card aspect ratio: portrait (1080x1350, default) or story (1080x1920)",
             )(contributor)
         else:
             described_contrib = contributor

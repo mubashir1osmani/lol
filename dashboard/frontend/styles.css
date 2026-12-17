@@ -1286,6 +1286,26 @@ a:focus-visible {
 
 /* Contributors tab */
 
+.contributors-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.contributors-card-month {
+  width: 146px;
+}
+
+.contributors-card-download {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+  height: 34px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+
 .contributors-toolbar {
   display: flex;
   flex-wrap: wrap;

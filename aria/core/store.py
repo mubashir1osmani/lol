@@ -6761,6 +6761,172 @@ class Store:
             "last_contribution_at": max(timestamps) if timestamps else "",
         }
 
+    def list_monthly_merged_pr_records(
+        self,
+        repository: str,
+        *,
+        month_start: datetime,
+        month_end: datetime,
+    ) -> dict:
+        """Read-only snapshot of merged PR rows (including co-authors) in ``[month_start, month_end)`` UTC."""
+        repo = (repository or "").strip().lower()
+        if not repo:
+            return {
+                "contributor_pr_rows": [],
+                "legacy_pull_rows": [],
+                "legacy_coauthor_rows": [],
+                "contributors_by_key": {},
+                "contributors_by_login": {},
+                "contributors_by_gh_id": {},
+                "metrics_by_key": {},
+                "github_names_by_login": {},
+                "role_grants_by_discord": {},
+                "role_snapshots_by_login": {},
+            }
+
+        def _in_window(ts: object) -> bool:
+            raw = str(ts or "").strip()
+            if not raw:
+                return False
+            try:
+                dt = parse_time(raw)
+            except Exception:
+                return False
+            return month_start <= dt < month_end
+
+        with self._lock:
+            cp_raw = self._conn.execute(
+                """
+                SELECT pr_number, contributor_key, role, merged_at
+                FROM contributor_prs
+                WHERE lower(repository) = ? AND merged_at != ''
+                """,
+                (repo,),
+            ).fetchall()
+            legacy_pulls_raw = self._conn.execute(
+                """
+                SELECT number, github_user_id, github_login, merged_at, is_coauthor
+                FROM merged_pull_requests
+                WHERE lower(repository) = ? AND merged_at != ''
+                """,
+                (repo,),
+            ).fetchall()
+            legacy_coauthors_raw = self._conn.execute(
+                """
+                SELECT number, github_user_id, github_login, merged_at
+                FROM pull_request_coauthors
+                WHERE lower(repository) = ? AND merged_at != ''
+                """,
+                (repo,),
+            ).fetchall()
+
+            cp_rows = [
+                {
+                    "pr_number": int(r["pr_number"]),
+                    "contributor_key": str(r["contributor_key"] or "").strip(),
+                    "role": "coauthor" if str(r["role"] or "").lower() == "coauthor" else "author",
+                    "merged_at": str(r["merged_at"] or "").strip(),
+                }
+                for r in cp_raw
+                if _in_window(r["merged_at"])
+            ]
+            legacy_pull_rows = [
+                {
+                    "pr_number": int(r["number"]),
+                    "github_user_id": int(r["github_user_id"] or 0),
+                    "github_login": str(r["github_login"] or "").strip(),
+                    "role": "coauthor" if int(r["is_coauthor"] or 0) else "author",
+                    "merged_at": str(r["merged_at"] or "").strip(),
+                }
+                for r in legacy_pulls_raw
+                if _in_window(r["merged_at"])
+            ]
+            legacy_coauthor_rows = [
+                {
+                    "pr_number": int(r["number"]),
+                    "github_user_id": int(r["github_user_id"] or 0),
+                    "github_login": str(r["github_login"] or "").strip(),
+                    "role": "coauthor",
+                    "merged_at": str(r["merged_at"] or "").strip(),
+                }
+                for r in legacy_coauthors_raw
+                if _in_window(r["merged_at"])
+            ]
+
+            contributors_by_key: dict[str, dict] = {}
+            contributors_by_login: dict[str, dict] = {}
+            contributors_by_gh_id: dict[int, dict] = {}
+            for row in self._conn.execute("SELECT * FROM contributors").fetchall():
+                decoded = self._decode_contributor(row)
+                ckey = decoded["contributor_key"]
+                contributors_by_key[ckey] = decoded
+                gh_login = (decoded.get("github_login") or "").strip().lower()
+                if gh_login:
+                    contributors_by_login[gh_login] = decoded
+                gh_id = decoded.get("github_id")
+                if isinstance(gh_id, int) and gh_id > 0:
+                    contributors_by_gh_id[gh_id] = decoded
+
+            metrics_by_key: dict[str, dict] = {}
+            for row in self._conn.execute(
+                "SELECT * FROM contributor_metrics WHERE lower(repository) = ?",
+                (repo,),
+            ).fetchall():
+                decoded_m = self._decode_contributor_metrics(row)
+                metrics_by_key[decoded_m["contributor_key"]] = decoded_m
+
+            github_names_by_login: dict[str, dict[str, str]] = {}
+            for row in self._conn.execute(
+                "SELECT github_login, name, commit_name FROM github_users_cache"
+            ).fetchall():
+                login_low = str(row["github_login"] or "").strip().lower()
+                if login_low:
+                    github_names_by_login[login_low] = {
+                        "name": str(row["name"] or "").strip(),
+                        "commit_name": str(row["commit_name"] or "").strip(),
+                    }
+
+            role_grants_by_discord: dict[str, list[str]] = {}
+            for row in self._conn.execute(
+                "SELECT discord_id, role_key FROM role_grants ORDER BY granted_at"
+            ).fetchall():
+                did = str(row["discord_id"] or "").strip()
+                rk = str(row["role_key"] or "").strip()
+                if did and rk:
+                    role_grants_by_discord.setdefault(did, [])
+                    if rk not in role_grants_by_discord[did]:
+                        role_grants_by_discord[did].append(rk)
+
+            role_snapshots_by_login: dict[str, list[str]] = {}
+            for row in self._conn.execute(
+                "SELECT github_login_lower, roles_json FROM contributor_role_snapshots WHERE lower(repository) = ?",
+                (repo,),
+            ).fetchall():
+                login_low = str(row["github_login_lower"] or "").strip().lower()
+                if not login_low:
+                    continue
+                try:
+                    parsed = json.loads(row["roles_json"] or "[]")
+                except ValueError:
+                    parsed = []
+                if isinstance(parsed, list):
+                    role_snapshots_by_login[login_low] = [
+                        str(item).strip() for item in parsed if str(item or "").strip()
+                    ]
+
+        return {
+            "contributor_pr_rows": cp_rows,
+            "legacy_pull_rows": legacy_pull_rows,
+            "legacy_coauthor_rows": legacy_coauthor_rows,
+            "contributors_by_key": contributors_by_key,
+            "contributors_by_login": contributors_by_login,
+            "contributors_by_gh_id": contributors_by_gh_id,
+            "metrics_by_key": metrics_by_key,
+            "github_names_by_login": github_names_by_login,
+            "role_grants_by_discord": role_grants_by_discord,
+            "role_snapshots_by_login": role_snapshots_by_login,
+        }
+
     def upsert_contributor_github_event(
         self,
         *,
