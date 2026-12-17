@@ -210,7 +210,7 @@ class Config:
     contributor_infer_threshold: float = 0.70
     contributor_metrics_refresh_seconds: int = 21600
     contributor_github_sync_seconds: int = 86400
-    contributor_card_image_model: str = "gpt-image-1"
+    contributor_card_image_model: str = ""
     contributor_card_cache_dir: str = ".data/contributor_cards"
 
     @property
@@ -415,9 +415,8 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         300,
         604800,
     )
-    contributor_card_image_model = values.get("CONTRIBUTOR_CARD_IMAGE_MODEL", "").strip() or "gpt-image-1"
-    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", contributor_card_image_model):
-        raise ValueError("CONTRIBUTOR_CARD_IMAGE_MODEL must be a valid OpenAI image model name")
+    # Retained for backward compatibility with existing .env files (card background is rendered procedurally).
+    contributor_card_image_model = values.get("CONTRIBUTOR_CARD_IMAGE_MODEL", "").strip() or ""
     contributor_card_cache_dir = values.get("CONTRIBUTOR_CARD_CACHE_DIR", "").strip() or ".data/contributor_cards"
     if "\x00" in contributor_card_cache_dir:
         raise ValueError("CONTRIBUTOR_CARD_CACHE_DIR must be a valid directory path")
