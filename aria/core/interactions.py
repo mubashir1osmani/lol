@@ -1,7 +1,6 @@
 """Discord slash commands for linking GitHub and showing pull requests."""
 
 import logging
-import os
 import secrets
 import threading
 from datetime import datetime, timedelta
@@ -712,9 +711,6 @@ def _finish_contributor_card(
             month=month,
             limit=limit,
             size=size,
-            openai_api_key=os.environ.get("OPENAI_API_KEY"),
-            image_model=config.contributor_card_image_model,
-            cache_dir=config.contributor_card_cache_dir,
             role_names=config.role_names,
         )
         if data.contributors:

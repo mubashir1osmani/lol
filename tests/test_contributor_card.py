@@ -1,18 +1,14 @@
-"""Offline mock-only tests for the monthly Top Contributors card generator."""
+"""Offline mock-only tests for the monthly Top Contributors editorial poster generator."""
 
 from __future__ import annotations
 
-import base64
-import io
-import json
-import os
 import struct
-import tempfile
 import unittest
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
-from urllib.error import HTTPError, URLError
+from urllib.error import URLError
 from urllib.request import Request
 
 from aria.core.config import Config, get_config
@@ -21,12 +17,16 @@ from aria.core.internal_api import dispatch_internal_request
 from aria.core.store import Store
 from aria.engagement import card as card_mod
 from aria.engagement.card import (
+    CARD_HEADLINE,
+    PAPER_RGB,
+    TOP_STICKER_LABEL,
     _SafeAvatarRedirects,
     build_monthly_card_data,
     card_filename,
+    compute_yearbook_grid,
     fetch_github_avatar,
+    format_footer_total,
     generate_monthly_contributors_card,
-    get_or_generate_card_background,
     monthly_card_data_from_dict,
     monthly_card_data_to_dict,
     parse_card_limit,
@@ -44,9 +44,28 @@ def _png_dimensions(png_bytes: bytes) -> tuple[int, int]:
     return width, height
 
 
+def _png_top_left_rgb(png_bytes: bytes) -> tuple[int, int, int]:
+    """Decode the top-left RGB pixel directly from PNG IDAT (works with stdlib only)."""
+    pos = 8
+    idat_parts: list[bytes] = []
+    width, height = _png_dimensions(png_bytes)
+    while pos < len(png_bytes):
+        length = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+        ctype = png_bytes[pos + 4 : pos + 8]
+        cdata = png_bytes[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IDAT":
+            idat_parts.append(cdata)
+        elif ctype == b"IEND":
+            break
+    raw = zlib.decompress(b"".join(idat_parts))
+    assert len(raw) >= 4 and width > 0 and height > 0
+    # First scanline filter byte at index 0; for filter 0/1/2/3/4, first pixel bytes are raw[1:4]
+    return raw[1], raw[2], raw[3]
+
+
 def _tiny_valid_png(width: int = 16, height: int = 16) -> bytes:
     """Create a valid minimal RGB PNG using stdlib only."""
-    import zlib
 
     def _chunk(tag: bytes, payload: bytes) -> bytes:
         return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
@@ -77,7 +96,6 @@ def _seed_sample_store(store: Store) -> None:
     repo = "BerriAI/litellm"
 
     # Alice: 5 authored + 1 coauthored in March 2026 = 6 (plus duplicate coauthor on #101 -> still 6)
-    # Also has 1 PR in Feb 2026 and 1 PR in Apr 2026 (must be excluded from 2026-03)
     store.upsert_contributor_identity(
         discord_user_id="100000000000000001",
         discord_username="alice_dc",
@@ -177,7 +195,6 @@ def _seed_sample_store(store: Store) -> None:
     )
 
     # Bob: 3 authored + 2 coauthored via legacy merged_pull_requests + pull_request_coauthors = 5
-    # Qualifies for OSS Champion via contributor_metrics (5 PRs + 600 LOC)
     store.upsert_contributor_identity(
         discord_user_id=None,
         github_login="bob-gh",
@@ -215,7 +232,6 @@ def _seed_sample_store(store: Store) -> None:
         commit_name="Bob Legacy",
         fetched_at="2026-03-01T00:00:00+00:00",
     )
-    # Legacy merged_pull_requests + pull_request_coauthors (PRs 204 and 205)
     store.upsert_pull(
         repository=repo,
         number=204,
@@ -299,7 +315,7 @@ def _seed_sample_store(store: Store) -> None:
             )
 
 
-class CardValidationTests(unittest.TestCase):
+class CardValidationAndLayoutTests(unittest.TestCase):
     def test_parse_card_month_defaults_and_rejects_invalid(self) -> None:
         now = datetime(2026, 12, 17, 14, 0, tzinfo=timezone.utc)
         self.assertEqual(
@@ -344,28 +360,65 @@ class CardValidationTests(unittest.TestCase):
         self.assertEqual(card_filename("2026-03", size_name="portrait"), "litellm-top-contributors-2026-03.png")
         self.assertEqual(card_filename("2026-03", size_name="story"), "litellm-top-contributors-2026-03-story.png")
 
-    def test_config_card_env_vars(self) -> None:
+    def test_config_keeps_legacy_card_env_vars_backward_compatible(self) -> None:
         base = {
             "DISCORD_BOT_TOKEN": "discord-bot-token",
             "OSS_CONTRIBUTIONS_CHANNEL_ID": "111111111111111111",
             "ANNOUNCEMENTS_CHANNEL_ID": "222222222222222222",
         }
         default_cfg = get_config(base)
-        self.assertEqual(default_cfg.contributor_card_image_model, "gpt-image-1")
+        self.assertEqual(default_cfg.contributor_card_image_model, "")
         self.assertEqual(default_cfg.contributor_card_cache_dir, ".data/contributor_cards")
 
-        custom_cfg = get_config(
+        legacy_cfg = get_config(
             {
                 **base,
-                "CONTRIBUTOR_CARD_IMAGE_MODEL": "gpt-image-1.5",
+                "CONTRIBUTOR_CARD_IMAGE_MODEL": "gpt-image-1",
                 "CONTRIBUTOR_CARD_CACHE_DIR": "/tmp/aria-card-cache",
             }
         )
-        self.assertEqual(custom_cfg.contributor_card_image_model, "gpt-image-1.5")
-        self.assertEqual(custom_cfg.contributor_card_cache_dir, "/tmp/aria-card-cache")
+        self.assertEqual(legacy_cfg.contributor_card_image_model, "gpt-image-1")
+        self.assertEqual(legacy_cfg.contributor_card_cache_dir, "/tmp/aria-card-cache")
 
-        with self.assertRaises(ValueError):
-            get_config({**base, "CONTRIBUTOR_CARD_IMAGE_MODEL": "bad model with spaces"})
+    def test_yearbook_grid_reflows_without_overlap_for_zero_through_twelve(self) -> None:
+        cols0, rows0, tiles0 = compute_yearbook_grid(0)
+        self.assertEqual((cols0, rows0, tiles0), (1, 1, ()))
+
+        for n in range(1, 13):
+            with self.subTest(n=n):
+                cols, rows, tiles = compute_yearbook_grid(n)
+                self.assertEqual(len(tiles), n)
+                self.assertTrue(tiles[0].is_hero)
+                if n >= 3:
+                    self.assertEqual((tiles[0].col_span, tiles[0].row_span), (2, 2))
+                occupied: set[tuple[int, int]] = set()
+                for t in tiles:
+                    self.assertGreaterEqual(t.col, 0)
+                    self.assertGreaterEqual(t.row, 0)
+                    self.assertLessEqual(t.col + t.col_span, cols)
+                    self.assertLessEqual(t.row + t.row_span, rows)
+                    for c in range(t.col, t.col + t.col_span):
+                        for r in range(t.row, t.row + t.row_span):
+                            self.assertNotIn((c, r), occupied)
+                            occupied.add((c, r))
+
+    def test_poster_copy_and_bundled_ofl_fonts(self) -> None:
+        self.assertEqual(CARD_HEADLINE, "Thank you to our contributors!")
+        self.assertEqual(TOP_STICKER_LABEL, "MOST MERGED")
+        self.assertEqual(format_footer_total(142, 34), "142 merged PRs from 34 people this month")
+        self.assertEqual(format_footer_total(1, 1), "1 merged PR from 1 person this month")
+
+        fonts_dir = Path(card_mod.__file__).resolve().parent / "fonts"
+        for fname in (
+            "Fraunces.ttf",
+            "SpaceGrotesk.ttf",
+            "SpaceMono-Regular.ttf",
+            "SpaceMono-Bold.ttf",
+            "OFL-Fraunces.txt",
+            "OFL-SpaceGrotesk.txt",
+            "OFL-SpaceMono.txt",
+        ):
+            self.assertTrue((fonts_dir / fname).is_file(), f"Missing bundled font/license: {fname}")
 
 
 class MonthlyRankingTests(unittest.TestCase):
@@ -380,7 +433,6 @@ class MonthlyRankingTests(unittest.TestCase):
         self.assertEqual(data.month, "2026-03")
         self.assertEqual(data.month_label, "March 2026")
         self.assertEqual(data.total_contributors, 3)
-        # Distinct human PRs in March: 101-105 (5) + 200 (1) + 201-203 (3) + 204-205 (2) = 11
         self.assertEqual(data.total_merged_prs, 11)
         self.assertEqual([c.github_login for c in data.contributors], ["alice-dev", "bob-gh", "carol-wiz"])
 
@@ -410,7 +462,6 @@ class MonthlyRankingTests(unittest.TestCase):
         self.assertNotIn("ghp_1234567890", carol.discord_name)
         self.assertNotIn("@everyone", carol.discord_name)
 
-        # Roundtrip serialization preserves every field
         roundtripped = monthly_card_data_from_dict(monthly_card_data_to_dict(data))
         self.assertEqual(roundtripped, data)
 
@@ -426,137 +477,9 @@ class MonthlyRankingTests(unittest.TestCase):
         self.assertEqual(empty.total_contributors, 0)
 
 
-class BackgroundAndAvatarMockTests(unittest.TestCase):
+class AvatarFetchMockTests(unittest.TestCase):
     def setUp(self) -> None:
         reset_card_caches_for_tests()
-
-    def test_background_skips_api_without_key(self) -> None:
-        calls: list[Request] = []
-
-        def opener(req: Request, timeout: float = 0.0) -> _FakeHTTPResponse:
-            calls.append(req)
-            return _FakeHTTPResponse(b"{}")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            bg = get_or_generate_card_background(
-                "2026-03",
-                (1080, 1350),
-                openai_api_key=None,
-                cache_dir=tmp,
-                opener=opener,
-            )
-            self.assertIsNone(bg)
-            self.assertEqual(calls, [])
-
-    def test_background_calls_openai_api_and_caches_per_month(self) -> None:
-        sample_png = _tiny_valid_png(32, 40)
-        calls: list[tuple[str, str | None, dict[str, object]]] = []
-
-        def opener(req: Request, timeout: float = 0.0) -> _FakeHTTPResponse:
-            body = json.loads((req.data or b"{}").decode("utf-8"))
-            calls.append((req.full_url, req.get_header("Authorization"), body))
-            payload = {"data": [{"b64_json": base64.b64encode(sample_png).decode("ascii")}]}
-            return _FakeHTTPResponse(json.dumps(payload).encode("utf-8"))
-
-        with tempfile.TemporaryDirectory() as tmp:
-            first = get_or_generate_card_background(
-                "2026-03",
-                (1080, 1350),
-                openai_api_key="sk-test-fake-key-1234567890",
-                image_model="gpt-image-1",
-                cache_dir=tmp,
-                opener=opener,
-            )
-            self.assertEqual(first, sample_png)
-            self.assertEqual(len(calls), 1)
-            url, auth, body = calls[0]
-            self.assertEqual(url, "https://api.openai.com/v1/images/generations")
-            self.assertEqual(auth, "Bearer sk-test-fake-key-1234567890")
-            self.assertEqual(body["model"], "gpt-image-1")
-            self.assertEqual(body["size"], "1024x1536")
-            self.assertTrue((Path(tmp) / "bg_2026-03_1080x1350_gpt-image-1.png").is_file())
-
-            # Second call hits memory cache (0 new calls)
-            second = get_or_generate_card_background(
-                "2026-03",
-                (1080, 1350),
-                openai_api_key="sk-test-fake-key-1234567890",
-                cache_dir=tmp,
-                opener=opener,
-            )
-            self.assertEqual(second, sample_png)
-            self.assertEqual(len(calls), 1)
-
-            # After clearing in-memory cache, hits disk cache (0 new calls)
-            reset_card_caches_for_tests()
-            third = get_or_generate_card_background(
-                "2026-03",
-                (1080, 1350),
-                openai_api_key="sk-test-fake-key-1234567890",
-                cache_dir=tmp,
-                opener=opener,
-            )
-            self.assertEqual(third, sample_png)
-            self.assertEqual(len(calls), 1)
-
-            # Different month triggers a fresh API call
-            fourth = get_or_generate_card_background(
-                "2026-04",
-                (1080, 1350),
-                openai_api_key="sk-test-fake-key-1234567890",
-                cache_dir=tmp,
-                opener=opener,
-            )
-            self.assertEqual(fourth, sample_png)
-            self.assertEqual(len(calls), 2)
-
-    def test_background_falls_back_on_api_failure_without_leaking_key(self) -> None:
-        secret = "sk-proj-supersecretkeyvalue1234567890"
-
-        def failing_opener(req: Request, timeout: float = 0.0) -> _FakeHTTPResponse:
-            raise HTTPError(
-                req.full_url,
-                401,
-                "Unauthorized",
-                hdrs=None,  # type: ignore[arg-type]
-                fp=io.BytesIO(f"invalid api key {secret}".encode()),
-            )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            with self.assertLogs("aria.engagement.card", level="WARNING") as logs:
-                result = get_or_generate_card_background(
-                    "2026-05",
-                    (1080, 1350),
-                    openai_api_key=secret,
-                    cache_dir=tmp,
-                    opener=failing_opener,
-                )
-            self.assertIsNone(result)
-            joined = "\n".join(logs.output)
-            self.assertNotIn(secret, joined)
-
-    def test_background_ignores_symlink_cache_target(self) -> None:
-        sample_png = _tiny_valid_png(16, 16)
-
-        def opener(_req: Request, timeout: float = 0.0) -> _FakeHTTPResponse:
-            payload = {"data": [{"b64_json": base64.b64encode(sample_png).decode("ascii")}]}
-            return _FakeHTTPResponse(json.dumps(payload).encode("utf-8"))
-
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "outside.txt"
-            target.write_bytes(b"original-sentinel")
-            link = Path(tmp) / "bg_2026-06_1080x1350_gpt-image-1.png"
-            os.symlink(target, link)
-
-            result = get_or_generate_card_background(
-                "2026-06",
-                (1080, 1350),
-                openai_api_key="sk-test-fake-key-1234567890",
-                cache_dir=tmp,
-                opener=opener,
-            )
-            self.assertEqual(result, sample_png)
-            self.assertEqual(target.read_bytes(), b"original-sentinel")
 
     def test_avatar_fetch_mocks_redirect_policy_and_fallback(self) -> None:
         sample_avatar = _tiny_valid_png(24, 24)
@@ -568,7 +491,7 @@ class BackgroundAndAvatarMockTests(unittest.TestCase):
 
         got = fetch_github_avatar("alice-dev", opener=opener)
         self.assertEqual(got, sample_avatar)
-        self.assertEqual(seen_urls, [("https://github.com/alice-dev.png?size=160", None)])
+        self.assertEqual(seen_urls, [("https://github.com/alice-dev.png?size=460", None)])
 
         # Cached in memory on second call
         self.assertEqual(fetch_github_avatar("alice-dev", opener=opener), sample_avatar)
@@ -577,7 +500,7 @@ class BackgroundAndAvatarMockTests(unittest.TestCase):
         # Invalid login rejected before network
         self.assertIsNone(fetch_github_avatar("../etc/passwd", opener=opener))
 
-        # Network failure returns None cleanly
+        # Network failure returns None cleanly (monogram square fallback)
         def boom(_req: Request, timeout: float = 0.0) -> _FakeHTTPResponse:
             raise URLError("offline")
 
@@ -585,7 +508,7 @@ class BackgroundAndAvatarMockTests(unittest.TestCase):
 
         # Redirect handler blocks off-host or non-HTTPS targets
         handler = _SafeAvatarRedirects()
-        req = Request("https://github.com/alice-dev.png?size=240")
+        req = Request("https://github.com/alice-dev.png?size=460")
         with self.assertRaises(RuntimeError):
             handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example.com/a.png")
         with self.assertRaises(RuntimeError):
@@ -604,10 +527,8 @@ class CardRenderingTests(unittest.TestCase):
         self.addCleanup(self.store.close)
         _seed_sample_store(self.store)
 
-    def test_render_portrait_and_story_with_mocked_deps(self) -> None:
+    def test_render_portrait_and_story_warm_paper_ground(self) -> None:
         avatar_png = _tiny_valid_png(32, 32)
-        bg_png = _tiny_valid_png(64, 80)
-
         for size_arg, expected_dims in (("portrait", (1080, 1350)), ("story", (1080, 1920))):
             with self.subTest(size=size_arg):
                 data, png_bytes, filename = generate_monthly_contributors_card(
@@ -617,13 +538,17 @@ class CardRenderingTests(unittest.TestCase):
                     limit=8,
                     size=size_arg,
                     avatar_fetcher=lambda login: avatar_png if login == "alice-dev" else None,
-                    background_fetcher=lambda _m, _s: bg_png,
                 )
                 self.assertEqual(_png_dimensions(png_bytes), expected_dims)
                 self.assertEqual(data.month, "2026-03")
                 self.assertTrue(filename.endswith(".png"))
+                # Verify top-left pixel is warm off-white paper (#F4EFE6 ± grain tolerance)
+                r, g, b = _png_top_left_rgb(png_bytes)
+                self.assertLessEqual(abs(r - PAPER_RGB[0]), 25)
+                self.assertLessEqual(abs(g - PAPER_RGB[1]), 25)
+                self.assertLessEqual(abs(b - PAPER_RGB[2]), 25)
 
-    def test_render_empty_month_and_twelve_contributors_without_bg(self) -> None:
+    def test_render_empty_single_eight_and_twelve_contributors_with_long_names(self) -> None:
         # Empty month
         data_empty, png_empty, _ = generate_monthly_contributors_card(
             self.store,
@@ -632,17 +557,16 @@ class CardRenderingTests(unittest.TestCase):
             limit=8,
             size="portrait",
             avatar_fetcher=lambda _login: None,
-            background_fetcher=lambda _m, _s: None,
         )
         self.assertEqual(_png_dimensions(png_empty), (1080, 1350))
         self.assertEqual(data_empty.contributors, ())
 
-        # 12 contributors
+        # 1, 8, and 12 contributors with long display names & handles across both sizes
         twelve_items = tuple(
             card_mod.CardContributor(
                 rank=i,
-                github_login=f"contributor-{i:02d}",
-                display_name=f"Contributor Number {i}",
+                github_login=f"extremely-long-contributor-handle-{i:02d}",
+                display_name=f"Contributor Very Long Hyphenated Name {i}",
                 discord_name=f"dc_user_{i}" if i % 2 == 0 else "",
                 merged_prs=20 - i,
                 authored_prs=(20 - i) - (1 if i % 3 == 0 else 0),
@@ -650,49 +574,37 @@ class CardRenderingTests(unittest.TestCase):
                 lifetime_merged_prs=30 - i,
                 role_badge="OSS Champion" if i <= 2 else ("Provider Wizard" if i <= 5 else "Contributor"),
                 role_key="oss_champion" if i <= 2 else ("provider_wizard" if i <= 5 else "contributor"),
-                avatar_url=f"https://github.com/contributor-{i:02d}.png?size=240",
+                avatar_url=f"https://github.com/extremely-long-contributor-handle-{i:02d}.png",
             )
             for i in range(1, 13)
         )
-        twelve_data = card_mod.MonthlyCardData(
-            repository="BerriAI/litellm",
-            month="2026-03",
-            month_label="March 2026",
-            limit=12,
-            total_merged_prs=150,
-            total_contributors=30,
-            contributors=twelve_items,
-        )
-        _, png_12, _ = render_monthly_contributors_card_from_data(
-            twelve_data,
-            size="portrait",
-            avatar_fetcher=lambda _login: None,
-            background_fetcher=lambda _m, _s: None,
-        )
-        self.assertEqual(_png_dimensions(png_12), (1080, 1350))
+        for n in (1, 3, 8, 12):
+            sample = card_mod.MonthlyCardData(
+                repository="BerriAI/litellm",
+                month="2026-11",
+                month_label="November 2026",
+                limit=n,
+                total_merged_prs=150,
+                total_contributors=34,
+                contributors=twelve_items[:n],
+            )
+            for size_arg, dims in (("portrait", (1080, 1350)), ("story", (1080, 1920))):
+                with self.subTest(n=n, size=size_arg):
+                    _, png, _ = render_monthly_contributors_card_from_data(
+                        sample,
+                        size=size_arg,
+                        avatar_fetcher=lambda _login: None,
+                    )
+                    self.assertEqual(_png_dimensions(png), dims)
 
-        _, png_12_story, _ = render_monthly_contributors_card_from_data(
-            twelve_data,
-            size="story",
-            avatar_fetcher=lambda _login: None,
-            background_fetcher=lambda _m, _s: None,
+        # Stdlib fallback also yields exact dimensions and warm paper background
+        stdlib_png = card_mod._render_card_stdlib(
+            card_mod.MonthlyCardData("BerriAI/litellm", "2026-11", "November 2026", 150, 34, 12, twelve_items),
+            width=1080,
+            height=1350,
         )
-        self.assertEqual(_png_dimensions(png_12_story), (1080, 1920))
-
-        # Stdlib fallback also yields exact dimensions
-        stdlib_png = card_mod._render_card_stdlib(twelve_data, width=1080, height=1350)
         self.assertEqual(_png_dimensions(stdlib_png), (1080, 1350))
-
-    def test_strip_and_prompt_have_no_wrapped_or_spotify_wording(self) -> None:
-        strip_parts = card_mod._strip_text_parts("November 2026", 142)
-        self.assertEqual(strip_parts, ("NOVEMBER 2026", "142", "PRs"))
-        joined_strip = " ".join(strip_parts).lower()
-        self.assertNotIn("wrapped", joined_strip)
-        self.assertNotIn("spotify", joined_strip)
-
-        prompt = card_mod._background_prompt_for_month("2026-11").lower()
-        self.assertNotIn("wrapped", prompt)
-        self.assertNotIn("spotify", prompt)
+        self.assertEqual(_png_top_left_rgb(stdlib_png), PAPER_RGB)
 
 
 class SlashCommandAndInternalApiTests(unittest.TestCase):
@@ -776,10 +688,9 @@ class SlashCommandAndInternalApiTests(unittest.TestCase):
         self.assertIn("YYYY-MM", resp["data"]["content"])
 
     def test_contributor_card_defers_ephemerally_and_uploads_png_never_public(self) -> None:
-        edits: list[tuple[tuple[object, ...], dict[str, object]]] = []
-
         import threading as _threading
 
+        edits: list[tuple[tuple[object, ...], dict[str, object]]] = []
         real_thread = _threading.Thread
 
         def _thread_factory(*, target, args=(), kwargs=None, name=None, daemon=True):
@@ -827,7 +738,6 @@ class SlashCommandAndInternalApiTests(unittest.TestCase):
                 with (
                     mock.patch("aria.core.interactions.threading.Thread", side_effect=_thread_factory),
                     mock.patch("aria.engagement.card.fetch_avatars_for_card", return_value={}),
-                    mock.patch("aria.engagement.card.get_or_generate_card_background", return_value=None),
                     mock.patch(
                         "aria.core.interactions.edit_original_interaction",
                         side_effect=lambda *args, **kwargs: edits.append((args, kwargs)),
@@ -837,7 +747,6 @@ class SlashCommandAndInternalApiTests(unittest.TestCase):
                 ):
                     resp = handle_interaction(self.cfg, self.store, payload)
 
-                # Deferred ephemeral response (type 5, flags 64)
                 self.assertEqual(resp, {"type": 5, "data": {"flags": 64}})
                 self.assertEqual(len(edits), 1)
                 args, kwargs = edits[0]
