@@ -209,6 +209,7 @@ class Config:
     kg_artifact_url: str = _DEFAULT_KG_ARTIFACT_URL
     contributor_infer_threshold: float = 0.70
     contributor_metrics_refresh_seconds: int = 21600
+    contributor_github_sync_seconds: int = 86400
 
     @property
     def kg_active(self) -> bool:
@@ -405,6 +406,13 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         300,
         86400,
     )
+    contributor_github_sync_seconds = _bounded_int(
+        values,
+        "CONTRIBUTOR_GITHUB_SYNC_SECONDS",
+        86400,
+        300,
+        604800,
+    )
 
     return Config(
         discord_token=token,
@@ -530,6 +538,7 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         kg_artifact_url=kg_artifact_url,
         contributor_infer_threshold=contributor_infer_threshold,
         contributor_metrics_refresh_seconds=contributor_metrics_refresh_seconds,
+        contributor_github_sync_seconds=contributor_github_sync_seconds,
     )
 
 

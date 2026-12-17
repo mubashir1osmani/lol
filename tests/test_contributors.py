@@ -1795,5 +1795,544 @@ class ContributorNamesLegacyEvidenceAndMetricsRegressionTests(unittest.TestCase)
             self.assertEqual(live_m["activity_tier"], "active")
 
 
+class ContributorPart2GitHubCrawlTests(unittest.TestCase):
+    """Part 2 tests: resumable backfill, incremental sync, co-authors, merging, bot exclusion, PR API."""
+
+    def test_backfill_resumes_from_cursor_and_skips_once_completed(self) -> None:
+        from aria.core.api import TransientAPIError
+        from aria.engagement.github_crawl import backfill_crawl_key, run_github_history_backfill
+
+        cfg = Config("discord-tok", "111", "222", github_token="ghp_test")
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        now = datetime(2026, 3, 15, 12, 0, tzinfo=timezone.utc)
+
+        seen_calls: list[tuple[str, str | None]] = []
+
+        def fake_graphql(query: str, variables: dict, _token: str | None) -> dict:
+            is_pr = "pullRequests(" in query
+            after = variables.get("after")
+            seen_calls.append(("prs" if is_pr else "issues", after))
+            if is_pr and after is None:
+                return {
+                    "rateLimit": {"remaining": 4900, "resetAt": "2026-03-15T13:00:00Z", "cost": 1},
+                    "repository": {
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": True, "endCursor": "CUR_PR_1"},
+                            "nodes": [
+                                {
+                                    "number": 101,
+                                    "title": "First community PR",
+                                    "state": "MERGED",
+                                    "url": "https://github.com/BerriAI/litellm/pull/101",
+                                    "createdAt": "2026-03-01T10:00:00Z",
+                                    "updatedAt": "2026-03-01T12:00:00Z",
+                                    "mergedAt": "2026-03-01T12:00:00Z",
+                                    "authorAssociation": "FIRST_TIME_CONTRIBUTOR",
+                                    "author": {"__typename": "User", "login": "outside-alice", "databaseId": 71001},
+                                    "commits": {"nodes": []},
+                                    "reviews": {"nodes": []},
+                                    "comments": {"nodes": []},
+                                }
+                            ],
+                        }
+                    },
+                }
+            if is_pr and after == "CUR_PR_1":
+                if len(seen_calls) == 2:
+                    raise TransientAPIError("GitHub secondary rate limit", retry_after=15.0)
+                return {
+                    "rateLimit": {"remaining": 4899, "resetAt": "2026-03-15T13:00:00Z", "cost": 1},
+                    "repository": {
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": "CUR_PR_2"},
+                            "nodes": [
+                                {
+                                    "number": 102,
+                                    "title": "Second PR",
+                                    "state": "OPEN",
+                                    "url": "https://github.com/BerriAI/litellm/pull/102",
+                                    "createdAt": "2026-03-10T10:00:00Z",
+                                    "updatedAt": "2026-03-10T10:00:00Z",
+                                    "mergedAt": None,
+                                    "authorAssociation": "CONTRIBUTOR",
+                                    "author": {"__typename": "User", "login": "outside-alice", "databaseId": 71001},
+                                    "commits": {"nodes": []},
+                                    "reviews": {"nodes": []},
+                                    "comments": {"nodes": []},
+                                }
+                            ],
+                        }
+                    },
+                }
+            return {
+                "rateLimit": {"remaining": 4898, "resetAt": "2026-03-15T13:00:00Z", "cost": 1},
+                "repository": {
+                    "issues": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": "CUR_ISS_1"},
+                        "nodes": [
+                            {
+                                "number": 500,
+                                "createdAt": "2026-03-11T09:00:00Z",
+                                "updatedAt": "2026-03-11T09:00:00Z",
+                                "authorAssociation": "NONE",
+                                "author": {"__typename": "User", "login": "issue-opener", "databaseId": 71002},
+                            }
+                        ],
+                    }
+                },
+            }
+
+        # Pass 1: fetches page 1, hits rate limit on page 2, persists cursor CUR_PR_1.
+        r1 = run_github_history_backfill(
+            cfg, store, now=now, pace_seconds=0.0, graphql_caller=fake_graphql, allow_rest_lookup=False
+        )
+        self.assertEqual(r1["status"], "paused_rate_limit")
+        self.assertEqual(r1["retry_after"], 15.0)
+        st = store.get_crawl_state(backfill_crawl_key(cfg.github_repository))
+        self.assertIsNotNone(st)
+        self.assertEqual(json.loads(st["cursor"])["pr_cursor"], "CUR_PR_1")
+
+        # Pass 2: resumes directly from CUR_PR_1 without re-fetching page 1, finishes PRs + issues.
+        r2 = run_github_history_backfill(
+            cfg, store, now=now, pace_seconds=0.0, graphql_caller=fake_graphql, allow_rest_lookup=False
+        )
+        self.assertEqual(r2["status"], "completed")
+        self.assertEqual(seen_calls, [("prs", None), ("prs", "CUR_PR_1"), ("prs", "CUR_PR_1"), ("issues", None)])
+
+        alice = store.get_contributor("gh:71001")
+        self.assertIsNotNone(alice)
+        self.assertEqual(alice["mapping_source"], "github_only")
+        self.assertIsNone(alice["discord_user_id"])
+        alice_m = store.get_contributor_metrics("gh:71001", cfg.github_repository)
+        self.assertEqual(alice_m["merged_prs"], 1)
+        self.assertEqual(alice_m["open_prs"], 1)
+        self.assertIsNotNone(store.get_github_entity_cache("crawl_pr:berriai/litellm:101"))
+
+        opener_m = store.get_contributor_metrics("gh:71002", cfg.github_repository)
+        self.assertEqual(opener_m["issues_opened"], 1)
+
+        # Pass 3: already completed -> skips immediately with 0 GraphQL calls.
+        calls_before = len(seen_calls)
+        r3 = run_github_history_backfill(
+            cfg, store, now=now, pace_seconds=0.0, graphql_caller=fake_graphql, allow_rest_lookup=False
+        )
+        self.assertTrue(r3["skipped"])
+        self.assertEqual(len(seen_calls), calls_before)
+
+    def test_incremental_sync_fetches_updated_since_cursor_idempotently(self) -> None:
+        from aria.engagement.github_crawl import incremental_crawl_key, run_github_incremental_sync
+
+        cfg = Config("discord-tok", "111", "222", github_token="ghp_test")
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        store.save_crawl_state(
+            incremental_crawl_key(cfg.github_repository),
+            cfg.github_repository,
+            phase="idle",
+            cursor="",
+            status="completed",
+            items_processed=0,
+            last_synced_at="2026-03-10T00:00:00+00:00",
+        )
+        now = datetime(2026, 3, 12, 0, 0, tzinfo=timezone.utc)
+        call_count = 0
+
+        def fake_graphql(query: str, _variables: dict, _token: str | None) -> dict:
+            nonlocal call_count
+            call_count += 1
+            if "pullRequests(" in query:
+                return {
+                    "rateLimit": {"remaining": 4950, "resetAt": "2026-03-12T01:00:00Z", "cost": 1},
+                    "repository": {
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": True, "endCursor": "SHOULD_NOT_FETCH"},
+                            "nodes": [
+                                {
+                                    "number": 201,
+                                    "title": "New PR since cursor",
+                                    "state": "MERGED",
+                                    "url": "https://github.com/BerriAI/litellm/pull/201",
+                                    "createdAt": "2026-03-11T08:00:00Z",
+                                    "updatedAt": "2026-03-11T09:00:00Z",
+                                    "mergedAt": "2026-03-11T09:00:00Z",
+                                    "authorAssociation": "NONE",
+                                    "author": {"__typename": "User", "login": "inc-dev", "databaseId": 72001},
+                                    "commits": {"nodes": []},
+                                    "reviews": {
+                                        "nodes": [
+                                            {
+                                                "databaseId": 9001,
+                                                "submittedAt": "2026-03-11T08:30:00Z",
+                                                "authorAssociation": "CONTRIBUTOR",
+                                                "author": {"__typename": "User", "login": "reviewer-one", "databaseId": 72002},
+                                            }
+                                        ]
+                                    },
+                                    "comments": {"nodes": []},
+                                },
+                                {
+                                    "number": 199,
+                                    "title": "Old PR before cursor",
+                                    "state": "MERGED",
+                                    "url": "https://github.com/BerriAI/litellm/pull/199",
+                                    "createdAt": "2026-03-01T00:00:00Z",
+                                    "updatedAt": "2026-03-02T00:00:00Z",
+                                    "mergedAt": "2026-03-02T00:00:00Z",
+                                    "authorAssociation": "NONE",
+                                    "author": {"__typename": "User", "login": "old-dev", "databaseId": 72099},
+                                    "commits": {"nodes": []},
+                                    "reviews": {"nodes": []},
+                                    "comments": {"nodes": []},
+                                },
+                            ],
+                        }
+                    },
+                }
+            return {
+                "rateLimit": {"remaining": 4949, "resetAt": "2026-03-12T01:00:00Z", "cost": 1},
+                "repository": {
+                    "issues": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [
+                            {
+                                "number": 601,
+                                "createdAt": "2026-03-11T10:00:00Z",
+                                "updatedAt": "2026-03-11T10:00:00Z",
+                                "authorAssociation": "NONE",
+                                "author": {"__typename": "User", "login": "inc-dev", "databaseId": 72001},
+                            }
+                        ],
+                    }
+                },
+            }
+
+        res1 = run_github_incremental_sync(
+            cfg, store, now=now, pace_seconds=0.0, graphql_caller=fake_graphql, allow_rest_lookup=False
+        )
+        self.assertEqual(res1["status"], "completed")
+        self.assertEqual(call_count, 2)  # stopped early at old PR #199; never fetched page 2
+        self.assertIsNotNone(store.get_contributor("gh:72001"))
+        self.assertIsNone(store.get_contributor("gh:72099"))
+        m1 = store.get_contributor_metrics("gh:72001", cfg.github_repository)
+        self.assertEqual(m1["merged_prs"], 1)
+        self.assertEqual(m1["issues_opened"], 1)
+        rev_m = store.get_contributor_metrics("gh:72002", cfg.github_repository)
+        self.assertEqual(rev_m["reviews_comments"], 1)
+
+        # Re-running with the same events is completely idempotent (no double-counting).
+        store.save_crawl_state(
+            incremental_crawl_key(cfg.github_repository),
+            cfg.github_repository,
+            phase="idle",
+            cursor="",
+            status="completed",
+            items_processed=0,
+            last_synced_at="2026-03-10T00:00:00+00:00",
+        )
+        run_github_incremental_sync(
+            cfg, store, now=now, pace_seconds=0.0, graphql_caller=fake_graphql, allow_rest_lookup=False
+        )
+        m2 = store.get_contributor_metrics("gh:72001", cfg.github_repository)
+        self.assertEqual(m2["merged_prs"], 1)
+        self.assertEqual(m2["issues_opened"], 1)
+
+    def test_coauthor_parsing_relands_bot_exclusion_and_staff_flagging(self) -> None:
+        from aria.engagement.github_crawl import (
+            ingest_pull_request_node,
+            recompute_contributor_metrics_from_local,
+        )
+
+        cfg = Config(
+            "discord-tok",
+            "111",
+            "222",
+            github_token="ghp_test",
+            maintainer_logins=("ishaan-jaff",),
+        )
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        now = datetime(2026, 3, 15, 12, 0, tzinfo=timezone.utc)
+        rest_calls: list[str] = []
+
+        def fake_rest(url: str, _token: str | None) -> dict:
+            rest_calls.append(url)
+            if "carol%40example.com" in url:
+                return {"items": [{"login": "carol-dev", "id": 73003, "type": "User"}]}
+            return {"items": []}
+
+        pr_1 = {
+            "number": 301,
+            "title": "Add provider feature",
+            "state": "MERGED",
+            "url": "https://github.com/BerriAI/litellm/pull/301",
+            "createdAt": "2026-03-01T10:00:00Z",
+            "updatedAt": "2026-03-02T10:00:00Z",
+            "mergedAt": "2026-03-02T10:00:00Z",
+            "authorAssociation": "NONE",
+            "author": {"__typename": "User", "login": "alice-oss", "databaseId": 73001},
+            "commits": {
+                "nodes": [
+                    {
+                        "commit": {
+                            "oid": "a" * 40,
+                            "message": (
+                                "feat: add provider\n\n"
+                                "Co-authored-by: Bob Coauthor <73002+bob-coauthor@users.noreply.github.com>\n"
+                                "Co-authored-by: Carol <carol@example.com>\n"
+                                "Co-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>\n"
+                                "Co-authored-by: Claude <noreply@anthropic.com>\n"
+                            ),
+                            "author": {"email": "alice@example.com", "name": "Alice", "user": {"login": "alice-oss", "databaseId": 73001}},
+                        }
+                    }
+                ]
+            },
+            "reviews": {
+                "nodes": [
+                    {
+                        "databaseId": 8801,
+                        "submittedAt": "2026-03-02T09:00:00Z",
+                        "authorAssociation": "OWNER",
+                        "author": {"__typename": "User", "login": "krrishdholakia", "databaseId": 73010},
+                    },
+                    {
+                        "databaseId": 8802,
+                        "submittedAt": "2026-03-02T09:10:00Z",
+                        "authorAssociation": "NONE",
+                        "author": {"__typename": "Bot", "login": "greptile-apps[bot]", "databaseId": 73099},
+                    },
+                ]
+            },
+            "comments": {
+                "nodes": [
+                    {
+                        "databaseId": 8901,
+                        "createdAt": "2026-03-02T09:20:00Z",
+                        "authorAssociation": "CONTRIBUTOR",
+                        "author": {"__typename": "User", "login": "ishaan-jaff", "databaseId": 73011},
+                    }
+                ]
+            },
+        }
+        # Re-land PR (#302) with same author & cached Carol co-author -> counts as a second merged PR, 0 extra REST calls.
+        pr_reland = {
+            **pr_1,
+            "number": 302,
+            "title": "Reland: Add provider feature",
+            "url": "https://github.com/BerriAI/litellm/pull/302",
+            "mergedAt": "2026-03-05T10:00:00Z",
+        }
+        # Bot-authored PR -> excluded entirely.
+        pr_bot = {
+            "number": 303,
+            "title": "Bump deps",
+            "state": "MERGED",
+            "url": "https://github.com/BerriAI/litellm/pull/303",
+            "createdAt": "2026-03-05T11:00:00Z",
+            "updatedAt": "2026-03-05T11:00:00Z",
+            "mergedAt": "2026-03-05T11:00:00Z",
+            "authorAssociation": "NONE",
+            "author": {"__typename": "Bot", "login": "dependabot[bot]", "databaseId": 49699333},
+            "commits": {"nodes": []},
+            "reviews": {"nodes": []},
+            "comments": {"nodes": []},
+        }
+
+        maintainers = frozenset({"ishaan-jaff"})
+        touched: set[str] = set()
+        for node in (pr_1, pr_reland, pr_bot):
+            touched.update(
+                ingest_pull_request_node(cfg, store, node, maintainers=maintainers, now=now, rest_getter=fake_rest)
+            )
+        for key in touched:
+            recompute_contributor_metrics_from_local(cfg, store, key, now=now)
+
+        # Bots excluded completely.
+        self.assertIsNone(store.get_contributor_by_github_login("dependabot[bot]"))
+        self.assertIsNone(store.get_contributor_by_github_login("greptile-apps[bot]"))
+        self.assertIsNone(store.get_contributor_by_github_login("claude"))
+
+        # Carol's email was resolved once via REST and cached in github_entity_cache for PR #302.
+        self.assertEqual(len(rest_calls), 1)
+
+        # Alice has 2 authored merged PRs (including re-land), not staff.
+        alice = store.get_contributor("gh:73001")
+        self.assertFalse(alice["is_maintainer_or_staff"])
+        alice_m = store.get_contributor_metrics("gh:73001", cfg.github_repository)
+        self.assertEqual(alice_m["merged_prs"], 2)
+
+        # Bob and Carol have coauthor entries in contributor_prs.
+        bob_prs, bob_total = store.list_contributor_prs(cfg.github_repository, "gh:73002")
+        self.assertEqual(bob_total, 2)
+        self.assertTrue(all(p["role"] == "coauthor" for p in bob_prs))
+        bob_m = store.get_contributor_metrics("gh:73002", cfg.github_repository)
+        self.assertEqual(bob_m["coauthored_prs"], 2)
+        self.assertEqual(bob_m["merged_prs"], 2)
+
+        carol_prs, carol_total = store.list_contributor_prs(cfg.github_repository, "gh:73003")
+        self.assertEqual(carol_total, 2)
+        self.assertEqual(carol_prs[0]["role"], "coauthor")
+
+        # OWNER reviewer and configured maintainer commenter are flagged as staff/maintainer.
+        self.assertTrue(store.get_contributor("gh:73010")["is_maintainer_or_staff"])
+        self.assertTrue(store.get_contributor("gh:73011")["is_maintainer_or_staff"])
+
+    def test_github_only_merge_with_discord_preserves_metrics_and_prs_and_respects_precedence(self) -> None:
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        repo = "BerriAI/litellm"
+
+        # 1. Part 2 crawler inserts github_only contributor + PRs + metrics.
+        gh_row = store.upsert_contributor_identity(
+            discord_user_id=None,
+            github_login="merge-dev",
+            github_id=74001,
+            mapping_source="github_only",
+            confidence=1.0,
+        )
+        self.assertEqual(gh_row["contributor_key"], "gh:74001")
+        store.upsert_contributor_pr(
+            repository=repo,
+            pr_number=401,
+            contributor_key="gh:74001",
+            role="author",
+            title="Initial PR",
+            state="merged",
+            created_at="2026-02-01T00:00:00+00:00",
+            merged_at="2026-02-02T00:00:00+00:00",
+            url="https://github.com/BerriAI/litellm/pull/401",
+        )
+        store.upsert_contributor_metrics("gh:74001", repo, {"merged_prs": 1, "activity_tier": "active"})
+
+        # Also simulate pre-existing unmapped Discord row for the same person.
+        dc_only = store.upsert_contributor_identity(
+            discord_user_id="1038142549266808911",
+            discord_username="mergedev_dc",
+            discord_display_name="Merge Dev",
+            mapping_source="unmapped",
+            confidence=0.0,
+        )
+        self.assertEqual(dc_only["contributor_key"], "discord:1038142549266808911")
+
+        # 2. User completes OAuth link -> merges into ONE row gh:74001 keeping metrics + PRs.
+        err = store.link_account("1038142549266808911", "merge-dev", 74001, "2026-03-01T00:00:00+00:00")
+        self.assertIsNone(err)
+        self.assertIsNone(store.get_contributor("discord:1038142549266808911"))
+        merged = store.get_contributor("gh:74001")
+        self.assertEqual(merged["mapping_source"], "verified_oauth")
+        self.assertEqual(merged["discord_user_id"], "1038142549266808911")
+        self.assertEqual(merged["discord_username"], "mergedev_dc")
+        self.assertEqual(store.get_contributor_metrics("gh:74001", repo)["merged_prs"], 1)
+        prs, total = store.list_contributor_prs(repo, "gh:74001")
+        self.assertEqual(total, 1)
+        self.assertEqual(prs[0]["pr_number"], 401)
+
+        # 3. Subsequent GitHub crawl upsert with github_only MUST NOT downgrade verified_oauth!
+        after_crawl = store.upsert_contributor_identity(
+            discord_user_id=None,
+            github_login="merge-dev",
+            github_id=74001,
+            mapping_source="github_only",
+            confidence=1.0,
+        )
+        self.assertEqual(after_crawl["mapping_source"], "verified_oauth")
+        self.assertEqual(after_crawl["discord_user_id"], "1038142549266808911")
+
+    def test_pr_list_internal_api_pagination_link_filter_and_lookup_output(self) -> None:
+        from aria.core.internal_api import dispatch_internal_request
+        from aria.engagement.contributors import format_contributor_lookup
+
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        repo = "BerriAI/litellm"
+        tok = "test-internal-tok"
+
+        # Seed one Discord-mapped contributor and one GitHub-only contributor.
+        store.upsert_contributor_identity(
+            discord_user_id="1038142549266808920",
+            discord_username="mapped_user",
+            discord_display_name="Mapped User",
+            github_login="mapped-gh",
+            github_id=75001,
+            mapping_source="verified_oauth",
+            confidence=1.0,
+            evidence=[{"signal": "verified_oauth", "score": 1.0}],
+        )
+        store.upsert_contributor_identity(
+            discord_user_id=None,
+            github_login="outside-gh",
+            github_id=75002,
+            mapping_source="github_only",
+            confidence=1.0,
+            is_maintainer_or_staff=True,
+        )
+        for i in range(1, 11):
+            store.upsert_contributor_pr(
+                repository=repo,
+                pr_number=500 + i,
+                contributor_key="gh:75002",
+                role="coauthor" if i % 2 == 0 else "author",
+                title=f"PR title {i} @everyone",
+                state="merged" if i <= 8 else "open",
+                created_at=f"2026-03-{i:02d}T00:00:00+00:00",
+                merged_at=f"2026-03-{i:02d}T12:00:00+00:00" if i <= 8 else "",
+                url=f"https://github.com/BerriAI/litellm/pull/{500 + i}",
+            )
+
+        # Link filter on /internal/contributors: discord_mapped vs github_only vs all.
+        s_dc, body_dc = dispatch_internal_request(
+            store, repo, tok, method="GET", target="/internal/contributors?link=discord_mapped", authorization=f"Bearer {tok}",
+        )
+        self.assertEqual(s_dc, 200)
+        self.assertEqual([c["github_login"] for c in body_dc["contributors"]], ["mapped-gh"])
+
+        s_gh, body_gh = dispatch_internal_request(
+            store, repo, tok, method="GET", target="/internal/contributors?link=github_only", authorization=f"Bearer {tok}",
+        )
+        self.assertEqual(s_gh, 200)
+        self.assertEqual([c["github_login"] for c in body_gh["contributors"]], ["outside-gh"])
+        self.assertTrue(body_gh["contributors"][0]["is_maintainer_or_staff"])
+
+        # Paginated /internal/contributors/prs endpoint (newest first).
+        s_p1, page1 = dispatch_internal_request(
+            store, repo, tok, method="GET", target="/internal/contributors/prs?key=gh:75002&limit=3&offset=0", authorization=f"Bearer {tok}",
+        )
+        self.assertEqual(s_p1, 200)
+        self.assertEqual(page1["total"], 10)
+        self.assertTrue(page1["has_more"])
+        self.assertEqual([p["pr_number"] for p in page1["prs"]], [510, 509, 508])
+        self.assertNotIn("@everyone", page1["prs"][0]["title"])
+
+        s_p2, page2 = dispatch_internal_request(
+            store, repo, tok, method="GET", target="/internal/contributors/prs?key=gh:75002&limit=10&offset=8", authorization=f"Bearer {tok}",
+        )
+        self.assertEqual(s_p2, 200)
+        self.assertFalse(page2["has_more"])
+        self.assertEqual([p["pr_number"] for p in page2["prs"]], [502, 501])
+
+        # /contributor lookup includes capped PR list (8 shown + '...and 2 more') and staff tag.
+        lookup_text = format_contributor_lookup(store, repo, "outside-gh")
+        self.assertIn("[staff/maintainer]", lookup_text)
+        self.assertIn("**Pull Requests (10):**", lookup_text)
+        self.assertIn("#510", lookup_text)
+        self.assertIn("...and 2 more", lookup_text)
+        self.assertNotIn("@everyone", lookup_text)
+
+    def test_contributor_github_sync_seconds_config_default_and_override(self) -> None:
+        from aria.core.config import get_config
+
+        base_env = {
+            "DISCORD_BOT_TOKEN": "discord-tok",
+            "OSS_CONTRIBUTIONS_CHANNEL_ID": "111",
+            "ANNOUNCEMENTS_CHANNEL_ID": "222",
+        }
+        cfg_default = get_config(base_env)
+        self.assertEqual(cfg_default.contributor_github_sync_seconds, 86400)
+
+        cfg_custom = get_config({**base_env, "CONTRIBUTOR_GITHUB_SYNC_SECONDS": "43200"})
+        self.assertEqual(cfg_custom.contributor_github_sync_seconds, 43200)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -478,6 +478,7 @@ CREATE TABLE IF NOT EXISTS contributors (
     mapping_source TEXT NOT NULL DEFAULT 'unmapped',
     confidence REAL NOT NULL DEFAULT 0.0,
     evidence_json TEXT NOT NULL DEFAULT '[]',
+    is_maintainer_or_staff INTEGER NOT NULL DEFAULT 0,
     first_seen TEXT NOT NULL,
     last_seen TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -546,6 +547,44 @@ CREATE TABLE IF NOT EXISTS github_entity_cache (
     cache_key TEXT PRIMARY KEY,
     payload_json TEXT NOT NULL,
     fetched_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS contributor_prs (
+    repository TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    contributor_key TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'author',
+    title TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL DEFAULT '',
+    merged_at TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (repository, pr_number, contributor_key, role)
+);
+CREATE INDEX IF NOT EXISTS idx_contributor_prs_repo_key
+    ON contributor_prs (repository, contributor_key, merged_at DESC, created_at DESC, pr_number DESC);
+
+CREATE TABLE IF NOT EXISTS contributor_github_events (
+    repository TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    contributor_key TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (repository, event_type, item_key, contributor_key)
+);
+CREATE INDEX IF NOT EXISTS idx_contributor_gh_events_repo_key
+    ON contributor_github_events (repository, contributor_key, event_type, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS crawl_state (
+    crawl_key TEXT PRIMARY KEY,
+    repository TEXT NOT NULL,
+    phase TEXT NOT NULL DEFAULT 'idle',
+    cursor TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    items_processed INTEGER NOT NULL DEFAULT 0,
+    last_synced_at TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
 );
 """
 
@@ -649,6 +688,8 @@ class Store:
             contrib_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(contributors)")}
             if "discord_left_server" not in contrib_cols:
                 self._conn.execute("ALTER TABLE contributors ADD COLUMN discord_left_server INTEGER NOT NULL DEFAULT 0")
+            if "is_maintainer_or_staff" not in contrib_cols:
+                self._conn.execute("ALTER TABLE contributors ADD COLUMN is_maintainer_or_staff INTEGER NOT NULL DEFAULT 0")
             cand_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(contributor_candidates)")}
             if "discord_left_server" not in cand_cols:
                 self._conn.execute(
@@ -657,6 +698,7 @@ class Store:
             self._migrate_contributors_identity_v1()
             self._migrate_contributors_identity_repair_v2()
             self._migrate_contributors_repair_v3()
+            self._migrate_contributors_part2_seed_prs_v1()
             self._conn.commit()
         if path != ":memory:":
             os.chmod(path, 0o600)
@@ -4278,6 +4320,7 @@ class Store:
             "mapping_source": str(data.get("mapping_source") or "unmapped"),
             "confidence": float(data.get("confidence") or 0.0),
             "evidence": evidence,
+            "is_maintainer_or_staff": bool(data.get("is_maintainer_or_staff") or 0),
             "first_seen": str(data.get("first_seen") or ""),
             "last_seen": str(data.get("last_seen") or ""),
             "updated_at": str(data.get("updated_at") or ""),
@@ -5209,6 +5252,98 @@ class Store:
             (migration_name, now_ts),
         )
 
+    def _migrate_contributors_part2_seed_prs_v1(self) -> None:
+        """One-time migration seeding contributor_prs from existing merged_pull_requests & coauthors."""
+        migration_name = "contributors_part2_seed_prs_v1"
+        already = self._conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE name = ?",
+            (migration_name,),
+        ).fetchone()
+        if already is not None:
+            return
+        now_ts = iso(datetime.now(UTC))
+
+        def _resolve_key(gh_id: int | None, gh_login: str | None) -> str | None:
+            if isinstance(gh_id, int) and gh_id > 0:
+                row = self._conn.execute(
+                    "SELECT contributor_key FROM contributors WHERE github_id = ?",
+                    (gh_id,),
+                ).fetchone()
+                if row is not None:
+                    return str(row["contributor_key"])
+            if gh_login:
+                row = self._conn.execute(
+                    "SELECT contributor_key FROM contributors WHERE lower(github_login) = ?",
+                    (gh_login.lower(),),
+                ).fetchone()
+                if row is not None:
+                    return str(row["contributor_key"])
+            if isinstance(gh_id, int) and gh_id > 0:
+                return f"gh:{gh_id}"
+            if gh_login:
+                return f"gh_login:{gh_login.lower()}"
+            return None
+
+        for row in self._conn.execute(
+            "SELECT repository, number, github_user_id, github_login, merged_at, title, is_coauthor "
+            "FROM merged_pull_requests"
+        ).fetchall():
+            repo_raw = str(row["repository"] or "").strip()
+            repo_key = repo_raw.lower()
+            if not repo_key:
+                continue
+            pr_num = int(row["number"])
+            gh_id = int(row["github_user_id"]) if isinstance(row["github_user_id"], int) and row["github_user_id"] > 0 else None
+            gh_login = str(row["github_login"] or "").strip() or None
+            ckey = _resolve_key(gh_id, gh_login)
+            if not ckey:
+                continue
+            role = "coauthor" if int(row["is_coauthor"] or 0) else "author"
+            merged_at = str(row["merged_at"] or "").strip()
+            url = f"https://github.com/{repo_raw}/pull/{pr_num}"
+            self._conn.execute(
+                """
+                INSERT INTO contributor_prs (
+                    repository, pr_number, contributor_key, role, title, state, created_at, merged_at, url
+                )
+                VALUES (?, ?, ?, ?, ?, 'merged', ?, ?, ?)
+                ON CONFLICT(repository, pr_number, contributor_key, role) DO NOTHING
+                """,
+                (repo_key, pr_num, ckey, role, str(row["title"] or ""), merged_at, merged_at, url),
+            )
+
+        for row in self._conn.execute(
+            "SELECT repository, number, github_user_id, github_login, merged_at, title "
+            "FROM pull_request_coauthors"
+        ).fetchall():
+            repo_raw = str(row["repository"] or "").strip()
+            repo_key = repo_raw.lower()
+            if not repo_key:
+                continue
+            pr_num = int(row["number"])
+            gh_id = int(row["github_user_id"]) if isinstance(row["github_user_id"], int) and row["github_user_id"] > 0 else None
+            gh_login = str(row["github_login"] or "").strip() or None
+            ckey = _resolve_key(gh_id, gh_login)
+            if not ckey:
+                continue
+            merged_at = str(row["merged_at"] or "").strip()
+            url = f"https://github.com/{repo_raw}/pull/{pr_num}"
+            self._conn.execute(
+                """
+                INSERT INTO contributor_prs (
+                    repository, pr_number, contributor_key, role, title, state, created_at, merged_at, url
+                )
+                VALUES (?, ?, ?, 'coauthor', ?, 'merged', ?, ?, ?)
+                ON CONFLICT(repository, pr_number, contributor_key, role) DO NOTHING
+                """,
+                (repo_key, pr_num, ckey, str(row["title"] or ""), merged_at, merged_at, url),
+            )
+
+        self._conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+            (migration_name, now_ts),
+        )
+
     def _rekey_contributor_metrics_locked(self, old_key: str, new_key: str) -> None:
         if not old_key or not new_key or old_key == new_key:
             return
@@ -5217,20 +5352,129 @@ class Store:
             (old_key,),
         ).fetchall()
         for row in rows:
-            exists = self._conn.execute(
-                "SELECT 1 FROM contributor_metrics WHERE contributor_key = ? AND repository = ?",
+            existing = self._conn.execute(
+                "SELECT * FROM contributor_metrics WHERE contributor_key = ? AND repository = ?",
                 (new_key, row["repository"]),
             ).fetchone()
-            if exists is None:
+            if existing is None:
                 self._conn.execute(
                     "UPDATE contributor_metrics SET contributor_key = ? WHERE contributor_key = ? AND repository = ?",
                     (new_key, old_key, row["repository"]),
                 )
             else:
+                first_vals = [
+                    str(v)
+                    for v in (existing["first_contribution_at"], row["first_contribution_at"])
+                    if str(v or "").strip()
+                ]
+                last_vals = [
+                    str(v)
+                    for v in (existing["last_contribution_at"], row["last_contribution_at"])
+                    if str(v or "").strip()
+                ]
+                self._conn.execute(
+                    """
+                    UPDATE contributor_metrics
+                    SET merged_prs = MAX(merged_prs, ?),
+                        open_prs = MAX(open_prs, ?),
+                        closed_unmerged_prs = MAX(closed_unmerged_prs, ?),
+                        issues_opened = MAX(issues_opened, ?),
+                        reviews_comments = MAX(reviews_comments, ?),
+                        first_contribution_at = ?,
+                        last_contribution_at = ?,
+                        contributions_30d = MAX(contributions_30d, ?),
+                        contributions_90d = MAX(contributions_90d, ?),
+                        discord_messages_30d = MAX(discord_messages_30d, ?),
+                        discord_messages_90d = MAX(discord_messages_90d, ?),
+                        discord_active_days_30d = MAX(discord_active_days_30d, ?),
+                        discord_active_days_90d = MAX(discord_active_days_90d, ?),
+                        aria_reviewed_prs = MAX(aria_reviewed_prs, ?),
+                        coauthored_prs = MAX(coauthored_prs, ?)
+                    WHERE contributor_key = ? AND repository = ?
+                    """,
+                    (
+                        int(row["merged_prs"] or 0),
+                        int(row["open_prs"] or 0),
+                        int(row["closed_unmerged_prs"] or 0),
+                        int(row["issues_opened"] or 0),
+                        int(row["reviews_comments"] or 0),
+                        min(first_vals) if first_vals else "",
+                        max(last_vals) if last_vals else "",
+                        int(row["contributions_30d"] or 0),
+                        int(row["contributions_90d"] or 0),
+                        int(row["discord_messages_30d"] or 0),
+                        int(row["discord_messages_90d"] or 0),
+                        int(row["discord_active_days_30d"] or 0),
+                        int(row["discord_active_days_90d"] or 0),
+                        int(row["aria_reviewed_prs"] or 0),
+                        int(row["coauthored_prs"] or 0),
+                        new_key,
+                        row["repository"],
+                    ),
+                )
                 self._conn.execute(
                     "DELETE FROM contributor_metrics WHERE contributor_key = ? AND repository = ?",
                     (old_key, row["repository"]),
                 )
+
+    def _rekey_contributor_prs_locked(self, old_key: str, new_key: str) -> None:
+        if not old_key or not new_key or old_key == new_key:
+            return
+        rows = self._conn.execute(
+            "SELECT * FROM contributor_prs WHERE contributor_key = ?",
+            (old_key,),
+        ).fetchall()
+        for row in rows:
+            self._conn.execute(
+                """
+                INSERT INTO contributor_prs (
+                    repository, pr_number, contributor_key, role, title, state, created_at, merged_at, url
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(repository, pr_number, contributor_key, role) DO UPDATE SET
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE contributor_prs.title END,
+                    state = CASE WHEN contributor_prs.state = 'merged' THEN 'merged' ELSE excluded.state END,
+                    created_at = CASE WHEN excluded.created_at != '' AND (contributor_prs.created_at = '' OR excluded.created_at < contributor_prs.created_at) THEN excluded.created_at ELSE contributor_prs.created_at END,
+                    merged_at = CASE WHEN excluded.merged_at != '' THEN excluded.merged_at ELSE contributor_prs.merged_at END,
+                    url = CASE WHEN excluded.url != '' THEN excluded.url ELSE contributor_prs.url END
+                """,
+                (
+                    row["repository"],
+                    int(row["pr_number"]),
+                    new_key,
+                    row["role"],
+                    row["title"],
+                    row["state"],
+                    row["created_at"],
+                    row["merged_at"],
+                    row["url"],
+                ),
+            )
+            self._conn.execute(
+                "DELETE FROM contributor_prs WHERE repository = ? AND pr_number = ? AND contributor_key = ? AND role = ?",
+                (row["repository"], int(row["pr_number"]), old_key, row["role"]),
+            )
+
+    def _rekey_contributor_github_events_locked(self, old_key: str, new_key: str) -> None:
+        if not old_key or not new_key or old_key == new_key:
+            return
+        rows = self._conn.execute(
+            "SELECT * FROM contributor_github_events WHERE contributor_key = ?",
+            (old_key,),
+        ).fetchall()
+        for row in rows:
+            self._conn.execute(
+                """
+                INSERT INTO contributor_github_events (repository, event_type, item_key, contributor_key, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(repository, event_type, item_key, contributor_key) DO NOTHING
+                """,
+                (row["repository"], row["event_type"], row["item_key"], new_key, row["created_at"]),
+            )
+            self._conn.execute(
+                "DELETE FROM contributor_github_events WHERE repository = ? AND event_type = ? AND item_key = ? AND contributor_key = ?",
+                (row["repository"], row["event_type"], row["item_key"], old_key),
+            )
 
     def _upsert_contributor_locked(
         self,
@@ -5244,6 +5488,7 @@ class Store:
         mapping_source: str = "unmapped",
         confidence: float = 0.0,
         evidence: list[dict] | tuple[dict, ...] | list[str] = (),
+        is_maintainer_or_staff: bool | None = None,
         seen_at: str = "",
         updated_at: str = "",
     ) -> dict:
@@ -5411,14 +5656,18 @@ class Store:
             )
         )
 
-        # Preserve existing GitHub mapping if incoming call is just refreshing Discord presence (unmapped).
+        # Preserve existing higher-authority mapping (e.g. verified_oauth/manual/inferred)
+        # if incoming call is only refreshing Discord presence (unmapped) or GitHub crawl metadata (github_only).
         final_source = source
         final_conf = conf
         final_ev_json = json.dumps(ev_list)
-        if source == "unmapped" and primary_row is not None and str(primary_row["mapping_source"] or "unmapped") != "unmapped":
-            final_source = str(primary_row["mapping_source"])
-            final_conf = float(primary_row["confidence"] or 0.0)
-            final_ev_json = str(primary_row["evidence_json"] or "[]")
+        if primary_row is not None:
+            primary_source = str(primary_row["mapping_source"] or "unmapped")
+            primary_rank = self._MAPPING_AUTHORITY.get(primary_source, 0)
+            if primary_rank > incoming_rank or (source == "unmapped" and primary_source != "unmapped"):
+                final_source = primary_source
+                final_conf = float(primary_row["confidence"] or 0.0)
+                final_ev_json = str(primary_row["evidence_json"] or "[]")
 
         first_candidates = [seen_ts]
         last_candidates = [seen_ts]
@@ -5442,9 +5691,11 @@ class Store:
             for r in (existing_by_discord, existing_by_gh_id, existing_by_login)
             if r is not None and str(r["contributor_key"]) != new_key
         }
-        # Delete old superseded rows after moving their metrics to new_key.
+        # Delete old superseded rows after moving their metrics, PRs, and GitHub events to new_key.
         for old_key in old_keys:
             self._rekey_contributor_metrics_locked(old_key, new_key)
+            self._rekey_contributor_prs_locked(old_key, new_key)
+            self._rekey_contributor_github_events_locked(old_key, new_key)
             self._conn.execute("DELETE FROM contributors WHERE contributor_key = ?", (old_key,))
 
         merged_left = (
@@ -5456,15 +5707,25 @@ class Store:
                 else (int(primary_row["discord_left_server"] or 0) if primary_row is not None else 0)
             )
         )
+        existing_staff = any(
+            int(r["is_maintainer_or_staff"] or 0)
+            for r in (existing_by_discord, existing_by_gh_id, existing_by_login)
+            if r is not None and "is_maintainer_or_staff" in r.keys()
+        )
+        merged_staff = (
+            1
+            if (is_maintainer_or_staff is True or (is_maintainer_or_staff is None and existing_staff))
+            else 0
+        )
 
         self._conn.execute(
             """
             INSERT INTO contributors (
                 contributor_key, discord_user_id, discord_username, discord_display_name,
                 discord_left_server, github_login, github_id, mapping_source, confidence, evidence_json,
-                first_seen, last_seen, updated_at
+                is_maintainer_or_staff, first_seen, last_seen, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(contributor_key) DO UPDATE SET
                 discord_user_id = COALESCE(excluded.discord_user_id, contributors.discord_user_id),
                 discord_username = CASE WHEN excluded.discord_username != '' THEN excluded.discord_username ELSE contributors.discord_username END,
@@ -5475,6 +5736,7 @@ class Store:
                 mapping_source = excluded.mapping_source,
                 confidence = excluded.confidence,
                 evidence_json = excluded.evidence_json,
+                is_maintainer_or_staff = CASE WHEN excluded.is_maintainer_or_staff = 1 THEN 1 ELSE contributors.is_maintainer_or_staff END,
                 first_seen = CASE WHEN excluded.first_seen < contributors.first_seen THEN excluded.first_seen ELSE contributors.first_seen END,
                 last_seen = CASE WHEN excluded.last_seen > contributors.last_seen THEN excluded.last_seen ELSE contributors.last_seen END,
                 updated_at = excluded.updated_at
@@ -5490,6 +5752,7 @@ class Store:
                 final_source,
                 final_conf,
                 final_ev_json,
+                merged_staff,
                 first_seen,
                 last_seen,
                 now_ts,
@@ -5524,6 +5787,7 @@ class Store:
         mapping_source: str = "unmapped",
         confidence: float = 0.0,
         evidence: list[dict] | tuple[dict, ...] | list[str] = (),
+        is_maintainer_or_staff: bool | None = None,
         seen_at: str = "",
         updated_at: str = "",
     ) -> dict:
@@ -5539,6 +5803,7 @@ class Store:
                 mapping_source=mapping_source,
                 confidence=confidence,
                 evidence=evidence,
+                is_maintainer_or_staff=is_maintainer_or_staff,
                 seen_at=seen_at,
                 updated_at=updated_at,
             )
@@ -6307,6 +6572,362 @@ class Store:
                 (key, json.dumps(payload), ts),
             )
             self._conn.commit()
+
+    def upsert_contributor_pr(
+        self,
+        *,
+        repository: str,
+        pr_number: int,
+        contributor_key: str,
+        role: str = "author",
+        title: str = "",
+        state: str = "open",
+        created_at: str = "",
+        merged_at: str = "",
+        url: str = "",
+    ) -> None:
+        """Record an authored or co-authored PR for a contributor."""
+        repo = (repository or "").strip().lower()
+        key = (contributor_key or "").strip()
+        if not _REPO.fullmatch(repo) or not key or isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+            raise ValueError("Invalid contributor_prs key")
+        role_clean = (role or "author").strip().lower()
+        if role_clean not in {"author", "coauthor"}:
+            raise ValueError("role must be author or coauthor")
+        state_clean = (state or "open").strip().lower()
+        if state_clean not in {"merged", "open", "closed"}:
+            state_clean = "merged" if merged_at else "open"
+        if merged_at:
+            state_clean = "merged"
+        pr_url = (url or "").strip() or f"https://github.com/{repository.strip()}/pull/{pr_number}"
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO contributor_prs (
+                    repository, pr_number, contributor_key, role, title, state, created_at, merged_at, url
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(repository, pr_number, contributor_key, role) DO UPDATE SET
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE contributor_prs.title END,
+                    state = CASE WHEN contributor_prs.state = 'merged' THEN 'merged' ELSE excluded.state END,
+                    created_at = CASE WHEN excluded.created_at != '' AND (contributor_prs.created_at = '' OR excluded.created_at < contributor_prs.created_at) THEN excluded.created_at ELSE contributor_prs.created_at END,
+                    merged_at = CASE WHEN excluded.merged_at != '' THEN excluded.merged_at ELSE contributor_prs.merged_at END,
+                    url = CASE WHEN excluded.url != '' THEN excluded.url ELSE contributor_prs.url END
+                """,
+                (
+                    repo,
+                    pr_number,
+                    key,
+                    role_clean,
+                    str(title or "").strip()[:300],
+                    state_clean,
+                    str(created_at or "").strip(),
+                    str(merged_at or "").strip(),
+                    pr_url[:400],
+                ),
+            )
+            self._conn.commit()
+
+    def list_contributor_prs(
+        self,
+        repository: str,
+        contributor_key: str,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[dict], int]:
+        """Return ``(prs_page, total_count)`` newest-first for a contributor in ``repository``."""
+        repo = (repository or "").strip().lower()
+        key = (contributor_key or "").strip()
+        if not repo or not key:
+            return [], 0
+        bounded = max(1, min(int(limit), 100))
+        off = max(0, int(offset))
+        with self._lock:
+            total_row = self._conn.execute(
+                "SELECT COUNT(*) FROM contributor_prs WHERE lower(repository) = ? AND contributor_key = ?",
+                (repo, key),
+            ).fetchone()
+            total = int(total_row[0]) if total_row else 0
+            rows = self._conn.execute(
+                """
+                SELECT repository, pr_number, contributor_key, role, title, state, created_at, merged_at, url
+                FROM contributor_prs
+                WHERE lower(repository) = ? AND contributor_key = ?
+                ORDER BY
+                    CASE WHEN merged_at != '' THEN merged_at ELSE created_at END DESC,
+                    pr_number DESC,
+                    CASE WHEN role = 'author' THEN 0 ELSE 1 END ASC
+                LIMIT ? OFFSET ?
+                """,
+                (repo, key, bounded, off),
+            ).fetchall()
+        items = [
+            {
+                "repository": str(r["repository"]),
+                "pr_number": int(r["pr_number"]),
+                "contributor_key": str(r["contributor_key"]),
+                "role": str(r["role"] or "author"),
+                "title": str(r["title"] or ""),
+                "state": str(r["state"] or "open"),
+                "created_at": str(r["created_at"] or ""),
+                "merged_at": str(r["merged_at"] or ""),
+                "url": str(r["url"] or ""),
+            }
+            for r in rows
+        ]
+        return items, total
+
+    def contributor_pr_metrics(
+        self,
+        repository: str,
+        contributor_key: str,
+        *,
+        now: datetime | None = None,
+    ) -> dict:
+        """Compute PR counts and 30d/90d activity directly from ``contributor_prs``."""
+        repo = (repository or "").strip().lower()
+        key = (contributor_key or "").strip()
+        if not repo or not key:
+            return {
+                "merged_prs": 0,
+                "open_prs": 0,
+                "closed_unmerged_prs": 0,
+                "coauthored_prs": 0,
+                "contributions_30d": 0,
+                "contributions_90d": 0,
+                "first_contribution_at": "",
+                "last_contribution_at": "",
+            }
+        moment = now or datetime.now(UTC)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        else:
+            moment = moment.astimezone(UTC)
+        cutoff_30 = moment - timedelta(days=30)
+        cutoff_90 = moment - timedelta(days=90)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT pr_number, role, state, created_at, merged_at
+                FROM contributor_prs
+                WHERE lower(repository) = ? AND contributor_key = ?
+                """,
+                (repo, key),
+            ).fetchall()
+        merged_nums: set[int] = set()
+        open_nums: set[int] = set()
+        closed_nums: set[int] = set()
+        coauthor_nums: set[int] = set()
+        contrib_30_nums: set[int] = set()
+        contrib_90_nums: set[int] = set()
+        timestamps: list[str] = []
+        for r in rows:
+            num = int(r["pr_number"])
+            role = str(r["role"] or "author")
+            state = str(r["state"] or "open").lower()
+            merged_at = str(r["merged_at"] or "").strip()
+            created_at = str(r["created_at"] or "").strip()
+            if role == "coauthor" and (state == "merged" or merged_at):
+                coauthor_nums.add(num)
+            if state == "merged" or merged_at:
+                merged_nums.add(num)
+            elif state == "open":
+                open_nums.add(num)
+            else:
+                closed_nums.add(num)
+            eff_ts = merged_at or created_at
+            if eff_ts:
+                timestamps.append(eff_ts)
+                try:
+                    dt = parse_time(eff_ts)
+                    if dt >= cutoff_90:
+                        contrib_90_nums.add(num)
+                        if dt >= cutoff_30:
+                            contrib_30_nums.add(num)
+                except Exception:
+                    pass
+        open_nums -= merged_nums
+        closed_nums -= merged_nums
+        closed_nums -= open_nums
+        return {
+            "merged_prs": len(merged_nums),
+            "open_prs": len(open_nums),
+            "closed_unmerged_prs": len(closed_nums),
+            "coauthored_prs": len(coauthor_nums),
+            "contributions_30d": len(contrib_30_nums),
+            "contributions_90d": len(contrib_90_nums),
+            "first_contribution_at": min(timestamps) if timestamps else "",
+            "last_contribution_at": max(timestamps) if timestamps else "",
+        }
+
+    def upsert_contributor_github_event(
+        self,
+        *,
+        repository: str,
+        event_type: str,
+        item_key: str,
+        contributor_key: str,
+        created_at: str = "",
+    ) -> None:
+        """Record an idempotent GitHub issue, PR review, or PR comment event for metrics."""
+        repo = (repository or "").strip().lower()
+        etype = (event_type or "").strip().lower()
+        ikey = str(item_key or "").strip()
+        ckey = (contributor_key or "").strip()
+        if not _REPO.fullmatch(repo) or etype not in {"issue", "pr_review", "pr_comment"} or not ikey or not ckey:
+            return
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO contributor_github_events (repository, event_type, item_key, contributor_key, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(repository, event_type, item_key, contributor_key) DO UPDATE SET
+                    created_at = CASE WHEN excluded.created_at != '' AND contributor_github_events.created_at = '' THEN excluded.created_at ELSE contributor_github_events.created_at END
+                """,
+                (repo, etype, ikey[:120], ckey, str(created_at or "").strip()),
+            )
+            self._conn.commit()
+
+    def contributor_github_event_stats(
+        self,
+        repository: str,
+        contributor_key: str,
+        *,
+        now: datetime | None = None,
+    ) -> dict:
+        """Aggregate issues_opened, reviews_comments, and 30d/90d event counts."""
+        repo = (repository or "").strip().lower()
+        key = (contributor_key or "").strip()
+        if not repo or not key:
+            return {
+                "issues_opened": 0,
+                "reviews_comments": 0,
+                "events_30d": 0,
+                "events_90d": 0,
+                "first_event_at": "",
+                "last_event_at": "",
+            }
+        moment = now or datetime.now(UTC)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        else:
+            moment = moment.astimezone(UTC)
+        cutoff_30 = moment - timedelta(days=30)
+        cutoff_90 = moment - timedelta(days=90)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT event_type, created_at
+                FROM contributor_github_events
+                WHERE lower(repository) = ? AND contributor_key = ?
+                """,
+                (repo, key),
+            ).fetchall()
+        issues = 0
+        reviews = 0
+        ev_30 = 0
+        ev_90 = 0
+        timestamps: list[str] = []
+        for r in rows:
+            etype = str(r["event_type"] or "")
+            if etype == "issue":
+                issues += 1
+            elif etype in {"pr_review", "pr_comment"}:
+                reviews += 1
+            ts = str(r["created_at"] or "").strip()
+            if ts:
+                timestamps.append(ts)
+                try:
+                    dt = parse_time(ts)
+                    if dt >= cutoff_90:
+                        ev_90 += 1
+                        if dt >= cutoff_30:
+                            ev_30 += 1
+                except Exception:
+                    pass
+        return {
+            "issues_opened": issues,
+            "reviews_comments": reviews,
+            "events_30d": ev_30,
+            "events_90d": ev_90,
+            "first_event_at": min(timestamps) if timestamps else "",
+            "last_event_at": max(timestamps) if timestamps else "",
+        }
+
+    def get_crawl_state(self, crawl_key: str) -> dict | None:
+        key = (crawl_key or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM crawl_state WHERE crawl_key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "crawl_key": str(row["crawl_key"]),
+            "repository": str(row["repository"]),
+            "phase": str(row["phase"] or "idle"),
+            "cursor": str(row["cursor"] or ""),
+            "status": str(row["status"] or "pending"),
+            "items_processed": int(row["items_processed"] or 0),
+            "last_synced_at": str(row["last_synced_at"] or ""),
+            "last_error": str(row["last_error"] or ""),
+            "updated_at": str(row["updated_at"] or ""),
+        }
+
+    def save_crawl_state(
+        self,
+        crawl_key: str,
+        repository: str,
+        *,
+        phase: str = "idle",
+        cursor: str = "",
+        status: str = "in_progress",
+        items_processed: int = 0,
+        last_synced_at: str = "",
+        last_error: str = "",
+        updated_at: str = "",
+    ) -> dict:
+        key = (crawl_key or "").strip()
+        repo = (repository or "").strip().lower()
+        if not key or not _REPO.fullmatch(repo):
+            raise ValueError("Invalid crawl_state key or repository")
+        now_ts = (updated_at or "").strip() or iso(datetime.now(UTC))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO crawl_state (
+                    crawl_key, repository, phase, cursor, status,
+                    items_processed, last_synced_at, last_error, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(crawl_key) DO UPDATE SET
+                    repository = excluded.repository,
+                    phase = excluded.phase,
+                    cursor = excluded.cursor,
+                    status = excluded.status,
+                    items_processed = excluded.items_processed,
+                    last_synced_at = CASE WHEN excluded.last_synced_at != '' THEN excluded.last_synced_at ELSE crawl_state.last_synced_at END,
+                    last_error = excluded.last_error,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    key,
+                    repo,
+                    str(phase or "idle")[:60],
+                    str(cursor or ""),
+                    str(status or "in_progress")[:40],
+                    max(0, int(items_processed)),
+                    str(last_synced_at or "").strip(),
+                    str(last_error or "").strip()[:500],
+                    now_ts,
+                ),
+            )
+            self._conn.commit()
+        return self.get_crawl_state(key) or {}
 
     @staticmethod
     def _review_key(repository: str, number: int) -> None:

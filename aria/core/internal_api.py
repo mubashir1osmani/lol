@@ -2023,10 +2023,41 @@ def dispatch_internal_request(
                 view=_single_query_param(query, "view") or "all",
                 tier=_single_query_param(query, "tier") or "",
                 source=_single_query_param(query, "source") or "",
+                link=_single_query_param(query, "link") or "",
                 query=_single_query_param(query, "q") or "",
                 sort_by=_single_query_param(query, "sort") or "merged_prs",
                 order=_single_query_param(query, "order") or "desc",
                 limit=limit,
+            )
+
+        if path == "/internal/contributors/prs":
+            if verb != "GET":
+                return 405, {"error": "method not allowed"}
+            from aria.engagement.contributors import build_contributor_prs_payload
+
+            repo = _validate_repository(
+                _single_query_param(query, "repo"),
+                default=default_repository,
+            )
+            ckey = (_single_query_param(query, "key") or "").strip()
+            if not ckey:
+                raise ValueError("key query parameter is required")
+            limit = _parse_limit(
+                _single_query_param(query, "limit"),
+                default=10,
+                maximum=100,
+            )
+            raw_offset = (_single_query_param(query, "offset") or "0").strip()
+            try:
+                offset = max(0, int(raw_offset))
+            except ValueError as err:
+                raise ValueError("offset must be a non-negative integer") from err
+            return 200, build_contributor_prs_payload(
+                store,
+                repository=repo,
+                contributor_key=ckey,
+                limit=limit,
+                offset=offset,
             )
 
         if path == "/internal/contributors/lookup":

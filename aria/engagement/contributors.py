@@ -975,28 +975,48 @@ def refresh_single_contributor_metrics(
         gh_id = resolved_gh_id
 
     existing_metrics = store.get_contributor_metrics(ckey, repo) or {}
+    pr_table_stats = store.contributor_pr_metrics(repo, ckey, now=moment)
+    ev_table_stats = store.contributor_github_event_stats(repo, ckey, now=moment)
     merged_prs = max(
         local_merged,
+        int(pr_table_stats["merged_prs"]),
         int(remote.get("merged_prs") or 0),
         int(existing_metrics.get("merged_prs") or 0) if not remote else 0,
     )
-    open_prs = max(0, int(remote.get("open_prs") if remote else existing_metrics.get("open_prs") or 0))
+    open_prs = max(
+        int(pr_table_stats["open_prs"]),
+        int(remote.get("open_prs") if remote else existing_metrics.get("open_prs") or 0),
+    )
     closed_unmerged_prs = max(
-        0,
+        int(pr_table_stats["closed_unmerged_prs"]),
         int(remote.get("closed_unmerged_prs") if remote else existing_metrics.get("closed_unmerged_prs") or 0),
     )
-    issues_opened = max(0, int(remote.get("issues_opened") if remote else existing_metrics.get("issues_opened") or 0))
+    issues_opened = max(
+        int(ev_table_stats["issues_opened"]),
+        int(remote.get("issues_opened") if remote else existing_metrics.get("issues_opened") or 0),
+    )
     reviews_comments = max(
-        0,
+        int(ev_table_stats["reviews_comments"]),
         int(remote.get("reviews_comments") if remote else existing_metrics.get("reviews_comments") or 0),
     )
-    contributions_30d = max(local_30, int(remote.get("contributions_30d") or 0))
-    contributions_90d = max(local_90, contributions_30d, int(remote.get("contributions_90d") or 0))
+    contributions_30d = max(
+        local_30,
+        int(pr_table_stats["contributions_30d"]) + int(ev_table_stats["events_30d"]),
+        int(remote.get("contributions_30d") or 0),
+    )
+    contributions_90d = max(
+        local_90,
+        int(pr_table_stats["contributions_90d"]) + int(ev_table_stats["events_90d"]),
+        contributions_30d,
+        int(remote.get("contributions_90d") or 0),
+    )
 
     first_candidates = [
         t
         for t in (
             *pull_timestamps,
+            pr_table_stats["first_contribution_at"],
+            ev_table_stats["first_event_at"],
             str(remote.get("first_contribution_at") or ""),
             str(existing_metrics.get("first_contribution_at") or ""),
         )
@@ -1006,6 +1026,8 @@ def refresh_single_contributor_metrics(
         t
         for t in (
             *pull_timestamps,
+            pr_table_stats["last_contribution_at"],
+            ev_table_stats["last_event_at"],
             str(remote.get("last_contribution_at") or ""),
             str(existing_metrics.get("last_contribution_at") or ""),
         )
@@ -1056,10 +1078,13 @@ def refresh_single_contributor_metrics(
         github_login=gh_login,
         discord_user_id=did,
     )
-    coauthored = store.coauthored_pr_count(
-        repo,
-        github_user_id=gh_id,
-        github_login=gh_login,
+    coauthored = max(
+        int(pr_table_stats["coauthored_prs"]),
+        store.coauthored_pr_count(
+            repo,
+            github_user_id=gh_id,
+            github_login=gh_login,
+        ),
     )
     earned_roles = store.earned_roles_for_contributor(
         repo,
@@ -1278,6 +1303,7 @@ def build_contributors_snapshot(
     view: str = "all",
     tier: str = "",
     source: str = "",
+    link: str = "",
     query: str = "",
     sort_by: str = "merged_prs",
     order: str = "desc",
@@ -1292,8 +1318,13 @@ def build_contributors_snapshot(
     if tier_clean and tier_clean not in VALID_ACTIVITY_TIERS:
         raise ValueError("tier must be one of: core, active, new, dormant")
     source_clean = (source or "").strip().lower()
-    if source_clean and source_clean not in VALID_MAPPING_SOURCES:
-        raise ValueError("source must be one of: verified_oauth, manual, inferred, github_only, unmapped")
+    if source_clean and source_clean not in VALID_MAPPING_SOURCES and source_clean != "discord_mapped":
+        raise ValueError("source must be one of: verified_oauth, manual, inferred, github_only, unmapped, discord_mapped")
+    link_clean = (link or "").strip().lower()
+    if link_clean and link_clean not in {"all", "discord_mapped", "github_only"}:
+        raise ValueError("link must be one of: all, discord_mapped, github_only")
+    if link_clean == "all":
+        link_clean = ""
     sort_clean = (sort_by or "merged_prs").strip().lower()
     if sort_clean not in VALID_SORT_FIELDS:
         raise ValueError(f"sort must be one of: {', '.join(sorted(VALID_SORT_FIELDS))}")
@@ -1303,7 +1334,7 @@ def build_contributors_snapshot(
     needle = (query or "").strip().lower()
     bounded = max(1, min(int(limit), 1000))
 
-    raw_rows = store.list_contributors(repository=repo, limit=2000)
+    raw_rows = store.list_contributors(repository=repo, limit=5000)
     raw_candidates = store.list_contributor_candidates(status="pending", limit=500)
 
     by_tier = {"core": 0, "active": 0, "new": 0, "dormant": 0}
@@ -1315,6 +1346,8 @@ def build_contributors_snapshot(
         "unmapped": 0,
     }
     mapped_count = 0
+    discord_mapped_count = 0
+    github_only_count = 0
     active_30d_count = 0
 
     normalized_rows: list[dict[str, Any]] = []
@@ -1337,6 +1370,10 @@ def build_contributors_snapshot(
             by_source[src] += 1
         if gh_login:
             mapped_count += 1
+        if src in {"verified_oauth", "manual", "inferred"} and row.get("discord_user_id"):
+            discord_mapped_count += 1
+        elif src == "github_only":
+            github_only_count += 1
         t_val = str(m.get("activity_tier") or "new")
         if t_val in by_tier:
             by_tier[t_val] += 1
@@ -1362,6 +1399,7 @@ def build_contributors_snapshot(
             "mapping_source": src,
             "confidence": conf_val,
             "evidence": clean_ev,
+            "is_maintainer_or_staff": bool(row.get("is_maintainer_or_staff")),
             "first_seen": str(row.get("first_seen") or ""),
             "last_seen": str(row.get("last_seen") or ""),
             "updated_at": str(row.get("updated_at") or ""),
@@ -1395,7 +1433,19 @@ def build_contributors_snapshot(
             continue
         if tier_clean and item["metrics"]["activity_tier"] != tier_clean:
             continue
-        if source_clean and item["mapping_source"] != source_clean:
+        is_discord_mapped = bool(item["discord_user_id"]) and item["mapping_source"] in {
+            "verified_oauth",
+            "manual",
+            "inferred",
+        }
+        if link_clean == "discord_mapped" and not is_discord_mapped:
+            continue
+        if link_clean == "github_only" and item["mapping_source"] != "github_only":
+            continue
+        if source_clean == "discord_mapped":
+            if not is_discord_mapped:
+                continue
+        elif source_clean and item["mapping_source"] != source_clean:
             continue
         if needle:
             haystack = " ".join([
@@ -1471,6 +1521,8 @@ def build_contributors_snapshot(
         "summary": {
             "total": len(normalized_rows),
             "mapped": mapped_count,
+            "discord_mapped": discord_mapped_count,
+            "github_only": github_only_count,
             "active_30d": active_30d_count,
             "low_confidence_candidates": valid_candidates_total,
             "by_tier": by_tier,
@@ -1478,6 +1530,47 @@ def build_contributors_snapshot(
         },
         "contributors": filtered[:bounded],
         "candidates": candidates_out[:bounded],
+    }
+
+
+def build_contributor_prs_payload(
+    store: Store,
+    *,
+    repository: str = "BerriAI/litellm",
+    contributor_key: str,
+    limit: int = 10,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Assemble a sanitized, paginated PR list payload for one contributor."""
+    repo = (repository or "BerriAI/litellm").strip()
+    key = (contributor_key or "").strip()
+    if not key:
+        raise ValueError("key query parameter is required")
+    bounded = max(1, min(int(limit), 100))
+    off = max(0, int(offset))
+    raw_prs, total = store.list_contributor_prs(repo, key, limit=bounded, offset=off)
+    prs_out: list[dict[str, Any]] = []
+    for pr in raw_prs:
+        num = int(pr["pr_number"])
+        raw_url = str(pr.get("url") or "").strip()
+        safe_url = raw_url if raw_url.startswith("https://github.com/") else f"https://github.com/{repo}/pull/{num}"
+        prs_out.append({
+            "pr_number": num,
+            "role": "coauthor" if str(pr.get("role") or "") == "coauthor" else "author",
+            "title": _safe_text(pr.get("title") or "", limit=180),
+            "state": str(pr.get("state") or "open").lower(),
+            "created_at": str(pr.get("created_at") or ""),
+            "merged_at": str(pr.get("merged_at") or ""),
+            "url": safe_url,
+        })
+    return {
+        "repository": repo,
+        "contributor_key": key,
+        "total": total,
+        "offset": off,
+        "limit": bounded,
+        "has_more": (off + len(prs_out)) < total,
+        "prs": prs_out,
     }
 
 
@@ -1513,6 +1606,7 @@ def format_contributor_lookup(
     gh_label = (
         f"`{_safe_text(row['github_login'], limit=40)}`"
         + (f" (id `{row['github_id']}`)" if row.get("github_id") else "")
+        + (" [staff/maintainer]" if row.get("is_maintainer_or_staff") else "")
         if row.get("github_login")
         else "_unmapped_"
     )
@@ -1529,6 +1623,22 @@ def format_contributor_lookup(
         lines.append(
             f"- **First / Last contribution:** {metrics['first_contribution_at'][:10] or '-'} / {metrics['last_contribution_at'][:10] or '-'}"
         )
+
+    prs, pr_total = store.list_contributor_prs(repository, row["contributor_key"], limit=8, offset=0)
+    if prs:
+        lines.append(f"**Pull Requests ({pr_total}):**")
+        for pr in prs[:8]:
+            num = int(pr["pr_number"])
+            raw_url = str(pr.get("url") or "").strip()
+            safe_url = raw_url if raw_url.startswith("https://github.com/") else f"https://github.com/{repository}/pull/{num}"
+            title = _safe_text(pr.get("title") or "(no title)", limit=65)
+            state = str(pr.get("state") or "open").lower()
+            role_tag = "coauthored" if str(pr.get("role") or "") == "coauthor" else "authored"
+            date_part = (str(pr.get("merged_at") or pr.get("created_at") or ""))[:10]
+            meta = f"{state} {date_part}".strip() if date_part else state
+            lines.append(f"- [#{num}](<{safe_url}>) {title} ({meta}, {role_tag})")
+        if pr_total > len(prs):
+            lines.append(f"- _...and {pr_total - len(prs)} more_")
 
     evidence = _sanitize_evidence_list(row.get("evidence"))
     if evidence:
