@@ -3777,7 +3777,15 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
     ):
         usable_draft, draft_problem = _try_use_model_draft(raw_reply_text, reply)
         if usable_draft is None:
+            from aria.pr_review.reviews import extract_flagged_phrases
+
             ctx.reply_draft_resubmits += 1
+            flagged = extract_flagged_phrases(draft_problem)
+            rephrase_hint = (
+                f"Specifically rephrase or remove these flagged phrase(s): {', '.join(json.dumps(p, ensure_ascii=False) for p in flagged)}. "
+                if flagged
+                else ""
+            )
             logging.info(
                 "Review #%s submit_verdict bounced unusable reply_text (%s) for one retry",
                 ctx.number, draft_problem,
@@ -3786,7 +3794,9 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
                 "resubmit_required": True,
                 "draft_problem": draft_problem,
                 "note": (
-                    f"reply_text was rejected ({draft_problem}). Rewrite reply_text in your own natural words "
+                    f"reply_text was rejected ({draft_problem}). "
+                    f"{rephrase_hint}"
+                    "Rewrite reply_text in your own natural words "
                     "for this specific PR with a genuine thank-you, no banned stock phrases, no verdict labels or bot-speak, "
                     "no ** bold markers, and no internal status lines, then resubmit submit_verdict once."
                 ),

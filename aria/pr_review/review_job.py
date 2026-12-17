@@ -40,11 +40,15 @@ from aria.pr_review.review_planner import (
 )
 from aria.pr_review.reviews import (
     MAX_PRS_PER_MESSAGE,
+    VERDICT_BELOW_STANDARDS,
+    VERDICT_LOOKS_GOOD,
+    VERDICT_NEEDS_WORK,
     asks_for_review,
     classify_review_request,
     cooldown_remaining,
     mentions_bot_in_text,
     normalize_raised_issues,
+    normalize_verdict,
     parse_raised_issues,
     recheck_number,
     should_review_message,
@@ -57,6 +61,21 @@ from aria.core.store import Store
 _DISCORD_EPOCH_MS = 1420070400000
 _RECOVERY_LOOKBACK_HOURS = 24
 _RECOVERY_MAX_ATTEMPTS = 3
+
+
+def _review_verdict_log_label(verdict: str | None, *, ready: bool) -> str:
+    """Short log label reflecting the actual review verdict rather than gate readiness."""
+    raw = str(verdict or "").strip().lower()
+    if raw == "incomplete":
+        return "incomplete"
+    norm = normalize_verdict(raw)
+    if norm == VERDICT_LOOKS_GOOD:
+        return "looks-good"
+    if norm == VERDICT_NEEDS_WORK:
+        return "needs-work"
+    if norm == VERDICT_BELOW_STANDARDS:
+        return "below-standards"
+    return "looks-good" if ready else "needs-work"
 
 _inflight: set[tuple[str, int]] = set()
 _inflight_guard = threading.Lock()
@@ -728,11 +747,12 @@ def _perform_review(
                 existing_content=getattr(result, "posted_body", None) or None,
             )
     if result.verdict_posted:
+        verdict_label = _review_verdict_log_label(result.verdict, ready=bool(result.ready))
         log_decision(
             "review_verdict_posted" if post_to_discord else "review_verdict_collected",
             "%s a %s review for #%s in thread %s",
             "Posted" if post_to_discord else "Collected",
-            "ready" if result.ready else "needs-work",
+            verdict_label,
             number,
             thread_id,
             attributes={
