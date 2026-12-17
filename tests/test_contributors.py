@@ -18,6 +18,7 @@ from aria.engagement.contributors import (
     backfill_contributors_from_history,
     build_contributors_snapshot,
     derive_activity_tier,
+    infer_and_persist_for_discord_user,
     process_discord_message_for_identity,
     refresh_single_contributor_metrics,
 )
@@ -87,18 +88,28 @@ class ContributorSchemaAndMigrationTests(unittest.TestCase):
                     messages_scanned INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS role_grants (
+                    discord_id TEXT NOT NULL,
+                    role_key TEXT NOT NULL,
+                    role_name TEXT NOT NULL,
+                    granted_at TEXT NOT NULL,
+                    announced_at TEXT,
+                    PRIMARY KEY (discord_id, role_key)
+                );
+                INSERT INTO role_grants VALUES ('100000000000000003', 'contributor', 'Contributor', '2026-02-01T00:00:00+00:00', NULL);
+                INSERT INTO role_grants VALUES ('100000000000000004', 'contributor', 'Contributor', '2026-02-01T00:00:00+00:00', NULL);
                 INSERT INTO github_links VALUES ('100000000000000001', 'alice-oauth', 42, '2026-01-01T00:00:00+00:00');
                 INSERT INTO github_discord_matches VALUES (
                     'bob-matched', 102, '100000000000000002', 'exact_login', 0.91,
                     '2026-02-01T00:00:00+00:00', 'pr_author_first_person'
                 );
                 INSERT INTO member_identity_notes VALUES (
-                    '100000000000000003', 'charlie-cand', '[{"signal":"issue_author","score":0.55}]',
-                    '[]', 0.55, '', '', 2, '2026-02-02T00:00:00+00:00'
+                    '100000000000000003', 'charlie-cand', '[{"signal":"issue_url_author","score":0.55}]',
+                    '["https://discord.com/channels/999/888/777"]', 0.55, '', '', 2, '2026-02-02T00:00:00+00:00'
                 );
                 INSERT INTO member_identity_notes VALUES (
-                    '100000000000000004', 'dana-note', '[{"signal":"pr_author","score":0.82}]',
-                    '[]', 0.82, '', '', 5, '2026-02-03T00:00:00+00:00'
+                    '100000000000000004', 'dana-note', '[{"signal":"pr_url_author","score":0.82}]',
+                    '["https://discord.com/channels/999/888/778"]', 0.82, '', '', 5, '2026-02-03T00:00:00+00:00'
                 );
                 """
             )
@@ -808,6 +819,13 @@ class ContributorCommandAndInternalApiTests(unittest.TestCase):
             github_login="bob-cand",
             score=0.54,
             discord_username="bob",
+            evidence=[{
+                "signal": "pr_url_author",
+                "score": 0.54,
+                "depth": 2,
+                "url": "https://github.com/BerriAI/litellm/pull/100",
+                "message_url": "https://discord.com/channels/100/200/300",
+            }],
         )
 
         srv = start_internal_api_server(cfg, store=store, host="127.0.0.1", port=0, prefer_aiohttp=False)
@@ -834,6 +852,474 @@ class ContributorCommandAndInternalApiTests(unittest.TestCase):
         snap = build_contributors_snapshot(store, repository="BerriAI/litellm", tier="core", sort_by="merged_prs")
         self.assertEqual(len(snap["contributors"]), 1)
         self.assertEqual(snap["contributors"][0]["github_url"], "https://github.com/alice-gh")
+
+
+class ContributorCandidateIdAndEvidenceRegressionTests(unittest.TestCase):
+    """Regression tests for the production candidate ID & topic-note bug."""
+
+    OWNER_DISCORD_ID = "557567844511121410"
+    BOGUS_NON_USER_ID = "1516152630953639936"
+    OWNER_GITHUB_LOGIN = "mubashir1osmani"
+    EXACT_TOPIC_NOTE = (
+        "code_topic:proxy,server: <@557567844511121410> We are using a proxy server"
+    )
+
+    def test_mentions_and_code_topic_never_produce_identity_or_attribute_mentioned_user(self) -> None:
+        from aria.engagement.identity_graph import (
+            DiscordUserNode,
+            MessageNode,
+            infer_contributor_identity,
+            strip_discord_mentions,
+        )
+        from aria.engagement.matcher import _flatten_search_messages, analyze_member_messages
+
+        # 1. Mentions are stripped before any matching.
+        self.assertEqual(
+            strip_discord_mentions("<@557567844511121410> We are using a proxy server"),
+            "We are using a proxy server",
+        )
+        self.assertEqual(strip_discord_mentions("<@!557567844511121410>"), "")
+
+        # 2. Legacy matcher never infers identity from code_topic overlap or @mentions.
+        analysis = analyze_member_messages(
+            "888000111222333444",
+            [
+                {
+                    "id": self.BOGUS_NON_USER_ID,
+                    "channel_id": "1175143623420035123",
+                    "author": {"id": "888000111222333444"},
+                    "content": f"<@{self.OWNER_DISCORD_ID}> We are using a proxy server",
+                }
+            ],
+            "BerriAI/litellm",
+            guild_id="999000111222333444",
+            pr_number_to_author={101: self.OWNER_GITHUB_LOGIN},
+            author_pr_files={self.OWNER_GITHUB_LOGIN: {"litellm/proxy/proxy_server.py"}},
+            author_pr_titles={self.OWNER_GITHUB_LOGIN: ["Fix proxy server routing"]},
+        )
+        self.assertIsNone(analysis["inferred_github_login"])
+        self.assertEqual(analysis["confidence"], 0.0)
+        self.assertFalse(any("code_topic:" in n for n in analysis["evidence"]))
+
+        # 3. _flatten_search_messages drops messages missing a matching author.id.
+        flattened = _flatten_search_messages(
+            {
+                "messages": [
+                    [{"id": self.BOGUS_NON_USER_ID, "content": "missing author"}],
+                    [{"id": "1516152630953639937", "author": {"id": "999999999999999999"}, "content": "wrong author"}],
+                    [{"id": "1516152630953639938", "author": {"id": self.OWNER_DISCORD_ID}, "content": "real author"}],
+                ]
+            },
+            self.OWNER_DISCORD_ID,
+        )
+        self.assertEqual([m["id"] for m in flattened], ["1516152630953639938"])
+
+        # 4. DFS inference produces zero candidates for a mention-only / topic message.
+        result = infer_contributor_identity(
+            DiscordUserNode(discord_user_id="888000111222333444", username="otheruser"),
+            [
+                MessageNode(
+                    message_id=self.BOGUS_NON_USER_ID,
+                    content=f"<@{self.OWNER_DISCORD_ID}> We are using a proxy server",
+                    channel_id="1175143623420035123",
+                    message_url=(
+                        f"https://discord.com/channels/999000111222333444/"
+                        f"1175143623420035123/{self.BOGUS_NON_USER_ID}"
+                    ),
+                )
+            ],
+            resolver=_StubResolver(),
+        )
+        self.assertIsNone(result.accepted_login)
+        self.assertEqual(result.candidates, ())
+
+        # Mentioning someone's Discord ID before their GitHub URL must not count as a self-claim
+        # or match their handle via the stripped mention token.
+        mention_url_res = infer_contributor_identity(
+            DiscordUserNode(discord_user_id="888000111222333444", username="helper"),
+            [
+                MessageNode(
+                    message_id="1516152630953639940",
+                    content=f"<@{self.OWNER_DISCORD_ID}> https://github.com/{self.OWNER_GITHUB_LOGIN}",
+                    channel_id="1175143623420035123",
+                )
+            ],
+            resolver=_StubResolver(
+                users={
+                    self.OWNER_GITHUB_LOGIN: GitHubUserNode(
+                        login=self.OWNER_GITHUB_LOGIN,
+                        github_id=99001,
+                        name="Mubashir",
+                        bio="",
+                    )
+                }
+            ),
+        )
+        self.assertIsNone(mention_url_res.accepted_login)
+
+    def test_v1_migration_rejects_non_author_id_and_code_topic_note(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "v1_bug.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                f"""
+                CREATE TABLE member_identity_notes (
+                    discord_id TEXT PRIMARY KEY,
+                    inferred_github_login TEXT NOT NULL DEFAULT '',
+                    evidence_json TEXT NOT NULL DEFAULT '[]',
+                    message_links_json TEXT NOT NULL DEFAULT '[]',
+                    confidence REAL NOT NULL DEFAULT 0.0,
+                    last_message_id TEXT NOT NULL DEFAULT '',
+                    last_seen_message_id TEXT NOT NULL DEFAULT '',
+                    messages_scanned INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO member_identity_notes VALUES (
+                    '{self.BOGUS_NON_USER_ID}', '{self.OWNER_GITHUB_LOGIN}',
+                    '{json.dumps([self.EXACT_TOPIC_NOTE])}',
+                    '["https://discord.com/channels/999000111222333444/1175143623420035123/{self.BOGUS_NON_USER_ID}"]',
+                    0.55, '{self.BOGUS_NON_USER_ID}', '{self.BOGUS_NON_USER_ID}', 1,
+                    '2026-03-01T00:00:00+00:00'
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            store = Store(str(db_path))
+            self.addCleanup(store.close)
+            self.assertEqual(store.list_contributor_candidates(), [])
+            self.assertIsNone(store.get_contributor_by_discord(self.BOGUS_NON_USER_ID))
+
+    def test_non_user_id_and_zero_weight_guards_in_store_incremental_and_backfill(self) -> None:
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        cfg = Config("discord-tok", "111", "222", discord_guild_id="999000111222333444")
+
+        # Record a real review thread whose message_id is BOGUS_NON_USER_ID so the DB knows it's a message ID.
+        store._conn.execute(
+            "INSERT INTO review_threads (repository, number, channel_id, message_id, thread_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "BerriAI/litellm",
+                42,
+                "1175143623420035123",
+                self.BOGUS_NON_USER_ID,
+                "1516152630953639999",
+                "2026-03-01T00:00:00+00:00",
+            ),
+        )
+        store._conn.commit()
+        self.assertTrue(store.is_non_user_discord_id(self.BOGUS_NON_USER_ID))
+
+        # Store rejects non-user snowflake IDs and zero-weight evidence in candidates.
+        self.assertFalse(
+            store.upsert_contributor_candidate(
+                discord_user_id=self.BOGUS_NON_USER_ID,
+                github_login=self.OWNER_GITHUB_LOGIN,
+                score=0.55,
+                evidence=[{"signal": "pr_url_author", "score": 0.55, "depth": 2}],
+            )
+        )
+        self.assertFalse(
+            store.upsert_contributor_candidate(
+                discord_user_id=self.OWNER_DISCORD_ID,
+                github_login=self.OWNER_GITHUB_LOGIN,
+                score=0.55,
+                evidence=[{"signal": "member_identity_note", "score": 0.0, "detail": self.EXACT_TOPIC_NOTE}],
+            )
+        )
+        self.assertEqual(store.list_contributor_candidates(), [])
+
+        # Incremental path rejects message_id/channel_id/guild_id masquerading as discord_user_id.
+        ran = process_discord_message_for_identity(
+            cfg,
+            store,
+            guild_id="999000111222333444",
+            channel_id="1175143623420035123",
+            message_id=self.BOGUS_NON_USER_ID,
+            discord_user_id=self.BOGUS_NON_USER_ID,
+            username="",
+            display_name="",
+            content=f"my profile is https://github.com/{self.OWNER_GITHUB_LOGIN}",
+            allow_network=False,
+        )
+        self.assertFalse(ran)
+        self.assertIsNone(store.get_contributor_by_discord(self.BOGUS_NON_USER_ID))
+
+        # Unknown ID with no profile name and not in known authors does not create a bare discord:<id> row.
+        res = infer_and_persist_for_discord_user(
+            cfg,
+            store,
+            DiscordUserNode(discord_user_id="1516152630953639900"),
+            [
+                MessageNode(
+                    message_id="1516152630953639901",
+                    content=f"my profile is https://github.com/{self.OWNER_GITHUB_LOGIN}",
+                )
+            ],
+            resolver=_StubResolver(),
+            allow_network=False,
+        )
+        self.assertIsNone(res)
+        self.assertIsNone(store.get_contributor_by_discord("1516152630953639900"))
+
+        # Backfill skips pr_link_posters rows whose discord_id is a message/channel ID.
+        store._conn.execute(
+            "INSERT INTO pr_link_posters (repo, pr_number, discord_id, message_id, message_text, ts) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "BerriAI/litellm",
+                42,
+                self.BOGUS_NON_USER_ID,
+                self.BOGUS_NON_USER_ID,
+                "my PR https://github.com/BerriAI/litellm/pull/42",
+                "2026-03-01T00:00:00+00:00",
+            ),
+        )
+        store._conn.commit()
+        summary = backfill_contributors_from_history(
+            cfg,
+            store,
+            resolver=_StubResolver(),
+            allow_network=False,
+        )
+        self.assertEqual(summary["users_scanned"], 0)
+        self.assertIsNone(store.get_contributor_by_discord(self.BOGUS_NON_USER_ID))
+
+    def test_repair_migration_v2_cleans_bad_rows_and_preserves_verified_and_manual(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "prod_repair.db"
+            # Bootstrap schema first, then simulate pre-fix production rows and clear v2 migration marker.
+            seed_store = Store(str(db_path))
+            seed_store.close()
+
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("DELETE FROM schema_migrations WHERE name = 'contributors_identity_repair_v2'")
+            # Known authors: owner (verified_oauth), manual dev, and valid candidate author.
+            conn.execute(
+                "INSERT INTO github_links VALUES (?, ?, ?, ?)",
+                (self.OWNER_DISCORD_ID, self.OWNER_GITHUB_LOGIN, 1001, "2026-01-01T00:00:00+00:00"),
+            )
+            conn.execute(
+                "INSERT INTO contributors "
+                "(contributor_key, discord_user_id, discord_username, discord_display_name, "
+                "github_login, github_id, mapping_source, confidence, "
+                "evidence_json, first_seen, last_seen, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "gh:1001",
+                    self.OWNER_DISCORD_ID,
+                    "mubashir",
+                    "Mubashir",
+                    self.OWNER_GITHUB_LOGIN,
+                    1001,
+                    "verified_oauth",
+                    1.0,
+                    json.dumps([{"signal": "verified_oauth", "github_login": self.OWNER_GITHUB_LOGIN}]),
+                    "2026-01-01T00:00:00+00:00",
+                    "2026-03-01T00:00:00+00:00",
+                    "2026-03-01T00:00:00+00:00",
+                ),
+            )
+            conn.execute(
+                "INSERT INTO contributors "
+                "(contributor_key, discord_user_id, discord_username, discord_display_name, "
+                "github_login, github_id, mapping_source, confidence, "
+                "evidence_json, first_seen, last_seen, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "discord:557567844511121411",
+                    "557567844511121411",
+                    "manualdev",
+                    "Manual Dev",
+                    "manual-dev",
+                    None,
+                    "manual",
+                    1.0,
+                    json.dumps([{"signal": "manual_config_map", "source": "GITHUB_DISCORD_MAP"}]),
+                    "2026-01-01T00:00:00+00:00",
+                    "2026-03-01T00:00:00+00:00",
+                    "2026-03-01T00:00:00+00:00",
+                ),
+            )
+            # Production bug row: non-author ID 1516152630953639936 mapped to @mubashir1osmani with 0% code_topic note.
+            conn.execute(
+                "INSERT INTO contributor_candidates "
+                "(discord_user_id, github_login, github_login_lower, github_id, score, status, "
+                "evidence_json, discord_username, discord_display_name, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    self.BOGUS_NON_USER_ID,
+                    self.OWNER_GITHUB_LOGIN,
+                    self.OWNER_GITHUB_LOGIN.lower(),
+                    None,
+                    0.55,
+                    "pending",
+                    json.dumps([{"signal": "member_identity_note", "detail": self.EXACT_TOPIC_NOTE}]),
+                    "",
+                    "",
+                    "2026-03-01T00:00:00+00:00",
+                ),
+            )
+            conn.execute(
+                "INSERT INTO contributors "
+                "(contributor_key, discord_user_id, discord_username, discord_display_name, "
+                "github_login, github_id, mapping_source, confidence, "
+                "evidence_json, first_seen, last_seen, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    f"discord:{self.BOGUS_NON_USER_ID}",
+                    self.BOGUS_NON_USER_ID,
+                    "",
+                    "",
+                    None,
+                    None,
+                    "unmapped",
+                    0.0,
+                    "[]",
+                    "2026-03-01T00:00:00+00:00",
+                    "2026-03-01T00:00:00+00:00",
+                    "2026-03-01T00:00:00+00:00",
+                ),
+            )
+            # Zero-weight candidate for a real author -> must also be deleted.
+            conn.execute(
+                "INSERT INTO contributor_candidates "
+                "(discord_user_id, github_login, github_login_lower, github_id, score, status, "
+                "evidence_json, discord_username, discord_display_name, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    self.OWNER_DISCORD_ID,
+                    "zero-weight-gh",
+                    "zero-weight-gh",
+                    None,
+                    0.4,
+                    "pending",
+                    json.dumps([{"signal": "member_identity_note", "score": 0.0, "detail": self.EXACT_TOPIC_NOTE}]),
+                    "mubashir",
+                    "Mubashir",
+                    "2026-03-01T00:00:00+00:00",
+                ),
+            )
+            # Valid candidate for a known author with mixed positive + zero-weight code_topic evidence.
+            conn.execute(
+                "INSERT INTO role_grants VALUES (?, ?, ?, ?, NULL)",
+                ("557567844511121412", "contributor", "Contributor", "2026-02-01T00:00:00+00:00"),
+            )
+            conn.execute(
+                "INSERT INTO contributor_candidates "
+                "(discord_user_id, github_login, github_login_lower, github_id, score, status, "
+                "evidence_json, discord_username, discord_display_name, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "557567844511121412",
+                    "real-cand",
+                    "real-cand",
+                    2002,
+                    0.55,
+                    "pending",
+                    json.dumps([
+                        {"signal": "member_identity_note", "score": 0.0, "detail": self.EXACT_TOPIC_NOTE},
+                        {
+                            "signal": "pr_url_author",
+                            "score": 0.55,
+                            "depth": 2,
+                            "url": "https://github.com/BerriAI/litellm/pull/2002",
+                            "message_url": "https://discord.com/channels/999/888/777",
+                        },
+                    ]),
+                    "realuser",
+                    "Real User",
+                    "2026-03-01T00:00:00+00:00",
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+            # Opening Store runs contributors_identity_repair_v2 automatically on deploy.
+            repaired = Store(str(db_path))
+            self.addCleanup(repaired.close)
+
+            # Migration recorded in schema_migrations.
+            mig = repaired._conn.execute(
+                "SELECT name FROM schema_migrations WHERE name = 'contributors_identity_repair_v2'"
+            ).fetchone()
+            self.assertIsNotNone(mig)
+
+            # Bad rows deleted.
+            self.assertIsNone(repaired.get_contributor_by_discord(self.BOGUS_NON_USER_ID))
+            self.assertEqual(repaired.list_contributor_candidates(discord_user_id=self.BOGUS_NON_USER_ID), [])
+            self.assertEqual(repaired.list_contributor_candidates(discord_user_id=self.OWNER_DISCORD_ID), [])
+
+            # verified_oauth and manual preserved intact.
+            owner = repaired.get_contributor_by_discord(self.OWNER_DISCORD_ID)
+            self.assertIsNotNone(owner)
+            self.assertEqual(owner["mapping_source"], "verified_oauth")
+            self.assertEqual(owner["github_login"], self.OWNER_GITHUB_LOGIN)
+
+            manual = repaired.get_contributor_by_discord("557567844511121411")
+            self.assertIsNotNone(manual)
+            self.assertEqual(manual["mapping_source"], "manual")
+            self.assertEqual(manual["github_login"], "manual-dev")
+
+            # Valid positive-weight candidate preserved, with zero-weight/code_topic item stripped.
+            valid_cands = repaired.list_contributor_candidates(discord_user_id="557567844511121412")
+            self.assertEqual(len(valid_cands), 1)
+            self.assertEqual(valid_cands[0]["github_login"], "real-cand")
+            self.assertEqual(len(valid_cands[0]["evidence"]), 1)
+            self.assertEqual(valid_cands[0]["evidence"][0]["signal"], "pr_url_author")
+
+    def test_readable_evidence_descriptions_and_source_message_links(self) -> None:
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        cfg = Config("discord-tok", "111", "222", discord_guild_id="999000111222333444")
+        resolver = _StubResolver(
+            entities={
+                f"profile:{self.OWNER_GITHUB_LOGIN}": GitHubEntityInfo(
+                    kind="profile",
+                    entity_key=f"profile:{self.OWNER_GITHUB_LOGIN}",
+                    author_login=self.OWNER_GITHUB_LOGIN,
+                    author_id=1001,
+                )
+            },
+            users={
+                self.OWNER_GITHUB_LOGIN: GitHubUserNode(
+                    login=self.OWNER_GITHUB_LOGIN,
+                    github_id=1001,
+                    name="Mubashir",
+                    bio="",
+                )
+            },
+        )
+        ran = process_discord_message_for_identity(
+            cfg,
+            store,
+            guild_id="999000111222333444",
+            channel_id="1175143623420035123",
+            message_id="1516152630953639955",
+            discord_user_id=self.OWNER_DISCORD_ID,
+            username="mubashir1osmani",
+            display_name="Mubashir",
+            content=f"Here is my GitHub profile: https://github.com/{self.OWNER_GITHUB_LOGIN}",
+            resolver=resolver,
+            allow_network=False,
+            background=False,
+        )
+        self.assertTrue(ran)
+        snap = build_contributors_snapshot(store, repository="BerriAI/litellm")
+        self.assertEqual(len(snap["contributors"]), 1)
+        ev = snap["contributors"][0]["evidence"]
+        self.assertTrue(len(ev) >= 1)
+        self.assertTrue(all(abs(item["score"]) > 0 for item in ev))
+        profile_ev = next(
+            item for item in ev if item["signal"] in {"profile_url_first_person", "self_claim_profile_url"}
+        )
+        self.assertIn("GitHub profile URL", profile_ev["description"])
+        self.assertEqual(
+            profile_ev["message_url"],
+            "https://discord.com/channels/999000111222333444/1175143623420035123/1516152630953639955",
+        )
 
 
 if __name__ == "__main__":

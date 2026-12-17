@@ -160,9 +160,136 @@ _THIRD_PARTY_ASKING_RE = re.compile(
 )
 
 _DISCORD_USER_URL_RE = re.compile(
-    r"https?://(?:www\.)?(?:discord\.com|discordapp\.com)/users/([1-9][0-9]{15,19})\b",
+    r"https?://(?:www\.)?(?:discord\.com|discordapp\.com)/users/([1-9][0-9]{15,20})\b",
     re.IGNORECASE,
 )
+_DISCORD_MENTION_RE = re.compile(r"<(?:@!?|@&|#)[0-9]{1,22}>")
+_NON_IDENTITY_NOTE_PREFIXES = ("code_topic:", "conflicting_github_claims:", "multi_author_poster:")
+
+_SIGNAL_DESCRIPTIONS: dict[str, str] = {
+    "self_handle_claim": "Stated their GitHub username in a message",
+    "github_handle_claim": "Stated their GitHub username in a message",
+    "profile_url_first_person": "Pasted their own GitHub profile URL",
+    "self_claim_profile_url": "Pasted their own GitHub profile URL",
+    "profile_url_bare": "Pasted a GitHub profile URL",
+    "profile_url_third_party": "Linked a GitHub profile URL in discussion",
+    "github_profile_url": "Pasted a GitHub profile URL",
+    "litellm_fork_url": "Linked their fork of BerriAI/litellm",
+    "github_fork_url": "Linked their fork of BerriAI/litellm",
+    "repo_url_first_person": "Linked their own GitHub repository",
+    "repo_url_bare": "Linked a GitHub repository",
+    "repo_url_third_party": "Linked a GitHub repository in discussion",
+    "pr_authored_first_person": "Shared a pull request they authored (first-person)",
+    "pr_ownership": "Shared a pull request they authored (first-person)",
+    "pr_paste_neutral": "Linked a pull request authored by this GitHub user",
+    "pr_url_author": "Linked a pull request authored by this GitHub user",
+    "pr_link": "Linked a pull request authored by this GitHub user",
+    "pr_third_party_asking": "Asked about a pull request authored by this GitHub user",
+    "issue_opened_first_person": "Shared a GitHub issue they opened (first-person)",
+    "issue_paste_neutral": "Linked a GitHub issue opened by this GitHub user",
+    "issue_url_author": "Linked a GitHub issue opened by this GitHub user",
+    "issue_third_party_asking": "Asked about a GitHub issue opened by this GitHub user",
+    "commit_authored_first_person": "Shared a commit they authored (first-person)",
+    "commit_paste_neutral": "Linked a commit authored by this GitHub user",
+    "commit_third_party_asking": "Asked about a commit authored by this GitHub user",
+    "gist_url_first_person": "Shared their own GitHub Gist",
+    "gist_url_bare": "Linked a GitHub Gist",
+    "gist_url_third_party": "Linked a GitHub Gist in discussion",
+    "repeated_author_pastes": "Linked multiple distinct GitHub items by the same author",
+    "multi_author_poster_penalty": "Posted links across 3+ different GitHub authors (penalty)",
+    "back_edge:discord_id_in_profile": "GitHub profile lists this exact Discord user ID",
+    "back_edge:discord_handle_in_profile": "GitHub profile mentions this Discord handle",
+    "back_edge:exact_handle": "GitHub username matches Discord handle",
+    "back_edge:near_handle": "GitHub username closely matches Discord handle",
+    "back_edge:twitter_x_match": "GitHub X/Twitter handle matches Discord handle",
+    "back_edge:name_similarity": "GitHub display name matches Discord display name",
+    "back_edge:blog_domain_match": "GitHub website domain matches Discord handle",
+    "back_edge:litellm_fork": "GitHub account has a fork of BerriAI/litellm",
+    "verified_oauth": "Verified via GitHub OAuth account link",
+    "manual_config_map": "Configured manually in GITHUB_DISCORD_MAP",
+    "manual_override": "Linked manually by a maintainer",
+    "manual": "Manually verified contributor mapping",
+}
+
+
+def strip_discord_mentions(text: str) -> str:
+    """Remove Discord user, role, and channel mention tokens (e.g. ``<@123>``) from text."""
+    if not text:
+        return ""
+    cleaned = _DISCORD_MENTION_RE.sub(" ", str(text))
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
+def is_non_identity_evidence(item: Any) -> bool:
+    """Return True when an evidence entry is a non-identity topic/diagnostic note."""
+    if isinstance(item, str):
+        low = item.strip().lower()
+        return (not low) or low.startswith(_NON_IDENTITY_NOTE_PREFIXES)
+    if not isinstance(item, dict):
+        return True
+    sig = str(item.get("signal") or "").strip().lower()
+    if sig.startswith(_NON_IDENTITY_NOTE_PREFIXES) or sig in {"code_topic", "note"}:
+        return True
+    text = str(item.get("snippet") or item.get("detail") or "").strip().lower()
+    if text.startswith(_NON_IDENTITY_NOTE_PREFIXES):
+        return True
+    return False
+
+
+def describe_evidence_signal(signal: str, *, url: str = "") -> str:
+    """Return a plain-English description for an identity evidence signal."""
+    raw = str(signal or "").strip()
+    key = raw.lower()
+    if key in _SIGNAL_DESCRIPTIONS:
+        return _SIGNAL_DESCRIPTIONS[key]
+    for prefix, desc in (
+        ("github_handle_claim:", "Stated their GitHub username in a message"),
+        ("github_profile_url:", "Pasted a GitHub profile URL"),
+        ("github_fork_url:", "Linked their fork of BerriAI/litellm"),
+        ("pr_ownership:", "Shared a pull request they authored (first-person)"),
+        ("pr_link:", "Linked a pull request authored by this GitHub user"),
+    ):
+        if key.startswith(prefix):
+            return desc
+    if key.startswith("back_edge:"):
+        tail = key.split(":", 1)[1].replace("_", " ").strip()
+        return f"Profile cross-check: {tail}"
+    cleaned = raw.replace(":", " — ").replace("_", " ").strip()
+    if cleaned:
+        return cleaned[0].upper() + cleaned[1:]
+    if url:
+        return f"Linked {url}"
+    return "Identity evidence"
+
+
+def positive_evidence_weight(items: Any) -> float:
+    """Return total positive score weight across valid identity evidence items."""
+    if not isinstance(items, (list, tuple)):
+        return 0.0
+    total = 0.0
+    for item in items:
+        if not isinstance(item, dict) or is_non_identity_evidence(item):
+            continue
+        raw = item.get("score")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and float(raw) > 0.0:
+            total += float(raw)
+    return round(total, 4)
+
+
+def filter_evidence_items(items: Any) -> list[dict[str, Any]]:
+    """Drop non-identity topic notes and zero-weight evidence rows."""
+    if not isinstance(items, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict) or is_non_identity_evidence(item):
+            continue
+        raw = item.get("score")
+        score = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 0.0
+        if abs(score) < 1e-6:
+            continue
+        out.append(item)
+    return out
 _DISCORD_HANDLE_RE = re.compile(
     r"\b(?:discord|dc)\b(?:\s*(?:username|handle|tag|id|is))?\s*(?:[:=@|/\-]\s*|\s+)@?([A-Za-z0-9_.-]{2,32})(?:#[0-9]{4})?",
     re.IGNORECASE,
@@ -245,6 +372,7 @@ class MessageNode:
     timestamp: str = ""
     is_reply: bool = False
     embeds: tuple[dict[str, Any], ...] = ()
+    message_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -304,6 +432,7 @@ class PathEvidence:
     message_id: str = ""
     entity_key: str = ""
     url: str = ""
+    message_url: str = ""
     snippet: str = ""
     modifiers: tuple[str, ...] = ()
 
@@ -313,11 +442,13 @@ class PathEvidence:
             "github_id": self.github_id,
             "path": list(self.path),
             "signal": self.signal,
+            "description": describe_evidence_signal(self.signal, url=self.url),
             "score": round(self.score, 4),
             "depth": self.depth,
             "message_id": self.message_id,
             "entity_key": self.entity_key,
             "url": self.url,
+            "message_url": self.message_url,
             "snippet": self.snippet[:160],
             "modifiers": list(self.modifiers),
         }
@@ -380,9 +511,11 @@ def extract_github_refs(
             seen_keys.add(ref.canonical_key)
             refs.append(ref)
 
-    # 1. Self-handle claims ("my github is @alice", "I'm alice on github")
+    # 1. Self-handle claims ("my github is @alice", "I'm alice on github") — strip Discord mentions first
+    # so `<@123456>` tokens can never be mistaken for a handle or attributed to the mentioned user.
+    mention_free = strip_discord_mentions(combined)
     for pat in (_GH_SELF_CLAIM_RE, _GH_IM_ON_RE):
-        for m in pat.finditer(combined):
+        for m in pat.finditer(mention_free):
             login = m.group(1).strip()
             low = login.lower()
             if low and low not in _GITHUB_RESERVED_PATHS and low != tracked_org:
@@ -487,7 +620,7 @@ def extract_github_refs(
 
 def _classify_message_tone(content: str) -> tuple[bool, bool]:
     """Return ``(first_person_ownership, third_party_asking)`` for a message body."""
-    text = (content or "").strip()
+    text = strip_discord_mentions(content or "").strip()
     if not text:
         return False, False
     has_ownership = bool(_FIRST_PERSON_OWNERSHIP_RE.search(text))
@@ -572,9 +705,9 @@ def _evaluate_back_edges(
     """Evaluate depth-4 back-edges from a GitHub user's linked info back to the Discord user."""
     edges: list[tuple[str, float]] = []
     discord_handles_raw = [
-        h.strip()
+        cleaned
         for h in (discord_user.username, discord_user.display_name, discord_user.nick)
-        if h and h.strip()
+        if (cleaned := strip_discord_mentions(h or "").strip())
     ]
     discord_norms = {normalize_handle(h) for h in discord_handles_raw if len(normalize_handle(h)) >= 3}
     discord_lower = {h.lower() for h in discord_handles_raw}
@@ -1203,6 +1336,7 @@ def infer_contributor_identity(
                     message_id=msg.message_id,
                     entity_key=entity.entity_key,
                     url=ref.url,
+                    message_url=msg.message_url,
                     snippet=snippet,
                     modifiers=tuple(path_mods),
                 ))
@@ -1333,13 +1467,16 @@ def infer_contributor_identity(
 
         total_score = max(0.0, min(0.98, best_path + repeat_bonus + effective_back_edge - multi_author_penalty))
 
-        ev_dicts: list[dict[str, Any]] = [p.to_dict() for p in ordered_paths[:10]]
+        ev_dicts: list[dict[str, Any]] = [p.to_dict() for p in ordered_paths[:10] if abs(p.score) >= 1e-6]
         for edge_name, weight in back_edges_scored:
+            if weight <= 0.0:
+                continue
             ev_dicts.append({
                 "github_login": canonical_login,
                 "github_id": gh_id,
                 "path": [f"gh:{login_low}", edge_name, f"discord:{discord_user.discord_user_id}"],
                 "signal": edge_name,
+                "description": describe_evidence_signal(edge_name),
                 "score": round(weight, 4),
                 "depth": min(depth_limit, 4),
                 "modifiers": [],
@@ -1350,6 +1487,7 @@ def infer_contributor_identity(
                 "github_id": gh_id,
                 "path": [f"discord:{discord_user.discord_user_id}", f"repeated_entities:{len(positive_entities)}", f"gh:{login_low}"],
                 "signal": "repeated_author_pastes",
+                "description": describe_evidence_signal("repeated_author_pastes"),
                 "score": round(repeat_bonus, 4),
                 "depth": 2,
                 "modifiers": [],
@@ -1360,12 +1498,15 @@ def infer_contributor_identity(
                 "github_id": gh_id,
                 "path": [f"discord:{discord_user.discord_user_id}", f"distinct_authors:{len(distinct_non_bot_authors)}"],
                 "signal": "multi_author_poster_penalty",
+                "description": describe_evidence_signal("multi_author_poster_penalty"),
                 "score": round(-multi_author_penalty, 4),
                 "depth": 1,
                 "modifiers": ["negative_signal"],
             })
 
-        if total_score >= min_candidate_score or best_path > 0.0:
+        ev_dicts = filter_evidence_items(ev_dicts)
+        pos_weight = positive_evidence_weight(ev_dicts)
+        if pos_weight > 0.0 and total_score >= min_candidate_score:
             scored_candidates.append(CandidateScore(
                 github_login=canonical_login,
                 github_id=gh_id,

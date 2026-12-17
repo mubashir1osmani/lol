@@ -644,6 +644,7 @@ class Store:
                     (migration_name,),
                 )
             self._migrate_contributors_identity_v1()
+            self._migrate_contributors_identity_repair_v2()
             self._conn.commit()
         if path != ":memory:":
             os.chmod(path, 0o600)
@@ -693,7 +694,7 @@ class Store:
                     github_id=github_user_id,
                     mapping_source="verified_oauth",
                     confidence=1.0,
-                    evidence=[{"signal": "verified_oauth", "github_login": github_login, "github_id": github_user_id}],
+                    evidence=[{"signal": "verified_oauth", "score": 1.0, "github_login": github_login, "github_id": github_user_id}],
                     seen_at=linked_at,
                     updated_at=linked_at,
                 )
@@ -4347,7 +4348,7 @@ class Store:
                 github_id=int(gh_id) if isinstance(gh_id, int) and gh_id > 0 else None,
                 mapping_source="verified_oauth",
                 confidence=1.0,
-                evidence=[{"signal": "verified_oauth", "migrated_from": "github_links"}],
+                evidence=[{"signal": "verified_oauth", "score": 1.0, "migrated_from": "github_links"}],
                 seen_at=linked_at,
                 updated_at=linked_at,
             )
@@ -4376,13 +4377,17 @@ class Store:
                 seen_at=matched_at,
                 updated_at=matched_at,
             )
+        known_authors = self._known_discord_author_ids_locked()
+        non_user_ids = self._non_user_snowflake_ids_locked()
         for row in self._conn.execute(
-            "SELECT discord_id, inferred_github_login, evidence_json, confidence, updated_at "
+            "SELECT discord_id, inferred_github_login, evidence_json, message_links_json, confidence, updated_at "
             "FROM member_identity_notes WHERE inferred_github_login IS NOT NULL AND inferred_github_login != ''"
         ).fetchall():
             did = str(row["discord_id"] or "").strip()
             login = str(row["inferred_github_login"] or "").strip()
             if not is_discord_id(did) or not login or not _LOGIN.fullmatch(login):
+                continue
+            if did in non_user_ids or did not in known_authors:
                 continue
             existing = self._conn.execute(
                 "SELECT mapping_source FROM contributors WHERE discord_user_id = ?",
@@ -4390,12 +4395,14 @@ class Store:
             ).fetchone()
             if existing is not None and str(existing["mapping_source"] or "") in {"verified_oauth", "manual", "inferred"}:
                 continue
-            try:
-                raw_ev = json.loads(row["evidence_json"] or "[]")
-                ev = [{"signal": "member_identity_note", "detail": str(x)[:200]} for x in raw_ev[:10]] if isinstance(raw_ev, list) else []
-            except ValueError:
-                ev = []
             score = max(0.0, min(1.0, float(row["confidence"] or 0.0)))
+            ev = self._parse_member_identity_note_evidence(
+                row["evidence_json"],
+                row["message_links_json"],
+                score,
+            )
+            if score <= 0.0 or self._positive_evidence_weight(ev) <= 0.0:
+                continue
             self._conn.execute(
                 """
                 INSERT INTO contributor_candidates (
@@ -4407,6 +4414,272 @@ class Store:
                 """,
                 (did, login.lower(), login, score, json.dumps(ev), str(row["updated_at"] or now_ts)),
             )
+        self._conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+            (migration_name, now_ts),
+        )
+
+    @staticmethod
+    def _is_non_identity_evidence_item(item: object) -> bool:
+        prefixes = ("code_topic:", "code_path:", "conflicting_github_claims:", "multi_author_poster:")
+        if isinstance(item, str):
+            low = item.strip().lower()
+            return (not low) or low.startswith(prefixes)
+        if not isinstance(item, dict):
+            return True
+        sig = str(item.get("signal") or "").strip().lower()
+        if sig.startswith(prefixes) or sig in {"code_topic", "code_path", "note"}:
+            return True
+        snippet = str(item.get("snippet") or item.get("detail") or "").strip().lower()
+        if snippet.startswith(prefixes):
+            return True
+        return False
+
+    @classmethod
+    def _positive_evidence_weight(cls, items: object) -> float:
+        if not isinstance(items, (list, tuple)):
+            return 0.0
+        total = 0.0
+        for item in items:
+            if not isinstance(item, dict) or cls._is_non_identity_evidence_item(item):
+                continue
+            raw = item.get("score")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and float(raw) > 0.0:
+                total += float(raw)
+        return round(total, 4)
+
+    @classmethod
+    def _filter_evidence_rows(cls, items: object) -> list[dict]:
+        if not isinstance(items, (list, tuple)):
+            return []
+        out: list[dict] = []
+        for item in items[:30]:
+            if not isinstance(item, dict) or cls._is_non_identity_evidence_item(item):
+                continue
+            raw = item.get("score")
+            score = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 0.0
+            if abs(score) < 1e-6:
+                continue
+            out.append(item)
+        return out
+
+    @classmethod
+    def _parse_member_identity_note_evidence(
+        cls,
+        raw_evidence_json: object,
+        raw_links_json: object,
+        note_confidence: float,
+    ) -> list[dict]:
+        """Convert legacy member_identity_notes entries into positive-weight DFS evidence, dropping topic notes."""
+        try:
+            raw_ev = json.loads(str(raw_evidence_json or "[]"))
+        except ValueError:
+            raw_ev = []
+        try:
+            raw_links = json.loads(str(raw_links_json or "[]"))
+        except ValueError:
+            raw_links = []
+        links = [str(u).strip() for u in raw_links if isinstance(u, str) and str(u).strip()] if isinstance(raw_links, list) else []
+        if not isinstance(raw_ev, list):
+            return []
+
+        prefix_map: tuple[tuple[str, str, float], ...] = (
+            ("github_handle_claim:", "github_handle_claim", 0.85),
+            ("github_profile_url:", "github_profile_url", 0.75),
+            ("github_fork_url:", "github_fork_url", 0.75),
+            ("pr_ownership:", "pr_ownership", 0.72),
+            ("pr_link:", "pr_link", 0.35),
+        )
+        out: list[dict] = []
+        for idx, entry in enumerate(raw_ev[:10]):
+            if isinstance(entry, dict):
+                if cls._is_non_identity_evidence_item(entry):
+                    continue
+                raw_score = entry.get("score")
+                sc = float(raw_score) if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) else 0.0
+                if abs(sc) < 1e-6:
+                    continue
+                out.append(entry)
+                continue
+            text = str(entry or "").strip()
+            low = text.lower()
+            if not text or cls._is_non_identity_evidence_item(text):
+                continue
+            matched_signal = ""
+            matched_score = 0.0
+            for prefix, sig_name, default_weight in prefix_map:
+                if low.startswith(prefix):
+                    matched_signal = sig_name
+                    matched_score = min(default_weight, max(0.15, float(note_confidence or default_weight)))
+                    break
+            if not matched_signal or matched_score <= 0.0:
+                continue
+            msg_url = links[idx] if idx < len(links) else (links[0] if links else "")
+            out.append({
+                "signal": matched_signal,
+                "score": round(matched_score, 4),
+                "depth": 2,
+                "url": "",
+                "message_url": msg_url,
+                "snippet": text[:160],
+                "modifiers": [],
+            })
+        return out
+
+    def _non_user_snowflake_ids_locked(self) -> set[str]:
+        """Collect Discord snowflakes known to be messages, channels, threads, or guilds — never user IDs."""
+        non_users: set[str] = set()
+        queries = (
+            "SELECT channel_id, message_id, thread_id FROM review_threads",
+            "SELECT channel_id, message_id FROM review_requests",
+            "SELECT channel_id, last_message_id FROM review_cursors",
+            "SELECT message_id FROM pr_link_posters",
+            "SELECT last_message_id, last_seen_message_id FROM member_identity_notes",
+            "SELECT guild_id, channel_id FROM insights_channel_daily",
+            "SELECT guild_id, channel_id FROM insights_channels",
+            "SELECT guild_id FROM insights_daily",
+            "SELECT guild_id FROM contributor_discord_daily",
+        )
+        for sql in queries:
+            try:
+                for row in self._conn.execute(sql).fetchall():
+                    for val in row:
+                        s = str(val or "").strip()
+                        if is_discord_id(s):
+                            non_users.add(s)
+            except sqlite3.OperationalError:
+                continue
+        return non_users
+
+    def _known_discord_author_ids_locked(self) -> set[str]:
+        """Collect Discord IDs proven to belong to real Discord users/authors in the DB."""
+        known: set[str] = set()
+        queries = (
+            "SELECT discord_id FROM github_links",
+            "SELECT discord_id FROM github_discord_matches",
+            "SELECT discord_user_id FROM contributor_discord_daily",
+            "SELECT discord_id FROM pr_link_posters",
+            "SELECT discord_id FROM role_grants",
+            "SELECT discord_id FROM contributor_role_snapshots WHERE discord_id != ''",
+            (
+                "SELECT discord_user_id FROM contributors "
+                "WHERE discord_user_id IS NOT NULL AND ("
+                "mapping_source IN ('verified_oauth', 'manual') "
+                "OR discord_username != '' OR discord_display_name != '')"
+            ),
+        )
+        for sql in queries:
+            try:
+                for row in self._conn.execute(sql).fetchall():
+                    s = str(row[0] or "").strip()
+                    if is_discord_id(s):
+                        known.add(s)
+            except sqlite3.OperationalError:
+                continue
+        return known - self._non_user_snowflake_ids_locked()
+
+    def is_non_user_discord_id(self, discord_user_id: str) -> bool:
+        uid = str(discord_user_id or "").strip()
+        if not is_discord_id(uid):
+            return True
+        with self._lock:
+            return uid in self._non_user_snowflake_ids_locked()
+
+    def known_discord_author_ids(self) -> set[str]:
+        with self._lock:
+            return self._known_discord_author_ids_locked()
+
+    def _migrate_contributors_identity_repair_v2(self) -> None:
+        """One-time repair migration removing non-author IDs, topic notes, and zero-weight candidates.
+
+        Preserves all ``verified_oauth`` and ``manual`` contributor mappings unconditionally.
+        """
+        migration_name = "contributors_identity_repair_v2"
+        applied = self._conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE name = ?",
+            (migration_name,),
+        ).fetchone()
+        if applied is not None:
+            return
+
+        now_ts = iso(datetime.now(UTC))
+        non_user_ids = self._non_user_snowflake_ids_locked()
+        known_authors = self._known_discord_author_ids_locked()
+
+        # 1. Repair contributor_candidates: drop non-author IDs, topic notes, and zero-positive-weight rows.
+        cand_rows = self._conn.execute(
+            "SELECT discord_user_id, github_login_lower, score, evidence_json FROM contributor_candidates"
+        ).fetchall()
+        for row in cand_rows:
+            uid = str(row["discord_user_id"] or "").strip()
+            login_low = str(row["github_login_lower"] or "").strip().lower()
+            score = float(row["score"] or 0.0)
+            try:
+                raw_ev = json.loads(row["evidence_json"] or "[]")
+            except ValueError:
+                raw_ev = []
+            filtered_ev = self._filter_evidence_rows(raw_ev)
+            pos_weight = self._positive_evidence_weight(filtered_ev)
+            if (
+                not is_discord_id(uid)
+                or uid in non_user_ids
+                or uid not in known_authors
+                or score <= 0.0
+                or pos_weight <= 0.0
+            ):
+                self._conn.execute(
+                    "DELETE FROM contributor_candidates WHERE discord_user_id = ? AND github_login_lower = ?",
+                    (uid, login_low),
+                )
+            elif len(filtered_ev) != (len(raw_ev) if isinstance(raw_ev, list) else 0):
+                self._conn.execute(
+                    "UPDATE contributor_candidates SET evidence_json = ?, updated_at = ? "
+                    "WHERE discord_user_id = ? AND github_login_lower = ?",
+                    (json.dumps(filtered_ev), now_ts, uid, login_low),
+                )
+
+        # 2. Repair contributors: keep verified_oauth & manual unconditionally; delete non-author
+        #    inferred/unmapped rows and scrub topic/zero-weight evidence from inferred rows.
+        confirmed_match_dids: set[str] = set()
+        try:
+            for mrow in self._conn.execute("SELECT discord_id FROM github_discord_matches").fetchall():
+                d = str(mrow[0] or "").strip()
+                if is_discord_id(d):
+                    confirmed_match_dids.add(d)
+        except sqlite3.OperationalError:
+            pass
+
+        contrib_rows = self._conn.execute(
+            "SELECT contributor_key, discord_user_id, mapping_source, confidence, evidence_json "
+            "FROM contributors WHERE discord_user_id IS NOT NULL"
+        ).fetchall()
+        for row in contrib_rows:
+            src = str(row["mapping_source"] or "").strip().lower()
+            if src in {"verified_oauth", "manual"}:
+                continue
+            ckey = str(row["contributor_key"])
+            uid = str(row["discord_user_id"] or "").strip()
+            if not is_discord_id(uid) or uid in non_user_ids or uid not in known_authors:
+                self._conn.execute("DELETE FROM contributor_metrics WHERE contributor_key = ?", (ckey,))
+                self._conn.execute("DELETE FROM contributors WHERE contributor_key = ?", (ckey,))
+                continue
+            if src == "inferred":
+                try:
+                    raw_ev = json.loads(row["evidence_json"] or "[]")
+                except ValueError:
+                    raw_ev = []
+                filtered_ev = self._filter_evidence_rows(raw_ev)
+                pos_weight = self._positive_evidence_weight(filtered_ev)
+                # If an inferred row had ONLY topic/zero-weight evidence and no legacy confirmed match, clear it.
+                if pos_weight <= 0.0 and raw_ev and uid not in confirmed_match_dids:
+                    self._conn.execute("DELETE FROM contributor_metrics WHERE contributor_key = ?", (ckey,))
+                    self._conn.execute("DELETE FROM contributors WHERE contributor_key = ?", (ckey,))
+                elif len(filtered_ev) != (len(raw_ev) if isinstance(raw_ev, list) else 0) and filtered_ev:
+                    self._conn.execute(
+                        "UPDATE contributors SET evidence_json = ?, updated_at = ? WHERE contributor_key = ?",
+                        (json.dumps(filtered_ev), now_ts, ckey),
+                    )
+
         self._conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (name, applied_at) VALUES (?, ?)",
             (migration_name, now_ts),
@@ -4452,6 +4725,8 @@ class Store:
         did = str(discord_user_id).strip() if discord_user_id is not None and str(discord_user_id).strip() else None
         if did is not None and not is_discord_id(did):
             raise ValueError("Invalid Discord user ID")
+        if did is not None and did in self._non_user_snowflake_ids_locked():
+            raise ValueError("Discord ID belongs to a message, channel, thread, or guild — not a user")
         gh_login = str(github_login).strip() if github_login is not None and str(github_login).strip() else None
         if gh_login is not None and not _LOGIN.fullmatch(gh_login):
             raise ValueError("Invalid GitHub login")
@@ -4716,10 +4991,12 @@ class Store:
         """Increment a Discord user's daily message counter and upsert their Discord presence."""
         gid = str(guild_id or "").strip()
         uid = str(discord_user_id or "").strip()
-        if not is_discord_id(gid) or not is_discord_id(uid) or not _ISO_DAY.fullmatch(day):
+        if not is_discord_id(gid) or not is_discord_id(uid) or uid == gid or not _ISO_DAY.fullmatch(day):
             return
         ts = (seen_at or "").strip() or iso(datetime.now(UTC))
         with self._lock:
+            if uid in self._non_user_snowflake_ids_locked():
+                return
             self._conn.execute(
                 """
                 INSERT INTO contributor_discord_daily (guild_id, discord_user_id, day, messages)
@@ -4923,18 +5200,25 @@ class Store:
         discord_username: str = "",
         discord_display_name: str = "",
         updated_at: str = "",
-    ) -> None:
+    ) -> bool:
         uid = str(discord_user_id or "").strip()
         login = (github_login or "").strip()
         if not is_discord_id(uid) or not login or not _LOGIN.fullmatch(login):
-            return
+            return False
+        clamped_score = max(0.0, min(1.0, float(score)))
+        if clamped_score <= 0.0:
+            return False
         st = (status or "pending").strip().lower()
         if st not in {"pending", "accepted", "rejected", "superseded"}:
             st = "pending"
         gh_id = github_id if isinstance(github_id, int) and not isinstance(github_id, bool) and github_id > 0 else None
         ts = (updated_at or "").strip() or iso(datetime.now(UTC))
-        ev_list = list(evidence)[:30] if isinstance(evidence, (list, tuple)) else []
+        ev_list = self._filter_evidence_rows(evidence)
+        if self._positive_evidence_weight(ev_list) <= 0.0:
+            return False
         with self._lock:
+            if uid in self._non_user_snowflake_ids_locked():
+                return False
             self._conn.execute(
                 """
                 INSERT INTO contributor_candidates (
@@ -4961,7 +5245,7 @@ class Store:
                     login.lower(),
                     login,
                     gh_id,
-                    max(0.0, min(1.0, float(score))),
+                    clamped_score,
                     st,
                     json.dumps(ev_list),
                     str(discord_username or "").strip()[:100],
@@ -4970,6 +5254,7 @@ class Store:
                 ),
             )
             self._conn.commit()
+        return True
 
     def list_contributor_candidates(
         self,

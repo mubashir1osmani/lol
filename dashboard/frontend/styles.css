@@ -1466,7 +1466,8 @@ a:focus-visible {
   gap: 8px;
 }
 
-.evidence-signal {
+.evidence-signal,
+.evidence-description {
   font-weight: 600;
   color: var(--text-headline);
 }
@@ -1474,6 +1475,18 @@ a:focus-visible {
 .evidence-score {
   font-weight: 700;
   color: var(--accent-primary);
+}
+
+.evidence-score-neg {
+  color: var(--danger, #dc2626);
+}
+
+.evidence-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
 }
 
 .evidence-path {
