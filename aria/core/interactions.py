@@ -1,6 +1,7 @@
 """Discord slash commands for linking GitHub and showing pull requests."""
 
 import logging
+import os
 import secrets
 import threading
 from datetime import datetime, timedelta
@@ -106,7 +107,7 @@ LINKS_BACKFILL_SLASH_COMMANDS = [
 CONTRIBUTOR_SLASH_COMMANDS = [
     {
         "name": "contributor",
-        "description": "Maintainer-only contributor identity lookup, metrics, and low-confidence candidates",
+        "description": "Maintainer-only contributor lookup, candidates, refresh, and monthly Top Contributors card",
         "type": 1,
         "dm_permission": False,
         "default_member_permissions": str(_PERM_MANAGE_MESSAGES),
@@ -114,12 +115,13 @@ CONTRIBUTOR_SLASH_COMMANDS = [
             {
                 "type": 3,
                 "name": "action",
-                "description": "lookup (default), candidates (low-confidence list), or refresh (backfill + metrics)",
+                "description": "lookup (default), candidates, refresh, or card (monthly Top Contributors PNG)",
                 "required": False,
                 "choices": [
                     {"name": "Lookup contributor", "value": "lookup"},
                     {"name": "List low-confidence candidates", "value": "candidates"},
                     {"name": "Refresh backfill and metrics", "value": "refresh"},
+                    {"name": "Monthly Top Contributors card", "value": "card"},
                 ],
             },
             {
@@ -133,6 +135,28 @@ CONTRIBUTOR_SLASH_COMMANDS = [
                 "name": "max_confidence",
                 "description": "Upper score threshold for candidates (default 0.70)",
                 "required": False,
+            },
+            {
+                "type": 3,
+                "name": "month",
+                "description": "UTC month YYYY-MM for card (defaults to current UTC month)",
+                "required": False,
+            },
+            {
+                "type": 4,
+                "name": "n",
+                "description": "Number of contributors on the card (1-12, default 8)",
+                "required": False,
+            },
+            {
+                "type": 3,
+                "name": "size",
+                "description": "Card aspect ratio: portrait (1080x1350, default) or story (1080x1920)",
+                "required": False,
+                "choices": [
+                    {"name": "Portrait (1080x1350)", "value": "portrait"},
+                    {"name": "Story (1080x1920)", "value": "story"},
+                ],
             },
         ],
     },
@@ -578,6 +602,12 @@ def _contributor_command(
     payload: dict,
     application_id: str,
 ) -> dict:
+    from aria.engagement.card import (
+        DEFAULT_CARD_LIMIT,
+        parse_card_limit,
+        parse_card_month,
+        parse_card_size,
+    )
     from aria.engagement.contributors import (
         format_contributor_lookup,
         format_low_confidence_candidates,
@@ -586,9 +616,25 @@ def _contributor_command(
     action = "lookup"
     query = ""
     max_conf = config.contributor_infer_threshold
-    for opt in (payload.get("data") or {}).get("options") or ():
+    month_raw: str | None = None
+    limit_raw: object = None
+    size_raw: str | None = None
+
+    raw_options = list((payload.get("data") or {}).get("options") or ())
+    # Support both flat options (action="card", month=...) and Discord subcommand shape (type=1, name="card").
+    flat_options: list[dict] = []
+    for opt in raw_options:
         if not isinstance(opt, dict):
             continue
+        if opt.get("type") == 1 and isinstance(opt.get("name"), str):
+            action = opt["name"].strip().lower()
+            for sub in opt.get("options") or ():
+                if isinstance(sub, dict):
+                    flat_options.append(sub)
+        else:
+            flat_options.append(opt)
+
+    for opt in flat_options:
         opt_name = opt.get("name")
         opt_val = opt.get("value")
         if opt_name == "action" and isinstance(opt_val, str) and opt_val.strip():
@@ -597,6 +643,32 @@ def _contributor_command(
             query = opt_val.strip()
         elif opt_name == "max_confidence" and isinstance(opt_val, (int, float)) and not isinstance(opt_val, bool):
             max_conf = max(0.0, min(1.0, float(opt_val)))
+        elif opt_name == "month" and isinstance(opt_val, str):
+            month_raw = opt_val.strip()
+        elif opt_name == "n" and not isinstance(opt_val, bool):
+            limit_raw = opt_val
+        elif opt_name == "size" and isinstance(opt_val, str):
+            size_raw = opt_val.strip()
+
+    if action == "card":
+        effective_month = month_raw or (query if query else None)
+        try:
+            month_str, _start, _end, _label = parse_card_month(effective_month)
+            limit_val = parse_card_limit(limit_raw, default=DEFAULT_CARD_LIMIT)
+            size_name, _dims = parse_card_size(size_raw)
+        except ValueError as err:
+            return _ephemeral(f"Invalid card option: {err}")
+        token = payload.get("token")
+        if not isinstance(token, str) or not token:
+            return _ephemeral("couldn't open that reply. try /contributor action:card again.")
+        threading.Thread(
+            target=_finish_contributor_card,
+            args=(config, store, token, application_id),
+            kwargs={"month": month_str, "limit": limit_val, "size": size_name},
+            name="contributor-card",
+            daemon=True,
+        ).start()
+        return {"type": 5, "data": {"flags": _EPHEMERAL}}
 
     if action == "candidates":
         return _ephemeral(format_low_confidence_candidates(store, max_score=max_conf))
@@ -614,9 +686,66 @@ def _contributor_command(
     if not query:
         return _ephemeral(
             "Provide `query` (Discord ID, @mention, Discord username, or GitHub login), "
-            "or run `/contributor action:candidates` to list low-confidence candidates."
+            "run `/contributor action:candidates`, or run `/contributor action:card [month:YYYY-MM]`."
         )
     return _ephemeral(format_contributor_lookup(store, config.github_repository, query))
+
+
+def _finish_contributor_card(
+    config: Config,
+    store: Store,
+    interaction_token: str,
+    application_id: str,
+    *,
+    month: str,
+    limit: int = 8,
+    size: str = "portrait",
+) -> None:
+    from aria.engagement.card import generate_monthly_contributors_card
+    from aria.pr_review.reviews import discord_safe, redact_secrets
+
+    files: list[tuple[str, bytes, str]] | None = None
+    try:
+        data, png_bytes, filename = generate_monthly_contributors_card(
+            store,
+            repository=config.github_repository,
+            month=month,
+            limit=limit,
+            size=size,
+            openai_api_key=os.environ.get("OPENAI_API_KEY"),
+            image_model=config.contributor_card_image_model,
+            cache_dir=config.contributor_card_cache_dir,
+            role_names=config.role_names,
+        )
+        if data.contributors:
+            raw_content = (
+                f"LiteLLM Top Contributors · {data.month_label} "
+                f"(top {len(data.contributors)}, {data.total_merged_prs} merged PRs across "
+                f"{data.total_contributors} contributors)"
+            )
+        else:
+            raw_content = (
+                f"LiteLLM Top Contributors · {data.month_label} "
+                "(no merged human PRs recorded for this month)"
+            )
+        content = discord_safe(redact_secrets(raw_content))
+        files = [(filename, png_bytes, "image/png")]
+    except Exception:
+        logging.exception("/contributor card failed for month=%s", month)
+        content = "couldn't render the monthly contributor card right now. check logs and try again."
+    try:
+        edit_original_interaction(
+            application_id,
+            interaction_token,
+            {
+                "content": content,
+                "flags": _EPHEMERAL,
+                "allowed_mentions": {"parse": []},
+            },
+            files=files,
+        )
+    except Exception:
+        logging.exception("Could not send the /contributor card follow-up")
 
 
 def _finish_contributor_refresh(
