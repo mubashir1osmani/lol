@@ -16,6 +16,7 @@ from aria.engagement.backfill import backfill_merged_pulls
 from aria.core.config import get_config, is_discord_id, load_dotenv
 from aria.core.gateway import start_gateway, stop_gateway
 from aria.core.interactions import (
+    CONTRIBUTOR_SLASH_COMMANDS,
     LINKS_BACKFILL_SLASH_COMMANDS,
     MERGED_SLASH_COMMANDS,
     PR_BOARD_SLASH_COMMANDS,
@@ -302,6 +303,8 @@ def start_contributor_roles(config):
         commands.extend(MERGED_SLASH_COMMANDS)
     if (config.contributor_roles_enabled or config.merged_weekly_enabled) and config.discord_guild_id:
         commands.extend(LINKS_BACKFILL_SLASH_COMMANDS)
+    if config.discord_guild_id:
+        commands.extend(CONTRIBUTOR_SLASH_COMMANDS)
     if config.pr_board_enabled and config.discord_guild_id:
         commands.extend(PR_BOARD_SLASH_COMMANDS)
     # When discord.py is installed, gateway.py syncs guild commands via CommandTree on
@@ -475,6 +478,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
     next_kb_refresh = 0.0
     next_kg_refresh = 0.0
     next_e2e_sweep = 0.0
+    next_contributor_metrics_refresh = time.monotonic() + 300.0
     boot_backfill_started = False
     boot_weekly_repost_started = False
     grants_rehydrated = False
@@ -606,6 +610,14 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
                 sync_pr_board(config, store)
             except Exception:
                 logging.exception("Contributor PR board sync failed")
+        if store is not None and time.monotonic() >= next_contributor_metrics_refresh:
+            next_contributor_metrics_refresh = time.monotonic() + float(config.contributor_metrics_refresh_seconds)
+            try:
+                from aria.engagement.contributors import refresh_contributor_metrics
+
+                refresh_contributor_metrics(config, store)
+            except Exception:
+                logging.exception("Contributor metrics refresh failed")
         if e2e_active:
             if time.monotonic() >= next_e2e_sweep:
                 next_e2e_sweep = time.monotonic() + float(config.e2e_sweep_interval_seconds)

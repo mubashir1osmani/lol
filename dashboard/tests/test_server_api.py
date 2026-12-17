@@ -986,6 +986,116 @@ class DashboardServerApiTests(unittest.TestCase):
         self.assertFalse(no_db_resp.json()["available"])
         self.assertIn("WORKER_API_URL", no_db_resp.json()["detail"])
 
+    def test_contributors_endpoint_auth_sqlite_worker_and_filters(self) -> None:
+        from aria.core.config import Config
+        from aria.core.internal_api import start_internal_api_server, stop_internal_api_server
+
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        store.upsert_contributor_identity(
+            discord_user_id="8101",
+            discord_username="alice",
+            discord_display_name="Alice",
+            github_login="alice-gh",
+            github_id=81010,
+            mapping_source="verified_oauth",
+            confidence=1.0,
+        )
+        store.upsert_contributor_metrics(
+            "gh:81010",
+            "BerriAI/litellm",
+            {"merged_prs": 8, "contributions_30d": 3, "activity_tier": "core"},
+        )
+        store.upsert_contributor_identity(
+            discord_user_id=None,
+            github_login="gh-only-contrib",
+            github_id=81020,
+            mapping_source="github_only",
+            confidence=1.0,
+        )
+        store.upsert_contributor_metrics(
+            "gh:81020",
+            "BerriAI/litellm",
+            {"merged_prs": 2, "contributions_30d": 0, "activity_tier": "dormant"},
+        )
+        store.upsert_contributor_candidate(
+            discord_user_id="8103",
+            github_login="maybe-contrib",
+            score=0.51,
+            discord_username="charlie",
+        )
+
+        # 1) Local SQLite mode + auth + validation
+        sqlite_app = create_app(
+            env={"DASHBOARD_PASSWORD": "test-pass"},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            store_factory=lambda: store,
+        )
+        sqlite_client = TestClient(sqlite_app)
+        basic = {"Authorization": "Basic " + base64.b64encode(b":test-pass").decode("ascii")}
+
+        unauth = sqlite_client.get("/api/contributors", headers={"X-Requested-With": "ElmDashboard"})
+        self.assertEqual(unauth.status_code, 401)
+
+        bad_tier = sqlite_client.get("/api/contributors?tier=bogus", headers=basic)
+        self.assertEqual(bad_tier.status_code, 400)
+
+        resp = sqlite_client.get("/api/contributors?tier=core&sort=merged_prs&order=desc", headers=basic)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["available"])
+        self.assertEqual(body["summary"]["total"], 2)
+        self.assertEqual(body["summary"]["low_confidence_candidates"], 1)
+        self.assertEqual(len(body["contributors"]), 1)
+        self.assertEqual(body["contributors"][0]["github_login"], "alice-gh")
+        self.assertEqual(len(body["candidates"]), 1)
+        self.assertEqual(body["candidates"][0]["github_login"], "maybe-contrib")
+
+        # 2) Worker internal API mode
+        worker_token = "worker-contrib-secret-999"
+        cfg = Config(
+            "discord-tok",
+            "111",
+            "222",
+            discord_guild_id="999",
+            internal_api_token=worker_token,
+            internal_api_port=0,
+        )
+        srv = start_internal_api_server(cfg, store=store, host="127.0.0.1", port=0, prefer_aiohttp=False)
+        self.addCleanup(stop_internal_api_server, srv)
+
+        worker_app = create_app(
+            env={
+                "DASHBOARD_PASSWORD": "test-pass",
+                "WORKER_API_URL": f"http://127.0.0.1:{srv.port}",
+                "INTERNAL_API_TOKEN": worker_token,
+            },
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+        )
+        worker_resp = TestClient(worker_app).get("/api/contributors", headers=basic)
+        self.assertEqual(worker_resp.status_code, 200)
+        self.assertNotIn(worker_token, worker_resp.text)
+        worker_body = worker_resp.json()
+        self.assertTrue(worker_body["available"])
+        self.assertEqual(len(worker_body["contributors"]), 2)
+
+        # 3) Worker restarting returns 503 with Retry-After
+        restarting_worker = WorkerApiClient(
+            WorkerApiSettings("http://lol-worker:10000", worker_token),
+            opener=lambda _req, timeout=8.0: (_ for _ in ()).throw(ConnectionRefusedError(111, "refused")),
+        )
+        restarting_app = create_app(
+            env={"DASHBOARD_PASSWORD": "test-pass"},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            worker_client_factory=lambda: restarting_worker,
+        )
+        restarting_resp = TestClient(restarting_app).get("/api/contributors", headers=basic)
+        self.assertEqual(restarting_resp.status_code, 503)
+        self.assertEqual(restarting_resp.json(), {"status": "worker_restarting", "retry_after": 10})
+
 
 if __name__ == "__main__":
     unittest.main()

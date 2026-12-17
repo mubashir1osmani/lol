@@ -28,6 +28,12 @@ from dashboard.server.lens_client import (
     load_lens_settings,
     resolve_date_range,
 )
+from dashboard.server.contributors import (
+    load_contributors_from_store,
+    load_contributors_from_worker,
+    parse_contributors_query,
+    unavailable_contributors,
+)
 from dashboard.server.insights import (
     guild_id_from_env,
     load_insights_from_store,
@@ -224,6 +230,47 @@ def create_app(
             guild_id=gid,
             default_members_intent=members_intent_from_env(env_map),
             now=_todo_now(),
+        )
+
+    def _load_contributors(params: Mapping[str, Any]) -> dict[str, Any]:
+        repo = repository_from_env(_current_env())
+        worker, worker_config_error = _resolve_worker_client()
+        if worker_config_error is not None:
+            return unavailable_contributors(repo, worker_config_error)
+        if worker is not None:
+            try:
+                return load_contributors_from_worker(
+                    worker,
+                    repo,
+                    view=params["view"],
+                    tier=params["tier"],
+                    source=params["source"],
+                    q=params["q"],
+                    sort=params["sort"],
+                    order=params["order"],
+                    limit=params["limit"],
+                )
+            except WorkerRestartingError:
+                raise
+            except WorkerApiError as err:
+                log.warning("Dashboard Contributors worker API request failed: %s", err)
+                return unavailable_contributors(repo, f"Worker API unavailable: {err}")
+        store = _open_store()
+        if store is None:
+            return unavailable_contributors(
+                repo,
+                "No contributor database found. Set WORKER_API_URL + INTERNAL_API_TOKEN or DASHBOARD_DB_PATH.",
+            )
+        return load_contributors_from_store(
+            store,
+            repo,
+            view=params["view"],
+            tier=params["tier"],
+            source=params["source"],
+            q=params["q"],
+            sort=params["sort"],
+            order=params["order"],
+            limit=params["limit"],
         )
 
     def _require_password_configured(request: Request) -> JSONResponse | HTMLResponse | None:
@@ -441,6 +488,47 @@ def create_app(
             payload = await asyncio.to_thread(_load_insights, parsed_days)
         except WorkerRestartingError as err:
             log.info("Dashboard Insights worker API restarting (%s)", err.reason_code)
+            return _worker_restarting_response(err)
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        return _add_security_headers(JSONResponse(payload), is_api=True)
+
+    @app.get("/api/contributors")
+    async def get_contributors(
+        request: Request,
+        view: str | None = Query(default=None),
+        tier: str | None = Query(default=None),
+        source: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        sort: str | None = Query(default=None),
+        order: str | None = Query(default=None),
+        limit: str | None = Query(default=None),
+    ) -> Any:
+        unauthorized = _require_auth(request)
+        if unauthorized is not None:
+            return unauthorized
+        try:
+            params = parse_contributors_query(
+                view=view,
+                tier=tier,
+                source=source,
+                q=q,
+                sort=sort,
+                order=order,
+                limit=limit,
+            )
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        try:
+            payload = await asyncio.to_thread(_load_contributors, params)
+        except WorkerRestartingError as err:
+            log.info("Dashboard Contributors worker API restarting (%s)", err.reason_code)
             return _worker_restarting_response(err)
         except ValueError as err:
             return _add_security_headers(

@@ -1,0 +1,1143 @@
+"""Contributor identity persistence, metrics refresh, and read surfaces (Part 1: Discord -> GitHub).
+
+Coordinates:
+- Incremental DFS identity inference when a Discord user posts a GitHub URL.
+- One-off backfill over Aria's stored history (``pr_link_posters``,
+  ``github_links``, ``github_discord_matches``, ``member_identity_notes``).
+- Periodic metrics refresh combining local SQLite activity (merged PRs,
+  co-authored PRs, Aria-reviewed PRs, earned roles, Discord messages/active days)
+  with a single read-only GitHub GraphQL metrics query per mapped login.
+- Read-only snapshots for the maintainer ``/contributor`` slash command and the
+  dashboard Contributors tab.
+
+Safety invariants:
+- Never DMs users and never posts public Discord notifications.
+- All GitHub lookups stay strictly read-only and rate-limit aware.
+- Verified OAuth and manual mappings are never downgraded by inference.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import logging
+import re
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+from aria.core.api import TransientAPIError, github_graphql, github_rate_limit_status
+from aria.core.config import Config, is_discord_id
+from aria.core.insights import hash_member_id, target_guild_id
+from aria.core.schedule import UTC, iso, parse_time
+from aria.core.store import Store
+from aria.engagement.identity_graph import (
+    CachedGitHubEvidenceResolver,
+    DEFAULT_ACCEPT_THRESHOLD,
+    DEFAULT_MIN_CANDIDATE_SCORE,
+    DiscordUserNode,
+    InferenceResult,
+    MessageNode,
+    has_github_signal,
+    infer_contributor_identity,
+)
+from aria.pr_review.reviews import discord_safe, redact_secrets
+
+log = logging.getLogger(__name__)
+
+VALID_ACTIVITY_TIERS = frozenset({"core", "active", "new", "dormant"})
+VALID_MAPPING_SOURCES = frozenset({"verified_oauth", "manual", "inferred", "github_only", "unmapped"})
+VALID_SORT_FIELDS = frozenset({
+    "merged_prs",
+    "contributions_30d",
+    "last_contribution",
+    "confidence",
+    "tier",
+    "discord_name",
+    "github_login",
+    "discord_messages_30d",
+})
+_TIER_RANK = {"core": 4, "active": 3, "new": 2, "dormant": 1}
+_SAFE_LOGIN_RE = re.compile(r"^[A-Za-z0-9-]+$")
+_MIN_GRAPHQL_REMAINING = 100
+_METRICS_REFRESH_LOCK = threading.Lock()
+_INCREMENTAL_INFER_LOCK = threading.Lock()
+_INFLIGHT_DISCORD_USERS: set[str] = set()
+
+_CONTRIBUTOR_METRICS_QUERY = """
+query ContributorMetrics(
+  $login: String!,
+  $qMerged: String!,
+  $qOpen: String!,
+  $qClosedUnmerged: String!,
+  $qIssues: String!,
+  $qReviewed: String!,
+  $qCommented: String!,
+  $qRecent30: String!,
+  $qRecent90: String!,
+  $qAnyFirst: String!,
+  $qAnyLast: String!
+) {
+  user(login: $login) {
+    databaseId
+    login
+  }
+  merged: search(query: $qMerged, type: ISSUE, first: 1) { issueCount }
+  open: search(query: $qOpen, type: ISSUE, first: 1) { issueCount }
+  closedUnmerged: search(query: $qClosedUnmerged, type: ISSUE, first: 1) { issueCount }
+  issuesOpened: search(query: $qIssues, type: ISSUE, first: 1) { issueCount }
+  reviewed: search(query: $qReviewed, type: ISSUE, first: 1) { issueCount }
+  commented: search(query: $qCommented, type: ISSUE, first: 1) { issueCount }
+  recent30: search(query: $qRecent30, type: ISSUE, first: 1) { issueCount }
+  recent90: search(query: $qRecent90, type: ISSUE, first: 1) { issueCount }
+  firstContrib: search(query: $qAnyFirst, type: ISSUE, first: 1) {
+    nodes {
+      ... on PullRequest { createdAt mergedAt }
+      ... on Issue { createdAt }
+    }
+  }
+  lastContrib: search(query: $qAnyLast, type: ISSUE, first: 1) {
+    nodes {
+      ... on PullRequest { createdAt updatedAt mergedAt }
+      ... on Issue { createdAt updatedAt }
+    }
+  }
+}
+"""
+
+
+def _safe_text(raw: object, *, limit: int = 160) -> str:
+    text = discord_safe(redact_secrets(str(raw or "")))
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > limit:
+        return text[: limit - 3].rstrip() + "..."
+    return text
+
+
+def derive_activity_tier(
+    *,
+    merged_prs: int = 0,
+    open_prs: int = 0,
+    closed_unmerged_prs: int = 0,
+    issues_opened: int = 0,
+    reviews_comments: int = 0,
+    contributions_30d: int = 0,
+    contributions_90d: int = 0,
+    discord_active_days_30d: int = 0,
+    first_contribution_at: str = "",
+    first_seen: str = "",
+    last_seen: str = "",
+    now: datetime | None = None,
+) -> str:
+    """Derive contributor activity tier (``core``, ``active``, ``new``, or ``dormant``).
+
+    Rules (evaluated top-down):
+    1. ``core``: >=10 lifetime merged PRs, OR (>=5 merged PRs and >=3 contributions
+       in 90d), OR (>=3 merged PRs and >=5 contributions in 30d).
+    2. ``dormant``: prior GitHub contributions exist (>0), but 0 contributions in
+       90d, 0 open PRs, and 0 Discord active days in 30d.
+    3. ``new``: <=2 total lifetime authored PRs/issues and first observed activity
+       (contribution or Discord first_seen) is within the last 30 days.
+    4. ``active``: >=1 GitHub contribution in 90d, OR >=1 open PR, OR >=2 Discord
+       active days in 30d.
+    5. Fallback: ``dormant`` if last_seen is older than 90d, else ``new``.
+    """
+    moment = now or datetime.now(UTC)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    else:
+        moment = moment.astimezone(UTC)
+
+    if (
+        merged_prs >= 10
+        or (merged_prs >= 5 and contributions_90d >= 3)
+        or (merged_prs >= 3 and contributions_30d >= 5)
+    ):
+        return "core"
+
+    total_gh = merged_prs + closed_unmerged_prs + issues_opened + reviews_comments
+    if total_gh > 0 and contributions_90d == 0 and open_prs == 0 and discord_active_days_30d == 0:
+        return "dormant"
+
+    anchor_raw = first_contribution_at or first_seen
+    is_recent_first = False
+    if anchor_raw:
+        try:
+            anchor_dt = parse_time(anchor_raw)
+            is_recent_first = (moment - anchor_dt) <= timedelta(days=30)
+        except Exception:
+            is_recent_first = False
+
+    if (merged_prs + open_prs + issues_opened) <= 2 and is_recent_first:
+        return "new"
+
+    if contributions_90d >= 1 or open_prs >= 1 or discord_active_days_30d >= 2:
+        return "active"
+
+    if last_seen:
+        try:
+            if (moment - parse_time(last_seen)) > timedelta(days=90):
+                return "dormant"
+        except Exception:
+            pass
+    return "new"
+
+
+def _stored_messages_for_discord_user(
+    store: Store,
+    repository: str,
+    discord_user_id: str,
+) -> list[MessageNode]:
+    """Build MessageNode list from Aria's locally stored ``pr_link_posters`` history."""
+    rows = store.pr_link_posters_for_discord(repository, discord_user_id)
+    messages: list[MessageNode] = []
+    seen_mids: set[str] = set()
+    for row in rows:
+        mid = str(row.get("message_id") or "").strip()
+        if not mid or mid in seen_mids:
+            continue
+        seen_mids.add(mid)
+        text = str(row.get("message_text") or "").strip()
+        pr_num = row.get("pr_number")
+        if repository and isinstance(pr_num, int) and pr_num > 0 and f"/pull/{pr_num}" not in text:
+            text = f"{text} https://github.com/{repository}/pull/{pr_num}".strip()
+        messages.append(MessageNode(
+            message_id=mid,
+            content=text,
+            timestamp=str(row.get("ts") or ""),
+            is_reply=False,
+        ))
+    return messages
+
+
+def infer_and_persist_for_discord_user(
+    config: Config,
+    store: Store,
+    discord_user: DiscordUserNode,
+    messages: list[MessageNode],
+    *,
+    resolver: Any = None,
+    org_members: set[str] | frozenset[str] = frozenset(),
+    allow_network: bool = True,
+    now: datetime | None = None,
+) -> InferenceResult | None:
+    """Run DFS identity inference for one Discord user and persist accepted/candidate mappings.
+
+    Never overwrites or downgrades an existing ``verified_oauth`` or ``manual`` mapping.
+    """
+    uid = discord_user.discord_user_id
+    if not is_discord_id(uid):
+        return None
+    moment = now or datetime.now(UTC)
+    now_iso = iso(moment)
+
+    existing = store.get_contributor_by_discord(uid)
+    if existing is not None and existing.get("mapping_source") in {"verified_oauth", "manual"}:
+        # Refresh username/display_name & last_seen only; never downgrade verified/manual.
+        store.upsert_contributor_identity(
+            discord_user_id=uid,
+            discord_username=discord_user.username,
+            discord_display_name=discord_user.display_name or discord_user.nick,
+            mapping_source="unmapped",
+            seen_at=now_iso,
+            updated_at=now_iso,
+        )
+        return None
+
+    # Merge incoming messages with stored history for this user (deduped by message_id).
+    combined_by_id: dict[str, MessageNode] = {}
+    for stored_msg in _stored_messages_for_discord_user(store, config.github_repository, uid):
+        combined_by_id[stored_msg.message_id] = stored_msg
+    for msg in messages:
+        if msg.message_id:
+            combined_by_id[msg.message_id] = msg
+    all_messages = list(combined_by_id.values())
+    if not all_messages:
+        return None
+
+    ev_resolver = resolver or CachedGitHubEvidenceResolver(
+        store=store,
+        github_token=config.effective_github_token,
+        tracked_repository=config.github_repository,
+        allow_network=allow_network,
+    )
+    threshold = float(getattr(config, "contributor_infer_threshold", DEFAULT_ACCEPT_THRESHOLD) or DEFAULT_ACCEPT_THRESHOLD)
+
+    result = infer_contributor_identity(
+        discord_user,
+        all_messages,
+        resolver=ev_resolver,
+        tracked_repository=config.github_repository,
+        maintainer_logins=config.maintainer_logins,
+        org_members=org_members,
+        accept_threshold=threshold,
+        min_candidate_score=DEFAULT_MIN_CANDIDATE_SCORE,
+    )
+
+    display_name = discord_user.display_name or discord_user.nick
+    if result.accepted_login:
+        store.upsert_contributor_identity(
+            discord_user_id=uid,
+            discord_username=discord_user.username,
+            discord_display_name=display_name,
+            github_login=result.accepted_login,
+            github_id=result.accepted_github_id,
+            mapping_source="inferred",
+            confidence=result.accepted_score,
+            evidence=list(result.accepted_evidence),
+            seen_at=now_iso,
+            updated_at=now_iso,
+        )
+    else:
+        store.upsert_contributor_identity(
+            discord_user_id=uid,
+            discord_username=discord_user.username,
+            discord_display_name=display_name,
+            mapping_source="unmapped",
+            seen_at=now_iso,
+            updated_at=now_iso,
+        )
+
+    # Persist all non-trivial candidates (including unaccepted/low-confidence ones for maintainer review).
+    accepted_low = (result.accepted_login or "").lower()
+    for cand in result.candidates:
+        cand_status = "accepted" if accepted_low and cand.github_login.lower() == accepted_low else "pending"
+        store.upsert_contributor_candidate(
+            discord_user_id=uid,
+            github_login=cand.github_login,
+            github_id=cand.github_id,
+            score=cand.score,
+            status=cand_status,
+            evidence=list(cand.evidence),
+            discord_username=discord_user.username,
+            discord_display_name=display_name,
+            updated_at=now_iso,
+        )
+
+    return result
+
+
+def process_discord_message_for_identity(
+    config: Config,
+    store: Store | None,
+    *,
+    guild_id: str,
+    discord_user_id: str,
+    username: str = "",
+    display_name: str = "",
+    nick: str = "",
+    message_id: str,
+    channel_id: str = "",
+    content: str = "",
+    embeds: list[dict[str, Any]] | None = None,
+    is_reply: bool = False,
+    created_at: datetime | None = None,
+    background: bool = True,
+    resolver: Any = None,
+    allow_network: bool = True,
+) -> bool:
+    """Record Discord daily activity and trigger incremental DFS inference if a GitHub signal is present."""
+    if store is None or not is_discord_id(discord_user_id) or not is_discord_id(guild_id):
+        return False
+    moment = created_at or datetime.now(UTC)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    else:
+        moment = moment.astimezone(UTC)
+
+    safe_username = _safe_text(username, limit=100)
+    safe_display = _safe_text(display_name or nick, limit=100)
+    store.record_contributor_discord_activity(
+        guild_id,
+        discord_user_id,
+        day=moment.date().isoformat(),
+        username=safe_username,
+        display_name=safe_display,
+        seen_at=iso(moment),
+    )
+
+    if not has_github_signal(content, embeds):
+        return False
+
+    user_node = DiscordUserNode(
+        discord_user_id=discord_user_id,
+        username=safe_username,
+        display_name=safe_display,
+        nick=_safe_text(nick, limit=100),
+    )
+    msg_node = MessageNode(
+        message_id=str(message_id),
+        content=content or "",
+        channel_id=str(channel_id or ""),
+        timestamp=iso(moment),
+        is_reply=bool(is_reply),
+        embeds=tuple(dict(e) for e in (embeds or ()) if isinstance(e, dict)),
+    )
+
+    def _run() -> None:
+        try:
+            infer_and_persist_for_discord_user(
+                config,
+                store,
+                user_node,
+                [msg_node],
+                resolver=resolver,
+                allow_network=allow_network,
+                now=moment,
+            )
+        except Exception:
+            log.warning("Incremental contributor inference failed for discord_id=%s", discord_user_id, exc_info=True)
+        finally:
+            with _INCREMENTAL_INFER_LOCK:
+                _INFLIGHT_DISCORD_USERS.discard(discord_user_id)
+
+    with _INCREMENTAL_INFER_LOCK:
+        if discord_user_id in _INFLIGHT_DISCORD_USERS:
+            return False
+        _INFLIGHT_DISCORD_USERS.add(discord_user_id)
+
+    if background:
+        threading.Thread(
+            target=_run,
+            name=f"contrib-infer-{discord_user_id}",
+            daemon=True,
+        ).start()
+    else:
+        _run()
+    return True
+
+
+def backfill_contributors_from_history(
+    config: Config,
+    store: Store,
+    *,
+    resolver: Any = None,
+    allow_network: bool = True,
+    max_users: int = 500,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """One-off backfill of contributor identities from stored DB history and config map."""
+    moment = now or datetime.now(UTC)
+    now_iso = iso(moment)
+
+    # 1. Seed any manual config.github_discord_map entries (never overrides verified_oauth).
+    manual_synced = 0
+    for login, did in (config.github_discord_map or {}).items():
+        if is_discord_id(did) and _SAFE_LOGIN_RE.fullmatch(login or ""):
+            store.upsert_contributor_identity(
+                discord_user_id=did,
+                github_login=login,
+                mapping_source="manual",
+                confidence=1.0,
+                evidence=[{"signal": "manual_config_map", "source": "GITHUB_DISCORD_MAP"}],
+                seen_at=now_iso,
+                updated_at=now_iso,
+            )
+            manual_synced += 1
+
+    # 2. Group stored pr_link_posters messages by discord_id and run DFS inference.
+    rows = store.all_pr_link_posters(config.github_repository)
+    by_user: dict[str, list[MessageNode]] = {}
+    for row in rows:
+        did = str(row.get("discord_id") or "").strip()
+        if not is_discord_id(did):
+            continue
+        mid = str(row.get("message_id") or "").strip()
+        text = str(row.get("message_text") or "").strip()
+        pr_num = row.get("pr_number")
+        if config.github_repository and isinstance(pr_num, int) and pr_num > 0 and f"/pull/{pr_num}" not in text:
+            text = f"{text} https://github.com/{config.github_repository}/pull/{pr_num}".strip()
+        by_user.setdefault(did, []).append(MessageNode(
+            message_id=mid,
+            content=text,
+            timestamp=str(row.get("ts") or ""),
+        ))
+
+    ev_resolver = resolver or CachedGitHubEvidenceResolver(
+        store=store,
+        github_token=config.effective_github_token,
+        tracked_repository=config.github_repository,
+        allow_network=allow_network,
+    )
+
+    scanned = 0
+    inferred_accepted = 0
+    candidates_found = 0
+    for did, msgs in list(by_user.items())[: max(1, int(max_users))]:
+        existing = store.get_contributor_by_discord(did)
+        if existing is not None and existing.get("mapping_source") in {"verified_oauth", "manual"}:
+            continue
+        user_node = DiscordUserNode(
+            discord_user_id=did,
+            username=str(existing.get("discord_username") or "") if existing else "",
+            display_name=str(existing.get("discord_display_name") or "") if existing else "",
+        )
+        res = infer_and_persist_for_discord_user(
+            config,
+            store,
+            user_node,
+            msgs,
+            resolver=ev_resolver,
+            allow_network=allow_network,
+            now=moment,
+        )
+        scanned += 1
+        if res is not None:
+            if res.accepted_login:
+                inferred_accepted += 1
+            candidates_found += len(res.candidates)
+
+    return {
+        "manual_synced": manual_synced,
+        "users_scanned": scanned,
+        "inferred_accepted": inferred_accepted,
+        "candidates_recorded": candidates_found,
+    }
+
+
+def fetch_github_contributor_metrics(
+    repository: str,
+    github_login: str,
+    token: str | None,
+    *,
+    now: datetime | None = None,
+    graphql_fn=None,
+) -> dict[str, Any]:
+    """Fetch read-only contributor metrics on ``repository`` via one GitHub GraphQL query."""
+    clean = (github_login or "").strip()
+    if not _SAFE_LOGIN_RE.fullmatch(clean):
+        raise ValueError("Invalid GitHub login")
+    moment = now or datetime.now(UTC)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    else:
+        moment = moment.astimezone(UTC)
+
+    since_30 = (moment - timedelta(days=30)).date().isoformat()
+    since_90 = (moment - timedelta(days=90)).date().isoformat()
+    variables = {
+        "login": clean,
+        "qMerged": f"repo:{repository} is:pr is:merged author:{clean}",
+        "qOpen": f"repo:{repository} is:pr is:open author:{clean}",
+        "qClosedUnmerged": f"repo:{repository} is:pr is:closed is:unmerged author:{clean}",
+        "qIssues": f"repo:{repository} is:issue author:{clean}",
+        "qReviewed": f"repo:{repository} is:pr reviewed-by:{clean}",
+        "qCommented": f"repo:{repository} commenter:{clean}",
+        "qRecent30": f"repo:{repository} involves:{clean} updated:>={since_30}",
+        "qRecent90": f"repo:{repository} involves:{clean} updated:>={since_90}",
+        "qAnyFirst": f"repo:{repository} author:{clean} sort:created-asc",
+        "qAnyLast": f"repo:{repository} author:{clean} sort:updated-desc",
+    }
+    call_graphql = graphql_fn or github_graphql
+    payload = call_graphql(token, _CONTRIBUTOR_METRICS_QUERY, variables)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        raise TransientAPIError("GitHub GraphQL contributor metrics query returned no data")
+
+    def _count(key: str) -> int:
+        section = data.get(key)
+        if isinstance(section, dict) and isinstance(section.get("issueCount"), int):
+            return max(0, int(section["issueCount"]))
+        return 0
+
+    def _node_ts(key: str, *, prefer_latest: bool) -> str:
+        section = data.get(key)
+        nodes = section.get("nodes") if isinstance(section, dict) else None
+        if not isinstance(nodes, list) or not nodes or not isinstance(nodes[0], dict):
+            return ""
+        node = nodes[0]
+        if prefer_latest:
+            for field in ("mergedAt", "updatedAt", "createdAt"):
+                val = str(node.get(field) or "").strip()
+                if val:
+                    return val
+        else:
+            for field in ("createdAt", "mergedAt"):
+                val = str(node.get(field) or "").strip()
+                if val:
+                    return val
+        return ""
+
+    user_obj = data.get("user") if isinstance(data.get("user"), dict) else {}
+    raw_id = user_obj.get("databaseId")
+    github_id = int(raw_id) if isinstance(raw_id, int) and raw_id > 0 else None
+
+    return {
+        "github_id": github_id,
+        "github_login": str(user_obj.get("login") or clean),
+        "merged_prs": _count("merged"),
+        "open_prs": _count("open"),
+        "closed_unmerged_prs": _count("closedUnmerged"),
+        "issues_opened": _count("issuesOpened"),
+        "reviews_comments": _count("reviewed") + _count("commented"),
+        "contributions_30d": _count("recent30"),
+        "contributions_90d": _count("recent90"),
+        "first_contribution_at": _node_ts("firstContrib", prefer_latest=False),
+        "last_contribution_at": _node_ts("lastContrib", prefer_latest=True),
+    }
+
+
+def refresh_single_contributor_metrics(
+    config: Config,
+    store: Store,
+    contributor: dict[str, Any],
+    *,
+    now: datetime | None = None,
+    allow_github: bool = True,
+    github_metrics_fetcher: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute and persist ``contributor_metrics`` for one contributor row."""
+    moment = now or datetime.now(UTC)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    else:
+        moment = moment.astimezone(UTC)
+    now_iso = iso(moment)
+    repo = config.github_repository
+    ckey = str(contributor["contributor_key"])
+    did = contributor.get("discord_user_id")
+    gh_login = contributor.get("github_login")
+    gh_id = contributor.get("github_id")
+
+    # Local merged PRs from SQLite.
+    local_pulls: list[dict[str, Any]] = []
+    if isinstance(gh_id, int) and gh_id > 0:
+        local_pulls = store.pulls_for_author(repo, gh_id)
+    elif gh_login:
+        local_pulls = store.pulls_for_author_login(repo, gh_login)
+
+    local_merged = len(local_pulls)
+    cached_count = store.get_author_merged_count(repo, gh_login) if gh_login else None
+    if cached_count is not None:
+        local_merged = max(local_merged, int(cached_count.get("total_count") or 0))
+
+    cutoff_30 = moment - timedelta(days=30)
+    cutoff_90 = moment - timedelta(days=90)
+    local_30 = 0
+    local_90 = 0
+    pull_timestamps: list[str] = []
+    for p in local_pulls:
+        ts_str = str(p.get("merged_at") or "").strip()
+        if ts_str:
+            pull_timestamps.append(ts_str)
+            try:
+                dt = parse_time(ts_str)
+                if dt >= cutoff_90:
+                    local_90 += 1
+                    if dt >= cutoff_30:
+                        local_30 += 1
+            except Exception:
+                pass
+
+    remote: dict[str, Any] = {}
+    if allow_github and gh_login and (github_metrics_fetcher is not None or config.effective_github_token):
+        rem_left, _ = github_rate_limit_status()
+        if rem_left is None or rem_left >= _MIN_GRAPHQL_REMAINING:
+            fetcher = github_metrics_fetcher or fetch_github_contributor_metrics
+            try:
+                remote = fetcher(repo, gh_login, config.effective_github_token, now=moment)
+            except (TransientAPIError, RuntimeError, ValueError) as err:
+                log.debug("GitHub metrics fetch skipped for %s: %s", gh_login, err)
+                remote = {}
+
+    # Backfill stable numeric github_id if remote resolved it and we didn't have it yet.
+    resolved_gh_id = remote.get("github_id") if isinstance(remote.get("github_id"), int) else None
+    if resolved_gh_id and resolved_gh_id > 0 and gh_id is None and gh_login:
+        updated = store.upsert_contributor_identity(
+            discord_user_id=did,
+            discord_username=str(contributor.get("discord_username") or ""),
+            discord_display_name=str(contributor.get("discord_display_name") or ""),
+            github_login=gh_login,
+            github_id=resolved_gh_id,
+            mapping_source=str(contributor.get("mapping_source") or "inferred"),
+            confidence=float(contributor.get("confidence") or 0.0),
+            evidence=list(contributor.get("evidence") or []),
+            seen_at=str(contributor.get("last_seen") or now_iso),
+            updated_at=now_iso,
+        )
+        ckey = str(updated["contributor_key"])
+        gh_id = resolved_gh_id
+
+    merged_prs = max(local_merged, int(remote.get("merged_prs") or 0))
+    open_prs = max(0, int(remote.get("open_prs") or 0))
+    closed_unmerged_prs = max(0, int(remote.get("closed_unmerged_prs") or 0))
+    issues_opened = max(0, int(remote.get("issues_opened") or 0))
+    reviews_comments = max(0, int(remote.get("reviews_comments") or 0))
+    contributions_30d = max(local_30, int(remote.get("contributions_30d") or 0))
+    contributions_90d = max(local_90, contributions_30d, int(remote.get("contributions_90d") or 0))
+
+    first_candidates = [t for t in (*pull_timestamps, str(remote.get("first_contribution_at") or "")) if t]
+    last_candidates = [t for t in (*pull_timestamps, str(remote.get("last_contribution_at") or "")) if t]
+    first_contrib = min(first_candidates) if first_candidates else ""
+    last_contrib = max(last_candidates) if last_candidates else ""
+
+    # Discord 30d/90d messages & active days (daily log + insights_active_members).
+    gid = target_guild_id(config)
+    end_day = moment.date().isoformat()
+    start_30 = (moment.date() - timedelta(days=29)).isoformat()
+    start_90 = (moment.date() - timedelta(days=89)).isoformat()
+    m_hash = hash_member_id(gid, did) if did else ""
+    dc_stats = (
+        store.contributor_discord_activity_stats(
+            did,
+            guild_id=gid,
+            start_day_30d=start_30,
+            start_day_90d=start_90,
+            end_day=end_day,
+            member_hash=m_hash,
+        )
+        if did
+        else {
+            "discord_messages_30d": 0,
+            "discord_messages_90d": 0,
+            "discord_active_days_30d": 0,
+            "discord_active_days_90d": 0,
+        }
+    )
+
+    aria_reviewed = store.aria_reviewed_pr_count(
+        repo,
+        github_user_id=gh_id,
+        github_login=gh_login,
+        discord_user_id=did,
+    )
+    coauthored = store.coauthored_pr_count(
+        repo,
+        github_user_id=gh_id,
+        github_login=gh_login,
+    )
+    earned_roles = store.earned_roles_for_contributor(
+        repo,
+        discord_user_id=did,
+        github_login=gh_login,
+    )
+    denom = merged_prs + closed_unmerged_prs
+    merge_rate = round(merged_prs / float(denom), 3) if denom > 0 else 0.0
+
+    tier = derive_activity_tier(
+        merged_prs=merged_prs,
+        open_prs=open_prs,
+        closed_unmerged_prs=closed_unmerged_prs,
+        issues_opened=issues_opened,
+        reviews_comments=reviews_comments,
+        contributions_30d=contributions_30d,
+        contributions_90d=contributions_90d,
+        discord_active_days_30d=dc_stats["discord_active_days_30d"],
+        first_contribution_at=first_contrib,
+        first_seen=str(contributor.get("first_seen") or ""),
+        last_seen=str(contributor.get("last_seen") or ""),
+        now=moment,
+    )
+
+    return store.upsert_contributor_metrics(
+        ckey,
+        repo,
+        {
+            "merged_prs": merged_prs,
+            "open_prs": open_prs,
+            "closed_unmerged_prs": closed_unmerged_prs,
+            "issues_opened": issues_opened,
+            "reviews_comments": reviews_comments,
+            "first_contribution_at": first_contrib,
+            "last_contribution_at": last_contrib,
+            "contributions_30d": contributions_30d,
+            "contributions_90d": contributions_90d,
+            "discord_messages_30d": dc_stats["discord_messages_30d"],
+            "discord_messages_90d": dc_stats["discord_messages_90d"],
+            "discord_active_days_30d": dc_stats["discord_active_days_30d"],
+            "discord_active_days_90d": dc_stats["discord_active_days_90d"],
+            "aria_reviewed_prs": aria_reviewed,
+            "coauthored_prs": coauthored,
+            "merge_rate": merge_rate,
+            "earned_roles": earned_roles,
+            "activity_tier": tier,
+            "refreshed_at": now_iso,
+        },
+    )
+
+
+def refresh_contributor_metrics(
+    config: Config,
+    store: Store | None,
+    *,
+    max_contributors: int = 200,
+    allow_github: bool = True,
+    github_metrics_fetcher: Callable[..., dict[str, Any]] | None = None,
+    now: datetime | None = None,
+    deadline_seconds: float = 120.0,
+) -> dict[str, int]:
+    """Refresh stored metrics for contributors (bounded per tick and rate-limit aware)."""
+    if store is None:
+        return {"refreshed": 0, "skipped": 0}
+    if not _METRICS_REFRESH_LOCK.acquire(blocking=False):
+        return {"refreshed": 0, "skipped": 0}
+    t_start = time.monotonic()
+    deadline = t_start + max(1.0, float(deadline_seconds))
+    refreshed = 0
+    skipped = 0
+    try:
+        rows = store.list_contributors(repository=config.github_repository, limit=max_contributors)
+        for row in rows:
+            if time.monotonic() >= deadline:
+                skipped += 1
+                continue
+            try:
+                refresh_single_contributor_metrics(
+                    config,
+                    store,
+                    row,
+                    now=now,
+                    allow_github=allow_github,
+                    github_metrics_fetcher=github_metrics_fetcher,
+                )
+                refreshed += 1
+            except Exception:
+                skipped += 1
+                log.warning(
+                    "Contributor metrics refresh failed for %s",
+                    row.get("contributor_key"),
+                    exc_info=True,
+                )
+        return {"refreshed": refreshed, "skipped": skipped}
+    finally:
+        _METRICS_REFRESH_LOCK.release()
+
+
+def _default_metrics(repository: str) -> dict[str, Any]:
+    return {
+        "repository": repository.lower(),
+        "merged_prs": 0,
+        "open_prs": 0,
+        "closed_unmerged_prs": 0,
+        "issues_opened": 0,
+        "reviews_comments": 0,
+        "first_contribution_at": "",
+        "last_contribution_at": "",
+        "contributions_30d": 0,
+        "contributions_90d": 0,
+        "discord_messages_30d": 0,
+        "discord_messages_90d": 0,
+        "discord_active_days_30d": 0,
+        "discord_active_days_90d": 0,
+        "aria_reviewed_prs": 0,
+        "coauthored_prs": 0,
+        "merge_rate": 0.0,
+        "earned_roles": [],
+        "activity_tier": "new",
+        "refreshed_at": "",
+    }
+
+
+def _sanitize_evidence_list(raw_list: object) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not isinstance(raw_list, list):
+        return out
+    for item in raw_list[:20]:
+        if isinstance(item, dict):
+            path_vals = item.get("path")
+            clean_path = [
+                _safe_text(p, limit=80)
+                for p in (path_vals if isinstance(path_vals, list) else [])
+                if _safe_text(p, limit=80)
+            ]
+            mods_vals = item.get("modifiers")
+            clean_mods = [
+                _safe_text(m, limit=40)
+                for m in (mods_vals if isinstance(mods_vals, list) else [])
+                if _safe_text(m, limit=40)
+            ]
+            out.append({
+                "signal": _safe_text(item.get("signal") or "evidence", limit=60),
+                "score": round(float(item.get("score") or 0.0), 4),
+                "depth": int(item.get("depth") or 0),
+                "path": clean_path,
+                "url": _safe_text(item.get("url") or "", limit=180),
+                "snippet": _safe_text(item.get("snippet") or item.get("detail") or "", limit=160),
+                "modifiers": clean_mods,
+            })
+        elif isinstance(item, str) and item.strip():
+            out.append({
+                "signal": "note",
+                "score": 0.0,
+                "depth": 0,
+                "path": [],
+                "url": "",
+                "snippet": _safe_text(item, limit=160),
+                "modifiers": [],
+            })
+    return out
+
+
+def build_contributors_snapshot(
+    store: Store,
+    *,
+    repository: str = "BerriAI/litellm",
+    view: str = "all",
+    tier: str = "",
+    source: str = "",
+    query: str = "",
+    sort_by: str = "merged_prs",
+    order: str = "desc",
+    limit: int = 500,
+) -> dict[str, Any]:
+    """Assemble the sanitized Contributors payload for the internal API and dashboard tab."""
+    repo = (repository or "BerriAI/litellm").strip()
+    view_clean = (view or "all").strip().lower()
+    if view_clean not in {"all", "mapped", "candidates"}:
+        raise ValueError("view must be one of: all, mapped, candidates")
+    tier_clean = (tier or "").strip().lower()
+    if tier_clean and tier_clean not in VALID_ACTIVITY_TIERS:
+        raise ValueError("tier must be one of: core, active, new, dormant")
+    source_clean = (source or "").strip().lower()
+    if source_clean and source_clean not in VALID_MAPPING_SOURCES:
+        raise ValueError("source must be one of: verified_oauth, manual, inferred, github_only, unmapped")
+    sort_clean = (sort_by or "merged_prs").strip().lower()
+    if sort_clean not in VALID_SORT_FIELDS:
+        raise ValueError(f"sort must be one of: {', '.join(sorted(VALID_SORT_FIELDS))}")
+    order_clean = (order or "desc").strip().lower()
+    if order_clean not in {"asc", "desc"}:
+        raise ValueError("order must be asc or desc")
+    needle = (query or "").strip().lower()
+    bounded = max(1, min(int(limit), 1000))
+
+    raw_rows = store.list_contributors(repository=repo, limit=2000)
+    raw_candidates = store.list_contributor_candidates(status="pending", limit=500)
+
+    by_tier = {"core": 0, "active": 0, "new": 0, "dormant": 0}
+    by_source = {
+        "verified_oauth": 0,
+        "manual": 0,
+        "inferred": 0,
+        "github_only": 0,
+        "unmapped": 0,
+    }
+    mapped_count = 0
+    active_30d_count = 0
+
+    normalized_rows: list[dict[str, Any]] = []
+    for row in raw_rows:
+        m = row.get("metrics") or _default_metrics(repo)
+        src = str(row.get("mapping_source") or "unmapped")
+        if src in by_source:
+            by_source[src] += 1
+        gh_login = row.get("github_login")
+        if gh_login:
+            mapped_count += 1
+        t_val = str(m.get("activity_tier") or "new")
+        if t_val in by_tier:
+            by_tier[t_val] += 1
+        if int(m.get("contributions_30d") or 0) > 0 or int(m.get("discord_active_days_30d") or 0) > 0:
+            active_30d_count += 1
+
+        discord_username = _safe_text(row.get("discord_username") or "", limit=80)
+        discord_display_name = _safe_text(row.get("discord_display_name") or "", limit=80)
+        safe_login = _safe_text(gh_login or "", limit=80) if gh_login else None
+        item = {
+            "contributor_key": str(row["contributor_key"]),
+            "discord_user_id": row.get("discord_user_id"),
+            "discord_username": discord_username,
+            "discord_display_name": discord_display_name,
+            "github_login": safe_login,
+            "github_id": row.get("github_id"),
+            "github_url": f"https://github.com/{safe_login}" if safe_login else "",
+            "mapping_source": src,
+            "confidence": round(float(row.get("confidence") or 0.0), 4),
+            "evidence": _sanitize_evidence_list(row.get("evidence")),
+            "first_seen": str(row.get("first_seen") or ""),
+            "last_seen": str(row.get("last_seen") or ""),
+            "updated_at": str(row.get("updated_at") or ""),
+            "metrics": {
+                "merged_prs": int(m.get("merged_prs") or 0),
+                "open_prs": int(m.get("open_prs") or 0),
+                "closed_unmerged_prs": int(m.get("closed_unmerged_prs") or 0),
+                "issues_opened": int(m.get("issues_opened") or 0),
+                "reviews_comments": int(m.get("reviews_comments") or 0),
+                "first_contribution_at": str(m.get("first_contribution_at") or ""),
+                "last_contribution_at": str(m.get("last_contribution_at") or ""),
+                "contributions_30d": int(m.get("contributions_30d") or 0),
+                "contributions_90d": int(m.get("contributions_90d") or 0),
+                "discord_messages_30d": int(m.get("discord_messages_30d") or 0),
+                "discord_messages_90d": int(m.get("discord_messages_90d") or 0),
+                "discord_active_days_30d": int(m.get("discord_active_days_30d") or 0),
+                "discord_active_days_90d": int(m.get("discord_active_days_90d") or 0),
+                "aria_reviewed_prs": int(m.get("aria_reviewed_prs") or 0),
+                "coauthored_prs": int(m.get("coauthored_prs") or 0),
+                "merge_rate": round(float(m.get("merge_rate") or 0.0), 3),
+                "earned_roles": list(m.get("earned_roles") or []),
+                "activity_tier": t_val,
+                "refreshed_at": str(m.get("refreshed_at") or ""),
+            },
+        }
+        normalized_rows.append(item)
+
+    filtered: list[dict[str, Any]] = []
+    for item in normalized_rows:
+        if view_clean == "mapped" and not item["github_login"]:
+            continue
+        if tier_clean and item["metrics"]["activity_tier"] != tier_clean:
+            continue
+        if source_clean and item["mapping_source"] != source_clean:
+            continue
+        if needle:
+            haystack = " ".join([
+                str(item.get("discord_user_id") or ""),
+                item["discord_username"],
+                item["discord_display_name"],
+                str(item.get("github_login") or ""),
+                item["mapping_source"],
+                item["metrics"]["activity_tier"],
+            ]).lower()
+            if needle not in haystack:
+                continue
+        filtered.append(item)
+
+    def _sort_key(item: dict[str, Any]) -> Any:
+        m = item["metrics"]
+        if sort_clean == "merged_prs":
+            return (m["merged_prs"], m["contributions_30d"], item["confidence"])
+        if sort_clean == "contributions_30d":
+            return (m["contributions_30d"], m["discord_messages_30d"], m["merged_prs"])
+        if sort_clean == "discord_messages_30d":
+            return (m["discord_messages_30d"], m["discord_active_days_30d"], m["merged_prs"])
+        if sort_clean == "last_contribution":
+            return (m["last_contribution_at"], item["last_seen"])
+        if sort_clean == "confidence":
+            return (item["confidence"], m["merged_prs"])
+        if sort_clean == "tier":
+            return (_TIER_RANK.get(m["activity_tier"], 0), m["merged_prs"])
+        if sort_clean == "discord_name":
+            return (item["discord_display_name"] or item["discord_username"] or str(item.get("discord_user_id") or "")).lower()
+        if sort_clean == "github_login":
+            return (item["github_login"] or "").lower()
+        return m["merged_prs"]
+
+    filtered.sort(key=_sort_key, reverse=(order_clean == "desc"))
+
+    candidates_out: list[dict[str, Any]] = []
+    for cand in raw_candidates:
+        c_login = _safe_text(cand.get("github_login") or "", limit=80)
+        c_uname = _safe_text(cand.get("discord_username") or "", limit=80)
+        c_dname = _safe_text(cand.get("discord_display_name") or "", limit=80)
+        if needle:
+            c_hay = f"{cand.get('discord_user_id', '')} {c_uname} {c_dname} {c_login}".lower()
+            if needle not in c_hay:
+                continue
+        candidates_out.append({
+            "discord_user_id": str(cand["discord_user_id"]),
+            "discord_username": c_uname,
+            "discord_display_name": c_dname,
+            "github_login": c_login,
+            "github_id": cand.get("github_id"),
+            "github_url": f"https://github.com/{c_login}" if c_login else "",
+            "score": round(float(cand.get("score") or 0.0), 4),
+            "status": str(cand.get("status") or "pending"),
+            "evidence": _sanitize_evidence_list(cand.get("evidence")),
+            "updated_at": str(cand.get("updated_at") or ""),
+        })
+
+    return {
+        "available": True,
+        "repository": repo,
+        "detail": "",
+        "summary": {
+            "total": len(normalized_rows),
+            "mapped": mapped_count,
+            "active_30d": active_30d_count,
+            "low_confidence_candidates": len(raw_candidates),
+            "by_tier": by_tier,
+            "by_source": by_source,
+        },
+        "contributors": filtered[:bounded],
+        "candidates": candidates_out[:bounded],
+    }
+
+
+def format_contributor_lookup(
+    store: Store,
+    repository: str,
+    query: str,
+) -> str:
+    """Format an ephemeral maintainer-only ``/contributor lookup`` summary."""
+    cleaned = _safe_text(query, limit=80)
+    if not cleaned:
+        return "Provide a Discord user ID, @mention, Discord username, or GitHub login."
+    row = store.lookup_contributor(query)
+    if row is None:
+        # Check if there are pending candidates for that Discord ID.
+        did_match = re.fullmatch(r"(?:<@!?)?([1-9][0-9]{0,19})>?", (query or "").strip())
+        if did_match:
+            cands = store.list_contributor_candidates(discord_user_id=did_match.group(1), limit=5)
+            if cands:
+                lines = [f"**No accepted mapping for Discord `{did_match.group(1)}`** — pending candidates:"]
+                for c in cands:
+                    lines.append(
+                        f"- `{_safe_text(c['github_login'], limit=40)}` (score={c['score']:.2f}, status={c['status']})"
+                    )
+                return "\n".join(lines)
+        return f"No contributor record found for `{cleaned}`."
+
+    metrics = store.get_contributor_metrics(row["contributor_key"], repository) or _default_metrics(repository)
+    dc_label = _safe_text(
+        row["discord_display_name"] or row["discord_username"] or (row["discord_user_id"] or "GitHub-only"),
+        limit=60,
+    )
+    gh_label = (
+        f"`{_safe_text(row['github_login'], limit=40)}`"
+        + (f" (id `{row['github_id']}`)" if row.get("github_id") else "")
+        if row.get("github_login")
+        else "_unmapped_"
+    )
+    lines = [
+        f"**Contributor:** {dc_label}" + (f" (`{row['discord_user_id']}`)" if row.get("discord_user_id") else ""),
+        f"- **GitHub:** {gh_label}",
+        f"- **Mapping:** `{row['mapping_source']}` (confidence **{row['confidence']:.2f}**)",
+        f"- **Tier:** `{metrics['activity_tier']}` | **Merged PRs:** {metrics['merged_prs']} | **Open:** {metrics['open_prs']} | **Closed unmerged:** {metrics['closed_unmerged_prs']} | **Merge rate:** {metrics['merge_rate'] * 100:.0f}%",
+        f"- **Issues / Reviews+Comments:** {metrics['issues_opened']} issues, {metrics['reviews_comments']} reviews/comments",
+        f"- **GitHub activity:** {metrics['contributions_30d']} (30d) / {metrics['contributions_90d']} (90d) | **Aria reviewed:** {metrics['aria_reviewed_prs']} PRs",
+        f"- **Discord activity:** {metrics['discord_messages_30d']} msgs ({metrics['discord_active_days_30d']}d) in 30d / {metrics['discord_messages_90d']} msgs ({metrics['discord_active_days_90d']}d) in 90d",
+    ]
+    if metrics["first_contribution_at"] or metrics["last_contribution_at"]:
+        lines.append(
+            f"- **First / Last contribution:** {metrics['first_contribution_at'][:10] or '-'} / {metrics['last_contribution_at'][:10] or '-'}"
+        )
+
+    evidence = _sanitize_evidence_list(row.get("evidence"))
+    if evidence:
+        lines.append("**Evidence:**")
+        for ev in evidence[:5]:
+            detail = f" — {ev['snippet'][:80]}" if ev["snippet"] else (f" ({ev['url']})" if ev["url"] else "")
+            lines.append(f"- `{ev['signal']}` ({ev['score']:+.2f}){detail}")
+
+    if row.get("discord_user_id"):
+        pending = store.list_contributor_candidates(
+            discord_user_id=row["discord_user_id"],
+            status="pending",
+            limit=5,
+        )
+        if pending:
+            lines.append("**Other pending candidates:**")
+            for c in pending[:3]:
+                lines.append(f"- `{_safe_text(c['github_login'], limit=40)}` (score={c['score']:.2f})")
+
+    return "\n".join(lines)[:1950]
+
+
+def format_low_confidence_candidates(
+    store: Store,
+    *,
+    max_score: float = DEFAULT_ACCEPT_THRESHOLD,
+    limit: int = 15,
+) -> str:
+    """Format an ephemeral maintainer-only list of low-confidence candidates."""
+    cands = store.list_contributor_candidates(status="pending", max_score=max_score, limit=limit)
+    if not cands:
+        return f"No pending low-confidence candidates (score <= {max_score:.2f})."
+    lines = [f"**Pending low-confidence candidates (score <= {max_score:.2f}):**"]
+    for c in cands:
+        who = _safe_text(c["discord_display_name"] or c["discord_username"] or c["discord_user_id"], limit=40)
+        login = _safe_text(c["github_login"], limit=40)
+        ev = _sanitize_evidence_list(c.get("evidence"))
+        top_sig = ev[0]["signal"] if ev else "inferred"
+        lines.append(f"- `{c['discord_user_id']}` ({who}) -> `{login}` | score **{c['score']:.2f}** (`{top_sig}`)")
+    return "\n".join(lines)[:1950]
