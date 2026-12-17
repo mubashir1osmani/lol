@@ -372,6 +372,7 @@ class WorkerApiClient:
         view: str = "all",
         tier: str = "",
         source: str = "",
+        link: str = "",
         q: str = "",
         sort: str = "merged_prs",
         order: str = "desc",
@@ -391,9 +392,34 @@ class WorkerApiClient:
             params.append(f"tier={quote(tier, safe='')}")
         if source:
             params.append(f"source={quote(source, safe='')}")
+        if link:
+            params.append(f"link={quote(link, safe='')}")
         if q:
             params.append(f"q={quote(q, safe='')}")
         payload = self._request_json("GET", f"/internal/contributors?{'&'.join(params)}")
         if not isinstance(payload.get("contributors"), list) or not isinstance(payload.get("summary"), Mapping):
             raise WorkerApiError("Worker API returned a malformed contributors payload.")
+        return payload
+
+    def fetch_contributor_prs(
+        self,
+        repository: str,
+        contributor_key: str,
+        *,
+        limit: int = 10,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        repo = (repository or "").strip()
+        ckey = (contributor_key or "").strip()
+        if not _REPO_RE.fullmatch(repo) or not ckey:
+            raise ValueError("Invalid repository or contributor key")
+        params = [
+            f"repo={quote(repo, safe='')}",
+            f"key={quote(ckey, safe='')}",
+            f"limit={int(limit)}",
+            f"offset={max(0, int(offset))}",
+        ]
+        payload = self._request_json("GET", f"/internal/contributors/prs?{'&'.join(params)}")
+        if not isinstance(payload.get("prs"), list):
+            raise WorkerApiError("Worker API returned a malformed contributor PRs payload.")
         return payload

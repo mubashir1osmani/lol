@@ -1103,6 +1103,123 @@ class DashboardServerApiTests(unittest.TestCase):
         self.assertEqual(restarting_resp.status_code, 503)
         self.assertEqual(restarting_resp.json(), {"status": "worker_restarting", "retry_after": 10})
 
+    def test_contributor_prs_endpoint_auth_sqlite_worker_and_link_filter(self) -> None:
+        from aria.core.internal_api import dispatch_internal_request
+        from aria.core.store import Store
+
+        db_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(db_dir.cleanup)
+        db_path = Path(db_dir.name) / "contributor_prs_api.db"
+        store = Store(str(db_path))
+        store.upsert_contributor_identity(
+            discord_user_id="1038142549266808930",
+            discord_username="dc_user",
+            discord_display_name="DC User",
+            github_login="dc-mapped",
+            github_id=76001,
+            mapping_source="verified_oauth",
+            confidence=1.0,
+            evidence=[{"signal": "verified_oauth", "score": 1.0}],
+        )
+        store.upsert_contributor_identity(
+            discord_user_id=None,
+            github_login="gh-only-dev",
+            github_id=76002,
+            mapping_source="github_only",
+            confidence=1.0,
+        )
+        for i in range(1, 5):
+            store.upsert_contributor_pr(
+                repository="BerriAI/litellm",
+                pr_number=800 + i,
+                contributor_key="gh:76002",
+                role="coauthor" if i == 2 else "author",
+                title=f"Fix #{i}",
+                state="merged",
+                created_at=f"2026-03-0{i}T00:00:00+00:00",
+                merged_at=f"2026-03-0{i}T06:00:00+00:00",
+                url=f"https://github.com/BerriAI/litellm/pull/{800 + i}",
+            )
+        store.close()
+
+        basic = {"Authorization": "Basic " + base64.b64encode(b":test-pass").decode("ascii")}
+        sqlite_app = create_app(
+            env={"DASHBOARD_PASSWORD": "test-pass", "DASHBOARD_DB_PATH": str(db_path)},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+        )
+        client = TestClient(sqlite_app)
+
+        # Auth required
+        unauth = client.get("/api/contributors/prs?key=gh:76002", headers={"X-Requested-With": "ElmDashboard"})
+        self.assertEqual(unauth.status_code, 401)
+
+        # Link filter works on /api/contributors
+        gh_only_resp = client.get("/api/contributors?link=github_only", headers=basic)
+        self.assertEqual(gh_only_resp.status_code, 200)
+        self.assertEqual([c["github_login"] for c in gh_only_resp.json()["contributors"]], ["gh-only-dev"])
+
+        dc_resp = client.get("/api/contributors?link=discord_mapped", headers=basic)
+        self.assertEqual(dc_resp.status_code, 200)
+        self.assertEqual([c["github_login"] for c in dc_resp.json()["contributors"]], ["dc-mapped"])
+
+        # Paginated /api/contributors/prs
+        p1 = client.get("/api/contributors/prs?key=gh:76002&limit=2&offset=0", headers=basic)
+        self.assertEqual(p1.status_code, 200)
+        b1 = p1.json()
+        self.assertEqual(b1["total"], 4)
+        self.assertTrue(b1["has_more"])
+        self.assertEqual([p["pr_number"] for p in b1["prs"]], [804, 803])
+
+        p2 = client.get("/api/contributors/prs?key=gh:76002&limit=2&offset=2", headers=basic)
+        self.assertEqual(p2.status_code, 200)
+        b2 = p2.json()
+        self.assertFalse(b2["has_more"])
+        self.assertEqual([p["pr_number"] for p in b2["prs"]], [802, 801])
+        self.assertEqual(b2["prs"][0]["role"], "coauthor")
+
+        # Worker API proxy mode for /api/contributors/prs
+        from urllib.parse import urlsplit
+        worker_store = Store(str(db_path))
+        self.addCleanup(worker_store.close)
+        worker_token = "internal-secret-token"
+
+        class _FakeResp:
+            def __init__(self, status: int, data: bytes) -> None:
+                self.status = status
+                self._data = data
+            def read(self, _n: int = -1) -> bytes:
+                return self._data
+            def __enter__(self):
+                return self
+            def __exit__(self, *_a):
+                return False
+
+        def fake_opener(req, timeout=8.0):
+            parts = urlsplit(req.full_url)
+            target = parts.path + (f"?{parts.query}" if parts.query else "")
+            status, payload = dispatch_internal_request(
+                worker_store,
+                "BerriAI/litellm",
+                worker_token,
+                method=req.get_method(),
+                target=target,
+                authorization=req.get_header("Authorization"),
+            )
+            return _FakeResp(status, json.dumps(payload).encode("utf-8"))
+
+        worker = WorkerApiClient(WorkerApiSettings("http://lol-worker:10000", worker_token), opener=fake_opener)
+        worker_app = create_app(
+            env={"DASHBOARD_PASSWORD": "test-pass"},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            worker_client_factory=lambda: worker,
+        )
+        w_resp = TestClient(worker_app).get("/api/contributors/prs?key=gh:76002&limit=2&offset=0", headers=basic)
+        self.assertEqual(w_resp.status_code, 200)
+        self.assertEqual(w_resp.json()["total"], 4)
+        self.assertEqual([p["pr_number"] for p in w_resp.json()["prs"]], [804, 803])
+
 
 if __name__ == "__main__":
     unittest.main()

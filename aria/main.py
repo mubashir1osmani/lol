@@ -480,6 +480,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
     next_e2e_sweep = 0.0
     next_contributor_metrics_refresh = 0.0
     boot_backfill_started = False
+    github_crawl_started = False
     boot_weekly_repost_started = False
     grants_rehydrated = False
     while not stop_event.is_set():
@@ -610,6 +611,16 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
                 sync_pr_board(config, store)
             except Exception:
                 logging.exception("Contributor PR board sync failed")
+        if store is not None and not github_crawl_started and config.effective_github_token:
+            github_crawl_started = True
+            from aria.engagement.github_crawl import run_github_crawl_background_loop
+
+            threading.Thread(
+                target=run_github_crawl_background_loop,
+                args=(config, store, stop_event),
+                name="contributor-github-crawl",
+                daemon=True,
+            ).start()
         if store is not None and time.monotonic() >= next_contributor_metrics_refresh:
             next_contributor_metrics_refresh = time.monotonic() + float(config.contributor_metrics_refresh_seconds)
             try:

@@ -16,6 +16,7 @@ from aria.engagement.contributors import (
     VALID_ACTIVITY_TIERS,
     VALID_MAPPING_SOURCES,
     VALID_SORT_FIELDS,
+    build_contributor_prs_payload,
     build_contributors_snapshot,
 )
 from aria.engagement.identity_graph import (
@@ -61,6 +62,7 @@ def parse_contributors_query(
     view: str | None = None,
     tier: str | None = None,
     source: str | None = None,
+    link: str | None = None,
     q: str | None = None,
     sort: str | None = None,
     order: str | None = None,
@@ -74,8 +76,13 @@ def parse_contributors_query(
     if t and t not in VALID_ACTIVITY_TIERS:
         raise ValueError("tier must be one of: core, active, new, dormant")
     s = (source or "").strip().lower()
-    if s and s not in VALID_MAPPING_SOURCES:
-        raise ValueError("source must be one of: verified_oauth, manual, inferred, github_only, unmapped")
+    if s and s not in VALID_MAPPING_SOURCES and s != "discord_mapped":
+        raise ValueError("source must be one of: verified_oauth, manual, inferred, github_only, unmapped, discord_mapped")
+    lnk = (link or "").strip().lower()
+    if lnk and lnk not in {"all", "discord_mapped", "github_only"}:
+        raise ValueError("link must be one of: all, discord_mapped, github_only")
+    if lnk == "all":
+        lnk = ""
     srt = (sort or "merged_prs").strip().lower()
     if srt not in VALID_SORT_FIELDS:
         raise ValueError(f"sort must be one of: {', '.join(sorted(VALID_SORT_FIELDS))}")
@@ -96,11 +103,45 @@ def parse_contributors_query(
         "view": v,
         "tier": t,
         "source": s,
+        "link": lnk,
         "q": (q or "").strip()[:100],
         "sort": srt,
         "order": ord_dir,
         "limit": lim,
     }
+
+
+def parse_contributor_prs_query(
+    *,
+    key: str | None = None,
+    limit: str | int | None = None,
+    offset: str | int | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize query parameters for ``GET /api/contributors/prs``."""
+    ckey = (key or "").strip()
+    if not ckey or len(ckey) > 120:
+        raise ValueError("key query parameter is required")
+    lim = 10
+    if limit is not None and str(limit).strip():
+        if isinstance(limit, bool):
+            raise ValueError("limit must be an integer between 1 and 100")
+        try:
+            lim = int(limit)
+        except (TypeError, ValueError) as err:
+            raise ValueError("limit must be an integer between 1 and 100") from err
+        if not 1 <= lim <= 100:
+            raise ValueError("limit must be an integer between 1 and 100")
+    off = 0
+    if offset is not None and str(offset).strip():
+        if isinstance(offset, bool):
+            raise ValueError("offset must be a non-negative integer")
+        try:
+            off = int(offset)
+        except (TypeError, ValueError) as err:
+            raise ValueError("offset must be a non-negative integer") from err
+        if off < 0:
+            raise ValueError("offset must be a non-negative integer")
+    return {"key": ckey, "limit": lim, "offset": off}
 
 
 def unavailable_contributors(repository: str, detail: str) -> dict[str, Any]:
@@ -112,6 +153,8 @@ def unavailable_contributors(repository: str, detail: str) -> dict[str, Any]:
         "summary": {
             "total": 0,
             "mapped": 0,
+            "discord_mapped": 0,
+            "github_only": 0,
             "active_30d": 0,
             "low_confidence_candidates": 0,
             "by_tier": {k: 0 for k in _TIERS},
@@ -188,6 +231,8 @@ def normalize_contributors_payload(
     summary = {
         "total": _nonneg_int(raw_summary.get("total")),
         "mapped": _nonneg_int(raw_summary.get("mapped")),
+        "discord_mapped": _nonneg_int(raw_summary.get("discord_mapped")),
+        "github_only": _nonneg_int(raw_summary.get("github_only")),
         "active_30d": _nonneg_int(raw_summary.get("active_30d")),
         "low_confidence_candidates": _nonneg_int(raw_summary.get("low_confidence_candidates")),
         "by_tier": {k: _nonneg_int(raw_by_tier.get(k)) for k in _TIERS},
@@ -238,6 +283,7 @@ def normalize_contributors_payload(
                 "mapping_source": src,
                 "confidence": conf_val,
                 "evidence": clean_ev,
+                "is_maintainer_or_staff": bool(entry.get("is_maintainer_or_staff", False)),
                 "first_seen": _clean_text(entry.get("first_seen") or "", limit=40),
                 "last_seen": _clean_text(entry.get("last_seen") or "", limit=40),
                 "updated_at": _clean_text(entry.get("updated_at") or "", limit=40),
@@ -311,6 +357,7 @@ def load_contributors_from_worker(
     view: str = "all",
     tier: str = "",
     source: str = "",
+    link: str = "",
     q: str = "",
     sort: str = "merged_prs",
     order: str = "desc",
@@ -322,6 +369,7 @@ def load_contributors_from_worker(
         view=view,
         tier=tier,
         source=source,
+        link=link,
         q=q,
         sort=sort,
         order=order,
@@ -337,6 +385,7 @@ def load_contributors_from_store(
     view: str = "all",
     tier: str = "",
     source: str = "",
+    link: str = "",
     q: str = "",
     sort: str = "merged_prs",
     order: str = "desc",
@@ -349,9 +398,90 @@ def load_contributors_from_store(
         view=view,
         tier=tier,
         source=source,
+        link=link,
         query=q,
         sort_by=sort,
         order=order,
         limit=limit,
     )
     return normalize_contributors_payload(raw, fallback_repository=repository)
+
+
+def normalize_contributor_prs_payload(
+    raw: Mapping[str, Any],
+    *,
+    fallback_repository: str = "BerriAI/litellm",
+) -> dict[str, Any]:
+    """Sanitize and normalize a paginated contributor PRs response for the Elm frontend."""
+    repo = _clean_text(raw.get("repository") or fallback_repository, limit=120) or fallback_repository
+    ckey = _clean_text(raw.get("contributor_key") or "", limit=120)
+    total = _nonneg_int(raw.get("total"))
+    offset = _nonneg_int(raw.get("offset"))
+    limit = max(1, min(_nonneg_int(raw.get("limit")) or 10, 100))
+    prs_out: list[dict[str, Any]] = []
+    raw_prs = raw.get("prs")
+    if isinstance(raw_prs, list):
+        for item in raw_prs[:100]:
+            if not isinstance(item, Mapping):
+                continue
+            num = _opt_pos_int(item.get("pr_number"))
+            if num is None:
+                continue
+            role = "coauthor" if str(item.get("role") or "").strip().lower() == "coauthor" else "author"
+            state_raw = str(item.get("state") or "open").strip().lower()
+            state = state_raw if state_raw in {"merged", "open", "closed"} else "open"
+            raw_url = _clean_text(item.get("url") or "", limit=300)
+            safe_url = raw_url if raw_url.startswith("https://github.com/") else f"https://github.com/{repo}/pull/{num}"
+            prs_out.append({
+                "pr_number": num,
+                "role": role,
+                "title": _clean_text(item.get("title") or "", limit=180),
+                "state": state,
+                "created_at": _clean_text(item.get("created_at") or "", limit=40),
+                "merged_at": _clean_text(item.get("merged_at") or "", limit=40),
+                "url": safe_url,
+            })
+    return {
+        "repository": repo,
+        "contributor_key": ckey,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": bool(raw.get("has_more", (offset + len(prs_out)) < total)),
+        "prs": prs_out,
+    }
+
+
+def load_contributor_prs_from_worker(
+    worker_client: WorkerApiClient,
+    repository: str,
+    contributor_key: str,
+    *,
+    limit: int = 10,
+    offset: int = 0,
+) -> dict[str, Any]:
+    raw = worker_client.fetch_contributor_prs(
+        repository,
+        contributor_key,
+        limit=limit,
+        offset=offset,
+    )
+    return normalize_contributor_prs_payload(raw, fallback_repository=repository)
+
+
+def load_contributor_prs_from_store(
+    store: Store,
+    repository: str,
+    contributor_key: str,
+    *,
+    limit: int = 10,
+    offset: int = 0,
+) -> dict[str, Any]:
+    raw = build_contributor_prs_payload(
+        store,
+        repository=repository,
+        contributor_key=contributor_key,
+        limit=limit,
+        offset=offset,
+    )
+    return normalize_contributor_prs_payload(raw, fallback_repository=repository)

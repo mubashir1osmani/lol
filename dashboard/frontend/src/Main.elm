@@ -1,6 +1,7 @@
 module Main exposing (main)
 
 import Browser
+import Dict exposing (Dict)
 import Html exposing (Html, a, button, div, form, h1, h2, h3, header, img, input, label, main_, option, p, section, select, span, table, tbody, td, text, th, thead, tr)
 import Html.Attributes exposing (attribute, class, colspan, disabled, for, href, id, placeholder, rel, selected, target, title, type_, value)
 import Html.Events exposing (onClick, onInput, onMouseEnter, onMouseLeave, onSubmit)
@@ -339,10 +340,40 @@ type alias ContributorRow =
     , mappingSource : String
     , confidence : Float
     , evidence : List ContributorEvidence
+    , isMaintainerOrStaff : Bool
     , firstSeen : String
     , lastSeen : String
     , updatedAt : String
     , metrics : ContributorMetrics
+    }
+
+
+type alias ContributorPrItem =
+    { prNumber : Int
+    , role : String
+    , title : String
+    , state : String
+    , createdAt : String
+    , mergedAt : String
+    , url : String
+    }
+
+
+type alias ContributorPrsPage =
+    { contributorKey : String
+    , total : Int
+    , offset : Int
+    , hasMore : Bool
+    , prs : List ContributorPrItem
+    }
+
+
+type alias ContributorPrsState =
+    { items : List ContributorPrItem
+    , total : Int
+    , hasMore : Bool
+    , loading : Bool
+    , error : Maybe String
     }
 
 
@@ -392,6 +423,12 @@ type ContributorsViewMode
     | ViewLowConfidenceCandidates
 
 
+type ContributorsLinkFilter
+    = LinkAll
+    | LinkDiscordMapped
+    | LinkGithubOnly
+
+
 type ContributorSortField
     = SortMergedPrs
     | SortActivity30d
@@ -434,10 +471,12 @@ type alias Model =
     , contributorsFilter : String
     , contributorsTierFilter : String
     , contributorsSourceFilter : String
+    , contributorsLinkFilter : ContributorsLinkFilter
     , contributorsViewMode : ContributorsViewMode
     , contributorsSortField : ContributorSortField
     , contributorsSortDesc : Bool
     , expandedContributorKey : Maybe String
+    , contributorPrs : Dict String ContributorPrsState
     }
 
 
@@ -471,9 +510,12 @@ type Msg
     | ContributorsFilterChanged String
     | ContributorsTierFilterChanged String
     | ContributorsSourceFilterChanged String
+    | SelectContributorsLinkFilter ContributorsLinkFilter
     | SelectContributorsViewMode ContributorsViewMode
     | SortContributorsBy ContributorSortField
     | ToggleExpandContributor String
+    | LoadMoreContributorPrs String
+    | GotContributorPrs String Bool (Result ApiError ContributorPrsPage)
     | RestartingTick
 
 
@@ -664,10 +706,12 @@ init flags =
             , contributorsFilter = ""
             , contributorsTierFilter = ""
             , contributorsSourceFilter = ""
+            , contributorsLinkFilter = LinkAll
             , contributorsViewMode = ViewAllContributors
             , contributorsSortField = SortMergedPrs
             , contributorsSortDesc = True
             , expandedContributorKey = Nothing
+            , contributorPrs = Dict.empty
             }
     in
     ( initialModel, fetchDashboard mtdStart today )
@@ -1182,6 +1226,9 @@ update msg model =
         ContributorsSourceFilterChanged val ->
             ( { model | contributorsSourceFilter = val }, Cmd.none )
 
+        SelectContributorsLinkFilter linkFilter ->
+            ( { model | contributorsLinkFilter = linkFilter }, Cmd.none )
+
         SelectContributorsViewMode mode ->
             ( { model | contributorsViewMode = mode, expandedContributorKey = Nothing }, Cmd.none )
 
@@ -1196,8 +1243,110 @@ update msg model =
             if model.expandedContributorKey == Just key then
                 ( { model | expandedContributorKey = Nothing }, Cmd.none )
 
-            else
+            else if String.startsWith "cand:" key then
                 ( { model | expandedContributorKey = Just key }, Cmd.none )
+
+            else
+                case Dict.get key model.contributorPrs of
+                    Just _ ->
+                        ( { model | expandedContributorKey = Just key }, Cmd.none )
+
+                    Nothing ->
+                        let
+                            loadingState =
+                                { items = []
+                                , total = 0
+                                , hasMore = False
+                                , loading = True
+                                , error = Nothing
+                                }
+                        in
+                        ( { model
+                            | expandedContributorKey = Just key
+                            , contributorPrs = Dict.insert key loadingState model.contributorPrs
+                          }
+                        , fetchContributorPrs key 0 False
+                        )
+
+        LoadMoreContributorPrs key ->
+            let
+                existing =
+                    Dict.get key model.contributorPrs
+                        |> Maybe.withDefault
+                            { items = []
+                            , total = 0
+                            , hasMore = False
+                            , loading = False
+                            , error = Nothing
+                            }
+
+                nextOffset =
+                    List.length existing.items
+            in
+            if existing.loading then
+                ( model, Cmd.none )
+
+            else
+                ( { model
+                    | contributorPrs = Dict.insert key { existing | loading = True, error = Nothing } model.contributorPrs
+                  }
+                , fetchContributorPrs key nextOffset True
+                )
+
+        GotContributorPrs key append (Ok page) ->
+            let
+                existingItems =
+                    if append then
+                        Dict.get key model.contributorPrs
+                            |> Maybe.map .items
+                            |> Maybe.withDefault []
+
+                    else
+                        []
+
+                nextState =
+                    { items = existingItems ++ page.prs
+                    , total = page.total
+                    , hasMore = page.hasMore
+                    , loading = False
+                    , error = Nothing
+                    }
+            in
+            ( { model | contributorPrs = Dict.insert key nextState model.contributorPrs }
+            , Cmd.none
+            )
+
+        GotContributorPrs key _ (Err err) ->
+            let
+                existing =
+                    Dict.get key model.contributorPrs
+                        |> Maybe.withDefault
+                            { items = []
+                            , total = 0
+                            , hasMore = False
+                            , loading = False
+                            , error = Nothing
+                            }
+
+                errMsg =
+                    case err of
+                        Unauthorized ->
+                            "Session expired."
+
+                        WorkerRestarting _ ->
+                            "Worker restarting; retry shortly."
+
+                        ServerMessage _ detail ->
+                            detail
+
+                        NetworkProblem detail ->
+                            detail
+            in
+            ( { model
+                | contributorPrs = Dict.insert key { existing | loading = False, error = Just errMsg } model.contributorPrs
+              }
+            , Cmd.none
+            )
 
         RestartingTick ->
             let
@@ -1302,6 +1451,35 @@ fetchContributors =
         , url = "/api/contributors?limit=500"
         , body = Http.emptyBody
         , expect = expectApiJson GotContributors contributorsDecoder
+        , timeout = Just 25000
+        , tracker = Nothing
+        }
+
+
+encodeQueryKey : String -> String
+encodeQueryKey raw =
+    raw
+        |> String.replace "%" "%25"
+        |> String.replace ":" "%3A"
+        |> String.replace "/" "%2F"
+        |> String.replace "?" "%3F"
+        |> String.replace "&" "%26"
+        |> String.replace "#" "%23"
+        |> String.replace " " "%20"
+
+
+fetchContributorPrs : String -> Int -> Bool -> Cmd Msg
+fetchContributorPrs contributorKey offset append =
+    Http.request
+        { method = "GET"
+        , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
+        , url =
+            "/api/contributors/prs?key="
+                ++ encodeQueryKey contributorKey
+                ++ "&limit=10&offset="
+                ++ String.fromInt offset
+        , body = Http.emptyBody
+        , expect = expectApiJson (GotContributorPrs contributorKey append) contributorPrsPageDecoder
         , timeout = Just 25000
         , tracker = Nothing
         }
@@ -1698,10 +1876,33 @@ contributorRowDecoder =
         |> andMap (Decode.field "mapping_source" Decode.string)
         |> andMap (Decode.field "confidence" Decode.float)
         |> andMap (Decode.field "evidence" (Decode.list contributorEvidenceDecoder))
+        |> andMap (Decode.oneOf [ Decode.field "is_maintainer_or_staff" Decode.bool, Decode.succeed False ])
         |> andMap (Decode.field "first_seen" Decode.string)
         |> andMap (Decode.field "last_seen" Decode.string)
         |> andMap (Decode.field "updated_at" Decode.string)
         |> andMap (Decode.field "metrics" contributorMetricsDecoder)
+
+
+contributorPrItemDecoder : Decoder ContributorPrItem
+contributorPrItemDecoder =
+    Decode.succeed ContributorPrItem
+        |> andMap (Decode.field "pr_number" Decode.int)
+        |> andMap (Decode.field "role" Decode.string)
+        |> andMap (Decode.field "title" Decode.string)
+        |> andMap (Decode.field "state" Decode.string)
+        |> andMap (Decode.field "created_at" Decode.string)
+        |> andMap (Decode.field "merged_at" Decode.string)
+        |> andMap (Decode.field "url" Decode.string)
+
+
+contributorPrsPageDecoder : Decoder ContributorPrsPage
+contributorPrsPageDecoder =
+    Decode.succeed ContributorPrsPage
+        |> andMap (Decode.field "contributor_key" Decode.string)
+        |> andMap (Decode.field "total" Decode.int)
+        |> andMap (Decode.field "offset" Decode.int)
+        |> andMap (Decode.field "has_more" Decode.bool)
+        |> andMap (Decode.field "prs" (Decode.list contributorPrItemDecoder))
 
 
 contributorCandidateDecoder : Decoder ContributorCandidate
@@ -4684,7 +4885,7 @@ viewContributorsLoaded model payload =
 
         filteredContributors =
             payload.contributors
-                |> List.filter (contributorMatchesFilters needle model.contributorsTierFilter model.contributorsSourceFilter)
+                |> List.filter (contributorMatchesFilters needle model.contributorsTierFilter model.contributorsSourceFilter model.contributorsLinkFilter)
                 |> sortContributors model.contributorsSortField model.contributorsSortDesc
 
         filteredCandidates =
@@ -4752,7 +4953,49 @@ viewContributorsLoaded model payload =
                         [ text ("Low-Confidence Candidates (" ++ String.fromInt (List.length filteredCandidates) ++ ")") ]
                     ]
                 , div [ class "contributors-filters" ]
-                    [ input
+                    [ if model.contributorsViewMode == ViewAllContributors then
+                        div [ class "preset-group" ]
+                            [ button
+                                [ type_ "button"
+                                , class
+                                    (if model.contributorsLinkFilter == LinkAll then
+                                        "preset-btn active"
+
+                                     else
+                                        "preset-btn"
+                                    )
+                                , onClick (SelectContributorsLinkFilter LinkAll)
+                                ]
+                                [ text "All" ]
+                            , button
+                                [ type_ "button"
+                                , class
+                                    (if model.contributorsLinkFilter == LinkDiscordMapped then
+                                        "preset-btn active"
+
+                                     else
+                                        "preset-btn"
+                                    )
+                                , onClick (SelectContributorsLinkFilter LinkDiscordMapped)
+                                ]
+                                [ text "Discord-mapped" ]
+                            , button
+                                [ type_ "button"
+                                , class
+                                    (if model.contributorsLinkFilter == LinkGithubOnly then
+                                        "preset-btn active"
+
+                                     else
+                                        "preset-btn"
+                                    )
+                                , onClick (SelectContributorsLinkFilter LinkGithubOnly)
+                                ]
+                                [ text "GitHub-only" ]
+                            ]
+
+                      else
+                        text ""
+                    , input
                         [ class "filter-input"
                         , type_ "search"
                         , placeholder "Filter by Discord name, ID, or GitHub login..."
@@ -4826,7 +5069,7 @@ viewContributorsTable model rows available =
                         , th [ title "Expand row to inspect detailed 90d metrics and positive identity evidence" ] [ text "Evidence" ]
                         ]
                     ]
-                , tbody [] (List.concatMap (viewContributorRowPair model.expandedContributorKey) rows)
+                , tbody [] (List.concatMap (viewContributorRowPair model.expandedContributorKey model.contributorPrs) rows)
                 ]
             ]
 
@@ -4895,8 +5138,8 @@ describeTierReason m =
             "New contributor (recently observed, <=2 lifetime PRs/issues)"
 
 
-viewContributorRowPair : Maybe String -> ContributorRow -> List (Html Msg)
-viewContributorRowPair expandedKey row =
+viewContributorRowPair : Maybe String -> Dict String ContributorPrsState -> ContributorRow -> List (Html Msg)
+viewContributorRowPair expandedKey prsByKey row =
     let
         isExpanded =
             expandedKey == Just row.contributorKey
@@ -4989,22 +5232,29 @@ viewContributorRowPair expandedKey row =
                     , div [ class "contributor-sub mono" ] [ text discordSub ]
                     ]
                 , td []
-                    [ case row.githubLogin of
-                        Just login ->
-                            if String.isEmpty row.githubUrl then
-                                span [ class "mono" ] [ text ("@" ++ login) ]
+                    [ div [ class "contributor-primary" ]
+                        [ case row.githubLogin of
+                            Just login ->
+                                if String.isEmpty row.githubUrl then
+                                    span [ class "mono" ] [ text ("@" ++ login) ]
 
-                            else
-                                a
-                                    [ href row.githubUrl
-                                    , target "_blank"
-                                    , rel "noopener noreferrer"
-                                    , class "pr-link mono"
-                                    ]
-                                    [ text ("@" ++ login) ]
+                                else
+                                    a
+                                        [ href row.githubUrl
+                                        , target "_blank"
+                                        , rel "noopener noreferrer"
+                                        , class "pr-link mono"
+                                        ]
+                                        [ text ("@" ++ login) ]
 
-                        Nothing ->
-                            span [ class "contributor-sub" ] [ text "Unmapped" ]
+                            Nothing ->
+                                span [ class "contributor-sub" ] [ text "Unmapped" ]
+                        , if row.isMaintainerOrStaff then
+                            span [ class "staff-badge", title "Repository owner, org member, or configured maintainer (flagged, not granted community roles)" ] [ text "staff" ]
+
+                          else
+                            text ""
+                        ]
                     ]
                 , td []
                     [ span [ class ("source-badge source-" ++ row.mappingSource) ]
@@ -5055,15 +5305,15 @@ viewContributorRowPair expandedKey row =
     if isExpanded then
         [ mainRow
         , tr [ class "evidence-detail-row" ]
-            [ td [ colspan 8 ] [ viewContributorDetails row ] ]
+            [ td [ colspan 8 ] [ viewContributorDetails (Dict.get row.contributorKey prsByKey) row ] ]
         ]
 
     else
         [ mainRow ]
 
 
-viewContributorDetails : ContributorRow -> Html Msg
-viewContributorDetails row =
+viewContributorDetails : Maybe ContributorPrsState -> ContributorRow -> Html Msg
+viewContributorDetails maybePrs row =
     let
         m =
             row.metrics
@@ -5087,8 +5337,118 @@ viewContributorDetails row =
             , viewMiniMetric "Aria-reviewed / Coauthored" (String.fromInt m.ariaReviewedPrs ++ " / " ++ String.fromInt m.coauthoredPrs)
             , viewMiniMetric "Earned roles" rolesText
             ]
+        , viewContributorPrsSection row.contributorKey maybePrs
         , div [ class "evidence-section-title" ] [ text "Identity evidence" ]
         , viewEvidenceList row.evidence
+        ]
+
+
+viewContributorPrsSection : String -> Maybe ContributorPrsState -> Html Msg
+viewContributorPrsSection contributorKey maybePrs =
+    case maybePrs of
+        Nothing ->
+            div []
+                [ div [ class "evidence-section-title" ] [ text "Pull Requests" ]
+                , div [ class "contributor-sub" ] [ text "Loading pull requests..." ]
+                ]
+
+        Just state ->
+            div []
+                [ div [ class "evidence-section-title" ]
+                    [ text
+                        (if state.total > 0 then
+                            "Pull Requests (" ++ String.fromInt state.total ++ ")"
+
+                         else
+                            "Pull Requests"
+                        )
+                    ]
+                , case state.error of
+                    Just errText ->
+                        div [ class "contributor-sub" ] [ text ("Could not load PRs: " ++ errText) ]
+
+                    Nothing ->
+                        if state.loading && List.isEmpty state.items then
+                            div [ class "contributor-sub" ] [ text "Loading pull requests..." ]
+
+                        else if List.isEmpty state.items then
+                            div [ class "contributor-sub" ] [ text "No recorded pull requests yet." ]
+
+                        else
+                            div [ class "contributor-pr-list" ]
+                                (List.map viewContributorPrItem state.items
+                                    ++ (if state.hasMore then
+                                            [ div [ class "contributor-pr-more" ]
+                                                [ button
+                                                    [ type_ "button"
+                                                    , class "btn btn-ghost btn-compact"
+                                                    , disabled state.loading
+                                                    , onClick (LoadMoreContributorPrs contributorKey)
+                                                    ]
+                                                    [ text
+                                                        (if state.loading then
+                                                            "Loading..."
+
+                                                         else
+                                                            "Show more"
+                                                        )
+                                                    ]
+                                                ]
+                                            ]
+
+                                        else
+                                            []
+                                       )
+                                )
+                ]
+
+
+viewContributorPrItem : ContributorPrItem -> Html Msg
+viewContributorPrItem pr =
+    let
+        dateLabel =
+            if not (String.isEmpty pr.mergedAt) then
+                "merged " ++ String.left 10 pr.mergedAt
+
+            else if not (String.isEmpty pr.createdAt) then
+                "opened " ++ String.left 10 pr.createdAt
+
+            else
+                ""
+
+        roleLabel =
+            if pr.role == "coauthor" then
+                "coauthored"
+
+            else
+                "authored"
+
+        stateClass =
+            "pr-state-badge pr-state-" ++ pr.state
+
+        roleClass =
+            if pr.role == "coauthor" then
+                "pr-role-badge pr-role-coauthor"
+
+            else
+                "pr-role-badge pr-role-author"
+    in
+    div [ class "contributor-pr-item" ]
+        [ a
+            [ href pr.url
+            , target "_blank"
+            , rel "noopener noreferrer"
+            , class "pr-link mono contributor-pr-num"
+            ]
+            [ text ("#" ++ String.fromInt pr.prNumber) ]
+        , span [ class "contributor-pr-title" ] [ text pr.title ]
+        , span [ class stateClass ] [ text pr.state ]
+        , if String.isEmpty dateLabel then
+            text ""
+
+          else
+            span [ class "contributor-sub mono" ] [ text dateLabel ]
+        , span [ class roleClass ] [ text roleLabel ]
         ]
 
 
@@ -5441,14 +5801,30 @@ formatConfidencePct value =
     String.fromInt (round (clamp 0 1 value * 100)) ++ "%"
 
 
-contributorMatchesFilters : String -> String -> String -> ContributorRow -> Bool
-contributorMatchesFilters needle tierFilter sourceFilter row =
+contributorMatchesFilters : String -> String -> String -> ContributorsLinkFilter -> ContributorRow -> Bool
+contributorMatchesFilters needle tierFilter sourceFilter linkFilter row =
     let
         tierOk =
             String.isEmpty tierFilter || row.metrics.activityTier == tierFilter
 
         sourceOk =
             String.isEmpty sourceFilter || row.mappingSource == sourceFilter
+
+        linkOk =
+            case linkFilter of
+                LinkAll ->
+                    True
+
+                LinkDiscordMapped ->
+                    row.discordUserId
+                        /= Nothing
+                        && (row.mappingSource == "verified_oauth"
+                                || row.mappingSource == "manual"
+                                || row.mappingSource == "inferred"
+                           )
+
+                LinkGithubOnly ->
+                    row.mappingSource == "github_only"
 
         haystack =
             String.toLower
@@ -5465,7 +5841,7 @@ contributorMatchesFilters needle tierFilter sourceFilter row =
         searchOk =
             String.isEmpty needle || String.contains needle haystack
     in
-    tierOk && sourceOk && searchOk
+    tierOk && sourceOk && linkOk && searchOk
 
 
 candidateMatchesSearch : String -> ContributorCandidate -> Bool

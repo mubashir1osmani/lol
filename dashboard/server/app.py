@@ -29,8 +29,11 @@ from dashboard.server.lens_client import (
     resolve_date_range,
 )
 from dashboard.server.contributors import (
+    load_contributor_prs_from_store,
+    load_contributor_prs_from_worker,
     load_contributors_from_store,
     load_contributors_from_worker,
+    parse_contributor_prs_query,
     parse_contributors_query,
     unavailable_contributors,
 )
@@ -245,6 +248,7 @@ def create_app(
                     view=params["view"],
                     tier=params["tier"],
                     source=params["source"],
+                    link=params["link"],
                     q=params["q"],
                     sort=params["sort"],
                     order=params["order"],
@@ -267,10 +271,43 @@ def create_app(
             view=params["view"],
             tier=params["tier"],
             source=params["source"],
+            link=params["link"],
             q=params["q"],
             sort=params["sort"],
             order=params["order"],
             limit=params["limit"],
+        )
+
+    def _load_contributor_prs(params: Mapping[str, Any]) -> dict[str, Any]:
+        repo = repository_from_env(_current_env())
+        worker, worker_config_error = _resolve_worker_client()
+        if worker_config_error is not None:
+            raise WorkerApiError(worker_config_error)
+        if worker is not None:
+            return load_contributor_prs_from_worker(
+                worker,
+                repo,
+                params["key"],
+                limit=params["limit"],
+                offset=params["offset"],
+            )
+        store = _open_store()
+        if store is None:
+            return {
+                "repository": repo,
+                "contributor_key": params["key"],
+                "total": 0,
+                "offset": params["offset"],
+                "limit": params["limit"],
+                "has_more": False,
+                "prs": [],
+            }
+        return load_contributor_prs_from_store(
+            store,
+            repo,
+            params["key"],
+            limit=params["limit"],
+            offset=params["offset"],
         )
 
     def _require_password_configured(request: Request) -> JSONResponse | HTMLResponse | None:
@@ -502,6 +539,7 @@ def create_app(
         view: str | None = Query(default=None),
         tier: str | None = Query(default=None),
         source: str | None = Query(default=None),
+        link: str | None = Query(default=None),
         q: str | None = Query(default=None),
         sort: str | None = Query(default=None),
         order: str | None = Query(default=None),
@@ -515,6 +553,7 @@ def create_app(
                 view=view,
                 tier=tier,
                 source=source,
+                link=link,
                 q=q,
                 sort=sort,
                 order=order,
@@ -530,6 +569,45 @@ def create_app(
         except WorkerRestartingError as err:
             log.info("Dashboard Contributors worker API restarting (%s)", err.reason_code)
             return _worker_restarting_response(err)
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        return _add_security_headers(JSONResponse(payload), is_api=True)
+
+    @app.get("/api/contributors/prs")
+    async def get_contributor_prs(
+        request: Request,
+        key: str | None = Query(default=None),
+        limit: str | None = Query(default=None),
+        offset: str | None = Query(default=None),
+    ) -> Any:
+        unauthorized = _require_auth(request)
+        if unauthorized is not None:
+            return unauthorized
+        try:
+            params = parse_contributor_prs_query(
+                key=key,
+                limit=limit,
+                offset=offset,
+            )
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        try:
+            payload = await asyncio.to_thread(_load_contributor_prs, params)
+        except WorkerRestartingError as err:
+            log.info("Dashboard Contributor PRs worker API restarting (%s)", err.reason_code)
+            return _worker_restarting_response(err)
+        except WorkerApiError as err:
+            log.warning("Dashboard Contributor PRs worker API request failed: %s", err)
+            return _add_security_headers(
+                JSONResponse({"detail": f"Worker API unavailable: {err}"}, status_code=502),
+                is_api=True,
+            )
         except ValueError as err:
             return _add_security_headers(
                 JSONResponse({"detail": str(err)}, status_code=400),
