@@ -299,6 +299,120 @@ class DashboardServerApiTests(unittest.TestCase):
         # Sanity-check LensQueryError export
         self.assertTrue(issubclass(LensQueryError, Exception))
 
+    def test_dashboard_retries_503_limit_caches_trace_costs_and_splits_eval_runs(self) -> None:
+        import io
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+
+        trace_cost_calls = [0]
+
+        def mock_opener(req, timeout=15.0):
+            if req.full_url.endswith("/v1/traces/query"):
+                sql = json.loads(req.data.decode("utf-8"))["sql"]
+                if "GROUP BY day" in sql:
+                    return _MockHTTPResponse({
+                        "data": [{"day": "2026-11-10", "spend_usd": 7.49, "cost_spans": 10}]
+                    })
+                if "GROUP BY TraceId" in sql:
+                    trace_cost_calls[0] += 1
+                    if trace_cost_calls[0] == 1:
+                        raise HTTPError(
+                            req.full_url,
+                            503,
+                            "Service Unavailable",
+                            {},
+                            io.BytesIO(
+                                b'{"detail":"Trace SQL query failed or exceeded reader limits"}'
+                            ),
+                        )
+                    return _MockHTTPResponse({
+                        "data": [
+                            {
+                                "trace_id": "real-tr-1",
+                                "trace_cost_usd": 0.80,
+                                "models": ["anthropic/claude-sonnet-4-5"],
+                                "cost_spans": 2,
+                            },
+                            {
+                                "trace_id": "eval-tr-54147",
+                                "trace_cost_usd": 6.69,
+                                "models": ["anthropic/claude-sonnet-4-5"],
+                                "cost_spans": 8,
+                            },
+                        ]
+                    })
+                rows = [
+                    {
+                        "trace_id": "real-tr-1",
+                        "span_id": "sp-real",
+                        "timestamp": "2026-11-10 14:00:00.000000000",
+                        "duration_ns": 20_000_000_000,
+                        "status_code": "STATUS_CODE_OK",
+                        "pr_number": "54147",
+                        "discord_thread_id": "1406459939375022130",
+                        "tags": '["pr:54147","channel:1406459939375022130"]',
+                        "review_verdict": "looks good",
+                        "review_cost_usd": 0.80,
+                        "root_cost_usd": 0.0,
+                    },
+                ]
+                for i in range(8):
+                    rows.append({
+                        "trace_id": "eval-tr-54147",
+                        "span_id": f"sp-eval-{i}",
+                        "original_trace_id": f"orig-eval-{i}",
+                        "timestamp": f"2026-11-10 03:0{i}:00.000000000",
+                        "duration_ns": 15_000_000_000,
+                        "status_code": "STATUS_CODE_OK",
+                        "pr_number": "54147",
+                        "discord_thread_id": "eval-54147",
+                        "tags": '["pr:54147","channel:eval-54147"]',
+                        "review_cost_usd": 0.0,
+                        "root_cost_usd": 0.0,
+                    })
+                return _MockHTTPResponse({"data": rows})
+            if "/lens/admin/datasets/" in req.full_url:
+                return _MockHTTPResponse({
+                    "id": "3cf7148e-1b3c-4bb5-8e76-3c1d1addbacc",
+                    "name": "aria-pr-review-cases",
+                    "revision": 1,
+                    "cases": [],
+                })
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        with patch("dashboard.server.lens_client._DEFAULT_OPENER", mock_opener), patch(
+            "dashboard.server.lens_client.time.sleep"
+        ) as mock_sleep:
+            app = create_app(
+                env={
+                    "DASHBOARD_PASSWORD": "test-pass",
+                    "LENS_ADMIN_TOKEN": "lens-secret-token-xyz",
+                },
+                frontend_dir=self.frontend_dir,
+            )
+            client = TestClient(app)
+            basic = {"Authorization": "Basic " + base64.b64encode(b":test-pass").decode("ascii")}
+
+            resp1 = client.get("/api/dashboard?start=2026-11-10&end=2026-11-10", headers=basic)
+            self.assertEqual(resp1.status_code, 200)
+            self.assertEqual(trace_cost_calls[0], 2)
+            mock_sleep.assert_called_once()
+
+            data = resp1.json()
+            self.assertEqual(data["summary"]["total_spend_usd"], 7.49)
+            self.assertEqual(data["summary"]["review_count"], 1)
+            self.assertEqual(data["summary"]["eval_run_count"], 8)
+            self.assertEqual(data["cost_per_pr"][0]["review_count"], 1)
+            self.assertAlmostEqual(data["cost_per_pr"][0]["attributed_cost_usd"], 0.80, places=5)
+            self.assertEqual(data["cost_per_pr"][0]["eval_run_count"], 8)
+            self.assertEqual(data["eval_cost_per_pr"][0]["eval_run_count"], 8)
+            self.assertAlmostEqual(data["eval_cost_per_pr"][0]["attributed_cost_usd"], 6.69, places=5)
+
+            # Second page refresh within 60s reuses app-level TraceCostCache.
+            resp2 = client.get("/api/dashboard?start=2026-11-10&end=2026-11-10", headers=basic)
+            self.assertEqual(resp2.status_code, 200)
+            self.assertEqual(trace_cost_calls[0], 2)
+
     def test_todo_requires_auth_lists_discord_prs_and_records_claims(self) -> None:
         store = Store(":memory:")
         repo = "BerriAI/litellm"

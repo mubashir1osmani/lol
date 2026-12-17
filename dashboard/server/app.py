@@ -24,6 +24,7 @@ from dashboard.server.lens_client import (
     LensClient,
     LensConfigError,
     LensQueryError,
+    TraceCostCache,
     load_lens_settings,
     resolve_date_range,
 )
@@ -95,11 +96,13 @@ def create_app(
     def _current_env() -> Mapping[str, str]:
         return os.environ if env is None else env
 
+    trace_cost_cache = TraceCostCache()
+
     def _get_lens_client() -> LensClient:
         if lens_client_factory is not None:
             return lens_client_factory()
         settings = load_lens_settings(_current_env())
-        return LensClient(settings)
+        return LensClient(settings, trace_cost_cache=trace_cost_cache)
 
     store_cache: dict[str, Any] = {}
 
