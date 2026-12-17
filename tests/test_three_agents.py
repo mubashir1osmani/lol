@@ -713,6 +713,7 @@ class PRReviewLifecycleTrackingTests(unittest.TestCase):
             thread_id="700000000000000001",
             created_at="2026-11-26T00:00:00+00:00",
         )
+        self.store.mark_review_done("BerriAI/litellm", 55001, "2026-11-26T00:05:00+00:00", "a" * 40)
         self.store.save_review_thread(
             repository="BerriAI/litellm",
             number=55002,
@@ -721,6 +722,7 @@ class PRReviewLifecycleTrackingTests(unittest.TestCase):
             thread_id="700000000000000002",
             created_at="2026-11-26T00:00:00+00:00",
         )
+        self.store.mark_review_done("BerriAI/litellm", 55002, "2026-11-26T00:06:00+00:00", "b" * 40)
 
         pr_state = {
             55001: {"number": 55001, "state": "open", "merged": False},
