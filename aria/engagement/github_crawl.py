@@ -45,10 +45,11 @@ from aria.engagement.coauthors import (
     parse_co_authored_by,
 )
 from aria.engagement.contributors import derive_activity_tier, target_guild_id
+from aria.engagement.identity_graph import is_staff_login
 
 log = logging.getLogger(__name__)
 
-STAFF_ASSOCIATIONS = frozenset({"OWNER", "MEMBER"})
+STAFF_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 DEFAULT_PR_PAGE_SIZE = 25
 DEFAULT_ISSUE_PAGE_SIZE = 50
 DEFAULT_MIN_RATE_LIMIT_REMAINING = 100
@@ -228,11 +229,31 @@ def _is_staff_or_maintainer(
     login: str,
     author_association: str,
     maintainers: frozenset[str],
+    *,
+    org_members: frozenset[str] | set[str] | tuple[str, ...] = (),
+    store: Store | None = None,
 ) -> bool:
-    assoc = (author_association or "").strip().upper()
-    if assoc in STAFF_ASSOCIATIONS:
-        return True
-    return (login or "").strip().lower() in maintainers
+    return is_staff_login(
+        login,
+        author_association,
+        maintainer_logins=maintainers,
+        org_members=org_members,
+        store=store,
+    )
+
+
+def _load_org_members(config: Config) -> frozenset[str]:
+    repo = (getattr(config, "github_repository", "") or "").strip()
+    org = repo.split("/", 1)[0].strip() if "/" in repo else ""
+    token = getattr(config, "effective_github_token", None)
+    if not org or not token:
+        return frozenset()
+    from aria.engagement.weekly import fetch_org_public_members
+
+    try:
+        return fetch_org_public_members(org, token)
+    except Exception:
+        return frozenset()
 
 
 def _normalize_pr_state(raw_state: str, merged_at: str) -> str:
@@ -1372,6 +1393,7 @@ def run_contributor_mapping_refresh(
     stop_event: threading.Event | None = None,
     guild: Any = None,
     loop: Any = None,
+    org_members: frozenset[str] | set[str] | None = None,
     reason: str = "scheduled",
 ) -> dict[str, Any]:
     """Run ``links_backfill`` followed by ``backfill_contributors_from_history`` within a deadline."""
@@ -1396,9 +1418,27 @@ def run_contributor_mapping_refresh(
         "links_error": "",
         "history_error": "",
         "timed_out": False,
+        "purged_invalid": 0,
     }
 
     def _worker() -> None:
+        resolved_org_members = (
+            frozenset(m.strip().lower() for m in org_members if isinstance(m, str) and m.strip())
+            if org_members is not None
+            else _load_org_members(config)
+        )
+        try:
+            purged = contributors.purge_invalid_inferred_mappings(store, config, resolved_org_members)
+            with outcome_lock:
+                outcome["purged_invalid"] = int(purged or 0)
+        except Exception:
+            log.warning(
+                "Contributor mapping refresh (%s): purge pass failed for %s",
+                reason,
+                repo,
+                exc_info=True,
+            )
+
         links_budget = min(
             float(links_backfill.LINKS_BACKFILL_DEADLINE_SECONDS),
             max(0.05, budget * 0.6),
@@ -1439,7 +1479,10 @@ def run_contributor_mapping_refresh(
             return
 
         try:
-            hist_candidates: dict[str, Any] = {"deadline_seconds": remaining}
+            hist_candidates: dict[str, Any] = {
+                "deadline_seconds": remaining,
+                "org_members": resolved_org_members,
+            }
             if now is not None:
                 hist_candidates["now"] = moment
             if guild is not None:
@@ -1495,6 +1538,7 @@ def run_contributor_mapping_refresh(
         links_error = str(outcome["links_error"] or "")
         history_error = str(outcome["history_error"] or "")
         timed_out = bool(outcome["timed_out"] or hard_timed_out)
+        purged_invalid = int(outcome["purged_invalid"] or 0)
 
     elapsed = time.monotonic() - t_start
     messages_scanned = int(getattr(links_res, "messages_scanned", 0) or 0)
@@ -1567,6 +1611,7 @@ def run_contributor_mapping_refresh(
 
     return {
         "status": status,
+        "purged_invalid": purged_invalid,
         "messages_scanned": messages_scanned,
         "links_recorded": links_recorded,
         "users_scanned": users_scanned,

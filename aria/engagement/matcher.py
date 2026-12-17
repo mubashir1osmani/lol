@@ -2361,32 +2361,38 @@ def _excluded_staff_discord_ids(
     org: str = "",
 ) -> frozenset[str]:
     """Identify Discord IDs belonging to maintainers / BerriAI org staff so PR-link sharing excludes them."""
+    from aria.engagement.identity_graph import is_staff_login
+
     excluded: set[str] = set()
-    staff_logins = {
+    maintainers = frozenset(
         login.strip().lower()
         for login in (getattr(config, "maintainer_logins", None) or ())
         if isinstance(login, str) and login.strip()
-    }
+    )
+    staff_logins = set(maintainers)
     staff_logins.update(login.strip().lower() for login in org_members if isinstance(login, str) and login.strip())
     is_berri = (org or "").strip().lower() == "berriai"
 
     manual_map = getattr(config, "github_discord_map", None) or {}
     for login, uid in manual_map.items():
-        low = login.strip().lower()
-        if is_discord_id(str(uid)) and (
-            low in staff_logins
-            or (is_berri and (low.endswith(("-berri", "-berriai")) or low == "berriai"))
+        if is_discord_id(str(uid)) and is_staff_login(
+            login,
+            maintainer_logins=maintainers,
+            org_members=org_members,
+            store=store,
         ):
             excluded.add(str(uid))
 
     if store is not None and hasattr(store, "all_confirmed_matches"):
         try:
             for row in store.all_confirmed_matches():
-                low = str(row.get("github_login") or "").strip().lower()
+                login = str(row.get("github_login") or "")
                 uid = str(row.get("discord_id") or "")
-                if is_discord_id(uid) and (
-                    low in staff_logins
-                    or (is_berri and (low.endswith(("-berri", "-berriai")) or low == "berriai"))
+                if is_discord_id(uid) and is_staff_login(
+                    login,
+                    maintainer_logins=maintainers,
+                    org_members=org_members,
+                    store=store,
                 ):
                     excluded.add(uid)
         except Exception:
@@ -3430,6 +3436,8 @@ def scan_member_message_evidence(
     author_pr_titles: dict[str, list[str]] | None = None,
     multi_author_ids: frozenset[str] | set[str] = frozenset(),
     pr_link_messages_for_member: list[dict] | None = None,
+    maintainer_logins: tuple[str, ...] | set[str] | frozenset[str] = (),
+    org_members: frozenset[str] | set[str] | tuple[str, ...] = (),
     message_searcher=None,
     allow_live_search: bool = False,
     max_pages: int = MEMBER_MESSAGE_SCAN_MAX_PAGES,
@@ -3508,19 +3516,31 @@ def scan_member_message_evidence(
 
     # Fold in already-captured pr_link_posters messages for this member so we never lose them.
     seen_ids = {str(m.get("id") or "") for m in fetched_messages if m.get("id")}
+    synthetic_mids: set[str] = set()
     for row in pr_link_messages_for_member or ():
         mid = str(row.get("message_id") or "").strip()
+        is_review_thread_row = (
+            str(row.get("source") or "").strip().lower() == "review_thread"
+            or bool(row.get("from_review_thread"))
+        )
+        if is_review_thread_row and mid:
+            synthetic_mids.add(mid)
         if mid and mid in seen_ids:
             continue
         text = str(row.get("message_text") or "").strip()
         pr_num = row.get("pr_number")
+        synthetically_appended = False
         if repository and isinstance(pr_num, int) and pr_num > 0 and f"/pull/{pr_num}" not in text:
             text = f"{text} https://github.com/{repository}/pull/{pr_num}".strip()
+            synthetically_appended = True
+        if (is_review_thread_row or synthetically_appended) and mid:
+            synthetic_mids.add(mid)
         fetched_messages.append({
             "id": mid,
             "channel_id": str(row.get("channel_id") or ""),
             "author": {"id": uid},
             "content": text,
+            "_synthetic_pr_link": is_review_thread_row or synthetically_appended,
         })
 
     analysis = analyze_member_messages(
@@ -3570,11 +3590,13 @@ def scan_member_message_evidence(
                 GitHubUserNode,
                 MessageNode,
                 infer_contributor_identity,
+                inferred_mapping_violation_reason,
                 positive_evidence_weight,
             )
 
             class _LocalScanResolver:
                 def __init__(self) -> None:
+                    self.store = store
                     self._cached = CachedGitHubEvidenceResolver(
                         store=store,
                         tracked_repository=repository,
@@ -3582,21 +3604,46 @@ def scan_member_message_evidence(
                     )
 
                 def resolve_entity(self, ref):
+                    cached_entity = self._cached.resolve_entity(ref)
                     if (
                         ref.kind == "pr"
                         and ref.number is not None
                         and pr_number_to_author
                         and ref.number in pr_number_to_author
                     ):
+                        author_login = str(pr_number_to_author[ref.number])
+                        fallback_assoc = (
+                            cached_entity.author_association
+                            if cached_entity is not None
+                            else ""
+                        )
+                        assoc = self._cached._lookup_local_staff_association(
+                            author_login,
+                            fallback_assoc,
+                        )
                         return GitHubEntityInfo(
                             kind="pr",
                             entity_key=ref.canonical_key,
-                            author_login=str(pr_number_to_author[ref.number]),
+                            author_login=author_login,
+                            author_id=cached_entity.author_id if cached_entity is not None else None,
+                            author_type=cached_entity.author_type if cached_entity is not None else "User",
+                            author_association=assoc,
+                            committer_login=cached_entity.committer_login if cached_entity is not None else "",
+                            committer_id=cached_entity.committer_id if cached_entity is not None else None,
+                            comments_count=cached_entity.comments_count if cached_entity is not None else 0,
+                            participants_count=cached_entity.participants_count if cached_entity is not None else 0,
+                            is_fork=cached_entity.is_fork if cached_entity is not None else False,
+                            parent_repo=cached_entity.parent_repo if cached_entity is not None else "",
+                            linked_urls=cached_entity.linked_urls if cached_entity is not None else (),
                         )
-                    return self._cached.resolve_entity(ref)
+                    return cached_entity
 
                 def resolve_user(self, login: str):
-                    return self._cached.resolve_user(login) or GitHubUserNode(login=login)
+                    resolved = self._cached.resolve_user(login)
+                    if resolved is not None:
+                        return resolved
+                    assoc = self._cached._lookup_local_staff_association(login)
+                    return GitHubUserNode(login=login, author_association=assoc)
 
             dfs_messages = [
                 MessageNode(
@@ -3606,6 +3653,10 @@ def scan_member_message_evidence(
                     is_reply=bool(m.get("type") == 19 or m.get("message_reference") or m.get("referenced_message")),
                     embeds=tuple(e for e in (m.get("embeds") or ()) if isinstance(e, dict)),
                     message_url=_discord_message_link(guild_id, m.get("channel_id"), m.get("id")),
+                    synthetic_pr_link=bool(
+                        m.get("_synthetic_pr_link")
+                        or (str(m.get("id") or "") in synthetic_mids)
+                    ),
                 )
                 for m in _flatten_search_messages(fetched_messages, uid)
             ]
@@ -3621,8 +3672,22 @@ def scan_member_message_evidence(
                     dfs_messages,
                     resolver=_LocalScanResolver(),
                     tracked_repository=repository,
+                    maintainer_logins=maintainer_logins,
+                    org_members=org_members,
+                    store=store,
                 )
-                if dfs_result.accepted_login and positive_evidence_weight(dfs_result.accepted_evidence) > 0.0:
+                if (
+                    dfs_result.accepted_login
+                    and positive_evidence_weight(dfs_result.accepted_evidence) > 0.0
+                    and inferred_mapping_violation_reason(
+                        dfs_result.accepted_evidence,
+                        github_login=dfs_result.accepted_login,
+                        maintainer_logins=maintainer_logins,
+                        org_members=org_members,
+                        store=store,
+                    )
+                    is None
+                ):
                     store.upsert_contributor_identity(
                         discord_user_id=uid,
                         github_login=dfs_result.accepted_login,
@@ -4100,12 +4165,20 @@ def _match_community_contributors_with_diagnostics_impl(
                     continue
 
         # Fallback to DFS-inferred contributor identity when not in github_discord_matches.
+        from aria.engagement.identity_graph import is_staff_login
+
         if (
             contrib
             and is_discord_id(contrib.get("discord_user_id"))
             and contrib.get("mapping_source") == "inferred"
             and float(contrib.get("confidence") or 0.0) >= 0.70
             and _match_is_fresh(contrib.get("updated_at"), moment)
+            and not is_staff_login(
+                login,
+                maintainer_logins=getattr(config, "maintainer_logins", ()) or (),
+                org_members=org_members,
+                store=store,
+            )
         ):
             cid = str(contrib["discord_user_id"])
             if (login_key, cid) not in rejected_pairs:
@@ -4364,6 +4437,8 @@ def _match_community_contributors_with_diagnostics_impl(
                             author_pr_titles=author_pr_titles,
                             multi_author_ids=multi_author_ids,
                             pr_link_messages_for_member=list(pr_rows_m),
+                            maintainer_logins=getattr(config, "maintainer_logins", ()) or (),
+                            org_members=org_members,
                             message_searcher=message_searcher,
                             allow_live_search=live_message_search,
                             sleep_fn=sleep_fn,
@@ -4592,6 +4667,8 @@ def _match_community_contributors_with_diagnostics_impl(
                         author_pr_titles=author_pr_titles,
                         multi_author_ids=multi_author_ids,
                         pr_link_messages_for_member=list(pr_rows_m),
+                        maintainer_logins=getattr(config, "maintainer_logins", ()) or (),
+                        org_members=org_members,
                         message_searcher=message_searcher,
                         allow_live_search=live_message_search,
                         sleep_fn=sleep_fn,
@@ -4971,7 +5048,14 @@ def _match_community_contributors_with_diagnostics_impl(
                 )
             except Exception as error:
                 logging.warning("Could not persist match for %s: %s", group["login"], error)
-            if hasattr(store, "upsert_contributor_identity"):
+            from aria.engagement.identity_graph import is_staff_login
+
+            if hasattr(store, "upsert_contributor_identity") and not is_staff_login(
+                group["login"],
+                maintainer_logins=getattr(config, "maintainer_logins", ()) or (),
+                org_members=org_members,
+                store=store,
+            ):
                 try:
                     member_obj = member_by_id.get(discord_id)
                     store.upsert_contributor_identity(

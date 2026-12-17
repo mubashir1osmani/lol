@@ -336,8 +336,9 @@ def _org_staff_login(login: str, org: str | None) -> bool:
     """BerriAI staff accounts often keep org membership private and use -berri handles."""
     if not org or org.lower() != "berriai":
         return False
-    lowered = (login or "").lower()
-    return lowered.endswith(("-berri", "-berriai")) or lowered == "berriai"
+    from aria.engagement.identity_graph import is_staff_login
+
+    return is_staff_login(login)
 
 
 def fetch_org_public_members(

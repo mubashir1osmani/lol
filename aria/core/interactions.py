@@ -752,19 +752,36 @@ def _finish_contributor_refresh(
 ) -> None:
     from aria.engagement.contributors import (
         backfill_contributors_from_history,
+        purge_invalid_inferred_mappings,
         refresh_contributor_metrics,
     )
+    from aria.engagement.weekly import fetch_org_public_members
 
     try:
-        bf = backfill_contributors_from_history(config, store)
+        repo = (config.github_repository or "").strip()
+        org = repo.split("/", 1)[0].strip() if "/" in repo else ""
+        org_members = (
+            fetch_org_public_members(org, config.effective_github_token)
+            if org and config.effective_github_token
+            else frozenset()
+        )
+        purged = purge_invalid_inferred_mappings(store, config, org_members)
+        bf = backfill_contributors_from_history(config, store, org_members=org_members)
         mr = refresh_contributor_metrics(config, store)
         names_resolved = int(mr.get("names_resolved") or 0)
         names_left = int(mr.get("names_left_server") or 0)
         names_part = (
             f" ({names_left} left server)" if names_left > 0 else ""
         )
+        purged_total = purged + int(bf.get("purged_invalid") or 0)
+        purged_line = (
+            f"- Purged invalid inferred mappings: **{purged_total}**\n"
+            if purged_total > 0
+            else ""
+        )
         content = (
             f"**Contributor identity & metrics refresh finished**\n"
+            f"{purged_line}"
             f"- History backfill: scanned **{bf['users_scanned']}** users, "
             f"accepted **{bf['inferred_accepted']}** inferred mappings, "
             f"recorded **{bf['candidates_recorded']}** candidates\n"
