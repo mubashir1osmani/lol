@@ -4939,7 +4939,7 @@ viewContributorsLoaded model payload =
                         [ class "btn btn-primary contributors-card-download"
                         , href cardUrl
                         , attribute "download" cardDownloadName
-                        , title "Download monthly Top Contributors Wrapped-style PNG card"
+                        , title "Download monthly Top Contributors PNG card"
                         ]
                         [ text "Download card" ]
                     ]

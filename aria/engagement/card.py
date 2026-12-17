@@ -1,4 +1,4 @@
-"""Monthly 'Top Contributors' Wrapped-style PNG card generator for Aria.
+"""Monthly 'Top Contributors' PNG card generator for Aria.
 
 Pure logic and data queries stay stdlib-only; Pillow (``PIL``) is imported lazily
 inside the high-fidelity rasterizer so offline stdlib-only unit tests run with
@@ -683,7 +683,7 @@ def fetch_avatars_for_card(
 
 
 def _background_prompt_for_month(month: str) -> str:
-    """Build an abstract text-free Wrapped-style background prompt varied subtly by month."""
+    """Build an abstract text-free dark cosmic gradient background prompt varied subtly by month."""
     month_num = int(month.split("-")[1]) if _MONTH_RE.fullmatch(month or "") else 1
     accents = (
         "deep royal violet, electric periwinkle, and faint sunlit gold mist",
@@ -693,7 +693,7 @@ def _background_prompt_for_month(month: str) -> str:
     )
     palette = accents[(month_num - 1) % len(accents)]
     return (
-        "Abstract dark Spotify Wrapped inspired backdrop art. "
+        "Abstract dark cosmic gradient backdrop art. "
         f"Deep matte obsidian black center with smooth atmospheric corner gradients in {palette}, "
         "subtle iridescent holographic light glow along the edges, and delicate fine cosmic sparkle "
         "and stardust particle texture. Minimalist, clean, high-contrast studio graphic design. "
@@ -732,7 +732,7 @@ def get_or_generate_card_background(
     opener: Callable[..., Any] | None = None,
     timeout: float = 45.0,
 ) -> bytes | None:
-    """Return cached or freshly generated abstract Wrapped background art via OpenAI Images API.
+    """Return cached or freshly generated abstract dark gradient background art via OpenAI Images API.
 
     Returns ``None`` when ``OPENAI_API_KEY`` is unset or when the API fails so
     the caller seamlessly falls back to the procedural gradient + sparkle background.
@@ -890,7 +890,7 @@ def _seed_for_month(month: str) -> int:
 
 
 def _build_procedural_backdrop_pillow(width: int, height: int, month: str) -> Any:
-    """Create a rich dark Wrapped-style procedural gradient + glow + stardust backdrop."""
+    """Create a rich dark procedural gradient + glow + stardust backdrop."""
     from PIL import Image, ImageDraw, ImageFilter
 
     rng = random.Random(_seed_for_month(month))
@@ -957,7 +957,7 @@ def _build_procedural_backdrop_pillow(width: int, height: int, month: str) -> An
 
 
 def _build_card_mask_pillow(card_w: int, card_h: int, *, top_left_r: int = 112, corner_r: int = 38) -> Any:
-    """Create a 2x-supersampled asymmetric rounded rectangle mask (large top-left Spotify Wrapped curve)."""
+    """Create a 2x-supersampled asymmetric rounded rectangle mask with a sweeping top-left curve."""
     from PIL import Image, ImageDraw
 
     scale = 2
@@ -1023,20 +1023,23 @@ def _draw_sparkle_field_pillow(layer: Any, width: int, height: int, *, seed: int
         draw.ellipse((sx - 1, sy - 1, sx + 1, sy + 1), fill=(255, 255, 255, min(255, alpha + 45)))
 
 
+def _strip_text_parts(month_label: str, total_prs: int) -> tuple[str, str, str]:
+    """Return the exact text labels rendered on the holographic side strip."""
+    return (month_label.strip().upper(), f"{total_prs:,}", "PRs")
+
+
 def _build_holographic_strip_pillow(
     card_w: int,
     card_h: int,
     *,
     month_label: str,
-    year_str: str,
     total_prs: int,
     seed: int,
-    wide_w: int = 128,
-    narrow_w: int = 92,
-) -> tuple[Any, int, int]:
-    """Build the iconic right-side holographic vertical gradient strip with curved notch & rotated text.
+    strip_w: int = 96,
+) -> tuple[Any, int]:
+    """Build the right-side holographic vertical gradient strip with centered month & PR total.
 
-    Returns ``(rgba_layer, wide_left_x, narrow_left_x)`` in card-local coordinates.
+    Returns ``(rgba_layer, strip_left_x)`` in card-local coordinates.
     """
     from PIL import Image, ImageDraw
 
@@ -1049,72 +1052,45 @@ def _build_holographic_strip_pillow(
         (1.00, (244, 188, 86)),   # sunlit gold
     ]
 
-    # Curved notch transition from `wide_w` (upper) to `narrow_w` (lower)
-    notch_y0 = int(card_h * 0.42)
-    notch_y1 = int(card_h * 0.50)
-    wide_left = card_w - wide_w
-    narrow_left = card_w - narrow_w
+    strip_left = card_w - strip_w
 
-    # Build vertical gradient strip image of width `wide_w`
-    grad = Image.new("RGBA", (wide_w, card_h), (0, 0, 0, 0))
-    gdraw = ImageDraw.Draw(grad)
+    # Build vertical gradient strip image of width `strip_w`
+    strip_rgba = Image.new("RGBA", (strip_w, card_h), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(strip_rgba)
     for y in range(card_h):
         t = y / max(1, card_h - 1)
         col = _sample_gradient(stops, t)
-        gdraw.line((0, y, wide_w - 1, y), fill=(*col, 255))
+        gdraw.line((0, y, strip_w - 1, y), fill=(*col, 255))
 
-    # Add subtle diagonal iridescent sheen & top sparkles on the strip
+    # Subtle iridescent sparkle specks across the gradient strip
     rng = random.Random(seed ^ 0x5A17)
-    sheen = Image.new("RGBA", (wide_w, card_h), (0, 0, 0, 0))
+    sheen = Image.new("RGBA", (strip_w, card_h), (0, 0, 0, 0))
     sdraw = ImageDraw.Draw(sheen)
-    for _ in range(90):
-        sx = rng.randint(4, wide_w - 4)
-        sy = rng.randint(6, int(card_h * 0.36))
-        alpha = rng.randint(40, 155)
-        r = 1 if rng.random() < 0.75 else 2
+    for _ in range(95):
+        sx = rng.randint(4, strip_w - 4)
+        sy = rng.randint(8, card_h - 8)
+        alpha = rng.randint(35, 145)
+        r = 1 if rng.random() < 0.78 else 2
         if r == 1:
             sdraw.point((sx, sy), fill=(255, 255, 255, alpha))
         else:
             sdraw.ellipse((sx - 1, sy - 1, sx + 1, sy + 1), fill=(255, 255, 255, alpha))
-    grad.alpha_composite(sheen)
+    strip_rgba.alpha_composite(sheen)
 
-    # 2x supersampled S-curve alpha mask for the strip contour
-    scale = 2
-    mw, mh = wide_w * scale, card_h * scale
-    smask = Image.new("L", (mw, mh), 0)
-    mdraw = ImageDraw.Draw(smask)
-    step_dx = (wide_w - narrow_w) * scale
-    ny0 = notch_y0 * scale
-    ny1 = notch_y1 * scale
-    for sy in range(mh):
-        if sy <= ny0:
-            left_x = 0
-        elif sy >= ny1:
-            left_x = step_dx
-        else:
-            frac = (sy - ny0) / max(1, ny1 - ny0)
-            smooth = 0.5 - 0.5 * math.cos(math.pi * frac)
-            left_x = int(round(step_dx * smooth))
-        mdraw.line((left_x, sy, mw - 1, sy), fill=255)
-    strip_mask = smask.resize((wide_w, card_h), Image.Resampling.LANCZOS)
+    # Subtle luminous left-edge highlight separating the strip from the dark card body
+    edraw = ImageDraw.Draw(strip_rgba)
+    edraw.line((0, 0, 0, card_h - 1), fill=(255, 255, 255, 64), width=1)
 
-    strip_rgba = Image.new("RGBA", (wide_w, card_h), (0, 0, 0, 0))
-    strip_rgba.paste(grad, (0, 0), strip_mask)
-
-    # Subtle luminous left-edge highlight along the curve
     ink = (15, 16, 26, 245)
-    ink_soft = (24, 26, 38, 225)
+    ink_soft = (24, 26, 38, 222)
 
-    # Rotated vertical text helper: render horizontal, then rotate -90 deg (reads top-to-bottom).
-    def _paste_vertical_text(
+    def _render_vertical_text(
         text: str,
         font: Any,
         *,
-        center_x: int,
-        top_y: int,
         fill: tuple[int, int, int, int],
         letter_spacing: int = 0,
-    ) -> int:
+    ) -> Any:
         probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
         if letter_spacing > 0:
             widths = [max(1, int(probe.textlength(ch, font=font))) for ch in text]
@@ -1133,85 +1109,52 @@ def _build_holographic_strip_pillow(
                 cx_cur += int(probe.textlength(ch, font=font)) + letter_spacing
         else:
             tdraw.text((pad, pad - bbox[1]), text, font=font, fill=fill)
-        rotated = txt_img.rotate(-90, expand=True, resample=Image.Resampling.BICUBIC)
-        px = int(round(center_x - rotated.width / 2))
-        py = int(round(top_y))
-        strip_rgba.alpha_composite(rotated, (px, py))
-        return py + rotated.height
+        return txt_img.rotate(-90, expand=True, resample=Image.Resampling.BICUBIC)
 
-    # Top emblem circle inside upper strip (like the Spotify mark in the reference)
-    upper_cx = wide_w // 2
-    emblem_r = 22
-    emblem_cy = 58
-    edraw = ImageDraw.Draw(strip_rgba)
-    edraw.ellipse(
-        (upper_cx - emblem_r, emblem_cy - emblem_r, upper_cx + emblem_r, emblem_cy + emblem_r),
-        fill=ink,
-    )
-    # Three crisp stylized LiteLLM bars inside the dark emblem circle
-    for offset_y, half_w in ((-7, 11), (0, 13), (7, 9)):
-        edraw.rounded_rectangle(
-            (upper_cx - half_w, emblem_cy + offset_y - 2, upper_cx + half_w, emblem_cy + offset_y + 2),
-            radius=2,
-            fill=(145, 146, 252, 255),
-        )
+    month_text, total_text, unit_text = _strip_text_parts(month_label, total_prs)
+    font_month = _load_font(_FONT_BOLD_CANDIDATES, 24)
+    font_num = _load_font(_FONT_BOLD_CANDIDATES, 36)
+    font_unit = _load_font(_FONT_SEMIBOLD_CANDIDATES, 15)
 
-    font_wrapped = _load_font(_FONT_BOLD_CANDIDATES, 42)
-    font_month = _load_font(_FONT_SEMIBOLD_CANDIDATES, 22)
-    font_num = _load_font(_FONT_BOLD_CANDIDATES, 32)
-    font_unit = _load_font(_FONT_SEMIBOLD_CANDIDATES, 14)
+    month_rot = _render_vertical_text(month_text, font_month, fill=ink, letter_spacing=3)
+    num_rot = _render_vertical_text(total_text, font_num, fill=ink)
+    unit_rot = _render_vertical_text(unit_text, font_unit, fill=ink_soft, letter_spacing=2)
 
-    _paste_vertical_text(
-        f"{year_str} WRAPPED",
-        font_wrapped,
-        center_x=upper_cx,
-        top_y=emblem_cy + emblem_r + 18,
-        fill=ink,
+    gap_above_rule = 36
+    rule_h = 2
+    gap_below_rule = 34
+    gap_unit = 8
+    total_block_h = (
+        month_rot.height
+        + gap_above_rule
+        + rule_h
+        + gap_below_rule
+        + num_rot.height
+        + gap_unit
+        + unit_rot.height
     )
 
-    lower_cx = (wide_w - narrow_w) + narrow_w // 2
-    mid_top = notch_y1 + int((card_h - notch_y1) * 0.08)
-    after_month = _paste_vertical_text(
-        month_label.upper(),
-        font_month,
-        center_x=lower_cx,
-        top_y=mid_top,
-        fill=ink_soft,
-        letter_spacing=2,
-    )
+    cx = strip_w // 2
+    cur_y = max(24, (card_h - total_block_h) // 2)
 
-    # Thin dark ink horizontal rule across lower strip (like the divider above `396` in reference)
-    divider_y = max(after_month + 26, int(card_h * 0.78))
-    if divider_y < card_h - 115:
-        edraw.line(
-            (lower_cx - 22, divider_y, lower_cx + 22, divider_y),
-            fill=(20, 22, 34, 150),
-            width=2,
-        )
-        num_y = divider_y + 22
-    else:
-        num_y = card_h - 110
+    strip_rgba.alpha_composite(month_rot, (int(round(cx - month_rot.width / 2)), cur_y))
+    cur_y += month_rot.height + gap_above_rule
 
-    after_num = _paste_vertical_text(
-        f"{total_prs:,}",
-        font_num,
-        center_x=lower_cx,
-        top_y=num_y,
-        fill=ink,
+    edraw.line(
+        (cx - 20, cur_y, cx + 20, cur_y),
+        fill=(20, 22, 34, 145),
+        width=rule_h,
     )
-    if after_num + 34 < card_h - 14:
-        _paste_vertical_text(
-            "PRs",
-            font_unit,
-            center_x=lower_cx,
-            top_y=after_num + 6,
-            fill=ink_soft,
-            letter_spacing=1,
-        )
+    cur_y += rule_h + gap_below_rule
+
+    strip_rgba.alpha_composite(num_rot, (int(round(cx - num_rot.width / 2)), cur_y))
+    cur_y += num_rot.height + gap_unit
+
+    strip_rgba.alpha_composite(unit_rot, (int(round(cx - unit_rot.width / 2)), cur_y))
 
     layer = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
-    layer.alpha_composite(strip_rgba, (wide_left, 0))
-    return layer, wide_left, narrow_left
+    layer.alpha_composite(strip_rgba, (strip_left, 0))
+    return layer, strip_left
 
 
 def _circle_avatar_pillow(
@@ -1373,13 +1316,13 @@ def _render_card_pillow(
     background_bytes: bytes | None = None,
     avatars: Mapping[str, bytes | None] | None = None,
 ) -> bytes:
-    """Render the Spotify-Wrapped-inspired Top Contributors card using Pillow."""
+    """Render the monthly Top Contributors card using Pillow."""
     from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
     is_story = height >= 1700
     seed = _seed_for_month(data.month)
 
-    # 1. Outer backdrop (OpenAI generated abstract Wrapped art if present, else procedural)
+    # 1. Outer backdrop (OpenAI generated abstract art if present, else procedural)
     canvas = None
     if background_bytes:
         try:
@@ -1402,7 +1345,7 @@ def _render_card_pillow(
 
     draw = ImageDraw.Draw(canvas)
 
-    # 2. Outer top header (mirrors 'My Top Artist' above the card in the reference)
+    # 2. Outer top header above the card
     top_label = f"LiteLLM Top Contributors  ·  {data.month_label}"
     top_font = _load_font(_FONT_BOLD_CANDIDATES, 30 if is_story else 26)
     top_w = draw.textlength(top_label, font=top_font)
@@ -1455,23 +1398,20 @@ def _render_card_pillow(
     _draw_sparkle_field_pillow(sparkle_layer, card_w, card_h, seed=seed)
     card_img.alpha_composite(sparkle_layer)
 
-    # 4. Right-side holographic gradient strip with curved notch & vertical text
-    year_str = data.month.split("-")[0]
-    strip_layer, strip_wide_x, _strip_narrow_x = _build_holographic_strip_pillow(
+    # 4. Right-side holographic gradient strip with centered month & PR total
+    strip_layer, strip_left_x = _build_holographic_strip_pillow(
         card_w,
         card_h,
         month_label=data.month_label,
-        year_str=year_str,
         total_prs=data.total_merged_prs,
         seed=seed,
-        wide_w=132,
-        narrow_w=94,
+        strip_w=96,
     )
     card_img.alpha_composite(strip_layer)
 
     cdraw = ImageDraw.Draw(card_img)
     content_left = 44
-    upper_content_right = strip_wide_x - 24
+    upper_content_right = strip_left_x - 24
 
     # 5. Card hero title & subtitle
     title_y = 50 if is_story else 38
@@ -1742,7 +1682,7 @@ def _render_card_pillow(
                     fill=(176, 182, 214, 230),
                 )
 
-    # 7. Bottom Spotify-Wrapped-style stat row inside the card
+    # 7. Bottom summary stat row inside the card
     stat_rule_y = card_h - footer_height
     cdraw.line(
         (content_left, stat_rule_y, upper_content_right, stat_rule_y),
@@ -1813,24 +1753,12 @@ def _render_card_pillow(
     clipped_card.paste(card_img, (0, 0), card_mask)
     canvas.alpha_composite(clipped_card, (card_x, card_y))
 
-    # 8. Bottom footer below card (mirrors Spotify mark + SPOTIFY.COM/WRAPPED)
+    # 8. Bottom footer below card
     footer_cy = card_y + card_h + ((height - (card_y + card_h)) // 2)
-    mark_r = 22
-    mark_cx = card_x + mark_r + 6
-    draw.ellipse(
-        (mark_cx - mark_r, footer_cy - mark_r, mark_cx + mark_r, footer_cy + mark_r),
-        fill=(172, 168, 255, 255),
-    )
-    for dy, hw in ((-7, 11), (0, 13), (7, 9)):
-        draw.rounded_rectangle(
-            (mark_cx - hw, footer_cy + dy - 2, mark_cx + hw, footer_cy + dy + 2),
-            radius=2,
-            fill=(16, 17, 26, 255),
-        )
     brand_font = _load_font(_FONT_BOLD_CANDIDATES, 22)
     bb = draw.textbbox((0, 0), "LITELLM", font=brand_font)
     draw.text(
-        (mark_cx + mark_r + 14, footer_cy - (bb[3] - bb[1]) / 2 - bb[1]),
+        (card_x + 6 - bb[0], footer_cy - (bb[3] - bb[1]) / 2 - bb[1]),
         "LITELLM",
         font=brand_font,
         fill=(182, 178, 255, 245),
