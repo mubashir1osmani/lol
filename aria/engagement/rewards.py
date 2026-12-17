@@ -294,7 +294,7 @@ def apply_roles(
             },
         ) as gspan:
             if live_roles is not None and role_id and role_id in live_roles:
-                store.record_grant(discord_id, key, name, now, announced_at=now)
+                store.record_grant(discord_id, key, name, now, announced_at="already_held")
                 already.add(key)
                 held_attrs = {
                     "grant.discord_id": str(discord_id),

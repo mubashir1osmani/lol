@@ -4989,14 +4989,15 @@ def _match_community_contributors_with_diagnostics_impl(
                 except Exception as error:
                     logging.warning("Could not sync match into contributors for %s: %s", group["login"], error)
 
+        member = member_by_id.get(discord_id)
         matched_groups.append({
             **group,
             "discord_id": discord_id,
             "match_method": method,
             "match_confidence": confidence,
             "match_evidence": ev_tuple,
+            "discord_role_ids": member.role_ids if member is not None else None,
         })
-        member = member_by_id.get(discord_id)
         details.append(MatchDetail(
             github_login=group["login"],
             discord_id=discord_id,
