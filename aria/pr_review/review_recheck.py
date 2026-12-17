@@ -808,7 +808,7 @@ def evaluate_recheck_llm(
             call_messages: list[dict],
             *,
             temperature: float = 0.1,
-            max_tokens: int = 500,
+            max_tokens: int = 2048,
             metadata: dict | None = None,
         ) -> str:
             return complete_litellm(
@@ -828,7 +828,7 @@ def evaluate_recheck_llm(
                 messages,
                 metadata=metadata,
                 temperature=0.1,
-                max_tokens=500,
+                max_tokens=2048,
                 complete_fn=_call_model,
             )
         parsed = _merge_results(parse_recheck_response(str(raw or ""), llm_issues))

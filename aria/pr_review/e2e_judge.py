@@ -592,7 +592,7 @@ def judge_e2e_need(
                     timeout=45.0,
                     metadata=metadata,
                     temperature=0.0,
-                    max_tokens=600,
+                    max_tokens=2048,
                 )
         except Exception as error:
             logging.warning("E2E judge call failed for #%s: %s", pr_number, error)

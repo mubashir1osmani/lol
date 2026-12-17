@@ -3088,6 +3088,33 @@ def _is_skeptic_no_concern(raw: str) -> bool:
     return False
 
 
+_SKEPTIC_MAX_TOKENS = 4096
+_SKEPTIC_RETRY_MAX_TOKENS = 8192
+
+
+def _invoke_skeptic_complete(
+    fn,
+    messages: list[dict],
+    *,
+    max_tokens: int,
+    meta_out: dict,
+) -> str:
+    """Call ``skeptic_complete_fn`` cleanly whether it accepts ``max_tokens``/``meta_out`` or only ``(messages,)``."""
+    import inspect
+
+    kwargs: dict = {}
+    try:
+        params = inspect.signature(fn).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_var_kw or "max_tokens" in params:
+            kwargs["max_tokens"] = max_tokens
+        if has_var_kw or "meta_out" in params:
+            kwargs["meta_out"] = meta_out
+    except (TypeError, ValueError):
+        pass
+    return str(fn(messages, **kwargs) or "")
+
+
 def _run_skeptic_pass(
     ctx: ReviewContext,
     files_for_checks: list | None,
@@ -3095,7 +3122,7 @@ def _run_skeptic_pass(
 ) -> str | None:
     """Run one second-opinion LLM pass deriving concrete counterexamples (or NONE)."""
     from aria.core.routing import select_review_model
-    from aria.pr_review.review_llm import complete_litellm
+    from aria.pr_review.review_llm import complete_litellm, is_truncated_finish_reason
     from aria.pr_review.review_planner import _has_model_credentials
 
     checked = set(_checked_files(ctx))
@@ -3136,32 +3163,89 @@ def _run_skeptic_pass(
         },
     ]
 
-    try:
-        if callable(ctx.skeptic_complete_fn):
-            raw = str(ctx.skeptic_complete_fn(messages) or "")
-        else:
-            route = select_review_model(ctx.config, "substep")
-            model = route.primary
-            if not model or not _has_model_credentials(model):
-                return None
-            raw = str(
-                complete_litellm(
-                    model,
+    model = ""
+    if not callable(ctx.skeptic_complete_fn):
+        route = select_review_model(ctx.config, "substep")
+        model = route.primary
+        if not model or not _has_model_credentials(model):
+            return None
+    model_label = model or "skeptic_complete_fn"
+
+    def _attempt(max_tokens: int) -> tuple[str, dict, Exception | None]:
+        meta: dict = {}
+        try:
+            if callable(ctx.skeptic_complete_fn):
+                out = _invoke_skeptic_complete(
+                    ctx.skeptic_complete_fn,
                     messages,
-                    max_tokens=450,
-                    temperature=0.0,
-                    timeout=25.0,
+                    max_tokens=max_tokens,
+                    meta_out=meta,
                 )
-                or ""
-            )
-    except Exception as error:
-        logging.warning("Review #%s skeptic pass failed (failing open): %s", ctx.number, error)
+            else:
+                out = str(
+                    complete_litellm(
+                        model,
+                        messages,
+                        max_tokens=max_tokens,
+                        temperature=0.0,
+                        timeout=45.0,
+                        meta_out=meta,
+                    )
+                    or ""
+                )
+            return out, meta, None
+        except Exception as exc:
+            return "", meta, exc
+
+    raw, meta, err = _attempt(_SKEPTIC_MAX_TOKENS)
+    finish_reason = str(meta.get("finish_reason") or "").strip().lower()
+    truncated = is_truncated_finish_reason(finish_reason)
+    empty_out = not str(raw or "").strip()
+    is_empty_err = err is not None and "empty" in str(err).lower()
+
+    if err is not None and not truncated and not is_empty_err:
+        logging.warning("Review #%s skeptic pass failed (failing open): %s", ctx.number, err)
         return None
+
+    if truncated or empty_out or err is not None:
+        logging.warning(
+            "Review #%s skeptic pass output truncated or empty (model=%s, finish_reason=%s, max_tokens=%d, error=%s); "
+            "retrying once with max_tokens=%d",
+            ctx.number,
+            model_label,
+            finish_reason or "unknown",
+            _SKEPTIC_MAX_TOKENS,
+            str(err) if err is not None else "none",
+            _SKEPTIC_RETRY_MAX_TOKENS,
+        )
+        raw, retry_meta, retry_err = _attempt(_SKEPTIC_RETRY_MAX_TOKENS)
+        retry_finish = str(retry_meta.get("finish_reason") or "").strip().lower()
+        retry_truncated = is_truncated_finish_reason(retry_finish)
+        retry_empty = not str(raw or "").strip()
+        if retry_err is not None or retry_empty:
+            logging.warning(
+                "Review #%s skeptic pass retry also failed/returned empty (model=%s, finish_reason=%s, max_tokens=%d, error=%s)",
+                ctx.number,
+                model_label,
+                retry_finish or "unknown",
+                _SKEPTIC_RETRY_MAX_TOKENS,
+                str(retry_err) if retry_err is not None else "none",
+            )
+            return None
+        if retry_truncated:
+            logging.warning(
+                "Review #%s skeptic pass retry hit finish_reason=%s at max_tokens=%d (model=%s); evaluating partial output",
+                ctx.number,
+                retry_finish,
+                _SKEPTIC_RETRY_MAX_TOKENS,
+                model_label,
+            )
 
     if _is_skeptic_no_concern(raw):
         return None
     cleaned = " ".join(redact(discord_safe(raw)).split()).strip()
     if not cleaned:
+        logging.warning("Review #%s skeptic pass produced empty text after redaction (model=%s)", ctx.number, model_label)
         return None
     return cleaned[:700]
 

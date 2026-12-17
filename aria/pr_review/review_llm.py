@@ -589,7 +589,7 @@ def complete_litellm(
     timeout: float = 60.0,
     metadata: dict | None = None,
     temperature: float = 0.2,
-    max_tokens: int = 700,
+    max_tokens: int = 2048,
     enable_prompt_caching: bool = True,
     meta_out: dict | None = None,
 ) -> str:
