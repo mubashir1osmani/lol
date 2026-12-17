@@ -867,6 +867,29 @@ def _sleep_stoppable(seconds: float, stop_event: threading.Event | None) -> bool
     return False
 
 
+def _default_github_graphql_caller(
+    query: str,
+    variables: dict[str, Any],
+    token: str | None,
+) -> dict[str, Any]:
+    """Invoke ``github_graphql`` with ``(token, query, variables)`` and unwrap ``data``."""
+    payload = github_graphql(token, query, variables, timeout=30.0)
+    if not isinstance(payload, dict):
+        raise RuntimeError("GitHub GraphQL returned an unexpected response")
+    errors = payload.get("errors")
+    if isinstance(errors, list) and errors:
+        msgs = [str(e.get("message") or "") for e in errors if isinstance(e, dict)]
+        joined = "; ".join(m for m in msgs if m) or "GitHub GraphQL error"
+        if any("rate limit" in m.lower() for m in msgs):
+            raise TransientAPIError(f"GitHub GraphQL rate limited: {joined}", retry_after=60.0)
+        if not isinstance(payload.get("data"), dict):
+            raise RuntimeError(f"GitHub GraphQL failed: {joined}")
+    inner = payload.get("data")
+    if isinstance(inner, dict):
+        return inner
+    return payload
+
+
 def run_github_history_backfill(
     config: Config,
     store: Store,
@@ -911,7 +934,7 @@ def run_github_history_backfill(
         moment = moment.astimezone(UTC)
 
     owner, name = _split_repo(repo)
-    caller = graphql_caller or (lambda q, v, t: github_graphql(q, v, t, timeout=30.0))
+    caller = graphql_caller or _default_github_graphql_caller
     maintainers = _maintainer_set(config)
 
     state_blob = _parse_cursor_blob(existing["cursor"]) if existing else {}
@@ -1165,7 +1188,7 @@ def run_github_incremental_sync(
         since_dt = moment - timedelta(days=1)
 
     owner, name = _split_repo(repo)
-    caller = graphql_caller or (lambda q, v, t: github_graphql(q, v, t, timeout=30.0))
+    caller = graphql_caller or _default_github_graphql_caller
     maintainers = _maintainer_set(config)
 
     pages_fetched = 0
