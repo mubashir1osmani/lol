@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS review_threads (
     release_tag TEXT,
     release_notified_at TEXT,
     closed_unmerged_at TEXT,
+    lifecycle_skipped_at TEXT,
     raised_issues_json TEXT,
     last_verdict TEXT,
     rechecked_sha TEXT,
@@ -628,6 +629,7 @@ class Store:
                 "release_tag",
                 "release_notified_at",
                 "closed_unmerged_at",
+                "lifecycle_skipped_at",
                 "raised_issues_json",
                 "last_verdict",
                 "rechecked_sha",
@@ -3332,19 +3334,45 @@ class Store:
     # --- PR review thread lifecycle (merge + release tracking) ---
 
     def active_lifecycle_review_threads(self, repository: str) -> list[dict]:
-        """Return tracked review threads not yet released and not closed unmerged."""
+        """Return reviewed PR threads not yet released, closed unmerged, or skipped."""
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT * FROM review_threads
                 WHERE repository = ?
+                  AND last_reviewed_at IS NOT NULL
+                  AND TRIM(last_reviewed_at) != ''
                   AND release_notified_at IS NULL
                   AND closed_unmerged_at IS NULL
+                  AND lifecycle_skipped_at IS NULL
                 ORDER BY created_at ASC, number ASC
                 """,
                 (repository,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def mark_review_thread_lifecycle_skipped(
+        self,
+        repository: str,
+        number: int,
+        *,
+        skipped_at: str,
+        merged_at: str = "",
+        merge_commit_sha: str = "",
+    ) -> None:
+        self._review_key(repository, number)
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE review_threads
+                SET lifecycle_skipped_at = COALESCE(lifecycle_skipped_at, ?),
+                    merged_at = CASE WHEN ? != '' THEN COALESCE(merged_at, ?) ELSE merged_at END,
+                    merge_commit_sha = CASE WHEN ? != '' THEN ? ELSE merge_commit_sha END
+                WHERE repository = ? AND number = ?
+                """,
+                (skipped_at, merged_at, merged_at, merge_commit_sha, merge_commit_sha, repository, number),
+            )
+            self._conn.commit()
 
     def mark_review_thread_merged(
         self,

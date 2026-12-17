@@ -29,7 +29,7 @@ from aria.core.api import (
 )
 from aria.core.config import Config, is_discord_id
 from aria.engagement.poller import extract_pr_numbers_ordered
-from aria.pr_review.review_agent import history_text, run_review_session
+from aria.pr_review.review_agent import history_text, redact, run_review_session
 from aria.pr_review.review_llm import complete_litellm
 from aria.pr_review.review_planner import (
     MAX_PRS_PER_PLAN,
@@ -46,6 +46,7 @@ from aria.pr_review.reviews import (
     asks_for_review,
     classify_review_request,
     cooldown_remaining,
+    discord_safe,
     mentions_bot_in_text,
     normalize_raised_issues,
     normalize_verdict,
@@ -226,7 +227,7 @@ def _ensure_thread(
         if existing_on_message:
             thread_id = existing_on_message["thread_id"]
         else:
-            name = (thread_name or f"pr {number} review")[:100]
+            name = (thread_name or f"PR #{number}")[:100]
             try:
                 thread = start_public_thread(channel_id, message_id, config.discord_token, name)
             except RuntimeError as error:
@@ -1427,7 +1428,7 @@ def rehydrate_review_thread(
     )
 
 
-_ASK_FOR_PR_LINK_TEXT = "which pr? drop the berriai/litellm pull url and i'll review it."
+_ASK_FOR_PR_LINK_TEXT = "Which PR should I look at? Drop the BerriAI/litellm pull URL and I'll review it."
 
 
 def _is_thread_review_ask(config: Config, message: dict) -> bool:
@@ -1618,13 +1619,14 @@ def handle_untracked_thread_message(config: Config, store: Store, message: dict)
 def _thread_name_for_plan(pr_numbers: tuple[int, ...] | list[int]) -> str:
     nums = [int(n) for n in pr_numbers]
     if not nums:
-        return "pr review"
+        return "PR review"
     if len(nums) == 1:
-        return f"pr {nums[0]} review"
-    if len(nums) <= 3:
-        joined = " + ".join(str(n) for n in nums)
-        return f"pr {joined} review"
-    return f"pr {nums[0]} + {len(nums) - 1} more review"
+        return f"PR #{nums[0]}"
+    if len(nums) == 2:
+        return f"PRs #{nums[0]} and #{nums[1]}"
+    if len(nums) == 3:
+        return f"PRs #{nums[0]}, #{nums[1]}, and #{nums[2]}"
+    return f"PR #{nums[0]} and {len(nums) - 1} more"
 
 
 def _ensure_plan_thread(
@@ -1633,14 +1635,24 @@ def _ensure_plan_thread(
     pr_numbers: tuple[int, ...] | list[int],
     channel_id: str,
     message_id: str,
+    *,
+    reference_prs: tuple[int, ...] | list[int] = (),
 ) -> str:
-    """Create or reuse ONE Discord thread covering every PR in a review plan."""
+    """Create or reuse ONE Discord thread covering only the target PRs in a review plan."""
     repository = config.github_repository
-    nums = [int(n) for n in pr_numbers]
+    ref_set = {int(n) for n in reference_prs}
+    nums: list[int] = []
+    seen: set[int] = set()
+    for n in pr_numbers:
+        val = int(n)
+        if val in ref_set or val in seen:
+            continue
+        seen.add(val)
+        nums.append(val)
     if not nums:
         raise ReviewError("no pull requests in review plan.")
     if len(nums) == 1:
-        return _ensure_thread(config, store, nums[0], channel_id, message_id)
+        return _ensure_thread(config, store, nums[0], channel_id, message_id, thread_name=_thread_name_for_plan(nums))
     # Multi-PR request: create ONE thread on the user's message (reusing if already created for this message).
     for num in nums:
         existing = store.review_thread(repository, num)
@@ -1684,6 +1696,355 @@ def _ensure_plan_thread(
                 created_at=now_iso,
             )
     return thread_id
+
+
+_CLA_CHECK_RE = re.compile(r"(?i)\b(?:cla|license/cla|claassistant)\b")
+_CLA_SIGNED_RE = re.compile(r"(?i)\b(?:all contributors have signed|signed the cla|cla is signed)\b")
+_CLA_UNSIGNED_RE = re.compile(r"(?i)\b(?:not signed the cla|please sign the cla|haven't signed the cla)\b")
+_ASK_WORKFLOW_RE = re.compile(r"(?i)\b(?:workflow|ci\s+run|github\s+actions|action_required|approve\s+(?:the\s+)?(?:workflow|ci|runs?))\b")
+_ASK_LOOK_OR_PICKUP_RE = re.compile(
+    r"(?i)\b(?:take\s+a\s+look|pick\s+(?:it|this|them)\s+up|maintainer\s+review|look\s+at|needs?\s+(?:a\s+)?maintainer)\b"
+)
+
+
+def _extract_cla_status(snapshot) -> str | None:
+    for run in getattr(snapshot, "check_runs", None) or ():
+        if not isinstance(run, dict):
+            continue
+        name = str(run.get("name") or "")
+        if not _CLA_CHECK_RE.search(name):
+            continue
+        status = str(run.get("status") or "").lower()
+        conclusion = str(run.get("conclusion") or "").lower()
+        if conclusion in {"success", "neutral", "skipped"}:
+            return "CLA check is passing"
+        if status and status != "completed":
+            return "CLA check is pending"
+        if conclusion:
+            return "CLA check has not passed yet"
+    for comment in reversed(list(getattr(snapshot, "comments", None) or ())):
+        if not isinstance(comment, dict):
+            continue
+        body = str(comment.get("body") or "")
+        if not body:
+            continue
+        if _CLA_SIGNED_RE.search(body):
+            return "CLA is signed"
+        if _CLA_UNSIGNED_RE.search(body):
+            return "CLA still needs a signature"
+    return None
+
+
+def _format_last_activity(updated_at: str) -> str | None:
+    raw = str(updated_at or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = parse_time(raw)
+    except ValueError:
+        return None
+    return f"{dt.strftime('%b')} {dt.day}"
+
+
+def _summarize_maintainer_request_status(snapshot) -> dict:
+    from aria.pr_review.reviews import summarize_ci, summarize_workflow_runs
+
+    wf_info = summarize_workflow_runs(getattr(snapshot, "workflow_runs", None))
+    ci_kind, ci_names = summarize_ci(
+        getattr(snapshot, "check_runs", None),
+        getattr(snapshot, "combined_state", None),
+        workflow_runs=getattr(snapshot, "workflow_runs", None),
+    )
+    if getattr(snapshot, "merged", False):
+        pr_state = "merged"
+    elif getattr(snapshot, "draft", False):
+        pr_state = "draft"
+    else:
+        pr_state = str(getattr(snapshot, "state", "open") or "open").lower()
+    return {
+        "number": int(getattr(snapshot, "number", 0) or 0),
+        "state": pr_state,
+        "action_required_workflows": tuple(wf_info.get("action_required") or ()),
+        "ci_kind": ci_kind,
+        "ci_names": tuple(ci_names or ()),
+        "cla_status": _extract_cla_status(snapshot),
+        "last_activity": _format_last_activity(getattr(snapshot, "updated_at", "")),
+    }
+
+
+def _format_pr_list_phrase(numbers: list[int] | tuple[int, ...]) -> str:
+    nums = [int(n) for n in numbers]
+    if not nums:
+        return "this PR"
+    if len(nums) == 1:
+        return f"PR #{nums[0]}"
+    if len(nums) == 2:
+        return f"PRs #{nums[0]} and #{nums[1]}"
+    return "PRs " + ", ".join(f"#{n}" for n in nums[:-1]) + f", and #{nums[-1]}"
+
+
+def _format_status_clause(status: dict) -> str:
+    parts: list[str] = []
+    state = str(status.get("state") or "open")
+    if state == "merged":
+        return "already merged"
+    if state == "closed":
+        return "currently closed"
+    if state == "draft":
+        parts.append("currently marked as a draft")
+    action_req = tuple(status.get("action_required_workflows") or ())
+    ci_kind = str(status.get("ci_kind") or "unknown")
+    if action_req:
+        count = len(action_req)
+        parts.append(f"{count} workflow run{'s' if count != 1 else ''} awaiting maintainer approval")
+    elif ci_kind == "failing":
+        names = [discord_safe(str(n)) for n in (status.get("ci_names") or ())[:2] if str(n).strip()]
+        if names:
+            parts.append(f"CI failing ({', '.join(names)})")
+        else:
+            parts.append("CI currently failing")
+    elif ci_kind == "pending":
+        parts.append("CI currently running")
+    elif ci_kind == "green":
+        parts.append("CI is green")
+    cla = str(status.get("cla_status") or "").strip()
+    if cla:
+        parts.append(cla)
+    last_activity = str(status.get("last_activity") or "").strip()
+    if last_activity:
+        parts.append(f"last activity {last_activity}")
+    if not parts:
+        return ""
+    if len(parts) == 1:
+        return parts[0]
+    if len(parts) == 2:
+        return f"{parts[0]} and {parts[1]}"
+    return ", ".join(parts[:-1]) + f", and {parts[-1]}"
+
+
+def build_maintainer_request_reply(
+    plan: ReviewPlan,
+    statuses: list[dict] | None = None,
+) -> tuple[str, bool]:
+    """Draft a short, natural 1-2 sentence reply for a ``maintainer_request`` plan.
+
+    Answers the actual ask first, includes real status from the review bundle when
+    available, never mentions ``plan.reference_prs``, and returns ``(text, flagged_maintainer)``.
+    """
+    ref_set = {int(n) for n in getattr(plan, "reference_prs", ()) or ()}
+    target_nums = [int(n) for n in plan.pr_numbers if int(n) not in ref_set]
+    target_statuses = [s for s in (statuses or []) if int(s.get("number") or 0) not in ref_set]
+    pr_phrase = _format_pr_list_phrase(target_nums)
+
+    if target_statuses and all(s.get("state") == "merged" for s in target_statuses):
+        reply = f"{pr_phrase} is already merged, so it doesn't need maintainer action."
+        return discord_safe(redact(reply)).strip(), False
+    if target_statuses and all(s.get("state") == "closed" for s in target_statuses):
+        reply = f"{pr_phrase} is currently closed, so please reopen it if you'd like a maintainer to take a look."
+        return discord_safe(redact(reply)).strip(), False
+
+    ask_corpus = " ".join(list(plan.specific_asks or ()) + [str(plan.raw_text or "")])
+    wants_workflow = bool(_ASK_WORKFLOW_RE.search(ask_corpus))
+    wants_look = bool(_ASK_LOOK_OR_PICKUP_RE.search(ask_corpus))
+
+    if wants_workflow and wants_look:
+        first_sentence = f"Flagging a maintainer to approve the workflow runs and take a look at {pr_phrase}."
+    elif wants_workflow:
+        first_sentence = f"Flagging a maintainer to approve the workflow runs on {pr_phrase}."
+    else:
+        first_sentence = f"Flagging a maintainer to take a look at {pr_phrase}."
+
+    second_sentence = ""
+    if len(target_statuses) == 1:
+        clause = _format_status_clause(target_statuses[0])
+        if clause:
+            second_sentence = f"Current status: {clause}."
+    elif len(target_statuses) > 1:
+        clauses = []
+        for st in target_statuses:
+            clause = _format_status_clause(st)
+            if clause:
+                clauses.append(f"#{int(st['number'])} ({clause})")
+        if clauses:
+            second_sentence = f"Current status: {'; '.join(clauses)}."
+
+    reply = f"{first_sentence} {second_sentence}".strip() if second_sentence else first_sentence
+    return discord_safe(redact(reply)).strip(), True
+
+
+def handle_maintainer_request(
+    config: Config,
+    store: Store,
+    plan: ReviewPlan,
+    *,
+    channel_id: str,
+    message_id: str,
+    thread_id: str | None = None,
+    snapshot_fetcher=None,
+) -> dict:
+    """Acknowledge a maintainer request, attach live PR status when available, and flag a maintainer.
+
+    Does NOT run a full code review and does NOT mark ``last_reviewed_at`` so lifecycle
+    polling will not later announce merge/release updates for PRs Aria never reviewed.
+    Never pings ``review_maintainer_role_id`` (reserved strictly for verified ``looks good`` reviews).
+    """
+    from aria.core.tracing import current_span, log_decision
+
+    repository = config.github_repository
+    ref_set = {int(n) for n in getattr(plan, "reference_prs", ()) or ()}
+    ordered_prs = [int(n) for n in plan.pr_numbers if int(n) not in ref_set]
+    if not ordered_prs:
+        return {
+            "status": "empty",
+            "action": "skipped",
+            "flagged_maintainer": False,
+            "pr_numbers": [],
+            "reference_prs": list(plan.reference_prs),
+            "reply": "",
+            "posted_message_ids": [],
+        }
+
+    if is_discord_id(message_id) and all(
+        _message_pr_already_done(store, repository, n, message_id) for n in ordered_prs
+    ):
+        return {
+            "status": "duplicate_skipped",
+            "action": "skipped",
+            "flagged_maintainer": False,
+            "pr_numbers": ordered_prs,
+            "reference_prs": list(plan.reference_prs),
+            "reply": "",
+            "posted_message_ids": [],
+        }
+
+    if not _claim_plan_post_key(store, channel_id, message_id):
+        return {
+            "status": "duplicate_skipped",
+            "action": "skipped",
+            "flagged_maintainer": False,
+            "pr_numbers": ordered_prs,
+            "reference_prs": list(plan.reference_prs),
+            "reply": "",
+            "posted_message_ids": [],
+        }
+
+    try:
+        resolved_thread_id = str(thread_id or "").strip()
+        if not resolved_thread_id:
+            resolved_thread_id = _ensure_plan_thread(
+                config,
+                store,
+                ordered_prs,
+                channel_id,
+                message_id,
+                reference_prs=plan.reference_prs,
+            )
+
+        statuses: list[dict] = []
+        fetcher = snapshot_fetcher
+        if fetcher is None and config.effective_github_token:
+            from aria.pr_review.review_github import gather_snapshot
+
+            fetcher = lambda repo, num: gather_snapshot(repo, num, config.effective_github_token)
+        if fetcher is not None:
+            for num in ordered_prs:
+                try:
+                    snap = fetcher(repository, num)
+                    if snap is not None:
+                        statuses.append(_summarize_maintainer_request_status(snap))
+                except Exception as error:
+                    logging.warning("Could not fetch PR #%s status for maintainer request: %s", num, error)
+
+        reply_text, flagged_maintainer = build_maintainer_request_reply(plan, statuses)
+        action = "flag_maintainer" if flagged_maintainer else "reply"
+
+        posted_ids: list[str] = []
+        posted_channel_id = resolved_thread_id
+        if config.review_dry_run:
+            status = "dry_run"
+        else:
+            posted_ids, posted_channel_id, post_error = _post_chunks_verified(
+                config,
+                [reply_text],
+                target_id=resolved_thread_id,
+                fallback_id=channel_id,
+            )
+            if not posted_ids:
+                _unclaim_plan_post_key(store, channel_id, message_id)
+                logging.error(
+                    "Maintainer request reply for %s was NOT posted (thread %s): %s",
+                    ", ".join(f"#{n}" for n in ordered_prs),
+                    resolved_thread_id,
+                    post_error or "no message id returned",
+                )
+                return {
+                    "status": "post_failed",
+                    "action": action,
+                    "flagged_maintainer": flagged_maintainer,
+                    "thread_id": resolved_thread_id,
+                    "pr_numbers": ordered_prs,
+                    "reference_prs": list(plan.reference_prs),
+                    "reply": reply_text,
+                    "posted_message_ids": [],
+                    "error": post_error or "no message id returned",
+                }
+            status = "posted"
+
+        now_iso = iso(datetime.now(UTC))
+        if is_discord_id(channel_id) and is_discord_id(message_id):
+            for num in ordered_prs:
+                try:
+                    store.upsert_review_request(
+                        repository=repository,
+                        number=num,
+                        channel_id=channel_id,
+                        message_id=message_id,
+                        status="done",
+                        source="maintainer_request",
+                        now_iso=now_iso,
+                    )
+                except Exception:
+                    logging.warning("Could not record maintainer request for #%s (msg %s)", num, message_id)
+
+        event_name = "review_flagged_maintainer" if flagged_maintainer else "review_maintainer_reply"
+        log_decision(
+            event_name,
+            "Handled maintainer request for %s in %s (action=%s)",
+            ", ".join(f"#{n}" for n in ordered_prs),
+            posted_channel_id,
+            action,
+            attributes={
+                "discord.channel_id": str(channel_id),
+                "discord.thread_id": posted_channel_id,
+                "discord.message_id": str(message_id),
+                "review.pr_numbers": ordered_prs,
+                "review.reference_prs": list(plan.reference_prs),
+                "review.action": action,
+                "review.flagged_maintainer": flagged_maintainer,
+                "review.posted_message_ids": posted_ids,
+            },
+        )
+        current_span().set_attributes({
+            "discord.thread_id": posted_channel_id,
+            "review.pr_numbers": ordered_prs,
+            "review.reference_prs": list(plan.reference_prs),
+            "review.action": action,
+            "review.flagged_maintainer": flagged_maintainer,
+            "review.status": status,
+        })
+        return {
+            "status": status,
+            "action": action,
+            "flagged_maintainer": flagged_maintainer,
+            "thread_id": posted_channel_id,
+            "pr_numbers": ordered_prs,
+            "reference_prs": list(plan.reference_prs),
+            "reply": reply_text,
+            "posted_message_ids": posted_ids,
+        }
+    except Exception:
+        _unclaim_plan_post_key(store, channel_id, message_id)
+        raise
 
 
 def _post_chunks_verified(
@@ -1792,7 +2153,8 @@ def execute_review_plan(
     )
 
     repository = config.github_repository
-    ordered_prs = list(plan.pr_numbers)
+    ref_set = {int(n) for n in getattr(plan, "reference_prs", ()) or ()}
+    ordered_prs = [int(n) for n in plan.pr_numbers if int(n) not in ref_set]
     if not ordered_prs:
         return {"status": "empty", "outcomes": [], "posted_message_ids": []}
 
@@ -1996,7 +2358,14 @@ def _execute_review_plan_body(
     plan_totals = plan_cost_tracker if plan_cost_tracker is not None else ReviewCostTracker(budget_usd=0.0)
     resolved_thread_id = str(thread_id or "").strip()
     if not resolved_thread_id:
-        resolved_thread_id = _ensure_plan_thread(config, store, ordered_prs, channel_id, message_id)
+        resolved_thread_id = _ensure_plan_thread(
+            config,
+            store,
+            ordered_prs,
+            channel_id,
+            message_id,
+            reference_prs=getattr(plan, "reference_prs", ()),
+        )
 
     sources = source_map or {}
     cooldowns = cooldown_map or {}
@@ -2490,7 +2859,7 @@ _THREAD_QUESTION_RE = re.compile(
 
 @dataclass(frozen=True)
 class ThreadDecision:
-    action: str  # "silent" | "recheck" | "followup"
+    action: str  # "silent" | "recheck" | "followup" | "maintainer_request"
     reason: str
     target_nums: tuple[int, ...] = ()
     trigger_reason: str = ""
@@ -2515,17 +2884,32 @@ def decide_thread_action(
     )
     recheck_by_phrase = wants_recheck(text)
     explicit_bot_mention = mentions_bot_in_text(config, message)
+    is_maintainer_ask = plan.intent == "maintainer_request" and not recheck_by_phrase
     recheck_by_mention = explicit_bot_mention and (
         asks_for_review(text)
         or bool(matched)
         or bool(_LOOK_AT_RE.search(text))
         or (not _THREAD_QUESTION_RE.search(text) and not (plan.source == "fast_llm" and plan.intent == "other"))
     )
-    is_recheck = recheck_by_phrase or recheck_by_mention or plan.intent in {"re_review", "review"}
-    if not is_recheck and (not plan.should_act or plan.intent == "other") and not explicit_bot_mention:
+    is_recheck = (
+        not is_maintainer_ask
+        and (recheck_by_phrase or recheck_by_mention or plan.intent in {"re_review", "review"})
+    )
+    if not is_recheck and not is_maintainer_ask and (not plan.should_act or plan.intent == "other") and not explicit_bot_mention:
         return ThreadDecision(
             action="silent",
             reason=plan.reason or "thread_not_addressed_to_bot",
+        )
+    if is_maintainer_ask:
+        target_nums = (
+            [int(rec["number"]) for rec in matched]
+            if matched
+            else (list(plan.pr_numbers) if plan.pr_numbers else list(known))
+        )
+        return ThreadDecision(
+            action="maintainer_request",
+            reason=plan.reason or "maintainer_request",
+            target_nums=tuple(target_nums),
         )
     if is_recheck:
         trigger_reason = (
@@ -2599,6 +2983,21 @@ def _handle_thread_message_body(
                 "review.skip_reason": decision.reason,
                 "review.plan_intent": plan.intent,
             },
+        )
+        return
+    if decision.action == "maintainer_request":
+        from dataclasses import replace as _dc_replace
+
+        target_nums = list(decision.target_nums) or list(known_nums)
+        resolved_plan = _dc_replace(plan, pr_numbers=tuple(target_nums), intent="maintainer_request")
+        _ack(config, channel_id, message_id or None, message)
+        handle_maintainer_request(
+            config,
+            store,
+            resolved_plan,
+            channel_id=channel_id,
+            message_id=message_id,
+            thread_id=channel_id,
         )
         return
     if decision.action == "recheck":
@@ -2719,6 +3118,7 @@ def handle_review_channel_message(
     *,
     plan_complete_fn=None,
     compose_complete_fn=None,
+    snapshot_fetcher=None,
 ) -> dict:
     """Process a Discord channel message already routed to ``pr_review_agent``.
 
@@ -2785,6 +3185,7 @@ def handle_review_channel_message(
                 message,
                 plan_complete_fn=plan_complete_fn,
                 compose_complete_fn=compose_complete_fn,
+                snapshot_fetcher=snapshot_fetcher,
             )
             if outer_span is not None:
                 if cost_tracker is not None and cost_tracker.llm_calls > 0:
@@ -2801,6 +3202,7 @@ def _handle_review_channel_message_body(
     *,
     plan_complete_fn=None,
     compose_complete_fn=None,
+    snapshot_fetcher=None,
 ) -> dict:
     from aria.core.tracing import current_agent_name, current_span, log_decision
 
@@ -2840,7 +3242,7 @@ def _handle_review_channel_message_body(
             reply = ambiguous_reply(lookup.candidate_numbers)
             skip_reason = "ambiguous_pr"
         else:
-            reply = "drop the berriai/litellm pull url and i'll open a review thread."
+            reply = "Drop the BerriAI/litellm pull URL and I'll open a review thread."
             skip_reason = "missing_pr_url"
         logging.info("Review ask %s in channel %s: no single PR found (%s); asking", message_id, channel_id, skip_reason)
         _post(channel_id, config.discord_token, reply)
@@ -2858,6 +3260,29 @@ def _handle_review_channel_message_body(
             "review.skip_reason": skip_reason,
         })
         return outcome
+
+    if asked and plan.intent == "maintainer_request" and numbers:
+        _ack(config, channel_id, message_id, message)
+        req_outcome = handle_maintainer_request(
+            config,
+            store,
+            plan,
+            channel_id=channel_id,
+            message_id=message_id,
+            snapshot_fetcher=snapshot_fetcher,
+        )
+        return {
+            "asked": True,
+            "numbers": numbers,
+            "planned": list(req_outcome.get("pr_numbers") or []),
+            "skipped": [],
+            "action": req_outcome.get("action"),
+            "flagged_maintainer": bool(req_outcome.get("flagged_maintainer")),
+            "thread_id": req_outcome.get("thread_id"),
+            "reply": req_outcome.get("reply") or "",
+            "posted_message_ids": list(req_outcome.get("posted_message_ids") or []),
+            "plan": plan.to_dict(),
+        }
 
     planned: list[tuple[int, dict | None]] = []
     skipped: list[dict] = []
@@ -3345,6 +3770,9 @@ def recover_pending_reviews(
     # 1. Any review_threads created in the last 24h that never finished (e.g. mid-review restart).
     for row in store.incomplete_review_threads(repo, since_iso=cutoff_iso):
         if is_discord_id(row.get("channel_id")) and is_discord_id(row.get("message_id")):
+            existing_req = store.get_review_request(repo, int(row["number"]), str(row["message_id"]))
+            if existing_req and str(existing_req.get("status") or "") == "done":
+                continue
             try:
                 store.upsert_review_request(
                     repository=repo,

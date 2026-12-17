@@ -3464,12 +3464,12 @@ def render_review(
     if not md_paths and not other_bullets:
         if is_non_approved:
             if is_draft_pr:
-                return "Thanks for the PR. Noting it is still a draft; tag me when it is ready for review."
+                return "Thanks for the PR. It's still marked as a draft, so tag me when it's ready for review."
             if merged:
-                return "Thanks for the PR. Noting this PR is already merged."
+                return "Thanks for the PR. It's already merged."
             if closed:
-                return "Thanks for the PR. Noting this PR is closed."
-            return "Thanks for the PR. This needs a follow-up pass."
+                return "Thanks for the PR. It's currently closed."
+            return "Thanks for the PR. This still needs a follow-up pass."
         if merged or closed or clean_status_notes:
             return _format_looks_good_status_reply(clean_status_notes)
         if praise_note:
@@ -4202,7 +4202,7 @@ def review_chunks(status: str, written: str, *, limit: int = DISCORD_MESSAGE_LIM
     if written.strip():
         chunks.extend(split_discord_messages(written, limit))
     if len(chunks) > MAX_REVIEW_POSTS:
-        chunks = chunks[: MAX_REVIEW_POSTS - 1] + ["review truncated to fit discord."]
+        chunks = chunks[: MAX_REVIEW_POSTS - 1] + ["Review truncated to fit Discord."]
     return chunks
 
 

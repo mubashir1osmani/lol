@@ -466,7 +466,8 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
         logging.error("PR pre-review is enabled but the HTTP server did not start, so channel reviews will not run")
     if reviews and config.review_boot_recovery:
         try:
-            recover_pending_reviews(config, store)
+            # Resume only started-but-unposted reviews persisted in SQLite (no broad channel backfill).
+            recover_pending_reviews(config, store, scan_channels=False)
         except Exception:
             logging.exception("Boot PR review recovery failed")
     first_tick = True

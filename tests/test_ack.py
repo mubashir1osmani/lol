@@ -319,7 +319,7 @@ class DiscordAckFlowTests(unittest.TestCase):
             EYES, "ty:111111111111111111",
         ])
         self.assertEqual(discord.reactions[0][0:2], ("321", "654"))
-        self.assertEqual(discord.threads, [("321", "654", "pr 12 review")])
+        self.assertEqual(discord.threads, [("321", "654", "PR #12")])
         self.assertTrue(order)
         self.assertEqual(order[0][1], tuple(discord.reactions))
         self.assertTrue(any("needs work" in content or "looks good" in content for _channel, content, _roles in discord.posts))

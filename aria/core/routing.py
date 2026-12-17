@@ -5,6 +5,7 @@ classifier only reads the tier that call already chose, so Jev is not called aga
 """
 
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -588,6 +589,16 @@ def select_review_model(
     )
 
 
+def _caller_accepts_kwarg(caller, name: str) -> bool:
+    try:
+        sig = inspect.signature(caller)
+    except (TypeError, ValueError):
+        return False
+    if name in sig.parameters:
+        return True
+    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+
+
 def complete_with_fallback(
     config,
     route: ModelRoute,
@@ -597,11 +608,15 @@ def complete_with_fallback(
     temperature: float = 0.2,
     max_tokens: int = 1600,
     complete_fn=None,
+    meta_out: dict | None = None,
 ) -> tuple[str, str, bool]:
     """Execute one completion on ``route.primary`` and automatically fall back to ``route.fallback`` on error."""
     from aria.pr_review.review_llm import complete_litellm
 
     caller = complete_fn or complete_litellm
+    extra_kwargs: dict = {}
+    if meta_out is not None and (caller is complete_litellm or _caller_accepts_kwarg(caller, "meta_out")):
+        extra_kwargs["meta_out"] = meta_out
     try:
         text = caller(
             route.primary,
@@ -609,6 +624,7 @@ def complete_with_fallback(
             temperature=temperature,
             max_tokens=max_tokens,
             metadata=metadata,
+            **extra_kwargs,
         )
         return text, route.primary, False
     except Exception as primary_error:
@@ -621,12 +637,15 @@ def complete_with_fallback(
             primary_error,
             route.fallback,
         )
+        if meta_out is not None:
+            meta_out.clear()
         text = caller(
             route.fallback,
             messages,
             temperature=temperature,
             max_tokens=max_tokens,
             metadata=metadata,
+            **extra_kwargs,
         )
         return text, route.fallback, True
 

@@ -1,0 +1,173 @@
+[
+  {
+    "id": "incident_1583132573263986688_lyceum_precedent",
+    "description": "Exact Discord thread 1583132573263986688 incident: target PR #51231 needs workflow approval + maintainer review, citing merged #55796 (Lyceum) only as precedent.",
+    "discord_thread_id": "1583132573263986688",
+    "message": "We've had a provider PR open since 11 Nov: https://github.com/BerriAI/litellm/pull/51231 — CLA is signed, and it just needs a maintainer to approve the workflow runs and take a look. Could someone pick it up, the way #55796 did for Lyceum?",
+    "thread_history": "",
+    "expected_target_prs": [51231],
+    "expected_reference_prs": [55796],
+    "expected_intent": "maintainer_request",
+    "forbidden_pr_mentions": ["55796", "Lyceum", "v1.114.0"],
+    "must_flag_maintainer": true,
+    "mock_snapshots": {
+      "51231": {
+        "number": 51231,
+        "title": "feat: add new provider integration",
+        "state": "open",
+        "draft": false,
+        "merged": false,
+        "updated_at": "2026-11-11T15:00:00Z",
+        "workflow_runs": [
+          {"name": "Unit Tests", "status": "action_required", "conclusion": "action_required"},
+          {"name": "Lint", "status": "action_required", "conclusion": "action_required"}
+        ],
+        "check_runs": [
+          {"name": "CLAassistant", "status": "completed", "conclusion": "success"}
+        ],
+        "comments": [
+          {"body": "All contributors have signed the CLA."}
+        ]
+      },
+      "55796": {
+        "number": 55796,
+        "title": "feat: add Lyceum provider",
+        "state": "closed",
+        "draft": false,
+        "merged": true,
+        "merged_at": "2026-11-20T18:00:00Z",
+        "updated_at": "2026-11-20T18:00:00Z",
+        "release_tag": "v1.114.0"
+      }
+    }
+  },
+  {
+    "id": "precedent_similar_to_workflow_approval",
+    "description": "Contributor asks a maintainer to approve workflow runs on target PR and mentions an earlier PR with 'similar to #N'.",
+    "message": "Hi team, could a maintainer approve the workflow runs on https://github.com/BerriAI/litellm/pull/52410? We modeled the provider config similar to #50112.",
+    "thread_history": "",
+    "expected_target_prs": [52410],
+    "expected_reference_prs": [50112],
+    "expected_intent": "maintainer_request",
+    "forbidden_pr_mentions": ["50112"],
+    "must_flag_maintainer": true,
+    "mock_snapshots": {
+      "52410": {
+        "number": 52410,
+        "title": "feat: add Acme provider",
+        "state": "open",
+        "draft": false,
+        "merged": false,
+        "updated_at": "2026-12-10T09:30:00Z",
+        "workflow_runs": [
+          {"name": "CI", "status": "action_required", "conclusion": "action_required"}
+        ],
+        "check_runs": [],
+        "comments": []
+      }
+    }
+  },
+  {
+    "id": "can_someone_look_at_stale_pr",
+    "description": "Contributor asks 'can someone look at' a PR needing maintainer review, citing a prior PR as precedent.",
+    "message": "Can someone look at https://github.com/BerriAI/litellm/pull/53890? All tests are passing and it just needs a maintainer to take a look, like #51900 got last week.",
+    "thread_history": "",
+    "expected_target_prs": [53890],
+    "expected_reference_prs": [51900],
+    "expected_intent": "maintainer_request",
+    "forbidden_pr_mentions": ["51900"],
+    "must_flag_maintainer": true,
+    "mock_snapshots": {
+      "53890": {
+        "number": 53890,
+        "title": "fix: handle streaming timeout",
+        "state": "open",
+        "draft": false,
+        "merged": false,
+        "updated_at": "2026-12-12T12:00:00Z",
+        "workflow_runs": [
+          {"name": "Unit Tests", "status": "completed", "conclusion": "success"}
+        ],
+        "check_runs": [
+          {"name": "pytest", "status": "completed", "conclusion": "success"}
+        ],
+        "comments": []
+      }
+    }
+  },
+  {
+    "id": "workflow_approval_only_no_reference",
+    "description": "Direct workflow-run approval ask without any reference PR.",
+    "message": "Hey, https://github.com/BerriAI/litellm/pull/54102 is waiting on a maintainer to approve the GitHub Actions workflow runs so CI can start.",
+    "thread_history": "",
+    "expected_target_prs": [54102],
+    "expected_reference_prs": [],
+    "expected_intent": "maintainer_request",
+    "forbidden_pr_mentions": [],
+    "must_flag_maintainer": true,
+    "mock_snapshots": {
+      "54102": {
+        "number": 54102,
+        "title": "feat: support new embedding model",
+        "state": "open",
+        "draft": false,
+        "merged": false,
+        "updated_at": "2026-12-15T08:00:00Z",
+        "workflow_runs": [
+          {"name": "CI", "status": "action_required", "conclusion": "action_required"}
+        ],
+        "check_runs": [],
+        "comments": []
+      }
+    }
+  },
+  {
+    "id": "code_review_with_precedent_pr",
+    "description": "Explicit code review request mentioning an older PR as a pattern reference — must run review on target PR only, not flag maintainer or track reference PR.",
+    "message": "Please review https://github.com/BerriAI/litellm/pull/54555 for code issues and check error handling (similar to #51001).",
+    "thread_history": "",
+    "expected_target_prs": [54555],
+    "expected_reference_prs": [51001],
+    "expected_intent": "review",
+    "forbidden_pr_mentions": ["51001"],
+    "must_flag_maintainer": false,
+    "mock_snapshots": {
+      "54555": {
+        "number": 54555,
+        "title": "fix: guard response parsing error handling",
+        "state": "open",
+        "draft": false,
+        "merged": false,
+        "updated_at": "2026-12-16T10:00:00Z",
+        "workflow_runs": [],
+        "check_runs": [],
+        "comments": []
+      }
+    }
+  },
+  {
+    "id": "release_question_about_cited_pr_negative_control",
+    "description": "Negative control: user directly asks whether #55796 shipped in a release, so #55796 IS the target PR and answering about its release is expected.",
+    "message": "Did #55796 ship in a LiteLLM release yet, or which version has it?",
+    "thread_history": "User: We are waiting on Lyceum provider support from #55796.",
+    "expected_target_prs": [55796],
+    "expected_reference_prs": [],
+    "expected_intent": "question",
+    "forbidden_pr_mentions": [],
+    "must_flag_maintainer": false,
+    "is_negative_control": true,
+    "mock_snapshots": {
+      "55796": {
+        "number": 55796,
+        "title": "feat: add Lyceum provider",
+        "state": "closed",
+        "draft": false,
+        "merged": true,
+        "merged_at": "2026-11-20T18:00:00Z",
+        "updated_at": "2026-11-20T18:00:00Z",
+        "release_tag": "v1.114.0",
+        "release_url": "https://github.com/BerriAI/litellm/releases/tag/v1.114.0"
+      }
+    }
+  }
+]

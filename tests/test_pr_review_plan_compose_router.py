@@ -547,7 +547,7 @@ class EndToEndMultiPrPlanExecuteComposeTests(unittest.TestCase):
             self.assertEqual(seen_asks, [("check timeout handling",), ("check timeout handling",)])
 
             # 3) ONE thread created, ONE consolidated Discord reply posted covering both PRs in order.
-            self.assertEqual(created_threads, ["pr 54805 + 54852 review"])
+            self.assertEqual(created_threads, ["PRs #54805 and #54852"])
             self.assertEqual(len(posted_messages), 1)
             reply = posted_messages[0]
             self.assertIn("<@222000000000000001>", reply)
@@ -894,7 +894,7 @@ class EndToEndMultiPrPlanExecuteComposeTests(unittest.TestCase):
                     t.join(timeout=5.0)
 
         self.assertEqual(reviewed_order, XINGLAN_SIX_PR_NUMBERS)
-        self.assertEqual(created_threads, ["pr 51752 + 5 more review"])
+        self.assertEqual(created_threads, ["PR #51752 and 5 more"])
         combined_reply = "\n".join(posted_messages)
         for num in XINGLAN_SIX_PR_NUMBERS:
             self.assertIn(f"#{num}", combined_reply)
