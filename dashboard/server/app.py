@@ -33,6 +33,9 @@ from dashboard.server.contributors import (
     load_contributor_prs_from_worker,
     load_contributors_from_store,
     load_contributors_from_worker,
+    load_monthly_card_data_from_store,
+    load_monthly_card_data_from_worker,
+    parse_contributor_card_query,
     parse_contributor_prs_query,
     parse_contributors_query,
     unavailable_contributors,
@@ -95,10 +98,12 @@ def create_app(
     worker_client_factory: Callable[[], WorkerApiClient | None] | None = None,
     github_pr_lookup: Callable[[str, int], Mapping[str, Any] | None] | None = None,
     clock: Callable[[], Any] | None = None,
+    card_avatar_fetcher: Callable[[str], bytes | None] | None = None,
+    card_background_fetcher: Callable[[str, tuple[int, int]], bytes | None] | None = None,
 ) -> Any:
     """Build and configure the FastAPI dashboard application."""
     from fastapi import FastAPI, Query, Request
-    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 
     static_root = Path(frontend_dir) if frontend_dir is not None else DEFAULT_FRONTEND_DIR
 
@@ -309,6 +314,43 @@ def create_app(
             limit=params["limit"],
             offset=params["offset"],
         )
+
+    def _render_contributors_card(params: Mapping[str, Any]) -> tuple[bytes, str] | None:
+        from aria.engagement.card import DEFAULT_CACHE_DIR, render_monthly_contributors_card_from_data
+
+        env_map = _current_env()
+        repo = repository_from_env(env_map)
+        worker, worker_config_error = _resolve_worker_client()
+        if worker_config_error is not None:
+            raise WorkerApiError(worker_config_error)
+        if worker is not None:
+            card_data = load_monthly_card_data_from_worker(
+                worker,
+                repo,
+                month=params["month"],
+                limit=params["n"],
+            )
+        else:
+            store = _open_store()
+            if store is None:
+                return None
+            card_data = load_monthly_card_data_from_store(
+                store,
+                repo,
+                month=params["month"],
+                limit=params["n"],
+                now=_todo_now(),
+            )
+        _data, png_bytes, filename = render_monthly_contributors_card_from_data(
+            card_data,
+            size=params["size"],
+            openai_api_key=(env_map.get("OPENAI_API_KEY") or "").strip() or None,
+            image_model=(env_map.get("CONTRIBUTOR_CARD_IMAGE_MODEL") or "").strip() or None,
+            cache_dir=(env_map.get("CONTRIBUTOR_CARD_CACHE_DIR") or "").strip() or DEFAULT_CACHE_DIR,
+            avatar_fetcher=card_avatar_fetcher,
+            background_fetcher=card_background_fetcher,
+        )
+        return png_bytes, filename
 
     def _require_password_configured(request: Request) -> JSONResponse | HTMLResponse | None:
         if is_password_configured(_current_env()):
@@ -614,6 +656,70 @@ def create_app(
                 is_api=True,
             )
         return _add_security_headers(JSONResponse(payload), is_api=True)
+
+    @app.get("/api/contributors/card.png")
+    async def get_contributors_card_png(
+        request: Request,
+        month: str | None = Query(default=None),
+        n: str | None = Query(default=None),
+        size: str | None = Query(default=None),
+        download: str | None = Query(default=None),
+    ) -> Any:
+        unauthorized = _require_auth(request)
+        if unauthorized is not None:
+            return unauthorized
+        try:
+            params = parse_contributor_card_query(
+                month=month,
+                n=n,
+                size=size,
+                download=download,
+                now=_todo_now(),
+            )
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        try:
+            rendered = await asyncio.to_thread(_render_contributors_card, params)
+        except WorkerRestartingError as err:
+            log.info("Dashboard Contributors card worker API restarting (%s)", err.reason_code)
+            return _worker_restarting_response(err)
+        except WorkerApiError as err:
+            log.warning("Dashboard Contributors card worker API request failed: %s", err)
+            return _add_security_headers(
+                JSONResponse({"detail": f"Worker API unavailable: {err}"}, status_code=502),
+                is_api=True,
+            )
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        if rendered is None:
+            return _add_security_headers(
+                JSONResponse(
+                    {
+                        "detail": (
+                            "No contributor database found. Set WORKER_API_URL + INTERNAL_API_TOKEN "
+                            "or DASHBOARD_DB_PATH."
+                        )
+                    },
+                    status_code=503,
+                ),
+                is_api=True,
+            )
+        png_bytes, filename = rendered
+        disposition = "attachment" if params["download"] else "inline"
+        return _add_security_headers(
+            Response(
+                content=png_bytes,
+                media_type="image/png",
+                headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+            ),
+            is_api=True,
+        )
 
     async def _read_claim_body(request: Request) -> Any:
         try:

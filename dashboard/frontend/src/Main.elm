@@ -477,6 +477,7 @@ type alias Model =
     , contributorsSortDesc : Bool
     , expandedContributorKey : Maybe String
     , contributorPrs : Dict String ContributorPrsState
+    , contributorsCardMonth : String
     }
 
 
@@ -516,6 +517,7 @@ type Msg
     | ToggleExpandContributor String
     | LoadMoreContributorPrs String
     | GotContributorPrs String Bool (Result ApiError ContributorPrsPage)
+    | ContributorsCardMonthChanged String
     | RestartingTick
 
 
@@ -712,6 +714,7 @@ init flags =
             , contributorsSortDesc = True
             , expandedContributorKey = Nothing
             , contributorPrs = Dict.empty
+            , contributorsCardMonth = String.left 7 today
             }
     in
     ( initialModel, fetchDashboard mtdStart today )
@@ -1219,6 +1222,9 @@ update msg model =
 
         ContributorsFilterChanged val ->
             ( { model | contributorsFilter = val }, Cmd.none )
+
+        ContributorsCardMonthChanged val ->
+            ( { model | contributorsCardMonth = val }, Cmd.none )
 
         ContributorsTierFilterChanged val ->
             ( { model | contributorsTierFilter = val }, Cmd.none )
@@ -4893,15 +4899,49 @@ viewContributorsLoaded model payload =
                 |> List.filter (\c -> c.score > 0 && hasPositiveEvidence c.evidence)
                 |> List.filter (candidateMatchesSearch needle)
                 |> sortCandidates model.contributorsSortDesc
+
+        cardMonth =
+            String.trim model.contributorsCardMonth
+
+        cardUrl =
+            if String.isEmpty cardMonth then
+                "/api/contributors/card.png?n=8&download=1"
+
+            else
+                "/api/contributors/card.png?month=" ++ cardMonth ++ "&n=8&download=1"
+
+        cardDownloadName =
+            if String.isEmpty cardMonth then
+                "litellm-top-contributors.png"
+
+            else
+                "litellm-top-contributors-" ++ cardMonth ++ ".png"
     in
     div []
         [ section [ class "hero-panel hero-panel-compact" ]
             [ div [ class "hero-header" ]
                 [ h2 [ class "hero-title" ] [ text "Contributors" ]
-                , div [ class "hero-meta" ]
-                    [ span [] [ text payload.repository ]
-                    , span [] [ text "·" ]
-                    , span [] [ text "Discord & GitHub Identity" ]
+                , div [ class "contributors-card-actions" ]
+                    [ div [ class "hero-meta" ]
+                        [ span [] [ text payload.repository ]
+                        , span [] [ text "·" ]
+                        , span [] [ text "Discord & GitHub Identity" ]
+                        ]
+                    , input
+                        [ class "filter-select contributors-card-month"
+                        , type_ "month"
+                        , value model.contributorsCardMonth
+                        , onInput ContributorsCardMonthChanged
+                        , title "UTC month for Top Contributors card"
+                        ]
+                        []
+                    , a
+                        [ class "btn btn-primary contributors-card-download"
+                        , href cardUrl
+                        , attribute "download" cardDownloadName
+                        , title "Download monthly Top Contributors Wrapped-style PNG card"
+                        ]
+                        [ text "Download card" ]
                     ]
                 ]
             , div [ class "hero-cards hero-cards-4" ]
