@@ -2003,6 +2003,64 @@ def dispatch_internal_request(
                 channel_resolver=channel_resolver,
             )
 
+        if path == "/internal/contributors":
+            if verb != "GET":
+                return 405, {"error": "method not allowed"}
+            from aria.engagement.contributors import build_contributors_snapshot
+
+            repo = _validate_repository(
+                _single_query_param(query, "repo"),
+                default=default_repository,
+            )
+            limit = _parse_limit(
+                _single_query_param(query, "limit"),
+                default=500,
+                maximum=1000,
+            )
+            return 200, build_contributors_snapshot(
+                store,
+                repository=repo,
+                view=_single_query_param(query, "view") or "all",
+                tier=_single_query_param(query, "tier") or "",
+                source=_single_query_param(query, "source") or "",
+                query=_single_query_param(query, "q") or "",
+                sort_by=_single_query_param(query, "sort") or "merged_prs",
+                order=_single_query_param(query, "order") or "desc",
+                limit=limit,
+            )
+
+        if path == "/internal/contributors/lookup":
+            if verb != "GET":
+                return 405, {"error": "method not allowed"}
+            from aria.engagement.contributors import _default_metrics, _sanitize_evidence_list
+
+            repo = _validate_repository(
+                _single_query_param(query, "repo"),
+                default=default_repository,
+            )
+            q_val = (_single_query_param(query, "q") or "").strip()
+            if not q_val:
+                raise ValueError("q query parameter is required")
+            row = store.lookup_contributor(q_val)
+            if row is None:
+                return 404, {"error": "contributor not found"}
+            metrics = store.get_contributor_metrics(row["contributor_key"], repo) or _default_metrics(repo)
+            candidates = (
+                store.list_contributor_candidates(discord_user_id=row["discord_user_id"], limit=20)
+                if row.get("discord_user_id")
+                else []
+            )
+            return 200, {
+                "repository": repo,
+                "contributor": {
+                    **row,
+                    "github_url": f"https://github.com/{row['github_login']}" if row.get("github_login") else "",
+                    "evidence": _sanitize_evidence_list(row.get("evidence")),
+                    "metrics": metrics,
+                },
+                "candidates": candidates,
+            }
+
         if path == "/internal/roles/export":
             if verb != "GET":
                 return 405, {"error": "method not allowed"}

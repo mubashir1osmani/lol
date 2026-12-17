@@ -27,6 +27,7 @@ from aria.core.insights import (
 )
 from aria.engagement.engagement_agent import run_daily_roles, run_weekly_summary
 from aria.core.interactions import (
+    CONTRIBUTOR_SLASH_COMMANDS,
     LINKS_BACKFILL_SLASH_COMMANDS,
     MERGED_SLASH_COMMANDS,
     PR_BOARD_SLASH_COMMANDS,
@@ -34,6 +35,7 @@ from aria.core.interactions import (
     handle_interaction,
     role_slash_commands,
 )
+from aria.engagement.contributors import process_discord_message_for_identity
 from aria.engagement.links_backfill import record_pr_links_from_message
 from aria.engagement.matcher import record_recent_poster
 from aria.core.message_router import (
@@ -393,6 +395,37 @@ class Gateway:
                     )
                 except Exception:
                     logging.exception("Could not record PR link poster from message")
+                try:
+                    raw_embeds = [
+                        {
+                            "url": getattr(embed, "url", "") or "",
+                            "title": getattr(embed, "title", "") or "",
+                            "description": getattr(embed, "description", "") or "",
+                        }
+                        for embed in (getattr(message, "embeds", None) or ())
+                    ]
+                    process_discord_message_for_identity(
+                        config,
+                        store,
+                        guild_id=str(message.guild.id),
+                        discord_user_id=str(message.author.id),
+                        username=str(getattr(message.author, "name", "") or ""),
+                        display_name=str(
+                            getattr(message.author, "global_name", None)
+                            or getattr(message.author, "display_name", "")
+                            or ""
+                        ),
+                        nick=str(getattr(message.author, "nick", "") or ""),
+                        message_id=str(message.id),
+                        channel_id=str(payload.get("channel_id") or ""),
+                        content=getattr(message, "content", "") or "",
+                        embeds=raw_embeds,
+                        is_reply=bool(getattr(message, "reference", None)),
+                        created_at=getattr(message, "created_at", None),
+                        background=True,
+                    )
+                except Exception:
+                    logging.exception("Could not record contributor identity signal from message")
             is_thread = channel_type in THREAD_CHANNEL_TYPES
             if not is_thread and store is not None:
                 is_thread = await asyncio.to_thread(message_is_thread, message, store)
@@ -766,6 +799,8 @@ def commands_for_guild(config: Config) -> list[dict]:
         commands.extend(MERGED_SLASH_COMMANDS)
     if (config.contributor_roles_enabled or config.merged_weekly_enabled) and config.discord_guild_id:
         commands.extend(LINKS_BACKFILL_SLASH_COMMANDS)
+    if config.discord_guild_id:
+        commands.extend(CONTRIBUTOR_SLASH_COMMANDS)
     if config.pr_board_enabled and config.discord_guild_id:
         commands.extend(PR_BOARD_SLASH_COMMANDS)
     return commands
@@ -1244,6 +1279,28 @@ def _bind_command_tree(discord, client, config: Config, store: Store | None):
 
         restricted_links = app.default_permissions(manage_messages=True)(links_backfill)
         add(spec, restricted_links)
+    if config.discord_guild_id:
+        spec = CONTRIBUTOR_SLASH_COMMANDS[0]
+
+        async def contributor(
+            interaction,
+            action: Literal["lookup", "candidates", "refresh"] | None = None,
+            query: str | None = None,
+            max_confidence: float | None = None,
+        ):
+            await _dispatch_command(discord, interaction, config, store, client=client)
+
+        describe = getattr(app, "describe", None)
+        if callable(describe):
+            described_contrib = describe(
+                action="lookup (default), candidates (low-confidence list), or refresh (backfill + metrics)",
+                query="Discord user ID, @mention, Discord username, or GitHub login (for lookup)",
+                max_confidence="Upper score threshold for candidates (default 0.70)",
+            )(contributor)
+        else:
+            described_contrib = contributor
+        restricted_contrib = app.default_permissions(manage_messages=True)(described_contrib)
+        add(spec, restricted_contrib)
     if config.pr_board_enabled and config.discord_guild_id:
         spec = PR_BOARD_SLASH_COMMANDS[0]
 

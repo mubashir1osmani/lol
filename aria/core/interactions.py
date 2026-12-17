@@ -103,6 +103,41 @@ LINKS_BACKFILL_SLASH_COMMANDS = [
     },
 ]
 
+CONTRIBUTOR_SLASH_COMMANDS = [
+    {
+        "name": "contributor",
+        "description": "Maintainer-only contributor identity lookup, metrics, and low-confidence candidates",
+        "type": 1,
+        "dm_permission": False,
+        "default_member_permissions": str(_PERM_MANAGE_MESSAGES),
+        "options": [
+            {
+                "type": 3,
+                "name": "action",
+                "description": "lookup (default), candidates (low-confidence list), or refresh (backfill + metrics)",
+                "required": False,
+                "choices": [
+                    {"name": "Lookup contributor", "value": "lookup"},
+                    {"name": "List low-confidence candidates", "value": "candidates"},
+                    {"name": "Refresh backfill and metrics", "value": "refresh"},
+                ],
+            },
+            {
+                "type": 3,
+                "name": "query",
+                "description": "Discord user ID, @mention, Discord username, or GitHub login (for lookup)",
+                "required": False,
+            },
+            {
+                "type": 10,
+                "name": "max_confidence",
+                "description": "Upper score threshold for candidates (default 0.70)",
+                "required": False,
+            },
+        ],
+    },
+]
+
 
 def role_slash_commands(config: Config) -> list[dict]:
     """Slash commands to register when contributor roles are enabled.
@@ -254,6 +289,10 @@ def handle_interaction(config: Config, store: Store, payload: dict) -> dict:
             payload.get("token"),
             app_id,
         )
+    if name == "contributor":
+        if not is_server_moderator(payload):
+            return _ephemeral("only mods can run this")
+        return _contributor_command(config, store, payload, app_id)
     if name == "merged-this-week":
         if not is_server_moderator(payload):
             return _ephemeral("only mods can run this")
@@ -533,10 +572,99 @@ def _finish_links_backfill(
         logging.exception("Could not send the /links-backfill follow-up")
 
 
+def _contributor_command(
+    config: Config,
+    store: Store,
+    payload: dict,
+    application_id: str,
+) -> dict:
+    from aria.engagement.contributors import (
+        format_contributor_lookup,
+        format_low_confidence_candidates,
+    )
+
+    action = "lookup"
+    query = ""
+    max_conf = config.contributor_infer_threshold
+    for opt in (payload.get("data") or {}).get("options") or ():
+        if not isinstance(opt, dict):
+            continue
+        opt_name = opt.get("name")
+        opt_val = opt.get("value")
+        if opt_name == "action" and isinstance(opt_val, str) and opt_val.strip():
+            action = opt_val.strip().lower()
+        elif opt_name == "query" and isinstance(opt_val, str):
+            query = opt_val.strip()
+        elif opt_name == "max_confidence" and isinstance(opt_val, (int, float)) and not isinstance(opt_val, bool):
+            max_conf = max(0.0, min(1.0, float(opt_val)))
+
+    if action == "candidates":
+        return _ephemeral(format_low_confidence_candidates(store, max_score=max_conf))
+    if action == "refresh":
+        token = payload.get("token")
+        if not isinstance(token, str) or not token:
+            return _ephemeral("couldn't open that reply. try /contributor refresh again.")
+        threading.Thread(
+            target=_finish_contributor_refresh,
+            args=(config, store, token, application_id),
+            name="contributor-refresh",
+            daemon=True,
+        ).start()
+        return {"type": 5, "data": {"flags": _EPHEMERAL}}
+    if not query:
+        return _ephemeral(
+            "Provide `query` (Discord ID, @mention, Discord username, or GitHub login), "
+            "or run `/contributor action:candidates` to list low-confidence candidates."
+        )
+    return _ephemeral(format_contributor_lookup(store, config.github_repository, query))
+
+
+def _finish_contributor_refresh(
+    config: Config,
+    store: Store,
+    interaction_token: str,
+    application_id: str,
+) -> None:
+    from aria.engagement.contributors import (
+        backfill_contributors_from_history,
+        refresh_contributor_metrics,
+    )
+
+    try:
+        bf = backfill_contributors_from_history(config, store)
+        mr = refresh_contributor_metrics(config, store)
+        content = (
+            f"**Contributor identity & metrics refresh finished**\n"
+            f"- History backfill: scanned **{bf['users_scanned']}** users, "
+            f"accepted **{bf['inferred_accepted']}** inferred mappings, "
+            f"recorded **{bf['candidates_recorded']}** candidates\n"
+            f"- Metrics refreshed: **{mr['refreshed']}** contributors (skipped: {mr['skipped']})"
+        )
+    except Exception:
+        logging.exception("/contributor refresh failed")
+        content = "contributor refresh hit an unexpected error. check logs and try again."
+    try:
+        edit_original_interaction(application_id, interaction_token, {
+            "content": content,
+            "flags": _EPHEMERAL,
+            "allowed_mentions": {"parse": []},
+        })
+    except Exception:
+        logging.exception("Could not send the /contributor refresh follow-up")
+
+
 def _resolved_identity_for_discord(config: Config, store: Store, discord_id: str) -> dict | None:
     link = store.link_for_discord(discord_id)
     if link:
         return link
+    if hasattr(store, "get_contributor_by_discord"):
+        contrib = store.get_contributor_by_discord(discord_id)
+        if contrib and contrib.get("github_login") and contrib.get("mapping_source") in {"verified_oauth", "manual", "inferred"}:
+            return {
+                "discord_id": discord_id,
+                "github_login": contrib["github_login"],
+                "github_user_id": contrib.get("github_id"),
+            }
     matched = store.confirmed_match_for_discord(discord_id)
     if matched:
         return {

@@ -3568,6 +3568,94 @@ def scan_member_message_evidence(
             except Exception:
                 pass
 
+    if store is not None and hasattr(store, "upsert_contributor_identity"):
+        try:
+            from aria.engagement.identity_graph import (
+                CachedGitHubEvidenceResolver,
+                DiscordUserNode,
+                GitHubEntityInfo,
+                GitHubUserNode,
+                MessageNode,
+                infer_contributor_identity,
+            )
+
+            class _LocalScanResolver:
+                def __init__(self) -> None:
+                    self._cached = CachedGitHubEvidenceResolver(
+                        store=store,
+                        tracked_repository=repository,
+                        allow_network=False,
+                    )
+
+                def resolve_entity(self, ref):
+                    if (
+                        ref.kind == "pr"
+                        and ref.number is not None
+                        and pr_number_to_author
+                        and ref.number in pr_number_to_author
+                    ):
+                        return GitHubEntityInfo(
+                            kind="pr",
+                            entity_key=ref.canonical_key,
+                            author_login=str(pr_number_to_author[ref.number]),
+                        )
+                    return self._cached.resolve_entity(ref)
+
+                def resolve_user(self, login: str):
+                    return self._cached.resolve_user(login) or GitHubUserNode(login=login)
+
+            dfs_messages = [
+                MessageNode(
+                    message_id=str(m.get("id") or ""),
+                    content=str(m.get("content") or ""),
+                    channel_id=str(m.get("channel_id") or ""),
+                    is_reply=bool(m.get("type") == 19 or m.get("message_reference") or m.get("referenced_message")),
+                    embeds=tuple(e for e in (m.get("embeds") or ()) if isinstance(e, dict)),
+                )
+                for m in _flatten_search_messages(fetched_messages, uid)
+            ]
+            if dfs_messages:
+                existing_contrib = store.get_contributor_by_discord(uid) if hasattr(store, "get_contributor_by_discord") else None
+                u_node = DiscordUserNode(
+                    discord_user_id=uid,
+                    username=str(existing_contrib.get("discord_username") or "") if existing_contrib else "",
+                    display_name=str(existing_contrib.get("discord_display_name") or "") if existing_contrib else "",
+                )
+                dfs_result = infer_contributor_identity(
+                    u_node,
+                    dfs_messages,
+                    resolver=_LocalScanResolver(),
+                    tracked_repository=repository,
+                )
+                if dfs_result.accepted_login:
+                    store.upsert_contributor_identity(
+                        discord_user_id=uid,
+                        github_login=dfs_result.accepted_login,
+                        github_id=dfs_result.accepted_github_id,
+                        mapping_source="inferred",
+                        confidence=dfs_result.accepted_score,
+                        evidence=list(dfs_result.accepted_evidence),
+                        seen_at=moment_iso,
+                        updated_at=moment_iso,
+                    )
+                for cand in dfs_result.candidates:
+                    cand_status = (
+                        "accepted"
+                        if dfs_result.accepted_login and cand.github_login.lower() == dfs_result.accepted_login.lower()
+                        else "pending"
+                    )
+                    store.upsert_contributor_candidate(
+                        discord_user_id=uid,
+                        github_login=cand.github_login,
+                        github_id=cand.github_id,
+                        score=cand.score,
+                        status=cand_status,
+                        evidence=list(cand.evidence),
+                        updated_at=moment_iso,
+                    )
+        except Exception as error:
+            logging.warning("Could not persist DFS contributor evidence for %s: %s", uid, error)
+
     if store is not None and hasattr(store, "save_member_identity_note"):
         try:
             store.save_member_identity_note(
@@ -3952,6 +4040,31 @@ def _match_community_contributors_with_diagnostics_impl(
             evidence_by_login[login_key] = ("GITHUB_DISCORD_MAP",)
             continue
 
+        # Authoritative contributor mapping (verified OAuth or manual override).
+        contrib = None
+        if store is not None and hasattr(store, "get_contributor_by_github_login"):
+            if isinstance(user_id, int) and user_id > 0 and hasattr(store, "get_contributor_by_github_id"):
+                contrib = store.get_contributor_by_github_id(user_id)
+            if contrib is None:
+                contrib = store.get_contributor_by_github_login(login)
+            if (
+                contrib
+                and is_discord_id(contrib.get("discord_user_id"))
+                and contrib.get("mapping_source") in {"verified_oauth", "manual"}
+                and float(contrib.get("confidence") or 0.0) >= 0.70
+            ):
+                cid = str(contrib["discord_user_id"])
+                if (login_key, cid) not in rejected_pairs:
+                    src = str(contrib["mapping_source"])
+                    resolved[login_key] = (
+                        group,
+                        cid,
+                        f"contributor:{src}",
+                        float(contrib.get("confidence") or 1.0),
+                    )
+                    evidence_by_login[login_key] = (f"contributors:{src}",)
+                    continue
+
         # Persisted SQLite automatic match (computed once, expires after MATCH_CACHE_TTL_DAYS).
         if store is not None and hasattr(store, "get_confirmed_match"):
             cached = store.get_confirmed_match(login)
@@ -3969,6 +4082,26 @@ def _match_community_contributors_with_diagnostics_impl(
                         evidence_by_login[login_key] = (raw_ev,)
                     sqlite_resolved_keys.add(login_key)
                     continue
+
+        # Fallback to DFS-inferred contributor identity when not in github_discord_matches.
+        if (
+            contrib
+            and is_discord_id(contrib.get("discord_user_id"))
+            and contrib.get("mapping_source") == "inferred"
+            and float(contrib.get("confidence") or 0.0) >= 0.70
+            and _match_is_fresh(contrib.get("updated_at"), moment)
+        ):
+            cid = str(contrib["discord_user_id"])
+            if (login_key, cid) not in rejected_pairs:
+                resolved[login_key] = (
+                    group,
+                    cid,
+                    "contributor:inferred",
+                    float(contrib.get("confidence") or 0.70),
+                )
+                evidence_by_login[login_key] = ("contributors:inferred",)
+                sqlite_resolved_keys.add(login_key)
+                continue
 
         pending.append(group)
 
@@ -4800,7 +4933,7 @@ def _match_community_contributors_with_diagnostics_impl(
             store is not None
             and hasattr(store, "save_confirmed_match")
             and method not in {"prelinked", "link_store", "config_map"}
-            and not method.startswith("sqlite:")
+            and not method.startswith(("sqlite:", "contributor:"))
         ):
             try:
                 store.save_confirmed_match(
@@ -4814,6 +4947,23 @@ def _match_community_contributors_with_diagnostics_impl(
                 )
             except Exception as error:
                 logging.warning("Could not persist match for %s: %s", group["login"], error)
+            if hasattr(store, "upsert_contributor_identity"):
+                try:
+                    member_obj = member_by_id.get(discord_id)
+                    store.upsert_contributor_identity(
+                        discord_user_id=discord_id,
+                        discord_username=member_obj.username if member_obj else "",
+                        discord_display_name=(member_obj.global_name or member_obj.nick) if member_obj else "",
+                        github_login=group["login"],
+                        github_id=group.get("user_id") if isinstance(group.get("user_id"), int) else None,
+                        mapping_source="inferred",
+                        confidence=float(confidence),
+                        evidence=[{"signal": method, "detail": "; ".join(ev_tuple)[:240], "score": float(confidence)}],
+                        seen_at=moment_iso,
+                        updated_at=moment_iso,
+                    )
+                except Exception as error:
+                    logging.warning("Could not sync match into contributors for %s: %s", group["login"], error)
 
         matched_groups.append({
             **group,
