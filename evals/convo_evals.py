@@ -276,6 +276,157 @@ def _make_offline_config(db_path: str) -> Config:
     )
 
 
+def _run_support_convo_case(
+    case: dict,
+    *,
+    config: Config,
+    store: Store,
+    tmpdir: str,
+    judge_fn=None,
+    live: bool = False,
+) -> ConvoEvalResult:
+    """Execute one offline support_question conversation eval case."""
+    from aria.pr_review.review_llm import ResponseToolCall, ResponsesResult
+    from aria.support.support_agent import (
+        KBDocument,
+        LiteLLMKnowledgeBase,
+        answer_support_question,
+        reset_support_cooldowns,
+    )
+
+    case_id = str(case.get("id") or "unnamed")
+    reset_support_cooldowns()
+    kb = LiteLLMKnowledgeBase(
+        cache_path=os.path.join(tmpdir, "support_kb.json"),
+        doc_page_fetcher=lambda _url: "",
+    )
+    raw_docs = case.get("mock_kb_docs") or ()
+    kb._docs = [
+        KBDocument(
+            doc_id=str(item.get("doc_id") or f"doc_{idx}"),
+            url=str(item.get("url") or ""),
+            title=str(item.get("title") or ""),
+            source=str(item.get("source") or "docs_index"),
+            content=str(item.get("content") or ""),
+            fetched_at="2026-12-17T00:00:00Z",
+        )
+        for idx, item in enumerate(raw_docs, start=1)
+        if isinstance(item, dict)
+    ]
+    kb._loaded = True
+
+    mock_steps = list(case.get("mock_responses") or ())
+    call_idx = {"n": 0}
+
+    def fake_responses(_model, _input_data, **_kwargs) -> ResponsesResult:
+        idx = min(call_idx["n"], len(mock_steps) - 1) if mock_steps else -1
+        call_idx["n"] += 1
+        if idx < 0:
+            return ResponsesResult(id="resp_empty", text="", tool_calls=())
+        step = mock_steps[idx]
+        tcs = []
+        for tc_idx, raw_tc in enumerate(step.get("tool_calls") or (), start=1):
+            args_raw = raw_tc.get("arguments", "")
+            if isinstance(args_raw, dict):
+                args_str = json.dumps(args_raw)
+                parsed_args = args_raw
+            else:
+                args_str = str(args_raw or "")
+                try:
+                    loaded = json.loads(args_str)
+                    parsed_args = loaded if isinstance(loaded, dict) else None
+                except ValueError:
+                    parsed_args = None
+            tcs.append(
+                ResponseToolCall(
+                    call_id=str(raw_tc.get("call_id") or f"call_{idx}_{tc_idx}"),
+                    name=str(raw_tc.get("name") or ""),
+                    arguments=args_str,
+                    parsed_arguments=parsed_args,
+                )
+            )
+        return ResponsesResult(
+            id=str(step.get("id") or f"resp_{idx}"),
+            text=str(step.get("text") or ""),
+            tool_calls=tuple(tcs),
+            finish_reason=str(step.get("finish_reason") or ""),
+        )
+
+    posted_messages: list[str] = []
+    support_cfg = Config(
+        **{
+            **config.__dict__,
+            "review_model": "anthropic/claude-sonnet-5-5",
+            "support_repro_enabled": False,
+        }
+    )
+    outcome = answer_support_question(
+        support_cfg,
+        "111111111111111111",
+        str(case.get("message") or ""),
+        store=store,
+        kb=kb,
+        responses_fn=fake_responses,
+        poster=lambda _ch, body: (
+            posted_messages.append(body),
+            {"id": f"92000000000000000{len(posted_messages)}"},
+        )[1],
+        bypass_cooldown=True,
+        fetch_pages=False,
+        route_info={
+            "should_reply": True,
+            "intent": "support_question",
+            "tier": "COMPLEX",
+            "reason": "should_reply=0.90 route=support_question",
+        },
+    )
+
+    reply_text = posted_messages[0] if posted_messages else outcome.reply
+    flagged_maintainer = outcome.action == "flag_maintainer"
+    failures: list[str] = []
+    expected_actions = tuple(str(a) for a in (case.get("expected_actions") or ("reply", "flag_maintainer")))
+    forbidden_actions = tuple(str(a) for a in (case.get("forbidden_actions") or ("silent",)))
+    if outcome.action not in expected_actions:
+        failures.append(f"expected action in {list(expected_actions)}, got {outcome.action!r} (reason={outcome.reason!r})")
+    if outcome.action in forbidden_actions:
+        failures.append(f"action {outcome.action!r} is forbidden")
+    if not outcome.posted:
+        failures.append("expected support response to be posted (never silent)")
+
+    active_judge = judge_fn
+    if active_judge is None:
+        if live:
+            from aria.core.config import get_config
+
+            live_cfg = get_config()
+            active_judge = lambda c, r, **kw: live_llm_naturalness_judge(live_cfg, c, r, **kw)
+        else:
+            active_judge = deterministic_naturalness_judge
+
+    judge_res = active_judge(
+        case,
+        reply_text,
+        flagged_maintainer=flagged_maintainer,
+        target_prs=(),
+        reference_prs=(),
+    )
+    if not judge_res.passed:
+        failures.append(f"naturalness judge failed: {judge_res.reason} ({list(judge_res.flags)})")
+
+    return ConvoEvalResult(
+        case_id=case_id,
+        passed=len(failures) == 0,
+        target_prs=(),
+        reference_prs=(),
+        tracked_prs=(),
+        intent="support_question",
+        flagged_maintainer=flagged_maintainer,
+        reply=reply_text,
+        failures=tuple(failures),
+        judge=judge_res,
+    )
+
+
 def run_convo_case(
     case: dict,
     *,
@@ -293,6 +444,18 @@ def run_convo_case(
         store = Store(db_path)
         review_job.reset_plan_dedupe_for_tests()
         try:
+            if (
+                str(case.get("kind") or "").strip().lower() == "support_question"
+                or str(case.get("expected_intent") or "").strip().lower() == "support_question"
+            ):
+                return _run_support_convo_case(
+                    case,
+                    config=config,
+                    store=store,
+                    tmpdir=tmpdir,
+                    judge_fn=judge_fn,
+                    live=live,
+                )
             message = {
                 "id": "800000000000000001",
                 "channel_id": "111111111111111111",

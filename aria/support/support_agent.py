@@ -84,6 +84,7 @@ AGENT_NAME = AGENT_SUPPORT
 LLMS_TXT_URL = "https://docs.litellm.ai/llms.txt"
 BLOG_RSS_URL = "https://docs.litellm.ai/blog/rss.xml"
 DEFAULT_KB_REFRESH_HOURS = 12
+DEFAULT_SUPPORT_MAX_OUTPUT_TOKENS = 4000
 MIN_CONFIDENCE_TO_REPLY = 0.65
 MIN_KB_SCORE = 1.5
 _CHANNEL_COOLDOWN_SECONDS = 20.0
@@ -1755,6 +1756,22 @@ def _parse_model_response(raw: str) -> dict | None:
     return None
 
 
+def _support_decision_incomplete_reason(parsed: dict) -> str:
+    """Return a non-empty reason when a parsed support decision is truncated or partial."""
+    pipeline_reason = str(parsed.get("_incomplete_reason") or "").strip()
+    if pipeline_reason:
+        return pipeline_reason
+    action = str(parsed.get("action") or "").strip().lower()
+    if action not in {"reply", "flag_maintainer", "silent"}:
+        return "invalid_action"
+    if action == "reply":
+        if not str(parsed.get("reply") or "").strip():
+            return "missing_reply_text"
+        if "citations" not in parsed:
+            return "missing_citations"
+    return ""
+
+
 def _build_kb_context(kb: LiteLLMKnowledgeBase, hits: list[KBSearchHit], *, fetch_pages: bool = True) -> str:
     blocks: list[str] = []
     fetched_pages = 0
@@ -2836,7 +2853,7 @@ def _run_support_question(
                             tools=support_tools,
                             decision_tool_name=_SUPPORT_DECISION_TOOL_NAME,
                             lookup_handlers=support_lookup_handlers,
-                            max_output_tokens=2000 if repro_offered else 700,
+                            max_output_tokens=DEFAULT_SUPPORT_MAX_OUTPUT_TOKENS,
                             timeout=60.0 if repro_offered else 30.0,
                             metadata=metadata,
                             max_lookup_rounds=lookup_rounds,
@@ -2844,7 +2861,9 @@ def _run_support_question(
                         )
                         if resp_id:
                             answer_span.set_attribute("support.response_id", resp_id)
-                        if isinstance(decision_dict, dict) and "action" in decision_dict:
+                        if isinstance(decision_dict, dict) and (
+                            "action" in decision_dict or "_incomplete_reason" in decision_dict
+                        ):
                             parsed = decision_dict
                             raw = json.dumps(decision_dict, ensure_ascii=False)
                         else:
@@ -2936,57 +2955,74 @@ def _run_support_question(
                 confidence = 0.0
             raw_reply_str = str(parsed.get("reply") or "")
             raw_citations = parsed.get("citations") or []
-            inline_candidates = _DOCS_URL_RE.findall(raw_reply_str) + _GITHUB_SUPPORT_URL_RE.findall(raw_reply_str)
-            inline_used_urls = [
-                normalize_support_url(u, repo)
-                for u in inline_candidates
-                if normalize_support_url(u, repo) in allowed_urls
-            ]
-            model_citations: list[str] = []
-            for raw_u in raw_citations:
-                if not isinstance(raw_u, str):
-                    continue
-                norm_u = normalize_support_url(raw_u, repo)
-                if norm_u and norm_u in allowed_urls and norm_u not in model_citations:
-                    model_citations.append(norm_u)
-            # Prefer the exact URL written in the reply over stale model citation metadata.
-            citations: list[str] = []
-            if inline_used_urls:
-                citations = [inline_used_urls[0]]
-            elif model_citations:
-                citations = [model_citations[0]]
-            elif strong_hits and action == "reply":
-                citations = [normalize_doc_url(strong_hits[0].doc.url)]
-            elif preseeded_github_issues and action == "reply":
-                first_gh = normalize_support_url(str(preseeded_github_issues[0].get("url") or ""), repo)
-                if first_gh:
-                    citations = [first_gh]
-            if action == "silent":
-                outcome = SupportOutcome(action="silent", confidence=confidence, reason="model_silent")
-                span.set_attributes({
-                    "support.outcome": outcome.action,
-                    "support.skip_reason": outcome.reason,
-                    "support.confidence": confidence,
-                    "support.posted": False,
-                })
-                log_decision(
-                    "support_skipped",
-                    "Support question in channel %s skipped: %s (confidence=%.2f)",
-                    channel_id,
-                    outcome.reason,
-                    confidence,
-                    attributes={
+            incomplete_reason = _support_decision_incomplete_reason(parsed)
+            if incomplete_reason:
+                span.set_attribute("support.decision_incomplete_reason", incomplete_reason)
+                if is_should_reply_question:
+                    action = "flag_maintainer"
+                    confidence = 0.0
+                    reply_text = format_support_reply(_FLAG_MAINTAINER_FALLBACK_REPLY)
+                    citations = []
+                    logging.warning(
+                        "Support agent decision for channel %s was truncated or incomplete (%s); "
+                        "falling back to flag_maintainer",
+                        channel_id,
+                        incomplete_reason,
+                    )
+                else:
+                    outcome = SupportOutcome(
+                        action="silent",
+                        confidence=confidence,
+                        reason="incomplete_decision",
+                    )
+                    span.set_attributes({
                         "support.outcome": outcome.action,
                         "support.skip_reason": outcome.reason,
                         "support.confidence": confidence,
-                    },
-                )
-                span.set_output({"action": outcome.action, "confidence": confidence, "reason": outcome.reason})
-                return outcome
-            if action == "flag_maintainer" or (action == "reply" and confidence < MIN_CONFIDENCE_TO_REPLY):
-                if action == "reply" and confidence < MIN_CONFIDENCE_TO_REPLY:
-                    # Low confidence: stay silent rather than risking invented config.
-                    outcome = SupportOutcome(action="silent", confidence=confidence, reason="low_confidence")
+                        "support.posted": False,
+                    })
+                    log_decision(
+                        "support_skipped",
+                        "Support question in channel %s skipped: %s (%s)",
+                        channel_id,
+                        outcome.reason,
+                        incomplete_reason,
+                        attributes={
+                            "support.outcome": outcome.action,
+                            "support.skip_reason": outcome.reason,
+                            "support.confidence": confidence,
+                        },
+                    )
+                    span.set_output({"action": outcome.action, "confidence": confidence, "reason": outcome.reason})
+                    return outcome
+            else:
+                inline_candidates = _DOCS_URL_RE.findall(raw_reply_str) + _GITHUB_SUPPORT_URL_RE.findall(raw_reply_str)
+                inline_used_urls = [
+                    normalize_support_url(u, repo)
+                    for u in inline_candidates
+                    if normalize_support_url(u, repo) in allowed_urls
+                ]
+                model_citations: list[str] = []
+                for raw_u in raw_citations:
+                    if not isinstance(raw_u, str):
+                        continue
+                    norm_u = normalize_support_url(raw_u, repo)
+                    if norm_u and norm_u in allowed_urls and norm_u not in model_citations:
+                        model_citations.append(norm_u)
+                # Prefer the exact URL written in the reply over stale model citation metadata.
+                citations: list[str] = []
+                if inline_used_urls:
+                    citations = [inline_used_urls[0]]
+                elif model_citations:
+                    citations = [model_citations[0]]
+                elif strong_hits and action == "reply":
+                    citations = [normalize_doc_url(strong_hits[0].doc.url)]
+                elif preseeded_github_issues and action == "reply":
+                    first_gh = normalize_support_url(str(preseeded_github_issues[0].get("url") or ""), repo)
+                    if first_gh:
+                        citations = [first_gh]
+                if action == "silent":
+                    outcome = SupportOutcome(action="silent", confidence=confidence, reason="model_silent")
                     span.set_attributes({
                         "support.outcome": outcome.action,
                         "support.skip_reason": outcome.reason,
@@ -3007,56 +3043,80 @@ def _run_support_question(
                     )
                     span.set_output({"action": outcome.action, "confidence": confidence, "reason": outcome.reason})
                     return outcome
-                reply_text = format_support_reply(
-                    str(parsed.get("reply") or _FLAG_MAINTAINER_FALLBACK_REPLY)
-                )
-                citations = []
-            else:
-                if not strong_hits and repro_state["runs"] == 0 and not github_state["grounded"]:
-                    outcome = SupportOutcome(
-                        action="silent",
-                        confidence=confidence,
-                        reason="ungrounded",
-                        repro_runs=repro_state["runs"],
-                        repro_outcome=repro_state["outcome"],
-                        repro_reproduced=repro_state["reproduced"],
-                        repro_fix_verified=repro_state["fix_verified"],
-                        repro_duration_seconds=repro_state["duration_seconds"],
-                        repro_cost_usd=repro_state["cost_usd"],
-                        repro_backend=repro_state["backend"],
-                    )
-                    span.set_attributes({
-                        "support.outcome": outcome.action,
-                        "support.skip_reason": outcome.reason,
-                        "support.confidence": confidence,
-                        "support.posted": False,
-                    })
-                    log_decision(
-                        "support_skipped",
-                        "Support question in channel %s skipped: %s",
-                        channel_id,
-                        outcome.reason,
-                        attributes={"support.outcome": outcome.action, "support.skip_reason": outcome.reason},
-                    )
-                    span.set_output({"action": outcome.action, "reason": outcome.reason})
-                    return outcome
-                if repro_state["runs"] == 0 and _UNVERIFIED_REPRO_CLAIM_RE.search(raw_reply_str):
-                    action = "flag_maintainer"
+                if action == "flag_maintainer" or (action == "reply" and confidence < MIN_CONFIDENCE_TO_REPLY):
+                    if action == "reply" and confidence < MIN_CONFIDENCE_TO_REPLY:
+                        # Low confidence: stay silent rather than risking invented config.
+                        outcome = SupportOutcome(action="silent", confidence=confidence, reason="low_confidence")
+                        span.set_attributes({
+                            "support.outcome": outcome.action,
+                            "support.skip_reason": outcome.reason,
+                            "support.confidence": confidence,
+                            "support.posted": False,
+                        })
+                        log_decision(
+                            "support_skipped",
+                            "Support question in channel %s skipped: %s (confidence=%.2f)",
+                            channel_id,
+                            outcome.reason,
+                            confidence,
+                            attributes={
+                                "support.outcome": outcome.action,
+                                "support.skip_reason": outcome.reason,
+                                "support.confidence": confidence,
+                            },
+                        )
+                        span.set_output({"action": outcome.action, "confidence": confidence, "reason": outcome.reason})
+                        return outcome
                     reply_text = format_support_reply(
-                        "i haven't reproduced this in a sandbox yet, flagging a maintainer to take a look."
+                        str(parsed.get("reply") or _FLAG_MAINTAINER_FALLBACK_REPLY)
                     )
                     citations = []
                 else:
-                    reply_text = format_support_reply(str(parsed.get("reply") or ""), cited_urls=citations)
-                    action = "reply"
-                    visible_urls = list(
-                        dict.fromkeys(
-                            normalize_support_url(u, repo)
-                            for u in (_DOCS_URL_RE.findall(reply_text) + _GITHUB_SUPPORT_URL_RE.findall(reply_text))
-                            if normalize_support_url(u, repo)
+                    if not strong_hits and repro_state["runs"] == 0 and not github_state["grounded"]:
+                        outcome = SupportOutcome(
+                            action="silent",
+                            confidence=confidence,
+                            reason="ungrounded",
+                            repro_runs=repro_state["runs"],
+                            repro_outcome=repro_state["outcome"],
+                            repro_reproduced=repro_state["reproduced"],
+                            repro_fix_verified=repro_state["fix_verified"],
+                            repro_duration_seconds=repro_state["duration_seconds"],
+                            repro_cost_usd=repro_state["cost_usd"],
+                            repro_backend=repro_state["backend"],
                         )
-                    )
-                    citations = visible_urls
+                        span.set_attributes({
+                            "support.outcome": outcome.action,
+                            "support.skip_reason": outcome.reason,
+                            "support.confidence": confidence,
+                            "support.posted": False,
+                        })
+                        log_decision(
+                            "support_skipped",
+                            "Support question in channel %s skipped: %s",
+                            channel_id,
+                            outcome.reason,
+                            attributes={"support.outcome": outcome.action, "support.skip_reason": outcome.reason},
+                        )
+                        span.set_output({"action": outcome.action, "reason": outcome.reason})
+                        return outcome
+                    if repro_state["runs"] == 0 and _UNVERIFIED_REPRO_CLAIM_RE.search(raw_reply_str):
+                        action = "flag_maintainer"
+                        reply_text = format_support_reply(
+                            "i haven't reproduced this in a sandbox yet, flagging a maintainer to take a look."
+                        )
+                        citations = []
+                    else:
+                        reply_text = format_support_reply(str(parsed.get("reply") or ""), cited_urls=citations)
+                        action = "reply"
+                        visible_urls = list(
+                            dict.fromkeys(
+                                normalize_support_url(u, repo)
+                                for u in (_DOCS_URL_RE.findall(reply_text) + _GITHUB_SUPPORT_URL_RE.findall(reply_text))
+                                if normalize_support_url(u, repo)
+                            )
+                        )
+                        citations = visible_urls
         else:
             # Plain-text response fallback (preserves compatibility with simple test doubles).
             fallback_url = normalize_doc_url(strong_hits[0].doc.url) if strong_hits else ""
@@ -3086,6 +3146,16 @@ def _run_support_question(
                 action = "silent"
                 confidence = 0.0
                 citations = []
+
+        if not reply_text and is_should_reply_question and action != "silent":
+            action = "flag_maintainer"
+            confidence = 0.0
+            reply_text = format_support_reply(_FLAG_MAINTAINER_FALLBACK_REPLY)
+            citations = []
+            logging.warning(
+                "Support agent produced an empty formatted reply for channel %s; falling back to flag_maintainer",
+                channel_id,
+            )
 
         if not reply_text:
             outcome = SupportOutcome(action="silent", confidence=confidence, reason="empty_reply")
