@@ -62,6 +62,7 @@ class Snapshot:
     author_association: str = ""
     base_sha: str = ""
     merged_at: str = ""
+    updated_at: str = ""
     reviews: list = field(default_factory=list)
     comments: list = field(default_factory=list)
     threads: list | None = None
@@ -337,6 +338,7 @@ def gather_snapshot(
     title = pull.get("title") if isinstance(pull.get("title"), str) else ""
     body = pull.get("body") if isinstance(pull.get("body"), str) else ""
     merged_at = pull.get("merged_at") if isinstance(pull.get("merged_at"), str) else ""
+    updated_at = pull.get("updated_at") if isinstance(pull.get("updated_at"), str) else ""
     merged = pull.get("merged") is True or bool(merged_at)
     state = pull.get("state") if pull.get("state") in {"open", "closed"} else "closed"
     draft = pull.get("draft") is True
@@ -355,6 +357,7 @@ def gather_snapshot(
         author_association=author_association,
         base_sha=base_sha if re.fullmatch(r"[0-9a-f]{40}", base_sha) else "",
         merged_at=merged_at,
+        updated_at=updated_at,
         body=body,
     )
     if merged or state != "open":

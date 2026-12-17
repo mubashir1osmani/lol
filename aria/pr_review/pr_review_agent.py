@@ -64,6 +64,7 @@ def handle_routed_message(
     route_info: dict | None = None,
     plan_complete_fn=None,
     compose_complete_fn=None,
+    snapshot_fetcher=None,
 ) -> None:
     """Entry point for a Discord channel message routed to ``pr_review_agent``."""
     from aria.pr_review.review_job import handle_review_channel_message
@@ -134,6 +135,7 @@ def handle_routed_message(
                 message,
                 plan_complete_fn=plan_complete_fn,
                 compose_complete_fn=compose_complete_fn,
+                snapshot_fetcher=snapshot_fetcher,
             )
             if cost_tracker.llm_calls > 0 or cost_tracker.sandbox_runs > 0:
                 span.set_attributes(cost_tracker.span_attributes())
@@ -341,17 +343,19 @@ def poll_review_thread_lifecycle(
     github_releases_fetcher=None,
     message_poster=None,
 ) -> dict:
-    """Watch active review threads until each PR is merged AND ships in a LiteLLM release.
+    """Watch reviewed PR threads until each PR is merged AND ships in a LiteLLM release.
 
-    Posts one concise update to the Discord review thread when the PR is merged
-    and one concise update with the release link once it is included in a
-    LiteLLM release. Stops tracking PRs that are closed without merging.
+    Only posts about PRs Aria actually reviewed in that thread, skips PRs that were
+    already merged when first tracked, collapses simultaneous merge + release into one
+    natural message, and stops tracking PRs closed without merging.
     """
     summary = {
         "checked": 0,
         "merged_updates": 0,
         "release_updates": 0,
+        "combined_updates": 0,
         "closed_unmerged": 0,
+        "skipped_pre_merged": 0,
     }
     if not config.pr_review_enabled:
         return summary
@@ -386,11 +390,20 @@ def poll_review_thread_lifecycle(
         thread_id = str(rec["thread_id"])
         if not is_discord_id(thread_id):
             continue
+        if not str(rec.get("last_reviewed_at") or "").strip():
+            continue
         summary["checked"] += 1
 
         merged_at_str = rec.get("merged_at")
         merge_notified_at = rec.get("merge_notified_at")
+        merge_sha = str(rec.get("merge_commit_sha") or "")
+        created_at_str = str(rec.get("created_at") or "").strip()
+        try:
+            created_dt = parse_time(created_at_str) if created_at_str else None
+        except ValueError:
+            created_dt = None
 
+        newly_detected_merge = False
         if not merged_at_str:
             try:
                 pull = fetch_pr(config.github_repository, number)
@@ -398,24 +411,24 @@ def poll_review_thread_lifecycle(
                 logging.warning("Lifecycle poll could not fetch PR #%s: %s", number, error)
                 continue
             if pull.get("merged"):
-                merged_at_str = str(pull.get("merged_at") or now_iso)
+                raw_merged_at = str(pull.get("merged_at") or "").strip()
+                merged_at_str = raw_merged_at or now_iso
                 merge_sha = str(pull.get("merge_commit_sha") or "")
-                notified = None
-                if not merge_notified_at:
-                    note = f"pr #{number} is merged — i'll post an update here once it's in a litellm release."
-                    try:
-                        post(thread_id, note)
-                        notified = now_iso
-                        summary["merged_updates"] += 1
-                    except Exception as error:
-                        logging.warning("Could not post merge update for #%s to %s: %s", number, thread_id, error)
-                store.mark_review_thread_merged(
-                    config.github_repository,
-                    number,
-                    merged_at=merged_at_str,
-                    merge_commit_sha=merge_sha,
-                    notified_at=notified,
-                )
+                try:
+                    raw_merged_dt = parse_time(raw_merged_at) if raw_merged_at else None
+                except ValueError:
+                    raw_merged_dt = None
+                if raw_merged_dt is not None and created_dt is not None and raw_merged_dt <= created_dt:
+                    store.mark_review_thread_lifecycle_skipped(
+                        config.github_repository,
+                        number,
+                        skipped_at=now_iso,
+                        merged_at=merged_at_str,
+                        merge_commit_sha=merge_sha,
+                    )
+                    summary["skipped_pre_merged"] += 1
+                    continue
+                newly_detected_merge = True
             elif str(pull.get("state") or "").lower() == "closed":
                 store.mark_review_thread_closed_unmerged(
                     config.github_repository,
@@ -427,11 +440,23 @@ def poll_review_thread_lifecycle(
             else:
                 continue
 
-        # PR is merged — check whether it has landed in a LiteLLM release.
+        # PR is merged: check whether it has already landed in a LiteLLM release before posting
+        # so merged + released collapse into a single natural message when both are true at once.
         try:
             merged_dt = parse_time(merged_at_str) if merged_at_str else None
         except ValueError:
             merged_dt = None
+
+        if merged_dt is not None and created_dt is not None and merged_dt <= created_dt and not merge_notified_at:
+            store.mark_review_thread_lifecycle_skipped(
+                config.github_repository,
+                number,
+                skipped_at=now_iso,
+                merged_at=merged_at_str,
+                merge_commit_sha=merge_sha,
+            )
+            summary["skipped_pre_merged"] += 1
+            continue
 
         found_release: tuple[str, str] | None = None
         if not gh_releases_loaded:
@@ -460,23 +485,57 @@ def poll_review_thread_lifecycle(
                 page_cache=docs_page_cache,
             )
 
-        if found_release is None:
+        if found_release is not None:
+            tag, rel_url = found_release
+            if not merge_notified_at:
+                note = f"#{number} is merged and shipped in {tag} ({rel_url})."
+            else:
+                note = f"#{number} shipped in {tag} ({rel_url})."
+            try:
+                post(thread_id, note)
+                if newly_detected_merge or not merge_notified_at:
+                    store.mark_review_thread_merged(
+                        config.github_repository,
+                        number,
+                        merged_at=merged_at_str,
+                        merge_commit_sha=merge_sha,
+                        notified_at=now_iso,
+                    )
+                store.mark_review_thread_released(
+                    config.github_repository,
+                    number,
+                    release_tag=tag,
+                    release_url=rel_url,
+                    notified_at=now_iso,
+                )
+                summary["release_updates"] += 1
+                if not merge_notified_at:
+                    summary["combined_updates"] += 1
+            except Exception as error:
+                logging.warning("Could not post release update for #%s to %s: %s", number, thread_id, error)
             continue
 
-        tag, rel_url = found_release
-        note = f"pr #{number} is out in litellm {tag}: {rel_url}"
-        try:
-            post(thread_id, note)
-            store.mark_review_thread_released(
+        if not merge_notified_at:
+            thread_rows = store.review_threads_by_discord(thread_id)
+            reviewed_in_thread = [r for r in thread_rows if str(r.get("last_reviewed_at") or "").strip()]
+            if len(reviewed_in_thread) > 1:
+                note = f"#{number} merged! It'll ship in the next release, I'll drop a note here when it's out."
+            else:
+                note = "Merged! It'll ship in the next release, I'll drop a note here when it's out."
+            notified = None
+            try:
+                post(thread_id, note)
+                notified = now_iso
+                summary["merged_updates"] += 1
+            except Exception as error:
+                logging.warning("Could not post merge update for #%s to %s: %s", number, thread_id, error)
+            store.mark_review_thread_merged(
                 config.github_repository,
                 number,
-                release_tag=tag,
-                release_url=rel_url,
-                notified_at=now_iso,
+                merged_at=merged_at_str,
+                merge_commit_sha=merge_sha,
+                notified_at=notified,
             )
-            summary["release_updates"] += 1
-        except Exception as error:
-            logging.warning("Could not post release update for #%s to %s: %s", number, thread_id, error)
 
     return summary
 
