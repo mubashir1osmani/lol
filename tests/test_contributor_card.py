@@ -683,6 +683,17 @@ class CardRenderingTests(unittest.TestCase):
         stdlib_png = card_mod._render_card_stdlib(twelve_data, width=1080, height=1350)
         self.assertEqual(_png_dimensions(stdlib_png), (1080, 1350))
 
+    def test_strip_and_prompt_have_no_wrapped_or_spotify_wording(self) -> None:
+        strip_parts = card_mod._strip_text_parts("November 2026", 142)
+        self.assertEqual(strip_parts, ("NOVEMBER 2026", "142", "PRs"))
+        joined_strip = " ".join(strip_parts).lower()
+        self.assertNotIn("wrapped", joined_strip)
+        self.assertNotIn("spotify", joined_strip)
+
+        prompt = card_mod._background_prompt_for_month("2026-11").lower()
+        self.assertNotIn("wrapped", prompt)
+        self.assertNotIn("spotify", prompt)
+
 
 class SlashCommandAndInternalApiTests(unittest.TestCase):
     def setUp(self) -> None:
