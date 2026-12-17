@@ -1333,6 +1333,78 @@ class DashboardContributorsModuleTests(unittest.TestCase):
         self.assertEqual(by_login["andresrguzman"]["mapping_source"], "github_only")
         self.assertIsNone(by_login["andresrguzman"]["discord_user_id"])
 
+    def test_parse_query_role_and_pagination_and_normalize_fallbacks(self) -> None:
+        from dashboard.server.contributors import (
+            normalize_contributors_payload,
+            parse_contributors_query,
+        )
+
+        p_role = parse_contributors_query(role="OSS_CHAMPION", page="2", page_size="25")
+        self.assertEqual(p_role["role"], "oss_champion")
+        self.assertEqual(p_role["page"], 2)
+        self.assertEqual(p_role["page_size"], 25)
+        self.assertEqual(p_role["offset"], 25)
+        self.assertFalse(p_role["use_offset"])
+
+        p_all = parse_contributors_query(role="all", page="3")
+        self.assertEqual(p_all["role"], "")
+        self.assertEqual(p_all["page"], 3)
+        self.assertEqual(p_all["page_size"], 50)
+        self.assertEqual(p_all["offset"], 100)
+
+        p_multi = parse_contributors_query(role="oss_champion, agent_builder, oss_champion")
+        self.assertEqual(p_multi["role"], "oss_champion,agent_builder")
+
+        p_off = parse_contributors_query(limit="20", offset="10")
+        self.assertEqual(p_off["limit"], 20)
+        self.assertEqual(p_off["offset"], 10)
+        self.assertTrue(p_off["use_offset"])
+
+        for bad_kwargs in (
+            {"role": "unknown_role"},
+            {"role": "oss_champion,"},
+            {"page": "0"},
+            {"page": "-1"},
+            {"page": "abc"},
+            {"page_size": "0"},
+            {"page_size": "1001"},
+            {"offset": "-5"},
+        ):
+            with self.assertRaises(ValueError):
+                parse_contributors_query(**bad_kwargs)
+
+        # Legacy payload without by_role or pagination keys gets safe fallback values.
+        legacy_norm = normalize_contributors_payload({
+            "available": True,
+            "repository": "BerriAI/litellm",
+            "summary": {"total": 2, "mapped": 2, "active_30d": 1, "low_confidence_candidates": 0},
+            "contributors": [
+                {
+                    "contributor_key": "gh:1",
+                    "github_login": "dev-one",
+                    "mapping_source": "github_only",
+                    "confidence": 1.0,
+                    "metrics": {"merged_prs": 12, "earned_roles": ["contributor", "oss_champion"], "activity_tier": "core"},
+                },
+                {
+                    "contributor_key": "gh:2",
+                    "github_login": "dev-two",
+                    "mapping_source": "github_only",
+                    "confidence": 1.0,
+                    "metrics": {"merged_prs": 2, "earned_roles": ["contributor", "agent_builder"], "activity_tier": "active"},
+                },
+            ],
+            "candidates": [],
+        })
+        self.assertEqual(
+            legacy_norm["summary"]["by_role"],
+            {"contributor": 2, "oss_champion": 1, "agent_builder": 1, "provider_wizard": 0},
+        )
+        self.assertEqual(legacy_norm["total"], 2)
+        self.assertEqual(legacy_norm["page"], 1)
+        self.assertEqual(legacy_norm["total_pages"], 1)
+        self.assertFalse(legacy_norm["has_more"])
+
 
 if __name__ == "__main__":
     unittest.main()

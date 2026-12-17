@@ -2333,6 +2333,181 @@ class ContributorPart2GitHubCrawlTests(unittest.TestCase):
         cfg_custom = get_config({**base_env, "CONTRIBUTOR_GITHUB_SYNC_SECONDS": "43200"})
         self.assertEqual(cfg_custom.contributor_github_sync_seconds, 43200)
 
+    def test_contributors_role_filtering_by_role_counts_and_pagination(self) -> None:
+        from aria.core.internal_api import dispatch_internal_request
+
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        repo = "BerriAI/litellm"
+        tok = "role-pagination-secret"
+
+        # Seed 7 contributors across all 4 roles using metrics, role_grants, and role snapshots.
+        seed_rows = [
+            ("1038142549266809001", "alice", "Alice Champ", "alice-champ", 90001, "verified_oauth", 18, "core", ["contributor", "oss_champion"]),
+            ("1038142549266809002", "bob", "Bob Agent", "bob-agent", 90002, "verified_oauth", 14, "core", ["contributor", "oss_champion", "agent_builder"]),
+            ("1038142549266809003", "carol", "Carol Wiz", "carol-wiz", 90003, "manual", 11, "core", ["contributor", "provider_wizard"]),
+            (None, "", "", "dave-champ", 90004, "github_only", 10, "core", []),
+            ("1038142549266809005", "eve", "Eve Grant", "eve-grant", 90005, "verified_oauth", 5, "active", []),
+            (None, "", "", "frank-contrib", 90006, "github_only", 2, "active", ["contributor"]),
+            ("1038142549266809007", "grace", "Grace New", "grace-new", 90007, "verified_oauth", 0, "new", []),
+        ]
+        for did, uname, dname, login, gh_id, src, merged, tier, roles in seed_rows:
+            store.upsert_contributor_identity(
+                discord_user_id=did,
+                discord_username=uname,
+                discord_display_name=dname,
+                github_login=login,
+                github_id=gh_id,
+                mapping_source=src,
+                confidence=1.0,
+                evidence=[{"signal": src, "score": 1.0}] if src != "github_only" else [],
+            )
+            store.upsert_contributor_metrics(
+                f"gh:{gh_id}",
+                repo,
+                {
+                    "merged_prs": merged,
+                    "contributions_30d": 1 if merged > 0 else 0,
+                    "activity_tier": tier,
+                    "earned_roles": roles,
+                },
+            )
+
+        # Grant oss_champion via role_grants for Eve and via contributor_role_snapshots for Dave.
+        store.record_grant("1038142549266809005", "contributor", "Contributor", "2026-03-01T00:00:00+00:00")
+        store.record_grant("1038142549266809005", "oss_champion", "OSS Champion", "2026-03-05T00:00:00+00:00")
+        store.save_contributor_role_snapshots(
+            repo,
+            [{
+                "github_login": "dave-champ",
+                "github_user_id": 90004,
+                "roles": ["contributor", "oss_champion", "provider_wizard"],
+                "total_prs": 10,
+                "authored_prs": 10,
+                "coauthored_prs": 0,
+            }],
+            "2026-03-10T00:00:00+00:00",
+        )
+
+        # Full snapshot verifies summary.by_role counts and default pagination fields.
+        full = build_contributors_snapshot(store, repository=repo)
+        self.assertEqual(full["total"], 7)
+        self.assertEqual(full["page"], 1)
+        self.assertEqual(full["page_size"], 500)
+        self.assertEqual(full["total_pages"], 1)
+        self.assertFalse(full["has_more"])
+        self.assertEqual(
+            full["summary"]["by_role"],
+            {
+                "contributor": 6,
+                "oss_champion": 4,
+                "agent_builder": 1,
+                "provider_wizard": 2,
+            },
+        )
+
+        # Filter by each individual role.
+        champs = build_contributors_snapshot(store, repository=repo, role="oss_champion")
+        self.assertEqual(champs["total"], 4)
+        self.assertEqual(
+            [c["github_login"] for c in champs["contributors"]],
+            ["alice-champ", "bob-agent", "dave-champ", "eve-grant"],
+        )
+        agents = build_contributors_snapshot(store, repository=repo, role="agent_builder")
+        self.assertEqual([c["github_login"] for c in agents["contributors"]], ["bob-agent"])
+        wizards = build_contributors_snapshot(store, repository=repo, role="provider_wizard")
+        self.assertEqual([c["github_login"] for c in wizards["contributors"]], ["carol-wiz", "dave-champ"])
+        contribs = build_contributors_snapshot(store, repository=repo, role="contributor")
+        self.assertEqual(contribs["total"], 6)
+        all_roles = build_contributors_snapshot(store, repository=repo, role="all")
+        self.assertEqual(all_roles["total"], 7)
+
+        # Multi-role filter + search query + link filter combine cleanly.
+        multi = build_contributors_snapshot(store, repository=repo, role="agent_builder,provider_wizard")
+        self.assertEqual(
+            [c["github_login"] for c in multi["contributors"]],
+            ["bob-agent", "carol-wiz", "dave-champ"],
+        )
+        combined = build_contributors_snapshot(
+            store, repository=repo, role="oss_champion", query="bob", link="discord_mapped"
+        )
+        self.assertEqual(combined["total"], 1)
+        self.assertEqual([c["github_login"] for c in combined["contributors"]], ["bob-agent"])
+
+        # Pagination: page + page_size across pages and out-of-range page.
+        p1 = build_contributors_snapshot(store, repository=repo, page=1, page_size=3)
+        p2 = build_contributors_snapshot(store, repository=repo, page=2, page_size=3)
+        p3 = build_contributors_snapshot(store, repository=repo, page=3, page_size=3)
+        p_oob = build_contributors_snapshot(store, repository=repo, page=4, page_size=3)
+        self.assertEqual((p1["total"], p1["page"], p1["page_size"], p1["total_pages"], p1["has_more"]), (7, 1, 3, 3, True))
+        self.assertEqual((p2["total"], p2["page"], p2["page_size"], p2["total_pages"], p2["has_more"]), (7, 2, 3, 3, True))
+        self.assertEqual((p3["total"], p3["page"], p3["page_size"], p3["total_pages"], p3["has_more"]), (7, 3, 3, 3, False))
+        self.assertEqual((p_oob["total"], p_oob["page"], p_oob["page_size"], p_oob["total_pages"], p_oob["has_more"]), (7, 4, 3, 3, False))
+        self.assertEqual(p_oob["contributors"], [])
+        all_paginated_logins = [
+            c["github_login"]
+            for pg in (p1, p2, p3)
+            for c in pg["contributors"]
+        ]
+        self.assertEqual(
+            all_paginated_logins,
+            ["alice-champ", "bob-agent", "carol-wiz", "dave-champ", "eve-grant", "frank-contrib", "grace-new"],
+        )
+
+        # Pagination filtered by role keeps accurate total and total_pages.
+        c_p1 = build_contributors_snapshot(store, repository=repo, role="oss_champion", page=1, page_size=2)
+        c_p2 = build_contributors_snapshot(store, repository=repo, role="oss_champion", page=2, page_size=2)
+        self.assertEqual((c_p1["total"], c_p1["total_pages"], c_p1["has_more"]), (4, 2, True))
+        self.assertEqual([c["github_login"] for c in c_p1["contributors"]], ["alice-champ", "bob-agent"])
+        self.assertEqual((c_p2["total"], c_p2["total_pages"], c_p2["has_more"]), (4, 2, False))
+        self.assertEqual([c["github_login"] for c in c_p2["contributors"]], ["dave-champ", "eve-grant"])
+
+        # Backward-compatible limit + offset slicing.
+        off_snap = build_contributors_snapshot(store, repository=repo, limit=3, offset=2)
+        self.assertEqual(off_snap["total"], 7)
+        self.assertEqual([c["github_login"] for c in off_snap["contributors"]], ["carol-wiz", "dave-champ", "eve-grant"])
+        self.assertTrue(off_snap["has_more"])
+
+        # Empty match returns total=0, total_pages=0, has_more=False.
+        empty = build_contributors_snapshot(store, repository=repo, role="agent_builder", query="nobody")
+        self.assertEqual((empty["total"], empty["total_pages"], empty["has_more"]), (0, 0, False))
+        self.assertEqual(empty["contributors"], [])
+
+        # Internal API dispatch supports role + page/page_size and rejects invalid params with 400.
+        status_ok, body_ok = dispatch_internal_request(
+            store,
+            repo,
+            tok,
+            method="GET",
+            target="/internal/contributors?role=oss_champion&page=2&page_size=2",
+            authorization=f"Bearer {tok}",
+        )
+        self.assertEqual(status_ok, 200)
+        self.assertEqual(body_ok["total"], 4)
+        self.assertEqual(body_ok["total_pages"], 2)
+        self.assertFalse(body_ok["has_more"])
+        self.assertEqual([c["github_login"] for c in body_ok["contributors"]], ["dave-champ", "eve-grant"])
+
+        status_bad_role, _ = dispatch_internal_request(
+            store,
+            repo,
+            tok,
+            method="GET",
+            target="/internal/contributors?role=not_a_role",
+            authorization=f"Bearer {tok}",
+        )
+        self.assertEqual(status_bad_role, 400)
+
+        status_bad_page, _ = dispatch_internal_request(
+            store,
+            repo,
+            tok,
+            method="GET",
+            target="/internal/contributors?page=0",
+            authorization=f"Bearer {tok}",
+        )
+        self.assertEqual(status_bad_page, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

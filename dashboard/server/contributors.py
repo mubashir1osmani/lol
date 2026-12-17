@@ -22,22 +22,27 @@ from aria.engagement.card import (
     parse_card_size,
 )
 from aria.engagement.contributors import (
+    DEFAULT_CONTRIBUTORS_LIMIT,
     VALID_ACTIVITY_TIERS,
     VALID_MAPPING_SOURCES,
     VALID_SORT_FIELDS,
     build_contributor_prs_payload,
     build_contributors_snapshot,
+    parse_role_filter,
+    resolve_contributors_pagination,
 )
 from aria.engagement.identity_graph import (
     describe_evidence_signal,
     is_non_identity_evidence,
     positive_evidence_weight,
 )
+from aria.engagement.roles import ROLE_KEYS
 from aria.pr_review.reviews import discord_safe, redact_secrets
 from dashboard.server.worker_client import WorkerApiClient
 
 _TIERS = ("core", "active", "new", "dormant")
 _SOURCES = ("verified_oauth", "manual", "inferred", "github_only", "unmapped")
+_ROLES = ROLE_KEYS
 
 
 def _clean_text(raw: object, *, limit: int = 160) -> str:
@@ -72,10 +77,14 @@ def parse_contributors_query(
     tier: str | None = None,
     source: str | None = None,
     link: str | None = None,
+    role: str | None = None,
     q: str | None = None,
     sort: str | None = None,
     order: str | None = None,
     limit: str | int | None = None,
+    offset: str | int | None = None,
+    page: str | int | None = None,
+    page_size: str | int | None = None,
 ) -> dict[str, Any]:
     """Validate and normalize query parameters for ``GET /api/contributors``."""
     v = (view or "all").strip().lower()
@@ -92,31 +101,35 @@ def parse_contributors_query(
         raise ValueError("link must be one of: all, discord_mapped, github_only")
     if lnk == "all":
         lnk = ""
+    role_keys = parse_role_filter(role)
     srt = (sort or "merged_prs").strip().lower()
     if srt not in VALID_SORT_FIELDS:
         raise ValueError(f"sort must be one of: {', '.join(sorted(VALID_SORT_FIELDS))}")
     ord_dir = (order or "desc").strip().lower()
     if ord_dir not in {"asc", "desc"}:
         raise ValueError("order must be asc or desc")
-    lim = 500
-    if limit is not None and str(limit).strip():
-        if isinstance(limit, bool):
-            raise ValueError("limit must be an integer between 1 and 1000")
-        try:
-            lim = int(limit)
-        except (TypeError, ValueError) as err:
-            raise ValueError("limit must be an integer between 1 and 1000") from err
-        if not 1 <= lim <= 1000:
-            raise ValueError("limit must be an integer between 1 and 1000")
+    eff_page, eff_page_size, eff_offset = resolve_contributors_pagination(
+        page=page,
+        page_size=page_size,
+        limit=limit,
+        offset=offset,
+    )
+    has_page = page is not None and bool(str(page).strip())
+    has_offset = offset is not None and bool(str(offset).strip())
     return {
         "view": v,
         "tier": t,
         "source": s,
         "link": lnk,
+        "role": ",".join(role_keys),
         "q": (q or "").strip()[:100],
         "sort": srt,
         "order": ord_dir,
-        "limit": lim,
+        "limit": eff_page_size,
+        "offset": eff_offset,
+        "page": eff_page,
+        "page_size": eff_page_size,
+        "use_offset": (not has_page) and has_offset,
     }
 
 
@@ -168,7 +181,13 @@ def unavailable_contributors(repository: str, detail: str) -> dict[str, Any]:
             "low_confidence_candidates": 0,
             "by_tier": {k: 0 for k in _TIERS},
             "by_source": {k: 0 for k in _SOURCES},
+            "by_role": {k: 0 for k in _ROLES},
         },
+        "total": 0,
+        "page": 1,
+        "page_size": DEFAULT_CONTRIBUTORS_LIMIT,
+        "total_pages": 0,
+        "has_more": False,
         "contributors": [],
         "candidates": [],
     }
@@ -236,6 +255,7 @@ def normalize_contributors_payload(
     raw_summary = raw.get("summary") if isinstance(raw.get("summary"), Mapping) else {}
     raw_by_tier = raw_summary.get("by_tier") if isinstance(raw_summary.get("by_tier"), Mapping) else {}
     raw_by_source = raw_summary.get("by_source") if isinstance(raw_summary.get("by_source"), Mapping) else {}
+    raw_by_role = raw_summary.get("by_role") if isinstance(raw_summary.get("by_role"), Mapping) else None
 
     summary = {
         "total": _nonneg_int(raw_summary.get("total")),
@@ -246,6 +266,7 @@ def normalize_contributors_payload(
         "low_confidence_candidates": _nonneg_int(raw_summary.get("low_confidence_candidates")),
         "by_tier": {k: _nonneg_int(raw_by_tier.get(k)) for k in _TIERS},
         "by_source": {k: _nonneg_int(raw_by_source.get(k)) for k in _SOURCES},
+        "by_role": {k: _nonneg_int(raw_by_role.get(k)) for k in _ROLES} if raw_by_role is not None else {k: 0 for k in _ROLES},
     }
 
     contributors: list[dict[str, Any]] = []
@@ -349,11 +370,45 @@ def normalize_contributors_payload(
     if dropped_candidates > 0:
         summary["low_confidence_candidates"] = max(0, summary["low_confidence_candidates"] - dropped_candidates)
 
+    if raw_by_role is None:
+        fallback_roles = {k: 0 for k in _ROLES}
+        for c in contributors:
+            c_roles = {str(r).strip().lower() for r in c["metrics"]["earned_roles"]}
+            for rk in _ROLES:
+                if rk in c_roles:
+                    fallback_roles[rk] += 1
+        summary["by_role"] = fallback_roles
+
+    raw_total = raw.get("total")
+    total = (
+        max(0, raw_total)
+        if isinstance(raw_total, int) and not isinstance(raw_total, bool)
+        else len(contributors)
+    )
+    page = _opt_pos_int(raw.get("page")) or 1
+    raw_page_size = _opt_pos_int(raw.get("page_size"))
+    page_size = min(raw_page_size, 1000) if raw_page_size is not None else DEFAULT_CONTRIBUTORS_LIMIT
+    raw_total_pages = raw.get("total_pages")
+    if isinstance(raw_total_pages, int) and not isinstance(raw_total_pages, bool) and raw_total_pages >= 0:
+        total_pages = raw_total_pages
+    else:
+        total_pages = (total + page_size - 1) // page_size if total > 0 else 0
+    raw_has_more = raw.get("has_more")
+    if isinstance(raw_has_more, bool):
+        has_more = raw_has_more
+    else:
+        has_more = page < total_pages
+
     return {
         "available": bool(raw.get("available", True)),
         "repository": repo,
         "detail": detail,
         "summary": summary,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "has_more": has_more,
         "contributors": contributors,
         "candidates": candidates,
     }
@@ -367,10 +422,14 @@ def load_contributors_from_worker(
     tier: str = "",
     source: str = "",
     link: str = "",
+    role: str = "",
     q: str = "",
     sort: str = "merged_prs",
     order: str = "desc",
-    limit: int = 500,
+    limit: int | None = None,
+    offset: int | None = None,
+    page: int | None = None,
+    page_size: int | None = None,
 ) -> dict[str, Any]:
     """Fetch contributors snapshot from the worker internal API and normalize."""
     raw = worker_client.fetch_contributors(
@@ -379,10 +438,14 @@ def load_contributors_from_worker(
         tier=tier,
         source=source,
         link=link,
+        role=role,
         q=q,
         sort=sort,
         order=order,
         limit=limit,
+        offset=offset,
+        page=page,
+        page_size=page_size,
     )
     return normalize_contributors_payload(raw, fallback_repository=repository)
 
@@ -395,10 +458,14 @@ def load_contributors_from_store(
     tier: str = "",
     source: str = "",
     link: str = "",
+    role: str = "",
     q: str = "",
     sort: str = "merged_prs",
     order: str = "desc",
-    limit: int = 500,
+    limit: int | None = None,
+    offset: int | None = None,
+    page: int | None = None,
+    page_size: int | None = None,
 ) -> dict[str, Any]:
     """Build contributors snapshot directly from a local SQLite Store."""
     raw = build_contributors_snapshot(
@@ -408,10 +475,14 @@ def load_contributors_from_store(
         tier=tier,
         source=source,
         link=link,
+        role=role,
         query=q,
         sort_by=sort,
         order=order,
         limit=limit,
+        offset=offset,
+        page=page,
+        page_size=page_size,
     )
     return normalize_contributors_payload(raw, fallback_repository=repository)
 

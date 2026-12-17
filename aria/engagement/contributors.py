@@ -51,12 +51,17 @@ from aria.engagement.identity_graph import (
     is_non_identity_evidence,
     positive_evidence_weight,
 )
+from aria.engagement.roles import ROLE_KEYS
 from aria.pr_review.reviews import discord_safe, redact_secrets
 
 log = logging.getLogger(__name__)
 
 VALID_ACTIVITY_TIERS = frozenset({"core", "active", "new", "dormant"})
 VALID_MAPPING_SOURCES = frozenset({"verified_oauth", "manual", "inferred", "github_only", "unmapped"})
+VALID_ROLE_FILTERS = frozenset(ROLE_KEYS)
+DEFAULT_CONTRIBUTORS_LIMIT = 500
+DEFAULT_CONTRIBUTORS_PAGE_SIZE = 50
+MAX_CONTRIBUTORS_PAGE_SIZE = 1000
 VALID_SORT_FIELDS = frozenset({
     "merged_prs",
     "contributions_30d",
@@ -68,6 +73,110 @@ VALID_SORT_FIELDS = frozenset({
     "discord_messages_30d",
 })
 _TIER_RANK = {"core": 4, "active": 3, "new": 2, "dormant": 1}
+
+
+def parse_role_filter(raw: str | None) -> tuple[str, ...]:
+    """Validate and normalize a single or comma-separated ``role`` filter parameter."""
+    cleaned = (raw or "").strip().lower()
+    if not cleaned or cleaned == "all":
+        return ()
+    parts = [part.strip() for part in cleaned.split(",")]
+    if any(not part for part in parts):
+        raise ValueError(
+            "role must be one of: all, contributor, oss_champion, agent_builder, provider_wizard"
+        )
+    out: list[str] = []
+    for part in parts:
+        if part not in VALID_ROLE_FILTERS:
+            raise ValueError(
+                "role must be one of: all, contributor, oss_champion, agent_builder, provider_wizard"
+            )
+        if part not in out:
+            out.append(part)
+    return tuple(out)
+
+
+def _parse_int_query_param(
+    raw: str | int | None,
+    *,
+    name: str,
+    minimum: int,
+    maximum: int | None = None,
+) -> int | None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if isinstance(raw, bool):
+        if maximum is not None:
+            raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as err:
+        if maximum is not None:
+            raise ValueError(f"{name} must be an integer between {minimum} and {maximum}") from err
+        raise ValueError(f"{name} must be an integer >= {minimum}") from err
+    if val < minimum or (maximum is not None and val > maximum):
+        if maximum is not None:
+            raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    return val
+
+
+def resolve_contributors_pagination(
+    *,
+    page: str | int | None = None,
+    page_size: str | int | None = None,
+    limit: str | int | None = None,
+    offset: str | int | None = None,
+) -> tuple[int, int, int]:
+    """Return ``(page, page_size, offset)`` supporting page/page_size and limit/offset.
+
+    Preserves legacy ``limit=500`` when no pagination parameters are supplied, and
+    defaults to ``page_size=50`` when ``page`` is supplied without ``page_size`` or ``limit``.
+    """
+    parsed_page = _parse_int_query_param(page, name="page", minimum=1)
+    parsed_page_size = _parse_int_query_param(
+        page_size, name="page_size", minimum=1, maximum=MAX_CONTRIBUTORS_PAGE_SIZE
+    )
+    parsed_limit = _parse_int_query_param(
+        limit, name="limit", minimum=1, maximum=MAX_CONTRIBUTORS_PAGE_SIZE
+    )
+    parsed_offset = _parse_int_query_param(offset, name="offset", minimum=0)
+
+    if parsed_page_size is not None:
+        eff_page_size = parsed_page_size
+    elif parsed_limit is not None:
+        eff_page_size = parsed_limit
+    elif parsed_page is not None:
+        eff_page_size = DEFAULT_CONTRIBUTORS_PAGE_SIZE
+    else:
+        eff_page_size = DEFAULT_CONTRIBUTORS_LIMIT
+
+    if parsed_page is not None:
+        eff_page = parsed_page
+        eff_offset = (eff_page - 1) * eff_page_size
+    elif parsed_offset is not None:
+        eff_offset = parsed_offset
+        eff_page = (eff_offset // eff_page_size) + 1
+    else:
+        eff_page = 1
+        eff_offset = 0
+
+    return eff_page, eff_page_size, eff_offset
+
+
+def _merge_earned_roles(*role_lists: object) -> list[str]:
+    seen: list[str] = []
+    for raw_list in role_lists:
+        if not isinstance(raw_list, (list, tuple, set, frozenset)):
+            continue
+        for item in raw_list:
+            rk = str(item or "").strip().lower()
+            if rk and rk not in seen:
+                seen.append(rk)
+    canonical = [rk for rk in ROLE_KEYS if rk in seen]
+    extras = [rk for rk in seen if rk not in ROLE_KEYS]
+    return canonical + extras
 _SAFE_LOGIN_RE = re.compile(r"^[A-Za-z0-9-]+$")
 _MIN_GRAPHQL_REMAINING = 100
 _METRICS_REFRESH_LOCK = threading.Lock()
@@ -1318,10 +1427,14 @@ def build_contributors_snapshot(
     tier: str = "",
     source: str = "",
     link: str = "",
+    role: str = "",
     query: str = "",
     sort_by: str = "merged_prs",
     order: str = "desc",
-    limit: int = 500,
+    limit: str | int | None = None,
+    offset: str | int | None = None,
+    page: str | int | None = None,
+    page_size: str | int | None = None,
 ) -> dict[str, Any]:
     """Assemble the sanitized Contributors payload for the internal API and dashboard tab."""
     repo = (repository or "BerriAI/litellm").strip()
@@ -1339,6 +1452,7 @@ def build_contributors_snapshot(
         raise ValueError("link must be one of: all, discord_mapped, github_only")
     if link_clean == "all":
         link_clean = ""
+    role_filters = parse_role_filter(role)
     sort_clean = (sort_by or "merged_prs").strip().lower()
     if sort_clean not in VALID_SORT_FIELDS:
         raise ValueError(f"sort must be one of: {', '.join(sorted(VALID_SORT_FIELDS))}")
@@ -1346,10 +1460,16 @@ def build_contributors_snapshot(
     if order_clean not in {"asc", "desc"}:
         raise ValueError("order must be asc or desc")
     needle = (query or "").strip().lower()
-    bounded = max(1, min(int(limit), 1000))
+    eff_page, eff_page_size, eff_offset = resolve_contributors_pagination(
+        page=page,
+        page_size=page_size,
+        limit=limit,
+        offset=offset,
+    )
 
     raw_rows = store.list_contributors(repository=repo, limit=5000)
     raw_candidates = store.list_contributor_candidates(status="pending", limit=500)
+    role_grants_by_discord, role_snapshots_by_login = store.list_earned_roles_maps(repo)
 
     by_tier = {"core": 0, "active": 0, "new": 0, "dormant": 0}
     by_source = {
@@ -1359,6 +1479,7 @@ def build_contributors_snapshot(
         "github_only": 0,
         "unmapped": 0,
     }
+    by_role = {rk: 0 for rk in ROLE_KEYS}
     mapped_count = 0
     discord_mapped_count = 0
     github_only_count = 0
@@ -1401,9 +1522,18 @@ def build_contributors_snapshot(
         discord_username = _safe_text(row.get("discord_username") or "", limit=80)
         discord_display_name = _safe_text(row.get("discord_display_name") or "", limit=80)
         safe_login = _safe_text(gh_login or "", limit=80) if gh_login else None
+        effective_did = None if src == "github_only" else row.get("discord_user_id")
+        earned_roles = _merge_earned_roles(
+            m.get("earned_roles"),
+            role_grants_by_discord.get(str(effective_did), ()) if effective_did else (),
+            role_snapshots_by_login.get(safe_login.lower(), ()) if safe_login else (),
+        )
+        for rk in earned_roles:
+            if rk in by_role:
+                by_role[rk] += 1
         item = {
             "contributor_key": str(row["contributor_key"]),
-            "discord_user_id": None if src == "github_only" else row.get("discord_user_id"),
+            "discord_user_id": effective_did,
             "discord_username": "" if src == "github_only" else discord_username,
             "discord_display_name": "" if src == "github_only" else discord_display_name,
             "discord_left_server": False if src == "github_only" else bool(row.get("discord_left_server")),
@@ -1434,7 +1564,7 @@ def build_contributors_snapshot(
                 "aria_reviewed_prs": int(m.get("aria_reviewed_prs") or 0),
                 "coauthored_prs": int(m.get("coauthored_prs") or 0),
                 "merge_rate": round(float(m.get("merge_rate") or 0.0), 3),
-                "earned_roles": list(m.get("earned_roles") or []),
+                "earned_roles": earned_roles,
                 "activity_tier": t_val,
                 "refreshed_at": str(m.get("refreshed_at") or ""),
             },
@@ -1461,6 +1591,10 @@ def build_contributors_snapshot(
                 continue
         elif source_clean and item["mapping_source"] != source_clean:
             continue
+        if role_filters:
+            item_roles = {r.lower() for r in item["metrics"]["earned_roles"]}
+            if not any(rf in item_roles for rf in role_filters):
+                continue
         if needle:
             haystack = " ".join([
                 str(item.get("discord_user_id") or ""),
@@ -1494,7 +1628,14 @@ def build_contributors_snapshot(
             return (item["github_login"] or "").lower()
         return m["merged_prs"]
 
+    # Deterministic tie-breaker so pagination across pages never shifts rows.
+    filtered.sort(key=lambda item: item["contributor_key"])
     filtered.sort(key=_sort_key, reverse=(order_clean == "desc"))
+
+    total_matching = len(filtered)
+    page_rows = filtered[eff_offset : eff_offset + eff_page_size]
+    total_pages = (total_matching + eff_page_size - 1) // eff_page_size if total_matching > 0 else 0
+    has_more = (eff_offset + len(page_rows)) < total_matching
 
     valid_candidates_total = 0
     candidates_out: list[dict[str, Any]] = []
@@ -1541,9 +1682,15 @@ def build_contributors_snapshot(
             "low_confidence_candidates": valid_candidates_total,
             "by_tier": by_tier,
             "by_source": by_source,
+            "by_role": by_role,
         },
-        "contributors": filtered[:bounded],
-        "candidates": candidates_out[:bounded],
+        "total": total_matching,
+        "page": eff_page,
+        "page_size": eff_page_size,
+        "total_pages": total_pages,
+        "has_more": has_more,
+        "contributors": page_rows,
+        "candidates": candidates_out[:500],
     }
 
 
