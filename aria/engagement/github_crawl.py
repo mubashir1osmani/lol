@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime, timedelta
+import inspect
 import json
 import logging
 import threading
@@ -53,6 +54,8 @@ DEFAULT_ISSUE_PAGE_SIZE = 50
 DEFAULT_MIN_RATE_LIMIT_REMAINING = 100
 DEFAULT_PAGE_PACE_SECONDS = 0.35
 DEFAULT_OVERLAP_MINUTES = 5
+DEFAULT_MAPPING_REFRESH_DEADLINE_SECONDS = 300.0
+DEFAULT_MAPPING_REFRESH_INTERVAL_SECONDS = 86400
 _CACHE_TTL_SECONDS = 30 * 86400
 
 GraphQLCaller = Callable[[str, dict[str, Any], str | None], dict[str, Any]]
@@ -177,6 +180,10 @@ def backfill_crawl_key(repository: str) -> str:
 
 def incremental_crawl_key(repository: str) -> str:
     return f"github_incremental:{(repository or '').strip().lower()}"
+
+
+def contributor_mapping_crawl_key(repository: str) -> str:
+    return f"contributor_mapping_refresh:{(repository or '').strip().lower()}"
 
 
 def _split_repo(repository: str) -> tuple[str, str]:
@@ -1322,6 +1329,256 @@ def run_github_incremental_sync(
     }
 
 
+def _supported_kwargs(fn: Any, candidate_kwargs: dict[str, Any]) -> dict[str, Any]:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return candidate_kwargs
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return candidate_kwargs
+    return {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+
+
+def _mapping_refresh_has_run(state: dict[str, Any] | None) -> bool:
+    if not isinstance(state, dict):
+        return False
+    return bool(str(state.get("last_synced_at") or "").strip())
+
+
+def _mapping_refresh_is_due(
+    state: dict[str, Any] | None,
+    *,
+    now: datetime,
+    interval_seconds: int,
+) -> bool:
+    if not _mapping_refresh_has_run(state):
+        return True
+    last_iso = str((state or {}).get("last_synced_at") or "").strip()
+    try:
+        elapsed = (now - parse_time(last_iso)).total_seconds()
+    except Exception:
+        return True
+    return elapsed >= float(interval_seconds)
+
+
+def run_contributor_mapping_refresh(
+    config: Config,
+    store: Store,
+    *,
+    now: datetime | None = None,
+    deadline_seconds: float = DEFAULT_MAPPING_REFRESH_DEADLINE_SECONDS,
+    persist_crawl_state: bool = True,
+    stop_event: threading.Event | None = None,
+    guild: Any = None,
+    loop: Any = None,
+    reason: str = "scheduled",
+) -> dict[str, Any]:
+    """Run ``links_backfill`` followed by ``backfill_contributors_from_history`` within a deadline."""
+    from aria.engagement import contributors, links_backfill
+
+    repo = config.github_repository
+    moment = now or datetime.now(UTC)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    else:
+        moment = moment.astimezone(UTC)
+    now_iso = iso(moment)
+
+    budget = max(0.05, float(deadline_seconds))
+    t_start = time.monotonic()
+    deadline = t_start + budget
+    cancelled = threading.Event()
+    outcome_lock = threading.Lock()
+    outcome: dict[str, Any] = {
+        "links_result": None,
+        "history_result": None,
+        "links_error": "",
+        "history_error": "",
+        "timed_out": False,
+    }
+
+    def _worker() -> None:
+        links_budget = min(
+            float(links_backfill.LINKS_BACKFILL_DEADLINE_SECONDS),
+            max(0.05, budget * 0.6),
+        )
+        try:
+            links_kwargs = _supported_kwargs(
+                links_backfill.run_links_backfill,
+                {"deadline_seconds": links_budget},
+            )
+            links_res = links_backfill.run_links_backfill(config, store, **links_kwargs)
+            with outcome_lock:
+                outcome["links_result"] = links_res
+                if links_res is not None and getattr(links_res, "timed_out", False):
+                    outcome["timed_out"] = True
+        except Exception as err:
+            with outcome_lock:
+                outcome["links_error"] = str(err) or type(err).__name__
+            log.warning(
+                "Contributor mapping refresh (%s): links backfill failed for %s: %s",
+                reason,
+                repo,
+                err,
+                exc_info=True,
+            )
+
+        if cancelled.is_set() or (stop_event is not None and stop_event.is_set()):
+            return
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            with outcome_lock:
+                outcome["timed_out"] = True
+            log.warning(
+                "Contributor mapping refresh (%s): deadline reached before history backfill for %s",
+                reason,
+                repo,
+            )
+            return
+
+        try:
+            hist_candidates: dict[str, Any] = {"deadline_seconds": remaining}
+            if now is not None:
+                hist_candidates["now"] = moment
+            if guild is not None:
+                hist_candidates["guild"] = guild
+            if loop is not None:
+                hist_candidates["loop"] = loop
+            hist_kwargs = _supported_kwargs(
+                contributors.backfill_contributors_from_history,
+                hist_candidates,
+            )
+            hist_res = contributors.backfill_contributors_from_history(
+                config,
+                store,
+                **hist_kwargs,
+            )
+            with outcome_lock:
+                outcome["history_result"] = hist_res
+        except Exception as err:
+            with outcome_lock:
+                outcome["history_error"] = str(err) or type(err).__name__
+            log.warning(
+                "Contributor mapping refresh (%s): history backfill failed for %s: %s",
+                reason,
+                repo,
+                err,
+                exc_info=True,
+            )
+
+    worker = threading.Thread(
+        target=_worker,
+        name=f"contributor-mapping-refresh-{reason}",
+        daemon=True,
+    )
+    worker.start()
+
+    if stop_event is None:
+        worker.join(timeout=budget)
+    else:
+        while worker.is_alive():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0 or stop_event.is_set():
+                break
+            worker.join(timeout=min(0.25, remaining))
+
+    stopped = bool(stop_event is not None and stop_event.is_set() and worker.is_alive())
+    hard_timed_out = worker.is_alive() and not stopped
+    if hard_timed_out or stopped:
+        cancelled.set()
+
+    with outcome_lock:
+        links_res = outcome["links_result"]
+        hist_res = outcome["history_result"] if isinstance(outcome["history_result"], dict) else {}
+        links_error = str(outcome["links_error"] or "")
+        history_error = str(outcome["history_error"] or "")
+        timed_out = bool(outcome["timed_out"] or hard_timed_out)
+
+    elapsed = time.monotonic() - t_start
+    messages_scanned = int(getattr(links_res, "messages_scanned", 0) or 0)
+    links_recorded = int(getattr(links_res, "links_recorded", 0) or 0)
+    users_scanned = int(hist_res.get("users_scanned") or 0)
+    manual_synced = int(hist_res.get("manual_synced") or 0)
+    inferred_accepted = int(hist_res.get("inferred_accepted") or 0)
+    candidates_recorded = int(hist_res.get("candidates_recorded") or 0)
+    contributors_updated = manual_synced + inferred_accepted
+
+    errors = [e for e in (links_error, history_error) if e]
+    if stopped:
+        status = "stopped"
+    elif hard_timed_out:
+        status = "timed_out"
+    elif history_error:
+        status = "error"
+    elif links_error:
+        status = "completed_with_errors"
+    else:
+        status = "completed"
+
+    if hard_timed_out:
+        log.warning(
+            "Contributor mapping refresh (%s) timed out after %.1fs for %s "
+            "(messages_scanned=%d, links_recorded=%d, users_scanned=%d, contributors_updated=%d)",
+            reason,
+            elapsed,
+            repo,
+            messages_scanned,
+            links_recorded,
+            users_scanned,
+            contributors_updated,
+        )
+    else:
+        log.info(
+            "Contributor mapping refresh (%s) finished for %s in %.1fs: "
+            "status=%s, messages_scanned=%d, links_recorded=%d, "
+            "users_scanned=%d, contributors_updated=%d (manual=%d, inferred=%d), candidates=%d",
+            reason,
+            repo,
+            elapsed,
+            status,
+            messages_scanned,
+            links_recorded,
+            users_scanned,
+            contributors_updated,
+            manual_synced,
+            inferred_accepted,
+            candidates_recorded,
+        )
+
+    if persist_crawl_state and hasattr(store, "save_crawl_state") and not stopped:
+        ckey = contributor_mapping_crawl_key(repo)
+        synced_at = "" if status == "error" else now_iso
+        try:
+            store.save_crawl_state(
+                ckey,
+                repo,
+                phase="mapping_refresh",
+                cursor="",
+                status=status,
+                items_processed=links_recorded + contributors_updated,
+                last_synced_at=synced_at,
+                last_error="; ".join(errors)[:500],
+                updated_at=now_iso,
+            )
+        except Exception:
+            log.warning("Could not persist contributor mapping crawl_state for %s", repo, exc_info=True)
+
+    return {
+        "status": status,
+        "messages_scanned": messages_scanned,
+        "links_recorded": links_recorded,
+        "users_scanned": users_scanned,
+        "manual_synced": manual_synced,
+        "inferred_accepted": inferred_accepted,
+        "contributors_updated": contributors_updated,
+        "candidates_recorded": candidates_recorded,
+        "timed_out": timed_out,
+        "error": "; ".join(errors),
+    }
+
+
 def run_github_crawl_background_loop(
     config: Config,
     store: Store,
@@ -1334,11 +1591,36 @@ def run_github_crawl_background_loop(
         return
 
     sync_interval = max(300, int(config.contributor_github_sync_seconds))
+    mapping_interval = max(DEFAULT_MAPPING_REFRESH_INTERVAL_SECONDS, sync_interval)
+    next_mapping_retry_at = 0.0
     log.info(
         "Starting background GitHub contributor crawler for %s (incremental sync every %ds)",
         repo,
         sync_interval,
     )
+
+    def _run_mapping_refresh(reason: str) -> None:
+        nonlocal next_mapping_retry_at
+        try:
+            map_res = run_contributor_mapping_refresh(
+                config,
+                store,
+                deadline_seconds=DEFAULT_MAPPING_REFRESH_DEADLINE_SECONDS,
+                persist_crawl_state=True,
+                stop_event=stop_event,
+                reason=reason,
+            )
+            if map_res.get("status") == "error":
+                next_mapping_retry_at = time.monotonic() + 600.0
+        except Exception:
+            log.exception("Background contributor mapping refresh (%s) failed; crawl loop will continue", reason)
+            next_mapping_retry_at = time.monotonic() + 600.0
+
+    # Boot check: populate links + contributor history once if it has never completed.
+    if not stop_event.is_set():
+        boot_map_state = store.get_crawl_state(contributor_mapping_crawl_key(repo))
+        if not _mapping_refresh_has_run(boot_map_state):
+            _run_mapping_refresh("boot")
 
     while not stop_event.is_set():
         bf_state = store.get_crawl_state(backfill_crawl_key(repo))
@@ -1377,6 +1659,12 @@ def run_github_crawl_background_loop(
                 wait_until_due = 0.0
 
         if wait_until_due > 1.0:
+            map_state = store.get_crawl_state(contributor_mapping_crawl_key(repo))
+            if (
+                time.monotonic() >= next_mapping_retry_at
+                and _mapping_refresh_is_due(map_state, now=datetime.now(UTC), interval_seconds=mapping_interval)
+            ):
+                _run_mapping_refresh("daily")
             if stop_event.wait(min(wait_until_due, 3600.0)):
                 return
             continue
@@ -1393,6 +1681,14 @@ def run_github_crawl_background_loop(
             if stop_event.wait(600.0):
                 return
             continue
+
+        if not stop_event.is_set():
+            map_state = store.get_crawl_state(contributor_mapping_crawl_key(repo))
+            if (
+                time.monotonic() >= next_mapping_retry_at
+                and _mapping_refresh_is_due(map_state, now=datetime.now(UTC), interval_seconds=mapping_interval)
+            ):
+                _run_mapping_refresh("daily")
 
         if stop_event.wait(min(float(sync_interval), 3600.0)):
             return
