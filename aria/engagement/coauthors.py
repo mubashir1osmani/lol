@@ -881,8 +881,9 @@ def expand_rows_with_coauthors_with_status(
     def _default_staff(login: str, org_name: str | None) -> bool:
         if not org_name or org_name.lower() != "berriai":
             return False
-        lowered = (login or "").lower()
-        return lowered.endswith(("-berri", "-berriai")) or lowered == "berriai"
+        from aria.engagement.identity_graph import is_staff_login
+
+        return is_staff_login(login)
 
     associations = community_associations or frozenset({"CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"})
     staff = staff_login or _default_staff

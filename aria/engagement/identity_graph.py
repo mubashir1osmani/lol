@@ -17,7 +17,7 @@ Discord user) terminate deterministically without re-traversal.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import difflib
@@ -92,7 +92,64 @@ _GITHUB_RESERVED_PATHS = frozenset({
     "topics", "tree", "trending", "users", "wiki",
 })
 
-_STAFF_ASSOCIATIONS = frozenset({"OWNER", "MEMBER"})
+_STAFF_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+_STAFF_LOGIN_SUFFIXES = ("-berri", "-berriai", "_berri")
+_DISCORD_SNOWFLAKE_RE = re.compile(r"^[1-9][0-9]{15,20}$")
+_FIRST_PERSON_PROXIMITY_CHARS = 60
+
+_IDENTITY_BACK_EDGES = frozenset({
+    "back_edge:discord_id_in_profile",
+    "back_edge:discord_handle_in_profile",
+    "back_edge:exact_handle",
+    "back_edge:near_handle",
+    "back_edge:twitter_x_match",
+    "back_edge:name_similarity",
+    "back_edge:blog_domain_match",
+})
+
+_STAFF_VERIFIED_BACK_EDGES = frozenset({
+    "back_edge:exact_handle",
+    "back_edge:discord_id_in_profile",
+    "back_edge:discord_handle_in_profile",
+})
+
+_LEGACY_IDENTITY_SIGNALS = frozenset({
+    "legacy:exact_login",
+    "legacy:exact_username",
+    "legacy:exact_handle",
+    "legacy:bio_discord",
+    "legacy:discord_id_in_profile",
+    "exact_login",
+    "exact_username",
+    "exact_handle",
+    "bio_discord",
+    "discord_id_in_profile",
+    "social_discord_id",
+    "bio_discord_id",
+    "social_discord_handle",
+    "bio_discord_handle",
+})
+
+_WEAK_LINK_PATH_SIGNALS = frozenset({
+    "pr_authored_first_person",
+    "pr_paste_neutral",
+    "pr_third_party_asking",
+    "issue_opened_first_person",
+    "issue_paste_neutral",
+    "issue_third_party_asking",
+    "commit_authored_first_person",
+    "commit_paste_neutral",
+    "commit_third_party_asking",
+    "pr_ownership",
+    "pr_url_author",
+    "pr_link",
+    "issue_url_author",
+    "pr_author",
+    "pr_author_first_person",
+    "pr_link_poster",
+    "legacy:pr_author_first_person",
+    "legacy:pr_link_poster",
+})
 
 # URL extractors (order matters: specific entity URLs before generic repo/profile URLs)
 _GH_PR_RE = re.compile(
@@ -357,6 +414,133 @@ def is_bot_github_user(login: str, user_type: str = "") -> bool:
     return False
 
 
+def is_staff_login(
+    login: str,
+    assoc: str = "",
+    *,
+    maintainer_logins: Iterable[str] = (),
+    org_members: Iterable[str] = (),
+    store: Any = None,
+) -> bool:
+    """Return True when ``login``/``assoc`` belongs to BerriAI staff or repo maintainers."""
+    assoc_upper = (assoc or "").strip().upper()
+    if assoc_upper in _STAFF_ASSOCIATIONS:
+        return True
+    low = (login or "").strip().lower()
+    if not low:
+        return False
+    if low.endswith(_STAFF_LOGIN_SUFFIXES) or low == "berriai":
+        return True
+    if maintainer_logins:
+        for item in maintainer_logins:
+            if isinstance(item, str) and item.strip().lower() == low:
+                return True
+    if org_members:
+        for item in org_members:
+            if isinstance(item, str) and item.strip().lower() == low:
+                return True
+    if store is not None and hasattr(store, "get_contributor_by_github_login"):
+        try:
+            row = store.get_contributor_by_github_login(low)
+        except Exception:
+            row = None
+        if isinstance(row, dict) and bool(row.get("is_maintainer_or_staff")):
+            return True
+    return False
+
+
+def inferred_mapping_violation_reason(
+    evidence: Any,
+    *,
+    github_login: str = "",
+    assoc: str = "",
+    is_staff_flag: bool = False,
+    pr_count: int = 0,
+    maintainer_logins: Iterable[str] = (),
+    org_members: Iterable[str] = (),
+    store: Any = None,
+) -> str | None:
+    """Return a violation code if a stored ``inferred`` mapping fails staff or weak-evidence gates."""
+    ev_items = filter_evidence_items(evidence)
+    signals = [str(ev.get("signal") or "").strip().lower() for ev in ev_items]
+
+    staff = bool(is_staff_flag) or is_staff_login(
+        github_login,
+        assoc,
+        maintainer_logins=maintainer_logins,
+        org_members=org_members,
+        store=store,
+    )
+    if staff:
+        has_explicit_self = any(
+            sig in {"self_handle_claim", "profile_url_first_person"} for sig in signals
+        )
+        has_staff_verified = any(sig in _STAFF_VERIFIED_BACK_EDGES for sig in signals)
+        if not (has_explicit_self and has_staff_verified):
+            return "staff_login"
+
+    if positive_evidence_weight(ev_items) <= 0.0:
+        return "no_positive_evidence"
+
+    has_identity_corroboration = any(
+        sig in _IDENTITY_BACK_EDGES or sig in _LEGACY_IDENTITY_SIGNALS
+        for sig in signals
+    )
+    if has_identity_corroboration:
+        return None
+
+    if int(pr_count or 0) >= 50:
+        return "weak_evidence_high_pr_author"
+
+    path_items = [
+        ev
+        for ev in ev_items
+        if not str(ev.get("signal") or "").strip().lower().startswith("back_edge:")
+        and str(ev.get("signal") or "").strip().lower()
+        not in {"repeated_author_pastes", "multi_author_poster_penalty"}
+    ]
+    if not path_items:
+        return "weak_evidence_no_path_signal"
+
+    def _is_weak_link_sig(sig: str) -> bool:
+        return (
+            sig in _WEAK_LINK_PATH_SIGNALS
+            or sig.startswith(("pr_link:", "pr_ownership:"))
+        )
+
+    if all(_is_weak_link_sig(str(ev.get("signal") or "").strip().lower()) for ev in path_items):
+        entity_keys: set[str] = set()
+        for idx, ev in enumerate(path_items):
+            ek = str(ev.get("entity_key") or "").strip().lower()
+            if not ek:
+                ek = str(ev.get("url") or "").strip().lower()
+            if not ek:
+                path_steps = ev.get("path")
+                if isinstance(path_steps, (list, tuple)):
+                    for step in path_steps:
+                        if isinstance(step, str) and step.startswith("url:"):
+                            ek = step[4:].strip().lower()
+                            break
+            if not ek:
+                ek = f"item:{idx}"
+            entity_keys.add(ek)
+        distinct_entities = len(entity_keys)
+        for ev in ev_items:
+            if str(ev.get("signal") or "").strip().lower() == "repeated_author_pastes":
+                path_steps = ev.get("path")
+                if isinstance(path_steps, (list, tuple)):
+                    for step in path_steps:
+                        if isinstance(step, str) and step.startswith("repeated_entities:"):
+                            try:
+                                distinct_entities = max(distinct_entities, int(step.split(":", 1)[1]))
+                            except ValueError:
+                                pass
+        if distinct_entities <= 2:
+            return "weak_evidence_uncorroborated_links"
+
+    return None
+
+
 def has_github_signal(text: str, embeds: list[dict] | None = None) -> bool:
     """Cheap pre-filter: True when a Discord message mentions any GitHub URL or handle claim."""
     parts = [text or ""]
@@ -392,6 +576,7 @@ class MessageNode:
     is_reply: bool = False
     embeds: tuple[dict[str, Any], ...] = ()
     message_url: str = ""
+    synthetic_pr_link: bool = False
 
 
 @dataclass(frozen=True)
@@ -404,6 +589,8 @@ class ExtractedGitHubRef:
     number: int | None = None
     sha: str = ""
     gist_id: str = ""
+    span_start: int | None = None
+    span_end: int | None = None
 
 
 @dataclass(frozen=True)
@@ -506,24 +693,31 @@ def extract_github_refs(
     tracked_repository: str = "BerriAI/litellm",
 ) -> list[ExtractedGitHubRef]:
     """Extract all GitHub URLs (PRs, issues, commits, profiles, repos, gists) and self-claims."""
+    raw_text = text or ""
     parts: list[str] = []
-    if text:
-        parts.append(text)
+    if raw_text:
+        parts.append(raw_text)
     for embed in embeds or ():
         if isinstance(embed, dict):
             for key in ("url", "title", "description"):
                 val = str(embed.get(key) or "").strip()
                 if val:
                     parts.append(val)
-    combined = "\n".join(parts).strip()
-    if not combined:
+    combined = "\n".join(parts)
+    if not combined.strip():
         return []
+    text_len = len(raw_text)
 
     tracked_org = tracked_repository.split("/", 1)[0].strip().lower() if "/" in tracked_repository else ""
     refs: list[ExtractedGitHubRef] = []
     seen_keys: set[str] = set()
     # Track spans already consumed by specific PR/issue/commit URLs so generic repo matcher doesn't double-count.
     specific_spans: list[tuple[int, int]] = []
+
+    def _span_in_text(start: int, end: int) -> tuple[int | None, int | None]:
+        if raw_text and start >= 0 and end <= text_len:
+            return start, end
+        return None, None
 
     def _add(ref: ExtractedGitHubRef) -> None:
         if ref.canonical_key not in seen_keys:
@@ -550,6 +744,7 @@ def extract_github_refs(
         specific_spans.append(m.span())
         owner, repo, num_s = m.group(1), m.group(2), m.group(3)
         num = int(num_s)
+        s_start, s_end = _span_in_text(*m.span())
         _add(ExtractedGitHubRef(
             kind="pr",
             canonical_key=f"pr:{owner.lower()}/{repo.lower()}#{num}",
@@ -557,6 +752,8 @@ def extract_github_refs(
             owner=owner,
             repo=repo,
             number=num,
+            span_start=s_start,
+            span_end=s_end,
         ))
 
     # 3. Issues
@@ -564,6 +761,7 @@ def extract_github_refs(
         specific_spans.append(m.span())
         owner, repo, num_s = m.group(1), m.group(2), m.group(3)
         num = int(num_s)
+        s_start, s_end = _span_in_text(*m.span())
         _add(ExtractedGitHubRef(
             kind="issue",
             canonical_key=f"issue:{owner.lower()}/{repo.lower()}#{num}",
@@ -571,12 +769,15 @@ def extract_github_refs(
             owner=owner,
             repo=repo,
             number=num,
+            span_start=s_start,
+            span_end=s_end,
         ))
 
     # 4. Commits
     for m in _GH_COMMIT_RE.finditer(combined):
         specific_spans.append(m.span())
         owner, repo, sha = m.group(1), m.group(2), m.group(3).lower()
+        s_start, s_end = _span_in_text(*m.span())
         _add(ExtractedGitHubRef(
             kind="commit",
             canonical_key=f"commit:{owner.lower()}/{repo.lower()}@{sha}",
@@ -584,6 +785,8 @@ def extract_github_refs(
             owner=owner,
             repo=repo,
             sha=sha,
+            span_start=s_start,
+            span_end=s_end,
         ))
 
     # 5. Gists
@@ -591,12 +794,15 @@ def extract_github_refs(
         specific_spans.append(m.span())
         owner = (m.group(1) or "").strip()
         gist_id = m.group(2).strip().lower()
+        s_start, s_end = _span_in_text(*m.span())
         _add(ExtractedGitHubRef(
             kind="gist",
             canonical_key=f"gist:{gist_id}",
             url=f"https://gist.github.com/{owner}/{gist_id}" if owner else f"https://gist.github.com/{gist_id}",
             owner=owner,
             gist_id=gist_id,
+            span_start=s_start,
+            span_end=s_end,
         ))
 
     # 6. Profile and Repo URLs (excluding spans already matched as PR/issue/commit/gist)
@@ -611,6 +817,7 @@ def extract_github_refs(
         low_owner = owner.lower()
         if not low_owner or low_owner in _GITHUB_RESERVED_PATHS:
             continue
+        s_start, s_end = _span_in_text(*m.span())
         if not repo:
             if low_owner == tracked_org:
                 continue
@@ -619,6 +826,8 @@ def extract_github_refs(
                 canonical_key=f"profile:{low_owner}",
                 url=f"https://github.com/{owner}",
                 owner=owner,
+                span_start=s_start,
+                span_end=s_end,
             ))
         else:
             # Ignore non-repo root pages like github.com/BerriAI/litellm when user links the main repo itself
@@ -632,9 +841,18 @@ def extract_github_refs(
                 url=f"https://github.com/{owner}/{repo}",
                 owner=owner,
                 repo=repo,
+                span_start=s_start,
+                span_end=s_end,
             ))
 
     return refs
+
+
+def _mask_discord_mentions(text: str) -> str:
+    """Replace Discord mention tokens with same-length spaces to preserve character offsets."""
+    if not text:
+        return ""
+    return _DISCORD_MENTION_RE.sub(lambda m: " " * len(m.group(0)), str(text))
 
 
 def _classify_message_tone(content: str) -> tuple[bool, bool]:
@@ -648,6 +866,42 @@ def _classify_message_tone(content: str) -> tuple[bool, bool]:
     has_third_party = bool(_THIRD_PARTY_ASKING_RE.search(text))
     # A question mark without any first-person ownership cues is a weak/third-party ask.
     if not has_third_party and "?" in text:
+        has_third_party = True
+    return False, has_third_party
+
+
+def _classify_ref_tone(
+    content: str,
+    ref: ExtractedGitHubRef,
+    *,
+    total_github_links: int,
+    synthetic_pr_link: bool = False,
+    proximity_chars: int = _FIRST_PERSON_PROXIMITY_CHARS,
+) -> tuple[bool, bool]:
+    """Return ``(first_person_ownership, third_party_asking)`` scoped to one extracted ref."""
+    masked = _mask_discord_mentions(content or "")
+    stripped = masked.strip()
+    if not stripped:
+        return False, False
+
+    if not synthetic_pr_link:
+        matches = list(_FIRST_PERSON_OWNERSHIP_RE.finditer(masked))
+        if matches:
+            if total_github_links == 1:
+                return True, False
+            if ref.span_start is not None and ref.span_end is not None:
+                for m in matches:
+                    if m.end() <= ref.span_start:
+                        dist = ref.span_start - m.end()
+                    elif ref.span_end <= m.start():
+                        dist = m.start() - ref.span_end
+                    else:
+                        dist = 0
+                    if dist <= proximity_chars:
+                        return True, False
+
+    has_third_party = bool(_THIRD_PARTY_ASKING_RE.search(stripped))
+    if not has_third_party and "?" in stripped:
         has_third_party = True
     return False, has_third_party
 
@@ -677,6 +931,8 @@ def _extract_profile_discord_signals(user: GitHubUserNode) -> tuple[set[str], se
         for m in _DISCORD_HANDLE_RE.finditer(txt):
             cand = m.group(1).strip().lower()
             if cand and cand not in _IGNORED_DISCORD_WORDS:
+                if _DISCORD_SNOWFLAKE_RE.fullmatch(cand):
+                    ids.add(cand)
                 handles.add(cand)
     return ids, handles
 
@@ -872,6 +1128,21 @@ class CachedGitHubEvidenceResolver:
         except Exception:
             log.debug("Could not write github_entity_cache key=%s", key, exc_info=True)
 
+    def _lookup_local_staff_association(self, login: str, fallback_assoc: str = "") -> str:
+        if fallback_assoc and fallback_assoc.strip():
+            return fallback_assoc.strip().upper()
+        clean = (login or "").strip().lower()
+        if not clean or self.store is None:
+            return ""
+        if hasattr(self.store, "get_contributor_by_github_login"):
+            try:
+                row = self.store.get_contributor_by_github_login(clean)
+            except Exception:
+                row = None
+            if isinstance(row, dict) and bool(row.get("is_maintainer_or_staff")):
+                return "MEMBER"
+        return ""
+
     def resolve_entity(self, ref: ExtractedGitHubRef) -> GitHubEntityInfo | None:
         if ref.canonical_key in self._mem_entities:
             return self._mem_entities[ref.canonical_key]
@@ -882,36 +1153,81 @@ class CachedGitHubEvidenceResolver:
                 kind=ref.kind,
                 entity_key=ref.canonical_key,
                 author_login=ref.owner,
+                author_association=self._lookup_local_staff_association(ref.owner),
             )
             self._mem_entities[ref.canonical_key] = entity
             return entity
 
-        # Fast path: check local merged_pull_requests table for tracked-repo PRs.
+        cached = self._cache_get(f"entity:{ref.canonical_key}")
+        cached_assoc = str(cached.get("author_association") or "") if isinstance(cached, dict) else ""
+
+        # Fast path: check local merged_pull_requests / contributor_prs tables for tracked-repo PRs.
         if (
             ref.kind == "pr"
             and ref.number is not None
             and self.store is not None
             and f"{ref.owner}/{ref.repo}".lower() == self.tracked_repository.lower()
-            and hasattr(self.store, "get_pull")
         ):
-            try:
-                row = self.store.get_pull(self.tracked_repository, ref.number)
-            except Exception:
-                row = None
+            row = None
+            if hasattr(self.store, "get_pull"):
+                try:
+                    row = self.store.get_pull(self.tracked_repository, ref.number)
+                except Exception:
+                    row = None
             if row and row.get("github_login"):
+                a_login = str(row["github_login"])
+                assoc = self._lookup_local_staff_association(a_login, cached_assoc)
                 entity = GitHubEntityInfo(
                     kind="pr",
                     entity_key=ref.canonical_key,
-                    author_login=str(row["github_login"]),
+                    author_login=a_login,
                     author_id=int(row["github_user_id"]) if row.get("github_user_id") else None,
                     author_type="User",
+                    author_association=assoc,
                 )
                 self._mem_entities[ref.canonical_key] = entity
                 return entity
+            if hasattr(self.store, "get_contributor_pr_author"):
+                try:
+                    pr_author = self.store.get_contributor_pr_author(self.tracked_repository, ref.number)
+                except Exception:
+                    pr_author = None
+                if pr_author and pr_author.get("github_login"):
+                    a_login = str(pr_author["github_login"])
+                    assoc = cached_assoc or (
+                        "MEMBER" if pr_author.get("is_maintainer_or_staff") else self._lookup_local_staff_association(a_login)
+                    )
+                    entity = GitHubEntityInfo(
+                        kind="pr",
+                        entity_key=ref.canonical_key,
+                        author_login=a_login,
+                        author_id=int(pr_author["github_id"]) if pr_author.get("github_id") else None,
+                        author_type="User",
+                        author_association=assoc,
+                    )
+                    self._mem_entities[ref.canonical_key] = entity
+                    return entity
 
-        cached = self._cache_get(f"entity:{ref.canonical_key}")
         if isinstance(cached, dict):
             entity = self._entity_from_dict(ref, cached)
+            if not entity.author_association and entity.author_login:
+                local_assoc = self._lookup_local_staff_association(entity.author_login)
+                if local_assoc:
+                    entity = GitHubEntityInfo(
+                        kind=entity.kind,
+                        entity_key=entity.entity_key,
+                        author_login=entity.author_login,
+                        author_id=entity.author_id,
+                        author_type=entity.author_type,
+                        author_association=local_assoc,
+                        committer_login=entity.committer_login,
+                        committer_id=entity.committer_id,
+                        comments_count=entity.comments_count,
+                        participants_count=entity.participants_count,
+                        is_fork=entity.is_fork,
+                        parent_repo=entity.parent_repo,
+                        linked_urls=entity.linked_urls,
+                    )
             self._mem_entities[ref.canonical_key] = entity
             return entity
 
@@ -1013,6 +1329,24 @@ class CachedGitHubEvidenceResolver:
         cached = self._cache_get(f"user:{key}")
         if isinstance(cached, dict):
             node = self._user_from_dict(cached)
+            if not node.author_association:
+                local_assoc = self._lookup_local_staff_association(node.login or login)
+                if local_assoc:
+                    node = GitHubUserNode(
+                        login=node.login,
+                        github_id=node.github_id,
+                        user_type=node.user_type,
+                        name=node.name,
+                        bio=node.bio,
+                        blog=node.blog,
+                        twitter_username=node.twitter_username,
+                        company=node.company,
+                        email=node.email,
+                        social_accounts=node.social_accounts,
+                        repos=node.repos,
+                        author_association=local_assoc,
+                        linked_urls=node.linked_urls,
+                    )
             self._mem_users[key] = node
             return node
 
@@ -1025,12 +1359,14 @@ class CachedGitHubEvidenceResolver:
             if isinstance(row, dict) and row.get("fetched_at"):
                 try:
                     if (self._now() - parse_time(row["fetched_at"])) <= self.cache_ttl:
+                        u_login = str(row.get("github_login") or login)
                         node = GitHubUserNode(
-                            login=str(row.get("github_login") or login),
+                            login=u_login,
                             name=str(row.get("name") or ""),
                             blog=str(row.get("blog") or ""),
                             twitter_username=str(row.get("twitter_username") or ""),
                             bio=str(row.get("bio") or ""),
+                            author_association=self._lookup_local_staff_association(u_login),
                         )
                         self._mem_users[key] = node
                         return node
@@ -1038,7 +1374,10 @@ class CachedGitHubEvidenceResolver:
                     pass
 
         if not self.allow_network:
-            node = GitHubUserNode(login=login)
+            node = GitHubUserNode(
+                login=login,
+                author_association=self._lookup_local_staff_association(login),
+            )
             self._mem_users[key] = node
             return node
 
@@ -1118,11 +1457,16 @@ def _base_path_score(
     third_party_asking: bool,
     is_reply: bool,
     tracked_repository: str,
+    synthetic_pr_link: bool = False,
 ) -> tuple[float, str, list[str]]:
     """Compute base score, signal label, and context modifiers for one message->entity->user path."""
     modifiers: list[str] = []
     tracked_low = (tracked_repository or "BerriAI/litellm").strip().lower()
     tracked_name = tracked_low.split("/", 1)[-1]
+
+    if synthetic_pr_link:
+        first_person = False
+        modifiers.append("synthetic_pr_link")
 
     if ref.kind == "self_claim":
         score = 0.82
@@ -1138,7 +1482,7 @@ def _base_path_score(
             score = 0.62
             signal = "profile_url_bare"
     elif ref.kind == "pr":
-        if first_person:
+        if first_person and not synthetic_pr_link:
             score = 0.72
             signal = "pr_authored_first_person"
         elif third_party_asking:
@@ -1210,6 +1554,9 @@ def _base_path_score(
             score -= 0.18
             modifiers.append("reply_to_other_user")
 
+    if synthetic_pr_link and ref.kind == "pr":
+        score = min(score, 0.32)
+
     return max(0.0, score), signal, modifiers
 
 
@@ -1221,15 +1568,14 @@ def infer_contributor_identity(
     tracked_repository: str = "BerriAI/litellm",
     maintainer_logins: set[str] | frozenset[str] | tuple[str, ...] = (),
     org_members: set[str] | frozenset[str] | tuple[str, ...] = (),
+    store: Any = None,
     accept_threshold: float = DEFAULT_ACCEPT_THRESHOLD,
     min_candidate_score: float = DEFAULT_MIN_CANDIDATE_SCORE,
     max_depth: int = DEFAULT_MAX_DEPTH,
     ambiguity_margin: float = DEFAULT_AMBIGUITY_MARGIN,
 ) -> InferenceResult:
     """Run depth-limited DFS over the Discord-user evidence graph and score candidates."""
-    excluded_maintainers = {
-        m.strip().lower() for m in (*maintainer_logins, *org_members) if isinstance(m, str) and m.strip()
-    }
+    effective_store = store if store is not None else getattr(resolver, "store", None)
     depth_limit = max(2, min(int(max_depth), 6))
     root_node = ("discord_user", discord_user.discord_user_id)
 
@@ -1242,6 +1588,7 @@ def infer_contributor_identity(
     candidate_ids: dict[str, int] = {}
     candidate_is_maintainer: dict[str, bool] = {}
     candidate_is_bot: dict[str, bool] = {}
+    candidate_auto_accept: dict[str, bool] = {}
     urls_found: list[dict[str, str]] = []
     seen_url_keys: set[str] = set()
 
@@ -1257,6 +1604,7 @@ def infer_contributor_identity(
         msg: MessageNode,
         first_person: bool,
         third_party_asking: bool,
+        synthetic_pr_link: bool,
         snippet: str,
         depth: int,
         visited: frozenset[tuple[str, str]],
@@ -1303,6 +1651,7 @@ def infer_contributor_identity(
             third_party_asking=third_party_asking,
             is_reply=msg.is_reply,
             tracked_repository=tracked_repository,
+            synthetic_pr_link=synthetic_pr_link,
         )
 
         # Traverse entity -> github_user (depth + 1)
@@ -1330,8 +1679,22 @@ def infer_contributor_identity(
                 bot_flag = is_bot_github_user(canonical_login, gh_user.user_type or raw_type)
                 if bot_flag:
                     candidate_is_bot[login_low] = True
-                assoc_upper = (raw_assoc or gh_user.author_association or "").strip().upper()
-                maint_flag = login_low in excluded_maintainers or assoc_upper in _STAFF_ASSOCIATIONS
+                maint_flag = is_staff_login(
+                    canonical_login,
+                    raw_assoc or gh_user.author_association,
+                    maintainer_logins=maintainer_logins,
+                    org_members=org_members,
+                    store=effective_store,
+                ) or (
+                    canonical_login.lower() != raw_login.strip().lower()
+                    and is_staff_login(
+                        raw_login,
+                        raw_assoc or gh_user.author_association,
+                        maintainer_logins=maintainer_logins,
+                        org_members=org_members,
+                        store=effective_store,
+                    )
+                )
                 if maint_flag:
                     candidate_is_maintainer[login_low] = True
 
@@ -1375,6 +1738,7 @@ def infer_contributor_identity(
                                 msg=msg,
                                 first_person=False,
                                 third_party_asking=third_party_asking,
+                                synthetic_pr_link=False,
                                 snippet=snippet,
                                 depth=depth + 2,
                                 visited=user_visited,
@@ -1401,17 +1765,24 @@ def infer_contributor_identity(
             if r.canonical_key not in seen_url_keys:
                 seen_url_keys.add(r.canonical_key)
                 urls_found.append({"kind": r.kind, "key": r.canonical_key, "url": r.url})
-        first_person, third_party_asking = _classify_message_tone(msg.content)
+        total_github_links = sum(1 for r in refs if r.kind != "self_claim")
         snippet = " ".join((msg.content or "").split())[:160]
         msg_visited = root_visited | {msg_node}
         msg_trail = (f"discord:{discord_user.discord_user_id}", f"msg:{msg.message_id}")
 
         for ref in refs:
+            first_person, third_party_asking = _classify_ref_tone(
+                msg.content,
+                ref,
+                total_github_links=total_github_links,
+                synthetic_pr_link=msg.synthetic_pr_link,
+            )
             _dfs_from_ref(
                 ref,
                 msg=msg,
                 first_person=first_person,
                 third_party_asking=third_party_asking,
+                synthetic_pr_link=msg.synthetic_pr_link,
                 snippet=snippet,
                 depth=2,
                 visited=msg_visited,
@@ -1431,7 +1802,13 @@ def infer_contributor_identity(
         canonical_login = gh_user.login or login_low
         gh_id = candidate_ids.get(login_low)
         is_bot = candidate_is_bot.get(login_low, False)
-        is_maint = candidate_is_maintainer.get(login_low, False)
+        is_maint = candidate_is_maintainer.get(login_low, False) or is_staff_login(
+            canonical_login,
+            gh_user.author_association,
+            maintainer_logins=maintainer_logins,
+            org_members=org_members,
+            store=effective_store,
+        )
 
         if is_bot:
             continue
@@ -1465,26 +1842,61 @@ def infer_contributor_identity(
         back_edge_bonus = min(0.55, sum(weight for _, weight in back_edges_scored))
         back_edge_names = tuple(name for name, _ in back_edges_scored)
 
-        # If a maintainer had a negative path score, only allow back-edges when explicit discord ID or exact handle + self-claim exists.
         has_explicit_self = any(
             p.signal in {"self_handle_claim", "profile_url_first_person"} for p in ordered_paths
         )
-        has_exact_handle = "back_edge:exact_handle" in back_edge_names or "back_edge:discord_id_in_profile" in back_edge_names
+        has_staff_verified_back_edge = any(
+            edge in _STAFF_VERIFIED_BACK_EDGES for edge in back_edge_names
+        )
+        has_identity_back_edge = any(
+            edge in _IDENTITY_BACK_EDGES for edge in back_edge_names
+        )
+        staff_override_allowed = has_explicit_self and has_staff_verified_back_edge
 
         # Multi-author poster penalty: pasting PRs from >= 3 distinct authors suggests triage/discussion, not self-authorship.
         multi_author_penalty = 0.0
-        if len(distinct_non_bot_authors) >= 3 and not has_explicit_self and not has_exact_handle:
+        if len(distinct_non_bot_authors) >= 3 and not has_explicit_self and not has_staff_verified_back_edge:
             multi_author_penalty = 0.25
 
         # Do not let generic back-edges (like litellm_fork) rescue a pure third-party asking link.
         if best_path <= 0.10 and not has_explicit_self and "back_edge:discord_id_in_profile" not in back_edge_names:
             effective_back_edge = min(back_edge_bonus, 0.12)
-        elif is_maint and not (has_explicit_self and has_exact_handle):
+        elif is_maint and not staff_override_allowed:
             effective_back_edge = min(back_edge_bonus, 0.15)
         else:
             effective_back_edge = back_edge_bonus
 
         total_score = max(0.0, min(0.98, best_path + repeat_bonus + effective_back_edge - multi_author_penalty))
+        allow_auto_accept = True
+
+        # Rule 2: Never auto-accept a staff candidate unless explicit self-claim + verified back-edge exist.
+        if is_maint and not staff_override_allowed:
+            total_score = min(total_score, 0.30)
+            allow_auto_accept = False
+
+        # Rule 4: Weak-evidence gate when there is no name/handle/profile back-edge.
+        weak_evidence_capped = False
+        if not has_identity_back_edge:
+            all_link_paths = bool(ordered_paths) and all(
+                p.signal in _WEAK_LINK_PATH_SIGNALS for p in ordered_paths
+            )
+            pr_count = 0
+            if effective_store is not None and hasattr(effective_store, "contributor_pr_count_for_login"):
+                try:
+                    pr_count = int(
+                        effective_store.contributor_pr_count_for_login(
+                            canonical_login,
+                            tracked_repository,
+                            github_id=gh_id,
+                        )
+                        or 0
+                    )
+                except Exception:
+                    pr_count = 0
+            if (all_link_paths and len(positive_entities) <= 2) or pr_count >= 50:
+                total_score = min(total_score, 0.60)
+                allow_auto_accept = False
+                weak_evidence_capped = True
 
         ev_dicts: list[dict[str, Any]] = [p.to_dict() for p in ordered_paths[:10] if abs(p.score) >= 1e-6]
         for edge_name, weight in back_edges_scored:
@@ -1524,8 +1936,22 @@ def infer_contributor_identity(
             })
 
         ev_dicts = filter_evidence_items(ev_dicts)
+        if is_maint and ev_dicts and not any(
+            "maintainer_or_staff" in (ev.get("modifiers") or ()) for ev in ev_dicts
+        ):
+            mods = list(ev_dicts[0].get("modifiers") or ())
+            mods.append("maintainer_or_staff")
+            ev_dicts[0] = {**ev_dicts[0], "modifiers": mods}
+        if weak_evidence_capped and ev_dicts and not any(
+            "weak_evidence_gate" in (ev.get("modifiers") or ()) for ev in ev_dicts
+        ):
+            mods = list(ev_dicts[0].get("modifiers") or ())
+            mods.append("weak_evidence_gate")
+            ev_dicts[0] = {**ev_dicts[0], "modifiers": mods}
+
         pos_weight = positive_evidence_weight(ev_dicts)
         if pos_weight > 0.0 and total_score >= min_candidate_score:
+            candidate_auto_accept[login_low] = allow_auto_accept
             scored_candidates.append(CandidateScore(
                 github_login=canonical_login,
                 github_id=gh_id,
@@ -1547,7 +1973,7 @@ def infer_contributor_identity(
 
     if scored_candidates:
         top = scored_candidates[0]
-        if top.score >= accept_threshold:
+        if top.score >= accept_threshold and candidate_auto_accept.get(top.github_login.lower(), False):
             if len(scored_candidates) >= 2 and scored_candidates[1].score >= accept_threshold and (
                 top.score - scored_candidates[1].score
             ) < ambiguity_margin:

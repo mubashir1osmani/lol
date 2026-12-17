@@ -511,15 +511,40 @@ def _stored_messages_for_discord_user(
         seen_mids.add(mid)
         text = str(row.get("message_text") or "").strip()
         pr_num = row.get("pr_number")
-        if repository and isinstance(pr_num, int) and pr_num > 0 and f"/pull/{pr_num}" not in text:
+        is_synthetic = bool(
+            str(row.get("source") or "").strip().lower() == "review_thread"
+            or row.get("from_review_thread")
+        )
+        if repository and isinstance(pr_num, int) and pr_num > 0 and f"/pull/{pr_num}" not in text.lower():
             text = f"{text} https://github.com/{repository}/pull/{pr_num}".strip()
+            is_synthetic = True
         messages.append(MessageNode(
             message_id=mid,
             content=text,
             timestamp=str(row.get("ts") or ""),
             is_reply=False,
+            synthetic_pr_link=is_synthetic,
         ))
     return messages
+
+
+def purge_invalid_inferred_mappings(
+    store: Store | None,
+    config: Config | None = None,
+    org_members: set[str] | frozenset[str] | tuple[str, ...] = frozenset(),
+) -> int:
+    """Purge invalid ``inferred`` staff or weak-evidence mappings and log the result."""
+    if store is None or not hasattr(store, "purge_invalid_inferred_contributors"):
+        return 0
+    maintainers = getattr(config, "maintainer_logins", ()) or () if config is not None else ()
+    repo = getattr(config, "github_repository", None) if config is not None else None
+    purged = store.purge_invalid_inferred_contributors(
+        maintainer_logins=maintainers,
+        org_members=org_members or frozenset(),
+        repository=repo,
+    )
+    log.info("Purged %d invalid inferred contributor mapping(s)", purged)
+    return purged
 
 
 def infer_and_persist_for_discord_user(
@@ -598,6 +623,18 @@ def infer_and_persist_for_discord_user(
         combined_by_id[stored_msg.message_id] = stored_msg
     for msg in messages:
         if msg.message_id:
+            prev = combined_by_id.get(msg.message_id)
+            if prev is not None and prev.synthetic_pr_link and not msg.synthetic_pr_link:
+                msg = MessageNode(
+                    message_id=msg.message_id,
+                    content=msg.content,
+                    channel_id=msg.channel_id,
+                    timestamp=msg.timestamp,
+                    is_reply=msg.is_reply,
+                    embeds=msg.embeds,
+                    message_url=msg.message_url,
+                    synthetic_pr_link=True,
+                )
             combined_by_id[msg.message_id] = msg
     all_messages = list(combined_by_id.values())
     if not all_messages:
@@ -618,6 +655,7 @@ def infer_and_persist_for_discord_user(
         tracked_repository=config.github_repository,
         maintainer_logins=config.maintainer_logins,
         org_members=org_members,
+        store=store,
         accept_threshold=threshold,
         min_candidate_score=DEFAULT_MIN_CANDIDATE_SCORE,
     )
@@ -687,6 +725,7 @@ def process_discord_message_for_identity(
     created_at: datetime | None = None,
     background: bool = True,
     resolver: Any = None,
+    org_members: set[str] | frozenset[str] = frozenset(),
     allow_network: bool = True,
 ) -> bool:
     """Record Discord daily activity and trigger incremental DFS inference if a GitHub signal is present."""
@@ -745,6 +784,7 @@ def process_discord_message_for_identity(
                 user_node,
                 [msg_node],
                 resolver=resolver,
+                org_members=org_members,
                 allow_network=allow_network,
                 now=moment,
             )
@@ -814,6 +854,7 @@ def backfill_contributors_from_history(
     store: Store,
     *,
     resolver: Any = None,
+    org_members: set[str] | frozenset[str] = frozenset(),
     allow_network: bool = True,
     max_users: int = 500,
     now: datetime | None = None,
@@ -831,6 +872,9 @@ def backfill_contributors_from_history(
         if deadline_seconds is not None
         else None
     )
+
+    # 0. Purge any invalid inferred staff / weak-evidence mappings before rescanning.
+    purged_invalid = purge_invalid_inferred_mappings(store, config, org_members)
 
     # 1. Seed any manual config.github_discord_map entries (never overrides verified_oauth).
     manual_synced = 0
@@ -877,12 +921,18 @@ def backfill_contributors_from_history(
             continue
         text = str(row.get("message_text") or "").strip()
         pr_num = row.get("pr_number")
-        if config.github_repository and isinstance(pr_num, int) and pr_num > 0 and f"/pull/{pr_num}" not in text:
+        is_synthetic = bool(
+            str(row.get("source") or "").strip().lower() == "review_thread"
+            or row.get("from_review_thread")
+        )
+        if config.github_repository and isinstance(pr_num, int) and pr_num > 0 and f"/pull/{pr_num}" not in text.lower():
             text = f"{text} https://github.com/{config.github_repository}/pull/{pr_num}".strip()
+            is_synthetic = True
         by_user.setdefault(did, []).append(MessageNode(
             message_id=mid,
             content=text,
             timestamp=str(row.get("ts") or ""),
+            synthetic_pr_link=is_synthetic,
         ))
 
     ev_resolver = resolver or CachedGitHubEvidenceResolver(
@@ -912,6 +962,7 @@ def backfill_contributors_from_history(
             user_node,
             msgs,
             resolver=ev_resolver,
+            org_members=org_members,
             allow_network=allow_network,
             now=moment,
             guild=guild,
@@ -930,6 +981,7 @@ def backfill_contributors_from_history(
         "users_scanned": scanned,
         "inferred_accepted": inferred_accepted,
         "candidates_recorded": candidates_found,
+        "purged_invalid": purged_invalid,
     }
 
 

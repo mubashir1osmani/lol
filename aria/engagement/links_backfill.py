@@ -149,6 +149,7 @@ def backfill_pr_link_posters_from_review_threads(
             message_id,
             ts_iso,
             message_text=content[:500],
+            source="review_thread",
         ):
             recorded += 1
     return scanned, recorded, rate_limited

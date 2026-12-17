@@ -242,6 +242,7 @@ CREATE TABLE IF NOT EXISTS pr_link_posters (
     message_id TEXT NOT NULL,
     ts TEXT NOT NULL,
     message_text TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (repo, pr_number, message_id)
 );
 CREATE INDEX IF NOT EXISTS pr_link_posters_repo_pr
@@ -656,6 +657,8 @@ class Store:
             plp_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(pr_link_posters)")}
             if plp_columns and "message_text" not in plp_columns:
                 self._conn.execute("ALTER TABLE pr_link_posters ADD COLUMN message_text TEXT NOT NULL DEFAULT ''")
+            if plp_columns and "source" not in plp_columns:
+                self._conn.execute("ALTER TABLE pr_link_posters ADD COLUMN source TEXT NOT NULL DEFAULT ''")
             gdm_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(github_discord_matches)")}
             if gdm_columns and "evidence" not in gdm_columns:
                 self._conn.execute("ALTER TABLE github_discord_matches ADD COLUMN evidence TEXT NOT NULL DEFAULT ''")
@@ -709,6 +712,7 @@ class Store:
             self._migrate_contributors_identity_v1()
             self._migrate_contributors_identity_repair_v2()
             self._migrate_contributors_repair_v3()
+            self._migrate_contributors_repair_v4_staff_weak()
             self._migrate_contributors_part2_seed_prs_v1()
             self._conn.commit()
         if path != ":memory:":
@@ -2924,6 +2928,7 @@ class Store:
         ts: str,
         *,
         message_text: str = "",
+        source: str = "",
     ) -> bool:
         """Record a non-bot Discord user who posted a PR link. Returns True if newly inserted."""
         norm_repo = (repo or "").strip().lower()
@@ -2935,12 +2940,13 @@ class Store:
             or not is_discord_id(str(message_id or ""))
         ):
             return False
+        clean_source = str(source or "").strip().lower()[:40]
         with self._lock:
             cursor = self._conn.execute(
                 """
                 INSERT OR IGNORE INTO pr_link_posters (
-                    repo, pr_number, discord_id, message_id, ts, message_text
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    repo, pr_number, discord_id, message_id, ts, message_text, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     norm_repo,
@@ -2949,6 +2955,7 @@ class Store:
                     str(message_id),
                     str(ts or ""),
                     (message_text or "")[:500],
+                    clean_source,
                 ),
             )
             self._conn.commit()
@@ -2979,7 +2986,14 @@ class Store:
                 placeholders = ",".join("?" for _ in chunk)
                 rows = self._conn.execute(
                     f"""
-                    SELECT repo, pr_number, discord_id, message_id, ts, message_text
+                    SELECT
+                        repo, pr_number, discord_id, message_id, ts, message_text, source,
+                        EXISTS(
+                            SELECT 1 FROM review_threads rt
+                            WHERE lower(rt.repository) = lower(pr_link_posters.repo)
+                              AND rt.number = pr_link_posters.pr_number
+                              AND rt.message_id = pr_link_posters.message_id
+                        ) AS from_review_thread
                     FROM pr_link_posters
                     WHERE repo = ? AND pr_number IN ({placeholders})
                     ORDER BY pr_number ASC, ts ASC, message_id ASC
@@ -2997,7 +3011,14 @@ class Store:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT repo, pr_number, discord_id, message_id, ts, message_text
+                SELECT
+                    repo, pr_number, discord_id, message_id, ts, message_text, source,
+                    EXISTS(
+                        SELECT 1 FROM review_threads rt
+                        WHERE lower(rt.repository) = lower(pr_link_posters.repo)
+                          AND rt.number = pr_link_posters.pr_number
+                          AND rt.message_id = pr_link_posters.message_id
+                    ) AS from_review_thread
                 FROM pr_link_posters
                 WHERE repo = ? AND discord_id = ?
                 ORDER BY pr_number ASC, ts ASC, message_id ASC
@@ -3014,7 +3035,14 @@ class Store:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT repo, pr_number, discord_id, message_id, ts, message_text
+                SELECT
+                    repo, pr_number, discord_id, message_id, ts, message_text, source,
+                    EXISTS(
+                        SELECT 1 FROM review_threads rt
+                        WHERE lower(rt.repository) = lower(pr_link_posters.repo)
+                          AND rt.number = pr_link_posters.pr_number
+                          AND rt.message_id = pr_link_posters.message_id
+                    ) AS from_review_thread
                 FROM pr_link_posters
                 WHERE repo = ?
                 ORDER BY pr_number ASC, ts ASC, message_id ASC
@@ -5397,6 +5425,384 @@ class Store:
             (migration_name, now_ts),
         )
 
+    def _contributor_pr_count_locked(
+        self,
+        github_login: str,
+        repository: str | None = None,
+        *,
+        github_id: int | None = None,
+        contributor_key: str | None = None,
+    ) -> int:
+        keys: set[str] = set()
+        if contributor_key and contributor_key.strip():
+            keys.add(contributor_key.strip())
+        clean_login = (github_login or "").strip().lower()
+        if clean_login:
+            keys.add(f"gh_login:{clean_login}")
+            for row in self._conn.execute(
+                "SELECT contributor_key FROM contributors WHERE lower(github_login) = ?",
+                (clean_login,),
+            ).fetchall():
+                keys.add(str(row["contributor_key"]))
+        if isinstance(github_id, int) and not isinstance(github_id, bool) and github_id > 0:
+            keys.add(f"gh:{github_id}")
+            for row in self._conn.execute(
+                "SELECT contributor_key FROM contributors WHERE github_id = ?",
+                (github_id,),
+            ).fetchall():
+                keys.add(str(row["contributor_key"]))
+        if not keys:
+            return 0
+        placeholders = ",".join("?" for _ in keys)
+        params: list[object] = list(keys)
+        if repository and repository.strip():
+            row = self._conn.execute(
+                f"SELECT COUNT(DISTINCT pr_number) FROM contributor_prs "
+                f"WHERE lower(repository) = lower(?) AND contributor_key IN ({placeholders})",
+                [repository.strip(), *params],
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                f"SELECT COUNT(DISTINCT repository || ':' || pr_number) FROM contributor_prs "
+                f"WHERE contributor_key IN ({placeholders})",
+                params,
+            ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def _purge_invalid_inferred_contributors_locked(
+        self,
+        *,
+        maintainer_logins: tuple[str, ...] | frozenset[str] | set[str] = (),
+        org_members: tuple[str, ...] | frozenset[str] | set[str] = (),
+        repository: str | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        """Purge invalid ``inferred`` rows (staff or weak-evidence) while preserving GitHub-only rows & metrics.
+
+        Never touches ``verified_oauth`` or ``manual`` rows.
+        """
+        from aria.engagement.identity_graph import inferred_mapping_violation_reason
+
+        moment = now or datetime.now(UTC)
+        now_ts = iso(moment)
+        inferred_rows = self._conn.execute(
+            "SELECT * FROM contributors WHERE mapping_source = 'inferred'"
+        ).fetchall()
+
+        purged = 0
+        for row in inferred_rows:
+            ckey = str(row["contributor_key"])
+            did = str(row["discord_user_id"] or "").strip() or None
+            gh_login = str(row["github_login"] or "").strip() or None
+            raw_gh_id = row["github_id"]
+            gh_id = int(raw_gh_id) if isinstance(raw_gh_id, int) and not isinstance(raw_gh_id, bool) and raw_gh_id > 0 else None
+            d_uname = str(row["discord_username"] or "")
+            d_dname = str(row["discord_display_name"] or "")
+            d_left = int(row["discord_left_server"] or 0)
+            first_seen = str(row["first_seen"] or now_ts)
+            last_seen = str(row["last_seen"] or now_ts)
+            conf = float(row["confidence"] or 0.0)
+            ev_json = str(row["evidence_json"] or "[]")
+            try:
+                raw_ev = json.loads(ev_json)
+            except ValueError:
+                raw_ev = []
+
+            is_staff_row = bool(row["is_maintainer_or_staff"] or 0)
+            if not is_staff_row and gh_login:
+                staff_hit = self._conn.execute(
+                    "SELECT 1 FROM contributors WHERE lower(github_login) = ? AND is_maintainer_or_staff = 1 LIMIT 1",
+                    (gh_login.lower(),),
+                ).fetchone()
+                is_staff_row = staff_hit is not None
+
+            pr_count = (
+                self._contributor_pr_count_locked(
+                    gh_login or "",
+                    repository,
+                    github_id=gh_id,
+                    contributor_key=ckey,
+                )
+                if (gh_login or gh_id)
+                else 0
+            )
+            violation = inferred_mapping_violation_reason(
+                raw_ev,
+                github_login=gh_login or "",
+                is_staff_flag=is_staff_row,
+                pr_count=pr_count,
+                maintainer_logins=maintainer_logins,
+                org_members=org_members,
+                store=None,
+            )
+            if violation is None:
+                continue
+
+            staff_flag = 1 if (is_staff_row or violation == "staff_login") else 0
+
+            # Decide whether to preserve a GitHub-only row and its metrics/PRs/events.
+            has_gh_records = False
+            if gh_id is not None:
+                has_gh_records = True
+            elif gh_login:
+                for sql, params in (
+                    ("SELECT 1 FROM contributor_metrics WHERE contributor_key = ? LIMIT 1", (ckey,)),
+                    ("SELECT 1 FROM contributor_prs WHERE contributor_key = ? LIMIT 1", (ckey,)),
+                    ("SELECT 1 FROM contributor_github_events WHERE contributor_key = ? LIMIT 1", (ckey,)),
+                    ("SELECT 1 FROM merged_pull_requests WHERE lower(github_login) = ? LIMIT 1", (gh_login.lower(),)),
+                ):
+                    if self._conn.execute(sql, params).fetchone() is not None:
+                        has_gh_records = True
+                        break
+
+            if (gh_id is not None or gh_login) and has_gh_records:
+                gh_key = self._canonical_contributor_key(github_id=gh_id, github_login=gh_login)
+                if ckey == gh_key:
+                    self._conn.execute(
+                        """
+                        UPDATE contributors
+                        SET discord_user_id = NULL,
+                            discord_username = '',
+                            discord_display_name = '',
+                            discord_left_server = 0,
+                            mapping_source = 'github_only',
+                            confidence = 1.0,
+                            evidence_json = '[]',
+                            is_maintainer_or_staff = CASE WHEN ? = 1 THEN 1 ELSE is_maintainer_or_staff END,
+                            updated_at = ?
+                        WHERE contributor_key = ?
+                        """,
+                        (staff_flag, now_ts, ckey),
+                    )
+                else:
+                    existing_gh = self._conn.execute(
+                        "SELECT 1 FROM contributors WHERE contributor_key = ?",
+                        (gh_key,),
+                    ).fetchone()
+                    self._rekey_contributor_metrics_locked(ckey, gh_key)
+                    self._rekey_contributor_prs_locked(ckey, gh_key)
+                    self._rekey_contributor_github_events_locked(ckey, gh_key)
+                    if existing_gh is not None:
+                        self._conn.execute(
+                            """
+                            UPDATE contributors
+                            SET is_maintainer_or_staff = CASE WHEN ? = 1 THEN 1 ELSE is_maintainer_or_staff END,
+                                updated_at = ?
+                            WHERE contributor_key = ?
+                            """,
+                            (staff_flag, now_ts, gh_key),
+                        )
+                        self._conn.execute("DELETE FROM contributors WHERE contributor_key = ?", (ckey,))
+                    else:
+                        self._conn.execute(
+                            """
+                            UPDATE contributors
+                            SET contributor_key = ?,
+                                discord_user_id = NULL,
+                                discord_username = '',
+                                discord_display_name = '',
+                                discord_left_server = 0,
+                                mapping_source = 'github_only',
+                                confidence = 1.0,
+                                evidence_json = '[]',
+                                is_maintainer_or_staff = CASE WHEN ? = 1 THEN 1 ELSE is_maintainer_or_staff END,
+                                updated_at = ?
+                            WHERE contributor_key = ?
+                            """,
+                            (gh_key, staff_flag, now_ts, ckey),
+                        )
+
+                if did:
+                    discord_key = f"discord:{did}"
+                    self._conn.execute(
+                        """
+                        INSERT INTO contributors (
+                            contributor_key, discord_user_id, discord_username, discord_display_name,
+                            discord_left_server, github_login, github_id, mapping_source, confidence,
+                            evidence_json, is_maintainer_or_staff, first_seen, last_seen, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, NULL, NULL, 'unmapped', 0.0, '[]', 0, ?, ?, ?)
+                        ON CONFLICT(contributor_key) DO UPDATE SET
+                            discord_user_id = excluded.discord_user_id,
+                            discord_username = CASE WHEN excluded.discord_username != '' THEN excluded.discord_username ELSE contributors.discord_username END,
+                            discord_display_name = CASE WHEN excluded.discord_display_name != '' THEN excluded.discord_display_name ELSE contributors.discord_display_name END,
+                            discord_left_server = excluded.discord_left_server,
+                            github_login = NULL,
+                            github_id = NULL,
+                            mapping_source = 'unmapped',
+                            confidence = 0.0,
+                            evidence_json = '[]',
+                            updated_at = excluded.updated_at
+                        """,
+                        (discord_key, did, d_uname, d_dname, d_left, first_seen, last_seen, now_ts),
+                    )
+            elif did:
+                discord_key = f"discord:{did}"
+                if ckey != discord_key:
+                    existing_dc = self._conn.execute(
+                        "SELECT 1 FROM contributors WHERE contributor_key = ?",
+                        (discord_key,),
+                    ).fetchone()
+                    if existing_dc is not None:
+                        self._conn.execute("DELETE FROM contributors WHERE contributor_key = ?", (ckey,))
+                        self._conn.execute(
+                            """
+                            UPDATE contributors
+                            SET discord_username = CASE WHEN ? != '' THEN ? ELSE discord_username END,
+                                discord_display_name = CASE WHEN ? != '' THEN ? ELSE discord_display_name END,
+                                github_login = NULL,
+                                github_id = NULL,
+                                mapping_source = 'unmapped',
+                                confidence = 0.0,
+                                evidence_json = '[]',
+                                is_maintainer_or_staff = 0,
+                                updated_at = ?
+                            WHERE contributor_key = ?
+                            """,
+                            (d_uname, d_uname, d_dname, d_dname, now_ts, discord_key),
+                        )
+                    else:
+                        self._conn.execute(
+                            """
+                            UPDATE contributors
+                            SET contributor_key = ?,
+                                github_login = NULL,
+                                github_id = NULL,
+                                mapping_source = 'unmapped',
+                                confidence = 0.0,
+                                evidence_json = '[]',
+                                is_maintainer_or_staff = 0,
+                                updated_at = ?
+                            WHERE contributor_key = ?
+                            """,
+                            (discord_key, now_ts, ckey),
+                        )
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE contributors
+                        SET github_login = NULL,
+                            github_id = NULL,
+                            mapping_source = 'unmapped',
+                            confidence = 0.0,
+                            evidence_json = '[]',
+                            is_maintainer_or_staff = 0,
+                            updated_at = ?
+                        WHERE contributor_key = ?
+                        """,
+                        (now_ts, ckey),
+                    )
+            else:
+                self._conn.execute("DELETE FROM contributor_metrics WHERE contributor_key = ?", (ckey,))
+                self._conn.execute("DELETE FROM contributors WHERE contributor_key = ?", (ckey,))
+
+            # Mark the corresponding candidate rejected so future scans do not resurrect it.
+            if did and gh_login:
+                self._conn.execute(
+                    """
+                    INSERT INTO contributor_candidates (
+                        discord_user_id, github_login_lower, github_login, github_id,
+                        score, status, evidence_json, discord_username, discord_display_name,
+                        discord_left_server, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 'rejected', ?, ?, ?, ?, ?)
+                    ON CONFLICT(discord_user_id, github_login_lower) DO UPDATE SET
+                        status = 'rejected',
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        did,
+                        gh_login.lower(),
+                        gh_login,
+                        gh_id,
+                        conf,
+                        ev_json,
+                        d_uname[:100],
+                        d_dname[:100],
+                        d_left,
+                        now_ts,
+                    ),
+                )
+
+            # Clear matching github_discord_matches, match_attempts, and member_identity_notes cache entries.
+            if gh_login and did:
+                self._conn.execute(
+                    "DELETE FROM github_discord_matches WHERE lower(github_login) = ? AND discord_id = ?",
+                    (gh_login.lower(), did),
+                )
+                self._conn.execute(
+                    "DELETE FROM match_attempts WHERE lower(login) = ?",
+                    (gh_login.lower(),),
+                )
+                self._conn.execute(
+                    """
+                    UPDATE member_identity_notes
+                    SET inferred_github_login = NULL, confidence = 0.0, updated_at = ?
+                    WHERE discord_id = ? AND lower(inferred_github_login) = ?
+                    """,
+                    (now_ts, did, gh_login.lower()),
+                )
+            elif gh_login:
+                self._conn.execute(
+                    "DELETE FROM github_discord_matches WHERE lower(github_login) = ?",
+                    (gh_login.lower(),),
+                )
+                self._conn.execute(
+                    "DELETE FROM match_attempts WHERE lower(login) = ?",
+                    (gh_login.lower(),),
+                )
+
+            purged += 1
+
+        return purged
+
+    def purge_invalid_inferred_contributors(
+        self,
+        *,
+        maintainer_logins: tuple[str, ...] | frozenset[str] | set[str] = (),
+        org_members: tuple[str, ...] | frozenset[str] | set[str] = (),
+        repository: str | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        """Purge invalid ``inferred`` mappings (staff or weak evidence) and return count purged."""
+        with self._lock:
+            purged = self._purge_invalid_inferred_contributors_locked(
+                maintainer_logins=maintainer_logins,
+                org_members=org_members,
+                repository=repository,
+                now=now,
+            )
+            self._conn.commit()
+        return purged
+
+    def _migrate_contributors_repair_v4_staff_weak(self) -> None:
+        """One-time repair purging bad ``inferred`` staff and zero-overlap weak mappings."""
+        migration_name = "contributors_repair_v4_staff_weak"
+        applied = self._conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE name = ?",
+            (migration_name,),
+        ).fetchone()
+        if applied is not None:
+            return
+
+        now = datetime.now(UTC)
+        now_ts = iso(now)
+        purged = self._purge_invalid_inferred_contributors_locked(
+            maintainer_logins=(),
+            org_members=(),
+            repository=None,
+            now=now,
+        )
+        logging.info(
+            "Migration %s purged %d invalid inferred contributor mapping(s)",
+            migration_name,
+            purged,
+        )
+        self._conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+            (migration_name, now_ts),
+        )
+
     def _migrate_contributors_part2_seed_prs_v1(self) -> None:
         """One-time migration seeding contributor_prs from existing merged_pull_requests & coauthors."""
         migration_name = "contributors_part2_seed_prs_v1"
@@ -6862,6 +7268,49 @@ class Store:
             for r in rows
         ]
         return items, total
+
+    def get_contributor_pr_author(self, repository: str, pr_number: int) -> dict | None:
+        """Look up the recorded PR author from ``contributor_prs`` joined with ``contributors``."""
+        repo = (repository or "").strip().lower()
+        if not repo or isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT c.contributor_key, c.github_login, c.github_id, c.is_maintainer_or_staff
+                FROM contributor_prs cp
+                INNER JOIN contributors c ON c.contributor_key = cp.contributor_key
+                WHERE lower(cp.repository) = ? AND cp.pr_number = ? AND cp.role = 'author'
+                  AND c.github_login IS NOT NULL AND c.github_login != ''
+                LIMIT 1
+                """,
+                (repo, pr_number),
+            ).fetchone()
+        if row is None:
+            return None
+        raw_id = row["github_id"]
+        gh_id = int(raw_id) if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0 else None
+        return {
+            "contributor_key": str(row["contributor_key"]),
+            "github_login": str(row["github_login"]),
+            "github_id": gh_id,
+            "is_maintainer_or_staff": bool(row["is_maintainer_or_staff"] or 0),
+        }
+
+    def contributor_pr_count_for_login(
+        self,
+        github_login: str,
+        repository: str | None = None,
+        *,
+        github_id: int | None = None,
+    ) -> int:
+        """Return distinct PR count in ``contributor_prs`` for a GitHub login/id."""
+        with self._lock:
+            return self._contributor_pr_count_locked(
+                github_login,
+                repository,
+                github_id=github_id,
+            )
 
     def contributor_pr_metrics(
         self,
