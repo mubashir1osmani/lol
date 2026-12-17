@@ -675,6 +675,52 @@ class ResponsesResult:
     text: str
     tool_calls: tuple[ResponseToolCall, ...] = ()
     raw: object = None
+    finish_reason: str = ""
+
+
+_TRUNCATION_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens", "incomplete"})
+
+
+def is_truncated_finish_reason(finish_reason: str | None) -> bool:
+    """True when the model stopped because it hit the output token cap."""
+    return str(finish_reason or "").strip().lower() in _TRUNCATION_FINISH_REASONS
+
+
+def _extract_responses_finish_reason(response: object, output_items: object = ()) -> str:
+    """Extract normalized finish/stop/incomplete reason from a Responses API payload."""
+    if response is None:
+        return ""
+    for key in ("finish_reason", "stop_reason"):
+        val = _field(response, key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+    incomplete_details = _field(response, "incomplete_details")
+    if incomplete_details is not None:
+        reason = _field(incomplete_details, "reason")
+        if isinstance(reason, str) and reason.strip():
+            return reason.strip().lower()
+    status = str(_field(response, "status") or "").strip().lower()
+    if status == "incomplete":
+        return "incomplete"
+    choices = _field(response, "choices")
+    if isinstance(choices, (list, tuple)) and choices:
+        first_fr = _field(choices[0], "finish_reason")
+        if isinstance(first_fr, str) and first_fr.strip():
+            return first_fr.strip().lower()
+    items = output_items or _field(response, "output") or ()
+    for item in items:
+        if str(_field(item, "status") or "").strip().lower() == "incomplete":
+            return "incomplete"
+    return ""
+
+
+def _result_finish_reason(res: ResponsesResult) -> str:
+    direct = str(getattr(res, "finish_reason", "") or "").strip().lower()
+    if direct:
+        return direct
+    if res.raw is not None:
+        return _extract_responses_finish_reason(res.raw)
+    return ""
 
 
 def _field(obj: object, key: str, default=None):
@@ -747,11 +793,13 @@ def parse_responses_output(response: object) -> ResponsesResult:
         output_text = _field(response, "output_text")
         if isinstance(output_text, str) and output_text.strip():
             combined_text = output_text.strip()
+    finish_reason = _extract_responses_finish_reason(response, output_items)
     return ResponsesResult(
         id=resp_id,
         text=combined_text,
         tool_calls=tuple(tool_calls),
         raw=response,
+        finish_reason=finish_reason,
     )
 
 
@@ -889,6 +937,60 @@ def _decision_action_enum_values(tools: list[dict], decision_tool_name: str) -> 
     return _DEFAULT_DECISION_ACTION_ENUM
 
 
+def _decision_required_fields(tools: list[dict], decision_tool_name: str) -> tuple[str, ...]:
+    """Return required parameter field names declared on ``decision_tool_name``."""
+    for tool in tools or ():
+        if not isinstance(tool, dict) or tool.get("name") != decision_tool_name:
+            continue
+        params = tool.get("parameters")
+        raw_req = params.get("required") if isinstance(params, dict) else None
+        if isinstance(raw_req, (list, tuple)):
+            return tuple(str(f).strip() for f in raw_req if isinstance(f, str) and f.strip())
+    return ()
+
+
+def _decision_incompleteness_reason(
+    *,
+    found_decision: bool,
+    parsed_dec: dict | None,
+    finish_reason: str,
+    required_fields: tuple[str, ...],
+    action_enum_values: frozenset[str],
+) -> str:
+    """Return a non-empty reason string when a decision turn is truncated or incomplete."""
+    if is_truncated_finish_reason(finish_reason):
+        return f"truncated_output:{finish_reason}"
+    if found_decision:
+        if not isinstance(parsed_dec, dict):
+            return "unparseable_decision_args"
+        if action_enum_values:
+            action = str(parsed_dec.get("action") or "").strip().lower()
+            if not action or action not in action_enum_values:
+                return "missing_or_invalid_action"
+            if action == "reply":
+                if not str(parsed_dec.get("reply") or "").strip():
+                    return "missing_reply_text"
+                missing = [
+                    f for f in required_fields
+                    if f not in parsed_dec or parsed_dec.get(f) is None
+                ]
+                if missing:
+                    return f"missing_required_fields:{','.join(missing)}"
+        elif required_fields:
+            # Check key presence only so nullable required fields (e.g. discord_id: null) remain valid.
+            missing = [f for f in required_fields if f not in parsed_dec]
+            if missing:
+                return f"missing_required_fields:{','.join(missing)}"
+        return ""
+    if not isinstance(parsed_dec, dict):
+        return "no_decision_tool_call"
+    if action_enum_values:
+        action = str(parsed_dec.get("action") or "").strip().lower()
+        if action == "reply" and not str(parsed_dec.get("reply") or "").strip():
+            return "missing_reply_text"
+    return ""
+
+
 def run_responses_pipeline(
     model: str,
     *,
@@ -921,6 +1023,7 @@ def run_responses_pipeline(
     handlers = lookup_handlers or {}
     always_thinking = is_always_thinking_model(model)
     action_enum_values = _decision_action_enum_values(tools, decision_tool_name)
+    required_fields = _decision_required_fields(tools, decision_tool_name)
     decision_only_tools = [
         t for t in (tools or ()) if isinstance(t, dict) and t.get("name") == decision_tool_name
     ] or list(tools or ())
@@ -992,10 +1095,16 @@ def run_responses_pipeline(
     def _extract_decision(res: ResponsesResult) -> tuple[bool, dict | None, str, str | None, str | None]:
         for tc in res.tool_calls:
             if tc.name == decision_tool_name:
-                return True, tc.parsed_arguments, tc.arguments, res.id, tc.call_id
+                parsed = tc.parsed_arguments
+                if parsed is None and tc.arguments:
+                    parsed = _extract_json_dict(tc.arguments)
+                return True, parsed, tc.arguments, res.id, tc.call_id
         for tc in res.tool_calls:
             if tc.name not in handlers and tc.name in action_enum_values:
-                args = dict(tc.parsed_arguments) if isinstance(tc.parsed_arguments, dict) else {}
+                raw_parsed = tc.parsed_arguments
+                if raw_parsed is None and tc.arguments:
+                    raw_parsed = _extract_json_dict(tc.arguments)
+                args = dict(raw_parsed) if isinstance(raw_parsed, dict) else {}
                 reply_val = args.get("reply")
                 if reply_val is None:
                     reply_val = res.text.strip() if tc.name == "reply" and (res.text or "").strip() else ""
@@ -1022,8 +1131,14 @@ def run_responses_pipeline(
     retried_decision_nudge = False
     rounds = 0
     while True:
+        finish_reason = _result_finish_reason(result)
+        truncated = is_truncated_finish_reason(finish_reason)
         found_decision, parsed_dec, raw_dec, resp_id, call_id = _extract_decision(result)
-        requested_lookups = [tc for tc in result.tool_calls if tc.name in handlers]
+        requested_lookups = [
+            tc
+            for tc in result.tool_calls
+            if tc.name in handlers and not (truncated and tc.parsed_arguments is None)
+        ]
 
         if found_decision or not requested_lookups or rounds >= max(0, int(max_lookup_rounds)):
             if is_lost_context_response(parsed_dec, raw_dec):
@@ -1050,35 +1165,74 @@ def run_responses_pipeline(
                     )
                     continue
                 raise RuntimeError("responses_pipeline_lost_context: model reported missing user message")
-            if (
-                not found_decision
-                and parsed_dec is None
-                and not retried_decision_nudge
-                and (rounds > 0 or not (raw_dec or "").strip())
-            ):
+
+            incompleteness = _decision_incompleteness_reason(
+                found_decision=found_decision,
+                parsed_dec=parsed_dec,
+                finish_reason=finish_reason,
+                required_fields=required_fields,
+                action_enum_values=action_enum_values,
+            )
+            if incompleteness and not retried_decision_nudge:
                 retried_decision_nudge = True
                 used_previous_response_id = False
+                retry_max_output_tokens = max(
+                    int(max_output_tokens) * 2,
+                    8000 if always_thinking else 3000,
+                )
+                logging.warning(
+                    "Responses pipeline %s decision incomplete (%s, finish_reason=%s) on %s; "
+                    "retrying once with max_output_tokens=%d (was %d)",
+                    decision_tool_name,
+                    incompleteness,
+                    finish_reason or "none",
+                    model,
+                    retry_max_output_tokens,
+                    int(max_output_tokens),
+                )
                 if (result.text or "").strip():
                     stateless_history.append({"role": "assistant", "content": result.text})
                 for idx, tc in enumerate(result.tool_calls):
                     nudge_call_id = tc.call_id or f"call_nudge_{rounds}_{idx}"
+                    # Sanitize truncated/unparseable JSON before replaying so Anthropic/OpenAI
+                    # never reject the retry history with HTTP 400.
+                    safe_args = (
+                        tc.arguments
+                        if (tc.arguments and _extract_json_dict(tc.arguments) is not None)
+                        else "{}"
+                    )
                     stateless_history.append({
                         "type": "function_call",
                         "call_id": nudge_call_id,
                         "name": tc.name,
-                        "arguments": tc.arguments or "{}",
+                        "arguments": safe_args,
                     })
                     stateless_history.append({
                         "type": "function_call_output",
                         "call_id": nudge_call_id,
                         "output": json.dumps(
-                            {"message": f"call {decision_tool_name} now"},
+                            {
+                                "error": incompleteness,
+                                "message": f"call {decision_tool_name} now with complete required fields",
+                            },
                             ensure_ascii=False,
                         ),
                     })
+                fields_hint = ", ".join(required_fields) if required_fields else "reply and citations"
+                if truncated or found_decision:
+                    nudge_text = (
+                        f"Your previous {decision_tool_name} call was truncated or incomplete ({incompleteness}). "
+                        f"Keep reasoning concise and emit the complete {decision_tool_name} call now "
+                        f"with all required fields ({fields_hint})."
+                    )
+                else:
+                    nudge_text = (
+                        f"Call {decision_tool_name} now with your final structured decision "
+                        f"including all required fields ({fields_hint})."
+                    )
                 stateless_history.append({
                     "role": "user",
-                    "content": f"Call {decision_tool_name} now with your final structured decision.",
+                    "content": nudge_text,
                 })
                 nudge_choice: str | dict = (
                     "auto" if always_thinking else {"type": "function", "name": decision_tool_name}
@@ -1091,11 +1245,28 @@ def run_responses_pipeline(
                     tool_choice=nudge_choice,
                     previous_response_id=None,
                     temperature=temperature,
-                    max_output_tokens=max_output_tokens,
+                    max_output_tokens=retry_max_output_tokens,
                     timeout=timeout,
                     metadata=metadata,
                 )
                 continue
+
+            if incompleteness:
+                logging.warning(
+                    "Responses pipeline %s remained incomplete after retry (%s, finish_reason=%s) on %s",
+                    decision_tool_name,
+                    incompleteness,
+                    finish_reason or "none",
+                    model,
+                )
+                if isinstance(parsed_dec, dict):
+                    flagged = dict(parsed_dec)
+                    flagged["_incomplete_reason"] = incompleteness
+                    if finish_reason:
+                        flagged["_finish_reason"] = finish_reason
+                    return flagged, raw_dec, resp_id, call_id
+                if found_decision or truncated:
+                    return None, "", resp_id, call_id
             return parsed_dec, raw_dec, resp_id, call_id
 
         rounds += 1

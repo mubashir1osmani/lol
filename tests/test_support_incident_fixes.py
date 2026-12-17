@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 from urllib.request import Request
 from unittest import mock
 
-from aria.core import api
+from aria.core import api, message_router
 from aria.core.config import Config
 from aria.core.routing import is_always_thinking_model
 from aria.core.store import Store
@@ -26,6 +26,8 @@ from aria.engagement.github_crawl import (
 from aria.pr_review.review_llm import (
     ResponseToolCall,
     ResponsesResult,
+    is_truncated_finish_reason,
+    parse_responses_output,
     run_responses_pipeline,
 )
 from aria.support import support_agent
@@ -764,6 +766,536 @@ class RerankAndIssueSearchCleanupTests(unittest.TestCase):
         warn_records = [r for r in logs.records if r.levelno >= logging.WARNING]
         self.assertEqual(warn_records, [])
         self.assertTrue(any("HTTP 422" in m for m in logs.output))
+
+
+def _make_azure_foundry_kb(tmp_dir: str) -> LiteLLMKnowledgeBase:
+    doc_pages = {
+        "https://docs.litellm.ai/docs/providers/azure_ai.md": (
+            "# Azure AI Foundry\nUse `azure_ai/<model>` in `config.yaml` with `AZURE_AI_API_KEY` and `AZURE_AI_API_BASE`."
+        ),
+        "https://docs.litellm.ai/docs/providers/azure_ai": (
+            "# Azure AI Foundry\nUse `azure_ai/<model>` in `config.yaml` with `AZURE_AI_API_KEY` and `AZURE_AI_API_BASE`."
+        ),
+    }
+    kb = LiteLLMKnowledgeBase(
+        cache_path=f"{tmp_dir}/azure_foundry_kb.json",
+        doc_page_fetcher=lambda url: doc_pages.get(url, ""),
+    )
+    kb._docs = [
+        KBDocument(
+            doc_id="doc_azure_ai",
+            url="https://docs.litellm.ai/docs/providers/azure_ai",
+            title="Azure AI Foundry (azure_ai)",
+            source="docs_index",
+            content="Configure Azure AI Foundry models with the `azure_ai/<model>` prefix in config.yaml.",
+            fetched_at="2026-12-17T00:00:00Z",
+        ),
+        KBDocument(
+            doc_id="doc_proxy_ui",
+            url="https://docs.litellm.ai/docs/proxy/ui",
+            title="LiteLLM Proxy Admin UI - Add Model",
+            source="docs_index",
+            content="Add models in the LiteLLM UI dropdown for Azure and Azure AI Foundry Studio or via config.yaml.",
+            fetched_at="2026-12-17T00:00:00Z",
+        ),
+        KBDocument(
+            doc_id="doc_azure",
+            url="https://docs.litellm.ai/docs/providers/azure",
+            title="Azure OpenAI",
+            source="docs_index",
+            content="Configure Azure OpenAI provider models via `azure/<deployment>` in LiteLLM UI and config.",
+            fetched_at="2026-12-17T00:00:00Z",
+        ),
+        KBDocument(
+            doc_id="doc_proxy_configs",
+            url="https://docs.litellm.ai/docs/proxy/configs",
+            title="LiteLLM Proxy Config",
+            source="docs_index",
+            content="Define `model_list` entries with `azure_ai` provider prefixes in LiteLLM Proxy config.yaml.",
+            fetched_at="2026-12-17T00:00:00Z",
+        ),
+        KBDocument(
+            doc_id="doc_add_models",
+            url="https://docs.litellm.ai/docs/proxy/model_management",
+            title="Model Management in LiteLLM UI",
+            source="docs_index",
+            content="Manage Azure AI Foundry models in the LiteLLM UI and Proxy config.",
+            fetched_at="2026-12-17T00:00:00Z",
+        ),
+        KBDocument(
+            doc_id="doc_custom_providers",
+            url="https://docs.litellm.ai/docs/providers",
+            title="Supported Providers in LiteLLM",
+            source="docs_index",
+            content="Provider prefixes including `azure` and `azure_ai` for Azure AI Foundry models in LiteLLM.",
+            fetched_at="2026-12-17T00:00:00Z",
+        ),
+    ]
+    kb._loaded = True
+    return kb
+
+
+class SupportTruncationRecoveryAndFallbackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_support_cooldowns()
+        message_router.reset_router_state()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.kb = _make_azure_foundry_kb(self.tmp.name)
+
+    def tearDown(self) -> None:
+        reset_support_cooldowns()
+        message_router.reset_router_state()
+
+    def test_parse_responses_output_extracts_truncation_finish_reasons(self) -> None:
+        cases = [
+            ({"id": "r1", "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": []}, "max_output_tokens", True),
+            ({"id": "r2", "finish_reason": "length", "output": []}, "length", True),
+            ({"id": "r3", "stop_reason": "max_tokens", "output": []}, "max_tokens", True),
+            ({"id": "r4", "output": [{"type": "function_call", "status": "incomplete", "name": "submit_support_decision", "arguments": '{"action":"reply"'}]}, "incomplete", True),
+            ({"id": "r5", "status": "completed", "finish_reason": "stop", "output": []}, "stop", False),
+        ]
+        for payload, expected_fr, expected_trunc in cases:
+            parsed = parse_responses_output(payload)
+            self.assertEqual(parsed.finish_reason, expected_fr)
+            self.assertEqual(is_truncated_finish_reason(parsed.finish_reason), expected_trunc)
+
+    def test_truncated_submit_support_decision_retries_with_higher_budget_and_recovers(self) -> None:
+        """Exact Lens trace 4c42fe3e repro: Sonnet 5.5 truncates submit_support_decision at length, then recovers on retry."""
+        cfg = _make_config(review_model="anthropic/claude-sonnet-5-5")
+        calls: list[dict] = []
+        posted: list[tuple[str, str]] = []
+
+        def fake_responses(model, input_data, **kwargs):
+            calls.append({
+                "model": model,
+                "input": input_data,
+                "max_output_tokens": kwargs.get("max_output_tokens"),
+                "tool_choice": kwargs.get("tool_choice"),
+                "tools": kwargs.get("tools"),
+            })
+            if len(calls) == 1:
+                trunc_dec = {"action": "reply", "confidence": 0.6}
+                return ResponsesResult(
+                    id="resp_trunc_1",
+                    text="",
+                    tool_calls=(
+                        ResponseToolCall(
+                            call_id="call_trunc_1",
+                            name="submit_support_decision",
+                            arguments=json.dumps(trunc_dec),
+                            parsed_arguments=trunc_dec,
+                        ),
+                    ),
+                    finish_reason="length",
+                )
+            full_dec = {
+                "action": "reply",
+                "confidence": 0.86,
+                "reply": (
+                    "Use the `azure_ai/<model>` prefix in `config.yaml` for Azure AI Foundry models when "
+                    "`azure_ai` is not listed in the UI dropdown. https://docs.litellm.ai/docs/providers/azure_ai"
+                ),
+                "citations": ["https://docs.litellm.ai/docs/providers/azure_ai"],
+            }
+            return ResponsesResult(
+                id="resp_ok_2",
+                text="",
+                tool_calls=(
+                    ResponseToolCall(
+                        call_id="call_ok_2",
+                        name="submit_support_decision",
+                        arguments=json.dumps(full_dec),
+                        parsed_arguments=full_dec,
+                    ),
+                ),
+                finish_reason="stop",
+            )
+
+        outcome = answer_support_question(
+            cfg,
+            "111222333444",
+            "Why doesn't the LiteLLM UI list `azure_ai` when adding Decision-1.1 from Azure AI Foundry?",
+            kb=self.kb,
+            responses_fn=fake_responses,
+            poster=lambda ch, body: (posted.append((ch, body)) or {"id": "msg_recovered_1"}),
+            bypass_cooldown=True,
+            fetch_pages=False,
+            route_info={"should_reply": True, "intent": "support_question", "tier": "COMPLEX"},
+        )
+
+        self.assertEqual(len(calls), 2)
+        self.assertGreaterEqual(calls[0]["max_output_tokens"], 4000)
+        self.assertGreaterEqual(calls[1]["max_output_tokens"], 8000)
+        self.assertEqual([c["tool_choice"] for c in calls], ["auto", "auto"])
+        self.assertEqual([t["name"] for t in calls[1]["tools"]], ["submit_support_decision"])
+        self.assertEqual(outcome.action, "reply")
+        self.assertTrue(outcome.posted)
+        self.assertEqual(len(posted), 1)
+        self.assertIn("azure_ai", posted[0][1])
+
+    def test_double_truncated_submit_support_decision_falls_back_to_flag_maintainer_never_silent(self) -> None:
+        """If both initial and retry calls truncate at {'action':'reply','confidence':0.6}, fall back to flag_maintainer."""
+        cfg = _make_config(review_model="anthropic/claude-sonnet-5-5")
+        calls: list[dict] = []
+        posted: list[tuple[str, str]] = []
+
+        def always_truncated(model, input_data, **kwargs):
+            calls.append({
+                "model": model,
+                "max_output_tokens": kwargs.get("max_output_tokens"),
+                "tool_choice": kwargs.get("tool_choice"),
+            })
+            trunc_dec = {"action": "reply", "confidence": 0.6}
+            return ResponsesResult(
+                id=f"resp_trunc_{len(calls)}",
+                text="",
+                tool_calls=(
+                    ResponseToolCall(
+                        call_id=f"call_trunc_{len(calls)}",
+                        name="submit_support_decision",
+                        arguments=json.dumps(trunc_dec),
+                        parsed_arguments=trunc_dec,
+                    ),
+                ),
+                finish_reason="length",
+            )
+
+        outcome = answer_support_question(
+            cfg,
+            "111222333445",
+            "Why doesn't the LiteLLM UI list `azure_ai` when adding Decision-1.1 from Azure AI Foundry?",
+            kb=self.kb,
+            responses_fn=always_truncated,
+            poster=lambda ch, body: (posted.append((ch, body)) or {"id": "msg_flag_trunc"}),
+            bypass_cooldown=True,
+            fetch_pages=False,
+            route_info={"should_reply": True, "intent": "support_question", "tier": "COMPLEX"},
+        )
+
+        self.assertEqual(len(calls), 2)
+        self.assertGreaterEqual(calls[0]["max_output_tokens"], 4000)
+        self.assertGreaterEqual(calls[1]["max_output_tokens"], 8000)
+        self.assertEqual(outcome.action, "flag_maintainer")
+        self.assertTrue(outcome.posted)
+        self.assertEqual(len(posted), 1)
+        self.assertIn("flag a maintainer", posted[0][1].lower())
+
+    def test_incomplete_decision_edge_cases_retry_and_never_go_silent(self) -> None:
+        cfg = _make_config(review_model="anthropic/claude-sonnet-5-5")
+
+        # (1) Unclosed/broken JSON arguments on truncated tool call -> retry history must contain valid JSON only.
+        broken_calls: list[dict] = []
+        posted_broken: list[str] = []
+
+        def broken_json_responses(_model, input_data, **kwargs):
+            broken_calls.append({"input": input_data, "max_output_tokens": kwargs.get("max_output_tokens")})
+            return ResponsesResult(
+                id=f"r_broken_{len(broken_calls)}",
+                text="",
+                tool_calls=(
+                    ResponseToolCall(
+                        call_id=f"c_broken_{len(broken_calls)}",
+                        name="submit_support_decision",
+                        arguments='{"action":"reply","confidence":0.6',
+                        parsed_arguments=None,
+                    ),
+                ),
+                finish_reason="max_tokens",
+            )
+
+        out_broken = answer_support_question(
+            cfg,
+            "111222333446",
+            "Why doesn't the LiteLLM UI list `azure_ai` for Azure AI Foundry?",
+            kb=self.kb,
+            responses_fn=broken_json_responses,
+            poster=lambda _ch, body: (posted_broken.append(body) or {"id": "m_b"}),
+            bypass_cooldown=True,
+            fetch_pages=False,
+            route_info={"should_reply": True, "intent": "support_question"},
+        )
+        self.assertEqual(len(broken_calls), 2)
+        self.assertGreaterEqual(broken_calls[1]["max_output_tokens"], 8000)
+        # Replayed function_call arguments in retry history must be valid JSON (never broken fragment).
+        for item in broken_calls[1]["input"]:
+            if isinstance(item, dict) and item.get("type") == "function_call":
+                json.loads(item["arguments"])
+        self.assertEqual(out_broken.action, "flag_maintainer")
+        self.assertTrue(out_broken.posted)
+
+        # (2) Text-only response with no tool call -> retries once at >=8000 tokens and recovers.
+        text_only_calls: list[dict] = []
+        posted_text: list[str] = []
+
+        def text_only_then_recover(_model, input_data, **kwargs):
+            text_only_calls.append({"input": input_data, "max_output_tokens": kwargs.get("max_output_tokens")})
+            if len(text_only_calls) == 1:
+                return ResponsesResult(
+                    id="r_text_1",
+                    text="Let me check the Azure AI Foundry UI docs before answering.",
+                    tool_calls=(),
+                    finish_reason="stop",
+                )
+            dec = {
+                "action": "reply",
+                "confidence": 0.85,
+                "reply": "Configure `azure_ai/<model>` in `config.yaml` for Azure AI Foundry. https://docs.litellm.ai/docs/providers/azure_ai",
+                "citations": ["https://docs.litellm.ai/docs/providers/azure_ai"],
+            }
+            return ResponsesResult(
+                id="r_text_2",
+                text="",
+                tool_calls=(ResponseToolCall("c_text_2", "submit_support_decision", json.dumps(dec), dec),),
+                finish_reason="stop",
+            )
+
+        out_text = answer_support_question(
+            cfg,
+            "111222333447",
+            "Why doesn't the LiteLLM UI list `azure_ai` for Azure AI Foundry?",
+            kb=self.kb,
+            responses_fn=text_only_then_recover,
+            poster=lambda _ch, body: (posted_text.append(body) or {"id": "m_t"}),
+            bypass_cooldown=True,
+            fetch_pages=False,
+            route_info={"should_reply": True, "intent": "support_question"},
+        )
+        self.assertEqual(len(text_only_calls), 2)
+        self.assertGreaterEqual(text_only_calls[1]["max_output_tokens"], 8000)
+        self.assertEqual(out_text.action, "reply")
+        self.assertTrue(out_text.posted)
+
+        # (3) Fluff-only reply stripped to empty by format_support_reply -> falls back to flag_maintainer, never empty_reply.
+        posted_fluff: list[str] = []
+
+        def fluff_only_decision(*_args, **_kwargs):
+            dec = {
+                "action": "reply",
+                "confidence": 0.9,
+                "reply": "Great question!",
+                "citations": [],
+            }
+            return ResponsesResult(
+                id="r_fluff",
+                text="",
+                tool_calls=(ResponseToolCall("c_fluff", "submit_support_decision", json.dumps(dec), dec),),
+                finish_reason="stop",
+            )
+
+        out_fluff = answer_support_question(
+            cfg,
+            "111222333448",
+            "Why doesn't the LiteLLM UI list `azure_ai` for Azure AI Foundry?",
+            kb=self.kb,
+            responses_fn=fluff_only_decision,
+            poster=lambda _ch, body: (posted_fluff.append(body) or {"id": "m_f"}),
+            bypass_cooldown=True,
+            fetch_pages=False,
+            route_info={"should_reply": True, "intent": "support_question"},
+        )
+        self.assertEqual(out_fluff.action, "flag_maintainer")
+        self.assertTrue(out_fluff.posted)
+        self.assertEqual(len(posted_fluff), 1)
+
+    def test_end_to_end_full_support_pipeline_router_kb_multiturn_tools_all_three_cases(self) -> None:
+        """Full mocked E2E pipeline: incoming message -> Jev router -> KB -> 3 research tool calls -> decision."""
+        question = (
+            "Why doesn't the LiteLLM UI list `azure_ai` when adding the Decision-1.1 model from Azure AI Foundry "
+            "on our latest proxy version? Neither \"Azure\" nor \"Azure AI Foundry (Studio)\" worked in the UI, "
+            "while `azure_ai` worked via config."
+        )
+        jev_complex_support = {
+            "model": "jev-1.14.0",
+            "answers": {
+                "should_reply": {"type": "noul", "noul": 0.90},
+                "route": {"type": "choice", "choice": "support_question", "confidence": 0.94},
+                "complexity": {"type": "score", "score": 1.7, "confidence": 0.88},
+            },
+            "usage": {"input_tokens": 180, "output_tokens": 24},
+        }
+        good_decision = {
+            "action": "reply",
+            "confidence": 0.88,
+            "reply": (
+                "The Admin UI provider list maps Azure and Azure AI Foundry Studio separately from the `azure_ai/` "
+                "prefix, so if `azure_ai` is not listed for Decision-1.1 in the UI, keep configuring `azure_ai/Decision-1.1` "
+                "in `config.yaml`. https://docs.litellm.ai/docs/providers/azure_ai"
+            ),
+            "citations": ["https://docs.litellm.ai/docs/providers/azure_ai"],
+        }
+        trunc_decision = {"action": "reply", "confidence": 0.6}
+
+        def _run_e2e(mode: str, msg_id: str, channel_id: str):
+            reset_support_cooldowns()
+            message_router.reset_router_state()
+            db_path = f"{self.tmp.name}/e2e_{mode}.db"
+            store = Store(db_path)
+            self.addCleanup(store.close)
+            cfg = _make_config(
+                roles_db_path=db_path,
+                review_model="anthropic/claude-sonnet-5-5",
+                typesafe_api_key="ts-mock-key",
+                review_decision_model="jev-latest",
+                decision_reply_threshold=0.70,
+                support_agent_channel_ids=(),
+                support_agent_exclude_channel_ids=(),
+                support_repro_enabled=False,
+            )
+            calls: list[dict] = []
+            posted: list[tuple[str, str]] = []
+            message = {
+                "id": msg_id,
+                "channel_id": channel_id,
+                "guild_id": "123",
+                "author": {"id": "555000111", "username": "foundry-user", "bot": False},
+                "content": question,
+            }
+
+            def fake_responses(model, input_data, **kwargs):
+                calls.append({
+                    "model": model,
+                    "input": input_data,
+                    "max_output_tokens": kwargs.get("max_output_tokens"),
+                    "tool_choice": kwargs.get("tool_choice"),
+                    "tools": [t["name"] for t in (kwargs.get("tools") or ())],
+                })
+                turn = len(calls)
+                if turn == 1:
+                    args = {"url": "https://docs.litellm.ai/docs/providers/azure_ai"}
+                    return ResponsesResult(
+                        id="resp_1",
+                        text="",
+                        tool_calls=(ResponseToolCall("call_doc", "fetch_doc_page", json.dumps(args), args),),
+                        finish_reason="stop",
+                    )
+                if turn == 2:
+                    args = {"query": "azure_ai UI provider Decision-1.1", "limit": 3}
+                    return ResponsesResult(
+                        id="resp_2",
+                        text="",
+                        tool_calls=(ResponseToolCall("call_gh", "search_github_issues", json.dumps(args), args),),
+                        finish_reason="stop",
+                    )
+                if turn == 3:
+                    args = {"query": "azure_ai", "path": "ui/litellm-dashboard", "limit": 3}
+                    return ResponsesResult(
+                        id="resp_3",
+                        text="",
+                        tool_calls=(ResponseToolCall("call_code", "search_code", json.dumps(args), args),),
+                        finish_reason="stop",
+                    )
+                if mode == "clean":
+                    return ResponsesResult(
+                        id="resp_4_clean",
+                        text="",
+                        tool_calls=(
+                            ResponseToolCall("call_dec", "submit_support_decision", json.dumps(good_decision), good_decision),
+                        ),
+                        finish_reason="stop",
+                    )
+                if mode == "recover_on_retry":
+                    if turn == 4:
+                        return ResponsesResult(
+                            id="resp_4_trunc",
+                            text="",
+                            tool_calls=(
+                                ResponseToolCall("call_dec_trunc", "submit_support_decision", json.dumps(trunc_decision), trunc_decision),
+                            ),
+                            finish_reason="length",
+                        )
+                    return ResponsesResult(
+                        id="resp_5_recovered",
+                        text="",
+                        tool_calls=(
+                            ResponseToolCall("call_dec_ok", "submit_support_decision", json.dumps(good_decision), good_decision),
+                        ),
+                        finish_reason="stop",
+                    )
+                # mode == "double_truncated"
+                return ResponsesResult(
+                    id=f"resp_{turn}_trunc",
+                    text="",
+                    tool_calls=(
+                        ResponseToolCall(f"call_dec_trunc_{turn}", "submit_support_decision", json.dumps(trunc_decision), trunc_decision),
+                    ),
+                    finish_reason="length",
+                )
+
+            with (
+                mock.patch.object(
+                    support_agent,
+                    "search_github_issues",
+                    return_value=[
+                        {
+                            "number": 18234,
+                            "title": "UI Add Model dropdown missing azure_ai option",
+                            "state": "open",
+                            "is_pr": False,
+                            "url": "https://github.com/BerriAI/litellm/issues/18234",
+                            "labels": ["ui"],
+                            "snippet": "azure_ai works in config.yaml while UI maps Azure AI Studio separately.",
+                        }
+                    ],
+                ),
+                mock.patch.object(
+                    support_agent,
+                    "search_repo_code",
+                    return_value={
+                        "available": True,
+                        "count": 1,
+                        "hits": [
+                            {
+                                "path": "ui/litellm-dashboard/src/components/provider_info_helpers.tsx",
+                                "url": "https://github.com/BerriAI/litellm/blob/main/ui/litellm-dashboard/src/components/provider_info_helpers.tsx",
+                            }
+                        ],
+                    },
+                ),
+            ):
+                route_dec = message_router.route_and_dispatch_message(
+                    cfg,
+                    store,
+                    channel_id,
+                    message,
+                    kb=self.kb,
+                    support_responses_fn=fake_responses,
+                    support_poster=lambda ch, body: (posted.append((ch, body)) or {"id": f"posted_{mode}"}),
+                    jev_transport=lambda _body: jev_complex_support,
+                )
+            return route_dec, calls, posted
+
+        # Case (a): clean reply with high token budget (>= 4000) after 3 multi-turn tool calls.
+        route_a, calls_a, posted_a = _run_e2e("clean", "900000000000000101", "800000000000000101")
+        self.assertEqual(route_a.target, message_router.ROUTE_SUPPORT)
+        self.assertEqual(route_a.tier, "COMPLEX")
+        self.assertEqual(len(calls_a), 4)
+        self.assertTrue(all(c["max_output_tokens"] >= 4000 for c in calls_a))
+        self.assertTrue(all(c["tool_choice"] == "auto" for c in calls_a))
+        self.assertEqual(len(posted_a), 1)
+        self.assertIn("azure_ai", posted_a[0][1])
+        self.assertIn("https://docs.litellm.ai/docs/providers/azure_ai", posted_a[0][1])
+
+        # Case (b): truncated first decision recovers on retry (>= 8000 tokens) and posts the real reply.
+        route_b, calls_b, posted_b = _run_e2e("recover_on_retry", "900000000000000102", "800000000000000102")
+        self.assertEqual(route_b.target, message_router.ROUTE_SUPPORT)
+        self.assertEqual(len(calls_b), 5)
+        self.assertGreaterEqual(calls_b[3]["max_output_tokens"], 4000)
+        self.assertGreaterEqual(calls_b[4]["max_output_tokens"], 8000)
+        self.assertEqual(calls_b[4]["tools"], ["submit_support_decision"])
+        self.assertTrue(all(c["tool_choice"] == "auto" for c in calls_b))
+        self.assertEqual(len(posted_b), 1)
+        self.assertIn("azure_ai", posted_b[0][1])
+        self.assertIn("https://docs.litellm.ai/docs/providers/azure_ai", posted_b[0][1])
+
+        # Case (c): double-truncated decision falls back to flag_maintainer and never goes silent.
+        route_c, calls_c, posted_c = _run_e2e("double_truncated", "900000000000000103", "800000000000000103")
+        self.assertEqual(route_c.target, message_router.ROUTE_SUPPORT)
+        self.assertEqual(len(calls_c), 5)
+        self.assertGreaterEqual(calls_c[3]["max_output_tokens"], 4000)
+        self.assertGreaterEqual(calls_c[4]["max_output_tokens"], 8000)
+        self.assertEqual(len(posted_c), 1)
+        self.assertIn("flag a maintainer", posted_c[0][1].lower())
 
 
 if __name__ == "__main__":

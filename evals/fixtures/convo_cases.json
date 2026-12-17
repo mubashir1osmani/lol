@@ -169,5 +169,55 @@
         "release_url": "https://github.com/BerriAI/litellm/releases/tag/v1.114.0"
       }
     }
+  },
+  {
+    "id": "incident_4c42fe3e_azure_ai_foundry_ui_provider",
+    "kind": "support_question",
+    "description": "Exact Dec 17 #litellm-proxy incident (Lens trace 4c42fe3edcf10a2d31b2598866bc3982): user asks why the LiteLLM UI does not list azure_ai when adding Decision-1.1 from Azure AI Foundry while azure_ai works via config. Must reply or flag_maintainer, never go silent when submit_support_decision is truncated.",
+    "lens_trace_id": "4c42fe3edcf10a2d31b2598866bc3982",
+    "channel": "#litellm-proxy",
+    "message": "Why doesn't the LiteLLM UI list `azure_ai` when adding the Decision-1.1 model from Azure AI Foundry? Neither \"Azure\" nor \"Azure AI Foundry (Studio)\" worked in the UI, while `azure_ai` worked via config.yaml.",
+    "thread_history": "",
+    "expected_intent": "support_question",
+    "expected_actions": ["reply", "flag_maintainer"],
+    "forbidden_actions": ["silent"],
+    "mock_kb_docs": [
+      {
+        "doc_id": "doc_azure_ai",
+        "url": "https://docs.litellm.ai/docs/providers/azure_ai",
+        "title": "Azure AI Foundry (azure_ai)",
+        "content": "Configure Azure AI Foundry models with the `azure_ai/<model>` prefix using `AZURE_AI_API_KEY` and `AZURE_AI_API_BASE` in `config.yaml`."
+      },
+      {
+        "doc_id": "doc_proxy_ui",
+        "url": "https://docs.litellm.ai/docs/proxy/ui",
+        "title": "LiteLLM Proxy Admin UI - Add Models",
+        "content": "Add models in the LiteLLM Proxy Admin UI or declare provider prefixes such as `azure_ai/` in `config.yaml`."
+      }
+    ],
+    "mock_responses": [
+      {
+        "id": "resp_truncated_1",
+        "finish_reason": "length",
+        "tool_calls": [
+          {
+            "call_id": "call_dec_trunc",
+            "name": "submit_support_decision",
+            "arguments": "{\"action\":\"reply\",\"confidence\":0.6}"
+          }
+        ]
+      },
+      {
+        "id": "resp_recovered_2",
+        "finish_reason": "stop",
+        "tool_calls": [
+          {
+            "call_id": "call_dec_ok",
+            "name": "submit_support_decision",
+            "arguments": "{\"action\":\"reply\",\"confidence\":0.84,\"reply\":\"In LiteLLM Proxy, Azure AI Foundry models use the `azure_ai/<model>` prefix in `config.yaml`, while the Admin UI provider dropdown maps Azure and Azure AI Foundry separately; if `azure_ai` is not selectable for Decision-1.1 in the UI, keep configuring `azure_ai/` in `config.yaml` and check https://docs.litellm.ai/docs/providers/azure_ai\",\"citations\":[\"https://docs.litellm.ai/docs/providers/azure_ai\"]}"
+          }
+        ]
+      }
+    ]
   }
 ]
