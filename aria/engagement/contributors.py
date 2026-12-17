@@ -18,6 +18,7 @@ Safety invariants:
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 import logging
 import re
@@ -26,7 +27,13 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from aria.core.api import TransientAPIError, github_graphql, github_rate_limit_status
+from aria.core.api import (
+    TransientAPIError,
+    discord_get_guild_member,
+    discord_get_user,
+    github_graphql,
+    github_rate_limit_status,
+)
 from aria.core.config import Config, is_discord_id
 from aria.core.insights import hash_member_id, target_guild_id
 from aria.core.schedule import UTC, iso, parse_time
@@ -187,6 +194,198 @@ def derive_activity_tier(
     return "new"
 
 
+def _extract_member_names(member: Any) -> tuple[str, str]:
+    """Extract sanitized ``(username, display_name)`` from a discord.py Member or REST dict."""
+    if isinstance(member, dict):
+        user = member.get("user") if isinstance(member.get("user"), dict) else member
+        uname = _safe_text(user.get("username") or user.get("name") or "", limit=100)
+        dname = _safe_text(
+            member.get("nick") or user.get("global_name") or user.get("display_name") or "",
+            limit=100,
+        )
+        return uname, dname
+    uname = _safe_text(getattr(member, "name", "") or "", limit=100)
+    dname = _safe_text(
+        getattr(member, "nick", None)
+        or getattr(member, "global_name", None)
+        or getattr(member, "display_name", "")
+        or "",
+        limit=100,
+    )
+    return uname, dname
+
+
+def resolve_discord_user_profile(
+    config: Config | None,
+    discord_user_id: str,
+    *,
+    guild: Any = None,
+    loop: Any = None,
+    allow_rest: bool = True,
+    member_getter: Callable[[str, str, str], tuple[dict[str, Any] | None, bool]] | None = None,
+    user_getter: Callable[[str, str], dict[str, Any] | None] | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Read-only lookup of a Discord user's username, display name, and guild membership.
+
+    Order:
+    1. Gateway ``guild.get_member(int(uid))`` cache (instant, no REST).
+    2. Gateway ``guild.fetch_member(int(uid))`` via ``loop`` if live.
+    3. REST ``GET /guilds/{guild_id}/members/{user_id}`` with bot token.
+    4. REST ``GET /users/{user_id}`` fallback for users who left the server.
+
+    Returns ``(profile_dict, made_rest_call)`` where ``profile_dict`` has
+    ``username``, ``display_name``, and ``left_server``, or ``None`` if every
+    lookup failed. Never DMs or pings anyone.
+    """
+    uid = str(discord_user_id or "").strip()
+    if not is_discord_id(uid):
+        return None, False
+
+    made_rest = False
+    not_in_guild = False
+
+    # 1. Gateway in-memory member cache.
+    if guild is not None:
+        get_member = getattr(guild, "get_member", None)
+        if callable(get_member):
+            try:
+                cached = get_member(int(uid))
+            except Exception:
+                cached = None
+            if cached is not None:
+                uname, dname = _extract_member_names(cached)
+                if uname or dname:
+                    return {"username": uname, "display_name": dname, "left_server": False}, False
+
+    if not allow_rest:
+        return None, False
+
+    # 2. Gateway fetch_member on live event loop.
+    if guild is not None and loop is not None:
+        fetch_member = getattr(guild, "fetch_member", None)
+        if callable(fetch_member):
+            try:
+                coro = fetch_member(int(uid))
+                fut = asyncio.run_coroutine_threadsafe(coro, loop)
+                fetched = fut.result(timeout=10.0)
+                made_rest = True
+                if fetched is not None:
+                    uname, dname = _extract_member_names(fetched)
+                    if uname or dname:
+                        return {"username": uname, "display_name": dname, "left_server": False}, True
+            except Exception as err:
+                made_rest = True
+                if getattr(err, "status", None) == 404 or type(err).__name__ == "NotFound":
+                    not_in_guild = True
+
+    token = str(getattr(config, "discord_token", "") or "").strip() if config is not None else ""
+    gid = target_guild_id(config) if config is not None else ""
+    get_guild_member_fn = member_getter or discord_get_guild_member
+    get_user_fn = user_getter or discord_get_user
+
+    # 3. REST GET /guilds/{guild_id}/members/{user_id}.
+    if not not_in_guild and (member_getter is not None or (token and is_discord_id(gid))):
+        made_rest = True
+        member_data, missing_in_guild = get_guild_member_fn(gid, uid, token)
+        if member_data is not None:
+            uname, dname = _extract_member_names(member_data)
+            if uname or dname:
+                return {"username": uname, "display_name": dname, "left_server": False}, True
+        if missing_in_guild:
+            not_in_guild = True
+
+    # 4. REST GET /users/{user_id} fallback (e.g. left server).
+    if user_getter is not None or token:
+        made_rest = True
+        user_data = get_user_fn(uid, token)
+        if user_data is not None:
+            uname, dname = _extract_member_names(user_data)
+            if uname or dname:
+                return {
+                    "username": uname,
+                    "display_name": dname,
+                    "left_server": bool(not_in_guild),
+                }, True
+
+    return None, made_rest
+
+
+def resolve_missing_discord_names(
+    config: Config | None,
+    store: Store | None,
+    *,
+    guild: Any = None,
+    loop: Any = None,
+    max_users: int = 50,
+    pace_seconds: float = 0.15,
+    deadline_seconds: float = 45.0,
+    allow_rest: bool = True,
+    member_getter: Callable[[str, str, str], tuple[dict[str, Any] | None, bool]] | None = None,
+    user_getter: Callable[[str, str], dict[str, Any] | None] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, int]:
+    """Bounded, rate-limit-paced pass to fill missing Discord usernames & display names."""
+    if store is None:
+        return {"resolved": 0, "left_server": 0, "failed": 0, "rate_limited": 0}
+    missing = store.list_discord_ids_missing_names(limit=max_users)
+    if not missing:
+        return {"resolved": 0, "left_server": 0, "failed": 0, "rate_limited": 0}
+
+    deadline = time.monotonic() + max(1.0, float(deadline_seconds))
+    resolved = 0
+    left_server = 0
+    failed = 0
+    rate_limited = 0
+    rest_calls = 0
+
+    for uid in missing:
+        if time.monotonic() >= deadline:
+            break
+        try:
+            profile, made_rest = resolve_discord_user_profile(
+                config,
+                uid,
+                guild=guild,
+                loop=loop,
+                allow_rest=allow_rest,
+                member_getter=member_getter,
+                user_getter=user_getter,
+            )
+        except TransientAPIError as err:
+            rate_limited += 1
+            log.info("Stopping Discord name backfill pass on transient error/rate limit: %s", err)
+            break
+        except Exception:
+            failed += 1
+            log.debug("Discord profile lookup failed for %s", uid, exc_info=True)
+            continue
+
+        if profile is not None:
+            store.update_contributor_discord_profile(
+                uid,
+                username=profile["username"],
+                display_name=profile["display_name"],
+                left_server=bool(profile["left_server"]),
+            )
+            resolved += 1
+            if profile["left_server"]:
+                left_server += 1
+        else:
+            failed += 1
+
+        if made_rest:
+            rest_calls += 1
+            if pace_seconds > 0 and rest_calls < len(missing) and time.monotonic() < deadline:
+                sleep_fn(min(float(pace_seconds), max(0.0, deadline - time.monotonic())))
+
+    return {
+        "resolved": resolved,
+        "left_server": left_server,
+        "failed": failed,
+        "rate_limited": rate_limited,
+    }
+
+
 def _stored_messages_for_discord_user(
     store: Store,
     repository: str,
@@ -224,6 +423,10 @@ def infer_and_persist_for_discord_user(
     org_members: set[str] | frozenset[str] = frozenset(),
     allow_network: bool = True,
     now: datetime | None = None,
+    guild: Any = None,
+    loop: Any = None,
+    member_getter: Callable[[str, str, str], tuple[dict[str, Any] | None, bool]] | None = None,
+    user_getter: Callable[[str, str], dict[str, Any] | None] | None = None,
 ) -> InferenceResult | None:
     """Run DFS identity inference for one Discord user and persist accepted/candidate mappings.
 
@@ -241,6 +444,29 @@ def infer_and_persist_for_discord_user(
     )
     if not has_profile_names and uid not in store.known_discord_author_ids():
         return None
+    resolved_left_server: bool | None = None
+    if not has_profile_names:
+        try:
+            prof, _ = resolve_discord_user_profile(
+                config,
+                uid,
+                guild=guild,
+                loop=loop,
+                allow_rest=allow_network,
+                member_getter=member_getter,
+                user_getter=user_getter,
+            )
+        except TransientAPIError:
+            prof = None
+        if prof is not None:
+            discord_user = DiscordUserNode(
+                discord_user_id=uid,
+                username=prof["username"],
+                display_name=prof["display_name"],
+                nick=discord_user.nick,
+            )
+            resolved_left_server = bool(prof["left_server"])
+            has_profile_names = bool(prof["username"] or prof["display_name"])
     moment = now or datetime.now(UTC)
     now_iso = iso(moment)
 
@@ -293,6 +519,7 @@ def infer_and_persist_for_discord_user(
             discord_user_id=uid,
             discord_username=discord_user.username,
             discord_display_name=display_name,
+            discord_left_server=resolved_left_server,
             github_login=result.accepted_login,
             github_id=result.accepted_github_id,
             mapping_source="inferred",
@@ -306,6 +533,7 @@ def infer_and_persist_for_discord_user(
             discord_user_id=uid,
             discord_username=discord_user.username,
             discord_display_name=display_name,
+            discord_left_server=resolved_left_server,
             mapping_source="unmapped",
             seen_at=now_iso,
             updated_at=now_iso,
@@ -326,6 +554,7 @@ def infer_and_persist_for_discord_user(
             evidence=list(cand.evidence),
             discord_username=discord_user.username,
             discord_display_name=display_name,
+            discord_left_server=resolved_left_server,
             updated_at=now_iso,
         )
 
@@ -432,6 +661,45 @@ def process_discord_message_for_identity(
     return True
 
 
+def ensure_contributor_discord_profile(
+    config: Config | None,
+    store: Store | None,
+    discord_user_id: str,
+    *,
+    guild: Any = None,
+    loop: Any = None,
+    allow_rest: bool = True,
+    member_getter: Callable[[str, str, str], tuple[dict[str, Any] | None, bool]] | None = None,
+    user_getter: Callable[[str, str], dict[str, Any] | None] | None = None,
+) -> bool:
+    """Resolve and store Discord username/display_name/left_server for one newly created row if missing."""
+    if store is None or not is_discord_id(discord_user_id):
+        return False
+    row = store.get_contributor_by_discord(discord_user_id)
+    if row is not None and (row.get("discord_username") or row.get("discord_display_name")):
+        return False
+    try:
+        profile, _ = resolve_discord_user_profile(
+            config,
+            discord_user_id,
+            guild=guild,
+            loop=loop,
+            allow_rest=allow_rest,
+            member_getter=member_getter,
+            user_getter=user_getter,
+        )
+    except (TransientAPIError, RuntimeError, ValueError):
+        return False
+    if profile is None:
+        return False
+    return store.update_contributor_discord_profile(
+        discord_user_id,
+        username=profile["username"],
+        display_name=profile["display_name"],
+        left_server=bool(profile["left_server"]),
+    )
+
+
 def backfill_contributors_from_history(
     config: Config,
     store: Store,
@@ -440,6 +708,10 @@ def backfill_contributors_from_history(
     allow_network: bool = True,
     max_users: int = 500,
     now: datetime | None = None,
+    guild: Any = None,
+    loop: Any = None,
+    member_getter: Callable[[str, str, str], tuple[dict[str, Any] | None, bool]] | None = None,
+    user_getter: Callable[[str, str], dict[str, Any] | None] | None = None,
 ) -> dict[str, int]:
     """One-off backfill of contributor identities from stored DB history and config map."""
     moment = now or datetime.now(UTC)
@@ -457,6 +729,16 @@ def backfill_contributors_from_history(
                 evidence=[{"signal": "manual_config_map", "score": 1.0, "source": "GITHUB_DISCORD_MAP"}],
                 seen_at=now_iso,
                 updated_at=now_iso,
+            )
+            ensure_contributor_discord_profile(
+                config,
+                store,
+                did,
+                guild=guild,
+                loop=loop,
+                allow_rest=allow_network,
+                member_getter=member_getter,
+                user_getter=user_getter,
             )
             manual_synced += 1
 
@@ -632,10 +914,11 @@ def refresh_single_contributor_metrics(
     gh_login = contributor.get("github_login")
     gh_id = contributor.get("github_id")
 
-    # Local merged PRs from SQLite.
+    # Local merged PRs from SQLite (match by both github_id and github_login so co-authored
+    # and login-only rows are always counted in 30d/90d metrics).
     local_pulls: list[dict[str, Any]] = []
     if isinstance(gh_id, int) and gh_id > 0:
-        local_pulls = store.pulls_for_author(repo, gh_id)
+        local_pulls = store.pulls_for_author(repo, gh_id, github_login=gh_login)
     elif gh_login:
         local_pulls = store.pulls_for_author_login(repo, gh_login)
 
@@ -691,18 +974,57 @@ def refresh_single_contributor_metrics(
         ckey = str(updated["contributor_key"])
         gh_id = resolved_gh_id
 
-    merged_prs = max(local_merged, int(remote.get("merged_prs") or 0))
-    open_prs = max(0, int(remote.get("open_prs") or 0))
-    closed_unmerged_prs = max(0, int(remote.get("closed_unmerged_prs") or 0))
-    issues_opened = max(0, int(remote.get("issues_opened") or 0))
-    reviews_comments = max(0, int(remote.get("reviews_comments") or 0))
+    existing_metrics = store.get_contributor_metrics(ckey, repo) or {}
+    merged_prs = max(
+        local_merged,
+        int(remote.get("merged_prs") or 0),
+        int(existing_metrics.get("merged_prs") or 0) if not remote else 0,
+    )
+    open_prs = max(0, int(remote.get("open_prs") if remote else existing_metrics.get("open_prs") or 0))
+    closed_unmerged_prs = max(
+        0,
+        int(remote.get("closed_unmerged_prs") if remote else existing_metrics.get("closed_unmerged_prs") or 0),
+    )
+    issues_opened = max(0, int(remote.get("issues_opened") if remote else existing_metrics.get("issues_opened") or 0))
+    reviews_comments = max(
+        0,
+        int(remote.get("reviews_comments") if remote else existing_metrics.get("reviews_comments") or 0),
+    )
     contributions_30d = max(local_30, int(remote.get("contributions_30d") or 0))
     contributions_90d = max(local_90, contributions_30d, int(remote.get("contributions_90d") or 0))
 
-    first_candidates = [t for t in (*pull_timestamps, str(remote.get("first_contribution_at") or "")) if t]
-    last_candidates = [t for t in (*pull_timestamps, str(remote.get("last_contribution_at") or "")) if t]
+    first_candidates = [
+        t
+        for t in (
+            *pull_timestamps,
+            str(remote.get("first_contribution_at") or ""),
+            str(existing_metrics.get("first_contribution_at") or ""),
+        )
+        if t
+    ]
+    last_candidates = [
+        t
+        for t in (
+            *pull_timestamps,
+            str(remote.get("last_contribution_at") or ""),
+            str(existing_metrics.get("last_contribution_at") or ""),
+        )
+        if t
+    ]
     first_contrib = min(first_candidates) if first_candidates else ""
     last_contrib = max(last_candidates) if last_candidates else ""
+
+    total_gh_any = merged_prs + open_prs + closed_unmerged_prs + issues_opened + reviews_comments
+    if last_contrib and total_gh_any > 0:
+        try:
+            last_dt = parse_time(last_contrib)
+            if last_dt >= cutoff_30:
+                contributions_30d = max(contributions_30d, 1)
+            if last_dt >= cutoff_90:
+                contributions_90d = max(contributions_90d, 1)
+        except Exception:
+            pass
+    contributions_90d = max(contributions_90d, contributions_30d)
 
     # Discord 30d/90d messages & active days (daily log + insights_active_members).
     gid = target_guild_id(config)
@@ -798,18 +1120,48 @@ def refresh_contributor_metrics(
     github_metrics_fetcher: Callable[..., dict[str, Any]] | None = None,
     now: datetime | None = None,
     deadline_seconds: float = 120.0,
+    guild: Any = None,
+    loop: Any = None,
+    resolve_names: bool = True,
+    max_name_lookups: int = 50,
+    pace_seconds: float = 0.15,
+    member_getter: Callable[[str, str, str], tuple[dict[str, Any] | None, bool]] | None = None,
+    user_getter: Callable[[str, str], dict[str, Any] | None] | None = None,
 ) -> dict[str, int]:
-    """Refresh stored metrics for contributors (bounded per tick and rate-limit aware)."""
+    """Refresh stored metrics and fill missing Discord names (bounded per tick and rate-limit aware)."""
     if store is None:
-        return {"refreshed": 0, "skipped": 0}
+        return {"refreshed": 0, "skipped": 0, "names_resolved": 0, "names_left_server": 0, "names_failed": 0}
     if not _METRICS_REFRESH_LOCK.acquire(blocking=False):
-        return {"refreshed": 0, "skipped": 0}
+        return {"refreshed": 0, "skipped": 0, "names_resolved": 0, "names_left_server": 0, "names_failed": 0}
     t_start = time.monotonic()
     deadline = t_start + max(1.0, float(deadline_seconds))
     refreshed = 0
     skipped = 0
+    name_stats = {"resolved": 0, "left_server": 0, "failed": 0, "rate_limited": 0}
     try:
-        rows = store.list_contributors(repository=config.github_repository, limit=max_contributors)
+        if resolve_names and time.monotonic() < deadline:
+            name_budget = min(45.0, max(1.0, (deadline - time.monotonic()) * 0.4))
+            try:
+                name_stats = resolve_missing_discord_names(
+                    config,
+                    store,
+                    guild=guild,
+                    loop=loop,
+                    max_users=max_name_lookups,
+                    pace_seconds=pace_seconds,
+                    deadline_seconds=name_budget,
+                    allow_rest=bool(
+                        member_getter is not None
+                        or user_getter is not None
+                        or (config is not None and config.discord_token)
+                    ),
+                    member_getter=member_getter,
+                    user_getter=user_getter,
+                )
+            except Exception:
+                log.warning("Discord name backfill pass failed", exc_info=True)
+
+        rows = store.list_contributors_for_refresh(repository=config.github_repository, limit=max_contributors)
         for row in rows:
             if time.monotonic() >= deadline:
                 skipped += 1
@@ -831,7 +1183,13 @@ def refresh_contributor_metrics(
                     row.get("contributor_key"),
                     exc_info=True,
                 )
-        return {"refreshed": refreshed, "skipped": skipped}
+        return {
+            "refreshed": refreshed,
+            "skipped": skipped,
+            "names_resolved": name_stats["resolved"],
+            "names_left_server": name_stats["left_server"],
+            "names_failed": name_stats["failed"],
+        }
     finally:
         _METRICS_REFRESH_LOCK.release()
 
@@ -963,15 +1321,30 @@ def build_contributors_snapshot(
     for row in raw_rows:
         m = row.get("metrics") or _default_metrics(repo)
         src = str(row.get("mapping_source") or "unmapped")
+        gh_login = row.get("github_login")
+        clean_ev = _sanitize_evidence_list(row.get("evidence"))
+        conf_val = round(float(row.get("confidence") or 0.0), 4)
+        # Never expose an unexplained 'inferred' mapping with zero positive evidence.
+        if src == "inferred" and positive_evidence_weight(clean_ev) <= 0.0:
+            if gh_login and int(m.get("merged_prs") or 0) > 0:
+                src = "github_only"
+                conf_val = 1.0
+            else:
+                src = "unmapped"
+                gh_login = None
+                conf_val = 0.0
         if src in by_source:
             by_source[src] += 1
-        gh_login = row.get("github_login")
         if gh_login:
             mapped_count += 1
         t_val = str(m.get("activity_tier") or "new")
         if t_val in by_tier:
             by_tier[t_val] += 1
-        if int(m.get("contributions_30d") or 0) > 0 or int(m.get("discord_active_days_30d") or 0) > 0:
+        if (
+            int(m.get("contributions_30d") or 0) > 0
+            or int(m.get("discord_messages_30d") or 0) > 0
+            or int(m.get("discord_active_days_30d") or 0) > 0
+        ):
             active_30d_count += 1
 
         discord_username = _safe_text(row.get("discord_username") or "", limit=80)
@@ -979,15 +1352,16 @@ def build_contributors_snapshot(
         safe_login = _safe_text(gh_login or "", limit=80) if gh_login else None
         item = {
             "contributor_key": str(row["contributor_key"]),
-            "discord_user_id": row.get("discord_user_id"),
-            "discord_username": discord_username,
-            "discord_display_name": discord_display_name,
+            "discord_user_id": None if src == "github_only" else row.get("discord_user_id"),
+            "discord_username": "" if src == "github_only" else discord_username,
+            "discord_display_name": "" if src == "github_only" else discord_display_name,
+            "discord_left_server": False if src == "github_only" else bool(row.get("discord_left_server")),
             "github_login": safe_login,
-            "github_id": row.get("github_id"),
+            "github_id": row.get("github_id") if safe_login else None,
             "github_url": f"https://github.com/{safe_login}" if safe_login else "",
             "mapping_source": src,
-            "confidence": round(float(row.get("confidence") or 0.0), 4),
-            "evidence": _sanitize_evidence_list(row.get("evidence")),
+            "confidence": conf_val,
+            "evidence": clean_ev,
             "first_seen": str(row.get("first_seen") or ""),
             "last_seen": str(row.get("last_seen") or ""),
             "updated_at": str(row.get("updated_at") or ""),
@@ -1080,6 +1454,7 @@ def build_contributors_snapshot(
             "discord_user_id": c_uid,
             "discord_username": c_uname,
             "discord_display_name": c_dname,
+            "discord_left_server": bool(cand.get("discord_left_server")),
             "github_login": c_login,
             "github_id": cand.get("github_id"),
             "github_url": f"https://github.com/{c_login}" if c_login else "",

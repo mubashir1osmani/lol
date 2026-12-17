@@ -633,11 +633,17 @@ def _finish_contributor_refresh(
     try:
         bf = backfill_contributors_from_history(config, store)
         mr = refresh_contributor_metrics(config, store)
+        names_resolved = int(mr.get("names_resolved") or 0)
+        names_left = int(mr.get("names_left_server") or 0)
+        names_part = (
+            f" ({names_left} left server)" if names_left > 0 else ""
+        )
         content = (
             f"**Contributor identity & metrics refresh finished**\n"
             f"- History backfill: scanned **{bf['users_scanned']}** users, "
             f"accepted **{bf['inferred_accepted']}** inferred mappings, "
             f"recorded **{bf['candidates_recorded']}** candidates\n"
+            f"- Discord names resolved: **{names_resolved}**{names_part}\n"
             f"- Metrics refreshed: **{mr['refreshed']}** contributors (skipped: {mr['skipped']})"
         )
     except Exception:

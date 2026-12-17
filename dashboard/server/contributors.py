@@ -214,17 +214,30 @@ def normalize_contributors_payload(
                 else []
             )
             did_raw = _clean_text(entry.get("discord_user_id") or "", limit=32)
+            clean_ev = _normalize_evidence(entry.get("evidence"))
+            conf_val = _unit_float(entry.get("confidence"))
+            merged_prs_val = _nonneg_int(raw_m.get("merged_prs"))
+            if src == "inferred" and positive_evidence_weight(clean_ev) <= 0.0:
+                if gh_login and merged_prs_val > 0:
+                    src = "github_only"
+                    conf_val = 1.0
+                    did_raw = ""
+                else:
+                    src = "unmapped"
+                    gh_login = None
+                    conf_val = 0.0
             contributors.append({
                 "contributor_key": _clean_text(entry.get("contributor_key") or "", limit=120),
                 "discord_user_id": did_raw if did_raw else None,
-                "discord_username": _clean_text(entry.get("discord_username") or "", limit=80),
-                "discord_display_name": _clean_text(entry.get("discord_display_name") or "", limit=80),
+                "discord_username": "" if src == "github_only" else _clean_text(entry.get("discord_username") or "", limit=80),
+                "discord_display_name": "" if src == "github_only" else _clean_text(entry.get("discord_display_name") or "", limit=80),
+                "discord_left_server": False if src == "github_only" else bool(entry.get("discord_left_server", False)),
                 "github_login": gh_login,
-                "github_id": _opt_pos_int(entry.get("github_id")),
+                "github_id": _opt_pos_int(entry.get("github_id")) if gh_login else None,
                 "github_url": f"https://github.com/{gh_login}" if gh_login else "",
                 "mapping_source": src,
-                "confidence": _unit_float(entry.get("confidence")),
-                "evidence": _normalize_evidence(entry.get("evidence")),
+                "confidence": conf_val,
+                "evidence": clean_ev,
                 "first_seen": _clean_text(entry.get("first_seen") or "", limit=40),
                 "last_seen": _clean_text(entry.get("last_seen") or "", limit=40),
                 "updated_at": _clean_text(entry.get("updated_at") or "", limit=40),
@@ -269,6 +282,7 @@ def normalize_contributors_payload(
                 "discord_user_id": _clean_text(cand.get("discord_user_id") or "", limit=32),
                 "discord_username": _clean_text(cand.get("discord_username") or "", limit=80),
                 "discord_display_name": _clean_text(cand.get("discord_display_name") or "", limit=80),
+                "discord_left_server": bool(cand.get("discord_left_server", False)),
                 "github_login": c_login,
                 "github_id": _opt_pos_int(cand.get("github_id")),
                 "github_url": f"https://github.com/{c_login}",

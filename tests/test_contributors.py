@@ -1322,5 +1322,478 @@ class ContributorCandidateIdAndEvidenceRegressionTests(unittest.TestCase):
         )
 
 
+class ContributorNamesLegacyEvidenceAndMetricsRegressionTests(unittest.TestCase):
+    """Regression tests for missing Discord names, unexplained confidence, and 30d metrics/tiers."""
+
+    def test_discord_readonly_allowlist_and_profile_resolution_with_left_server_fallback(self) -> None:
+        from aria.core.api import TransientAPIError, _discord_request_allowed
+        from aria.engagement.contributors import (
+            refresh_contributor_metrics,
+            resolve_discord_user_profile,
+            resolve_missing_discord_names,
+        )
+
+        # Read-only allowlist allows member & user GETs, still blocks DMs and member edits.
+        self.assertTrue(_discord_request_allowed("GET", "/api/v10/guilds/1123360753068540065/members/1038142549266808882"))
+        self.assertTrue(_discord_request_allowed("GET", "/api/v10/users/1038142549266808882"))
+        self.assertFalse(_discord_request_allowed("POST", "/api/v10/users/@me/channels"))
+        self.assertFalse(_discord_request_allowed("PATCH", "/api/v10/guilds/1123360753068540065/members/1038142549266808882"))
+        self.assertFalse(_discord_request_allowed("DELETE", "/api/v10/guilds/1123360753068540065/members/1038142549266808882"))
+
+        cfg = Config("discord-tok", "111", "222", discord_guild_id="1123360753068540065")
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+
+        # Seed rows with missing Discord names (e.g. migrated from github_links / github_discord_matches).
+        store.upsert_contributor_identity(
+            discord_user_id="1038142549266808882",
+            github_login="cache-user",
+            github_id=91001,
+            mapping_source="verified_oauth",
+            confidence=1.0,
+        )
+        store.upsert_contributor_identity(
+            discord_user_id="1038142549266808883",
+            github_login="rest-member",
+            github_id=91002,
+            mapping_source="verified_oauth",
+            confidence=1.0,
+        )
+        store.upsert_contributor_identity(
+            discord_user_id="1038142549266808884",
+            github_login="former-member",
+            github_id=91003,
+            mapping_source="verified_oauth",
+            confidence=1.0,
+        )
+        store.upsert_contributor_identity(
+            discord_user_id="1038142549266808885",
+            github_login="ghost-user",
+            github_id=91004,
+            mapping_source="verified_oauth",
+            confidence=1.0,
+        )
+
+        class _FakeMember:
+            def __init__(self, name: str, nick: str = "", global_name: str = "") -> None:
+                self.name = name
+                self.nick = nick
+                self.global_name = global_name
+                self.display_name = nick or global_name or name
+
+        class _FakeGuild:
+            def get_member(self, uid: int):
+                if uid == 1038142549266808882:
+                    return _FakeMember("cached_dev", nick="Cached Dev")
+                return None
+
+        def fake_member_getter(_gid: str, uid: str, _tok: str):
+            if uid == "1038142549266808883":
+                return ({"nick": "Guild Nick", "user": {"username": "rest_dev", "global_name": "Rest Global"}}, False)
+            if uid in {"1038142549266808884", "1038142549266808885"}:
+                return (None, True)  # 404: left server
+            return (None, False)
+
+        def fake_user_getter(uid: str, _tok: str):
+            if uid == "1038142549266808884":
+                return {"id": uid, "username": "left_dev", "global_name": "Left Dev"}
+            return None  # lookup failed even on /users/{id}
+
+        # Direct gateway cache hit uses zero REST calls.
+        prof, used_rest = resolve_discord_user_profile(
+            cfg,
+            "1038142549266808882",
+            guild=_FakeGuild(),
+            member_getter=fake_member_getter,
+            user_getter=fake_user_getter,
+        )
+        self.assertIsNotNone(prof)
+        self.assertFalse(used_rest)
+        self.assertEqual(prof["username"], "cached_dev")
+        self.assertEqual(prof["display_name"], "Cached Dev")
+        self.assertFalse(prof["left_server"])
+
+        # Run refresh_contributor_metrics (same pass used on startup, periodic tick, and /contributor refresh).
+        result = refresh_contributor_metrics(
+            cfg,
+            store,
+            allow_github=False,
+            guild=_FakeGuild(),
+            pace_seconds=0.0,
+            member_getter=fake_member_getter,
+            user_getter=fake_user_getter,
+        )
+        self.assertEqual(result["names_resolved"], 3)
+        self.assertEqual(result["names_left_server"], 1)
+        self.assertEqual(result["names_failed"], 1)
+
+        c1 = store.get_contributor_by_discord("1038142549266808882")
+        self.assertEqual(c1["discord_username"], "cached_dev")
+        self.assertEqual(c1["discord_display_name"], "Cached Dev")
+        self.assertFalse(c1["discord_left_server"])
+
+        c2 = store.get_contributor_by_discord("1038142549266808883")
+        self.assertEqual(c2["discord_username"], "rest_dev")
+        self.assertEqual(c2["discord_display_name"], "Guild Nick")
+        self.assertFalse(c2["discord_left_server"])
+
+        c3 = store.get_contributor_by_discord("1038142549266808884")
+        self.assertEqual(c3["discord_username"], "left_dev")
+        self.assertEqual(c3["discord_display_name"], "Left Dev")
+        self.assertTrue(c3["discord_left_server"])
+
+        # Unresolvable user stays empty so UI falls back to raw ID only when even /users/{id} fails.
+        c4 = store.get_contributor_by_discord("1038142549266808885")
+        self.assertEqual(c4["discord_username"], "")
+        self.assertEqual(c4["discord_display_name"], "")
+
+        # Snapshot surfaces discord_left_server for the dashboard.
+        snap = build_contributors_snapshot(store, repository="BerriAI/litellm")
+        by_did = {c["discord_user_id"]: c for c in snap["contributors"]}
+        self.assertTrue(by_did["1038142549266808884"]["discord_left_server"])
+        self.assertFalse(by_did["1038142549266808882"]["discord_left_server"])
+
+        # Rate limit stops the pass cleanly without throwing.
+        def rate_limited_getter(_gid: str, _uid: str, _tok: str):
+            raise TransientAPIError("discord.com returned HTTP 429", retry_after=1.0)
+
+        rl_stats = resolve_missing_discord_names(
+            cfg,
+            store,
+            pace_seconds=0.0,
+            member_getter=rate_limited_getter,
+            user_getter=fake_user_getter,
+        )
+        self.assertEqual(rl_stats["rate_limited"], 1)
+
+    def test_repair_v3_handles_unexplained_inferred_confidence_and_legacy_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "prod_v3_evidence.db"
+            seed_store = Store(str(db_path))
+            seed_store.close()
+
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("DELETE FROM schema_migrations WHERE name = 'contributors_repair_v3'")
+
+            # 1. Exact production case: @andresrguzman 'inferred 96%' with 0 evidence rows (empty legacy evidence & llm method),
+            #    dormant, last contribution 2024-07-08.
+            conn.execute(
+                "INSERT INTO github_discord_matches VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("andresrguzman", 55001, "1038142549266808890", "llm", 0.96, "2024-07-08T00:00:00+00:00", ""),
+            )
+            conn.execute(
+                "INSERT INTO merged_pull_requests "
+                "(repository, number, github_user_id, github_login, merged_at, title, labels_json, files_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("BerriAI/litellm", 4401, 55001, "andresrguzman", "2024-07-08T00:00:00+00:00", "Fix something", "[]", "[]"),
+            )
+            conn.execute(
+                "INSERT INTO contributors "
+                "(contributor_key, discord_user_id, discord_username, discord_display_name, "
+                "github_login, github_id, mapping_source, confidence, evidence_json, first_seen, last_seen, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "gh:55001",
+                    "1038142549266808890",
+                    "",
+                    "",
+                    "andresrguzman",
+                    55001,
+                    "inferred",
+                    0.96,
+                    json.dumps([{"signal": "llm", "detail": "", "migrated_from": "github_discord_matches"}]),
+                    "2024-07-08T00:00:00+00:00",
+                    "2024-07-08T00:00:00+00:00",
+                    "2026-03-01T00:00:00+00:00",
+                ),
+            )
+            conn.execute(
+                "INSERT INTO contributor_metrics "
+                "(contributor_key, repository, merged_prs, first_contribution_at, last_contribution_at, "
+                "contributions_30d, contributions_90d, activity_tier, refreshed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "gh:55001",
+                    "berriai/litellm",
+                    1,
+                    "2024-07-08T00:00:00+00:00",
+                    "2024-07-08T00:00:00+00:00",
+                    0,
+                    0,
+                    "dormant",
+                    "2026-03-01T00:00:00+00:00",
+                ),
+            )
+
+            # 2. Legacy match WITH concrete deterministic evidence -> carried over in plain words with positive score.
+            conn.execute(
+                "INSERT INTO github_discord_matches VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "legacy-verified-handle",
+                    55002,
+                    "1038142549266808891",
+                    "exact_login",
+                    0.92,
+                    "2025-10-01T00:00:00+00:00",
+                    "Discord username matched GitHub login",
+                ),
+            )
+            conn.execute(
+                "INSERT INTO contributors "
+                "(contributor_key, discord_user_id, discord_username, discord_display_name, "
+                "github_login, github_id, mapping_source, confidence, evidence_json, first_seen, last_seen, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "gh:55002",
+                    "1038142549266808891",
+                    "legacy-verified-handle",
+                    "Legacy Dev",
+                    "legacy-verified-handle",
+                    55002,
+                    "inferred",
+                    0.92,
+                    json.dumps([{"signal": "exact_login", "detail": "Discord username matched GitHub login", "migrated_from": "github_discord_matches"}]),
+                    "2025-10-01T00:00:00+00:00",
+                    "2025-10-01T00:00:00+00:00",
+                    "2026-03-01T00:00:00+00:00",
+                ),
+            )
+
+            # 3. Verified OAuth and Manual rows must remain unconditionally intact.
+            conn.execute(
+                "INSERT INTO contributors "
+                "(contributor_key, discord_user_id, discord_username, discord_display_name, "
+                "github_login, github_id, mapping_source, confidence, evidence_json, first_seen, last_seen, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "gh:55003",
+                    "1038142549266808892",
+                    "oauth_dev",
+                    "OAuth Dev",
+                    "oauth-dev",
+                    55003,
+                    "verified_oauth",
+                    1.0,
+                    json.dumps([{"signal": "verified_oauth"}]),
+                    "2026-01-01T00:00:00+00:00",
+                    "2026-03-01T00:00:00+00:00",
+                    "2026-03-01T00:00:00+00:00",
+                ),
+            )
+            conn.execute(
+                "INSERT INTO contributors "
+                "(contributor_key, discord_user_id, discord_username, discord_display_name, "
+                "github_login, github_id, mapping_source, confidence, evidence_json, first_seen, last_seen, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "discord:1038142549266808893",
+                    "1038142549266808893",
+                    "manual_dev",
+                    "Manual Dev",
+                    "manual-dev",
+                    None,
+                    "manual",
+                    1.0,
+                    json.dumps([{"signal": "manual_config_map"}]),
+                    "2026-01-01T00:00:00+00:00",
+                    "2026-03-01T00:00:00+00:00",
+                    "2026-03-01T00:00:00+00:00",
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+            repaired = Store(str(db_path))
+            self.addCleanup(repaired.close)
+
+            # @andresrguzman is no longer shown as 'inferred 96%' with 0 evidence; converted cleanly to github_only.
+            andres = repaired.get_contributor("gh:55001")
+            self.assertIsNotNone(andres)
+            self.assertEqual(andres["mapping_source"], "github_only")
+            self.assertIsNone(andres["discord_user_id"])
+
+            # Legacy match WITH concrete evidence retains positive-weight plain-English evidence.
+            legacy = repaired.get_contributor("gh:55002")
+            self.assertIsNotNone(legacy)
+            self.assertEqual(legacy["mapping_source"], "inferred")
+            self.assertEqual(len(legacy["evidence"]), 1)
+            self.assertGreater(legacy["evidence"][0]["score"], 0.0)
+            self.assertIn("Legacy match", legacy["evidence"][0]["description"])
+
+            # verified_oauth and manual preserved intact.
+            self.assertEqual(repaired.get_contributor("gh:55003")["mapping_source"], "verified_oauth")
+            self.assertEqual(repaired.get_contributor("discord:1038142549266808893")["mapping_source"], "manual")
+
+            # New writes also enforce "no positive evidence means no inferred mapping".
+            no_ev = repaired.upsert_contributor_identity(
+                discord_user_id="1038142549266808899",
+                discord_username="noev",
+                github_login="should-not-infer",
+                mapping_source="inferred",
+                confidence=0.95,
+                evidence=[],
+            )
+            self.assertEqual(no_ev["mapping_source"], "unmapped")
+            self.assertIsNone(no_ev["github_login"])
+            self.assertEqual(no_ev["confidence"], 0.0)
+
+    def test_fancybear_30d_metrics_insights_parity_and_repair_v3_reconciliation(self) -> None:
+        from aria.core.insights import hash_member_id
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "prod_v3_metrics.db"
+            seed_store = Store(str(db_path))
+            seed_store.close()
+
+            now = datetime.now(timezone.utc)
+            recent_iso = (now - timedelta(days=5)).isoformat()
+            older_iso = (now - timedelta(days=60)).isoformat()
+            stale_iso = (now - timedelta(days=120)).isoformat()
+            guild_id = "1123360753068540065"
+            did = "1038142549266808895"
+            mhash = hash_member_id(guild_id, did)
+
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("DELETE FROM schema_migrations WHERE name = 'contributors_repair_v3'")
+            # Simulate @fancybear-dev: merged PR 60 days ago + 3 active Discord days in insights_active_members
+            # + recent merged PR 5 days ago, but stale contributor_metrics row had '0 GH · 0 msg' while tiered 'active'.
+            conn.execute(
+                "INSERT INTO contributors "
+                "(contributor_key, discord_user_id, discord_username, discord_display_name, "
+                "github_login, github_id, mapping_source, confidence, evidence_json, first_seen, last_seen, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "gh:66001",
+                    did,
+                    "fancybear",
+                    "Fancy Bear",
+                    "fancybear-dev",
+                    66001,
+                    "verified_oauth",
+                    1.0,
+                    json.dumps([{"signal": "verified_oauth", "score": 1.0}]),
+                    older_iso,
+                    recent_iso,
+                    recent_iso,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO merged_pull_requests "
+                "(repository, number, github_user_id, github_login, merged_at, title, labels_json, files_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("BerriAI/litellm", 9901, 66001, "fancybear-dev", recent_iso, "Add proxy feature", "[]", "[]"),
+            )
+            for offset in (2, 7, 14):
+                day_str = (now.date() - timedelta(days=offset)).isoformat()
+                conn.execute(
+                    "INSERT INTO insights_active_members (guild_id, day, member_hash) VALUES (?, ?, ?)",
+                    (guild_id, day_str, mhash),
+                )
+            conn.execute(
+                "INSERT INTO contributor_metrics "
+                "(contributor_key, repository, merged_prs, first_contribution_at, last_contribution_at, "
+                "contributions_30d, contributions_90d, discord_messages_30d, discord_active_days_30d, "
+                "activity_tier, refreshed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "gh:66001",
+                    "berriai/litellm",
+                    1,
+                    older_iso,
+                    recent_iso,
+                    0,  # stale 0 GH
+                    0,
+                    0,  # stale 0 msg
+                    0,
+                    "active",
+                    recent_iso,
+                ),
+            )
+            # Also seed a stale row claiming 'active' despite zero 30d/90d GH or Discord activity -> must become 'dormant'.
+            conn.execute(
+                "INSERT INTO contributors "
+                "(contributor_key, discord_user_id, discord_username, discord_display_name, "
+                "github_login, github_id, mapping_source, confidence, evidence_json, first_seen, last_seen, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "gh:66002",
+                    None,
+                    "",
+                    "",
+                    "stale-active-dev",
+                    66002,
+                    "github_only",
+                    0.0,
+                    "[]",
+                    stale_iso,
+                    stale_iso,
+                    stale_iso,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO merged_pull_requests "
+                "(repository, number, github_user_id, github_login, merged_at, title, labels_json, files_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("BerriAI/litellm", 9902, 66002, "stale-active-dev", stale_iso, "Old PR", "[]", "[]"),
+            )
+            conn.execute(
+                "INSERT INTO contributor_metrics "
+                "(contributor_key, repository, merged_prs, first_contribution_at, last_contribution_at, "
+                "contributions_30d, contributions_90d, discord_messages_30d, discord_active_days_30d, "
+                "activity_tier, refreshed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "gh:66002",
+                    "berriai/litellm",
+                    1,
+                    stale_iso,
+                    stale_iso,
+                    0,
+                    0,
+                    0,
+                    0,
+                    "active",
+                    stale_iso,
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+            # Opening Store runs contributors_repair_v3 automatically on deploy.
+            repaired = Store(str(db_path))
+            self.addCleanup(repaired.close)
+
+            m = repaired.get_contributor_metrics("gh:66001", "BerriAI/litellm")
+            self.assertIsNotNone(m)
+            self.assertEqual(m["merged_prs"], 1)
+            self.assertEqual(m["contributions_30d"], 1)
+            self.assertEqual(m["contributions_90d"], 1)
+            self.assertEqual(m["discord_active_days_30d"], 3)
+            self.assertEqual(m["discord_messages_30d"], 3)
+            self.assertEqual(m["activity_tier"], "active")
+
+            stale_m = repaired.get_contributor_metrics("gh:66002", "BerriAI/litellm")
+            self.assertIsNotNone(stale_m)
+            self.assertEqual(stale_m["contributions_30d"], 0)
+            self.assertEqual(stale_m["discord_messages_30d"], 0)
+            self.assertEqual(stale_m["activity_tier"], "dormant")
+
+            # Also verify live refresh_single_contributor_metrics computes the same non-zero counts.
+            cfg = Config("discord-tok", "111", "222", discord_guild_id=guild_id)
+            row = repaired.get_contributor("gh:66001")
+            live_m = refresh_single_contributor_metrics(
+                cfg,
+                repaired,
+                row,
+                allow_github=False,
+                now=now,
+            )
+            self.assertEqual(live_m["merged_prs"], 1)
+            self.assertEqual(live_m["contributions_30d"], 1)
+            self.assertEqual(live_m["discord_messages_30d"], 3)
+            self.assertEqual(live_m["discord_active_days_30d"], 3)
+            self.assertEqual(live_m["activity_tier"], "active")
+
+
 if __name__ == "__main__":
     unittest.main()

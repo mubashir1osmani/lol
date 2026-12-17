@@ -1284,6 +1284,55 @@ class DashboardContributorsModuleTests(unittest.TestCase):
         self.assertEqual(contrib_ev[0]["score"], 1.0)
         self.assertIn("OAuth", contrib_ev[0]["description"])
 
+    def test_normalize_contributors_exposes_left_server_and_blocks_zero_evidence_inferred(self) -> None:
+        from dashboard.server.contributors import normalize_contributors_payload
+
+        raw = {
+            "available": True,
+            "repository": "BerriAI/litellm",
+            "summary": {
+                "total": 2,
+                "mapped": 2,
+                "active_30d": 1,
+                "low_confidence_candidates": 0,
+            },
+            "contributors": [
+                {
+                    "contributor_key": "gh:91003",
+                    "discord_user_id": "1038142549266808884",
+                    "discord_username": "left_dev",
+                    "discord_display_name": "Left Dev",
+                    "discord_left_server": True,
+                    "github_login": "former-member",
+                    "github_id": 91003,
+                    "mapping_source": "verified_oauth",
+                    "confidence": 1.0,
+                    "evidence": [{"signal": "verified_oauth", "score": 1.0}],
+                    "metrics": {"merged_prs": 2, "contributions_30d": 0, "activity_tier": "dormant"},
+                },
+                {
+                    "contributor_key": "gh:55001",
+                    "discord_user_id": "1038142549266808890",
+                    "discord_username": "",
+                    "discord_display_name": "",
+                    "github_login": "andresrguzman",
+                    "github_id": 55001,
+                    "mapping_source": "inferred",
+                    "confidence": 0.96,
+                    "evidence": [],
+                    "metrics": {"merged_prs": 1, "contributions_30d": 0, "activity_tier": "dormant"},
+                },
+            ],
+            "candidates": [],
+        }
+
+        norm = normalize_contributors_payload(raw)
+        by_login = {c["github_login"]: c for c in norm["contributors"]}
+        self.assertTrue(by_login["former-member"]["discord_left_server"])
+        # Unexplained 'inferred 96%' with 0 evidence is never surfaced as 'inferred'.
+        self.assertEqual(by_login["andresrguzman"]["mapping_source"], "github_only")
+        self.assertIsNone(by_login["andresrguzman"]["discord_user_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

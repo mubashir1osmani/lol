@@ -2,7 +2,7 @@ module Main exposing (main)
 
 import Browser
 import Html exposing (Html, a, button, div, form, h1, h2, h3, header, img, input, label, main_, option, p, section, select, span, table, tbody, td, text, th, thead, tr)
-import Html.Attributes exposing (attribute, class, colspan, disabled, for, href, id, placeholder, rel, selected, target, type_, value)
+import Html.Attributes exposing (attribute, class, colspan, disabled, for, href, id, placeholder, rel, selected, target, title, type_, value)
 import Html.Events exposing (onClick, onInput, onMouseEnter, onMouseLeave, onSubmit)
 import Http
 import Json.Decode as Decode exposing (Decoder)
@@ -332,6 +332,7 @@ type alias ContributorRow =
     , discordUserId : Maybe String
     , discordUsername : String
     , discordDisplayName : String
+    , discordLeftServer : Bool
     , githubLogin : Maybe String
     , githubId : Maybe Int
     , githubUrl : String
@@ -349,6 +350,7 @@ type alias ContributorCandidate =
     { discordUserId : String
     , discordUsername : String
     , discordDisplayName : String
+    , discordLeftServer : Bool
     , githubLogin : String
     , githubId : Maybe Int
     , githubUrl : String
@@ -1689,6 +1691,7 @@ contributorRowDecoder =
         |> andMap (Decode.field "discord_user_id" (Decode.nullable Decode.string))
         |> andMap (Decode.field "discord_username" Decode.string)
         |> andMap (Decode.field "discord_display_name" Decode.string)
+        |> andMap (Decode.oneOf [ Decode.field "discord_left_server" Decode.bool, Decode.succeed False ])
         |> andMap (Decode.field "github_login" (Decode.nullable Decode.string))
         |> andMap (Decode.field "github_id" (Decode.nullable Decode.int))
         |> andMap (Decode.field "github_url" Decode.string)
@@ -1707,6 +1710,7 @@ contributorCandidateDecoder =
         |> andMap (Decode.field "discord_user_id" Decode.string)
         |> andMap (Decode.field "discord_username" Decode.string)
         |> andMap (Decode.field "discord_display_name" Decode.string)
+        |> andMap (Decode.oneOf [ Decode.field "discord_left_server" Decode.bool, Decode.succeed False ])
         |> andMap (Decode.field "github_login" Decode.string)
         |> andMap (Decode.field "github_id" (Decode.nullable Decode.int))
         |> andMap (Decode.field "github_url" Decode.string)
@@ -4812,14 +4816,14 @@ viewContributorsTable model rows available =
             [ table [ class "data-table" ]
                 [ thead []
                     [ tr []
-                        [ viewSortableTh model SortDiscordName "Discord"
-                        , viewSortableTh model SortGithubLogin "GitHub"
-                        , viewSortableTh model SortConfidence "Mapping"
-                        , viewSortableTh model SortMergedPrs "Merged PRs"
-                        , viewSortableTh model SortLastContribution "Last Contribution"
-                        , viewSortableTh model SortActivity30d "30d Activity"
-                        , viewSortableTh model SortTier "Tier"
-                        , th [] [ text "Evidence" ]
+                        [ viewSortableTh model SortDiscordName "Discord" "Discord display name and handle (tagged 'left server' when resolved via user profile after leaving the guild)"
+                        , viewSortableTh model SortGithubLogin "GitHub" "Linked GitHub account"
+                        , viewSortableTh model SortConfidence "Mapping" "Identity link source: Verified OAuth, Manual, Inferred (requires positive evidence), GitHub only, or Unmapped"
+                        , viewSortableTh model SortMergedPrs "Merged PRs" "Lifetime merged pull requests authored or co-authored in this repository"
+                        , viewSortableTh model SortLastContribution "Last Contribution" "Date of most recent GitHub PR or issue activity in this repository"
+                        , viewSortableTh model SortActivity30d "30d Activity" "Last 30 days: GitHub contributions (PRs, issues, reviews, comments) and Discord messages / active days"
+                        , viewSortableTh model SortTier "Tier" "Core: >=10 merged PRs (or >=5 merged & >=3 in 90d, or >=3 merged & >=5 in 30d). Active: >=1 GH in 90d, >=1 open PR, or >=2 Discord active days in 30d. New: <=2 lifetime PRs/issues and first seen <=30d. Dormant: prior GH activity with no 90d GH or 30d Discord activity."
+                        , th [ title "Expand row to inspect detailed 90d metrics and positive identity evidence" ] [ text "Evidence" ]
                         ]
                     ]
                 , tbody [] (List.concatMap (viewContributorRowPair model.expandedContributorKey) rows)
@@ -4827,8 +4831,8 @@ viewContributorsTable model rows available =
             ]
 
 
-viewSortableTh : Model -> ContributorSortField -> String -> Html Msg
-viewSortableTh model field labelText =
+viewSortableTh : Model -> ContributorSortField -> String -> String -> Html Msg
+viewSortableTh model field labelText tipText =
     let
         indicator =
             if model.contributorsSortField == field then
@@ -4841,14 +4845,54 @@ viewSortableTh model field labelText =
             else
                 ""
     in
-    th []
+    th [ title tipText ]
         [ button
             [ type_ "button"
             , class "sort-header-btn"
+            , title tipText
             , onClick (SortContributorsBy field)
             ]
             [ text (labelText ++ indicator) ]
         ]
+
+
+describeTierReason : ContributorMetrics -> String
+describeTierReason m =
+    case m.activityTier of
+        "core" ->
+            "Core contributor ("
+                ++ String.fromInt m.mergedPrs
+                ++ " merged PRs, "
+                ++ String.fromInt m.contributions30d
+                ++ " GH in 30d, "
+                ++ String.fromInt m.contributions90d
+                ++ " GH in 90d)"
+
+        "active" ->
+            if m.contributions30d > 0 then
+                "Active (" ++ String.fromInt m.contributions30d ++ " GH contributions in last 30d)"
+
+            else if m.openPrs > 0 then
+                "Active (" ++ String.fromInt m.openPrs ++ " open PRs)"
+
+            else if m.discordActiveDays30d >= 2 then
+                "Active ("
+                    ++ String.fromInt m.discordMessages30d
+                    ++ " Discord msgs across "
+                    ++ String.fromInt m.discordActiveDays30d
+                    ++ " active days in last 30d)"
+
+            else if m.contributions90d > 0 then
+                "Active (" ++ String.fromInt m.contributions90d ++ " GH contributions in last 90d)"
+
+            else
+                "Active contributor"
+
+        "dormant" ->
+            "Dormant (0 GH contributions in 90d, 0 open PRs, 0 Discord active days in 30d)"
+
+        _ ->
+            "New contributor (recently observed, <=2 lifetime PRs/issues)"
 
 
 viewContributorRowPair : Maybe String -> ContributorRow -> List (Html Msg)
@@ -4856,6 +4900,12 @@ viewContributorRowPair expandedKey row =
     let
         isExpanded =
             expandedKey == Just row.contributorKey
+
+        m =
+            row.metrics
+
+        visibleEvidence =
+            nonZeroEvidence row.evidence
 
         discordLabel =
             if not (String.isEmpty row.discordDisplayName) then
@@ -4885,22 +4935,57 @@ viewContributorRowPair expandedKey row =
                         "No Discord link"
 
         lastContribText =
-            if String.isEmpty row.metrics.lastContributionAt then
+            if String.isEmpty m.lastContributionAt then
                 "—"
 
             else
-                String.left 10 row.metrics.lastContributionAt
+                String.left 10 m.lastContributionAt
 
         activity30dLabel =
-            String.fromInt row.metrics.contributions30d
+            String.fromInt m.contributions30d
                 ++ " GH · "
-                ++ String.fromInt row.metrics.discordMessages30d
+                ++ String.fromInt m.discordMessages30d
                 ++ " msg"
+
+        activitySub =
+            if m.contributions30d == 0 && m.contributions90d > 0 then
+                "90d: " ++ String.fromInt m.contributions90d ++ " GH"
+
+            else if m.discordActiveDays30d > 0 then
+                String.fromInt m.discordActiveDays30d ++ "d active in Discord"
+
+            else
+                ""
+
+        activityTooltip =
+            "Last 30d: "
+                ++ String.fromInt m.contributions30d
+                ++ " GitHub contributions (PRs, issues, reviews, comments), "
+                ++ String.fromInt m.discordMessages30d
+                ++ " Discord messages across "
+                ++ String.fromInt m.discordActiveDays30d
+                ++ " active days | Last 90d: "
+                ++ String.fromInt m.contributions90d
+                ++ " GH, "
+                ++ String.fromInt m.discordMessages90d
+                ++ " Discord messages ("
+                ++ String.fromInt m.discordActiveDays90d
+                ++ "d)"
+
+        showConfidencePct =
+            row.mappingSource == "inferred"
 
         mainRow =
             tr [ class "contributor-row" ]
                 [ td []
-                    [ div [ class "contributor-primary" ] [ text discordLabel ]
+                    [ div [ class "contributor-primary" ]
+                        [ text discordLabel
+                        , if row.discordLeftServer then
+                            span [ class "left-server-badge", title "No longer a member of this Discord server" ] [ text "left server" ]
+
+                          else
+                            text ""
+                        ]
                     , div [ class "contributor-sub mono" ] [ text discordSub ]
                     ]
                 , td []
@@ -4924,15 +5009,31 @@ viewContributorRowPair expandedKey row =
                 , td []
                     [ span [ class ("source-badge source-" ++ row.mappingSource) ]
                         [ text (formatMappingSource row.mappingSource) ]
-                    , span [ class "confidence-pct mono" ]
-                        [ text (" " ++ formatConfidencePct row.confidence) ]
+                    , if showConfidencePct then
+                        span [ class "confidence-pct mono" ]
+                            [ text (" " ++ formatConfidencePct row.confidence) ]
+
+                      else
+                        text ""
                     ]
-                , td [ class "mono" ] [ text (String.fromInt row.metrics.mergedPrs) ]
-                , td [ class "mono" ] [ text lastContribText ]
-                , td [ class "mono" ] [ text activity30dLabel ]
+                , td [ class "mono", title ("Lifetime merged PRs: " ++ String.fromInt m.mergedPrs ++ " (open: " ++ String.fromInt m.openPrs ++ ", closed unmerged: " ++ String.fromInt m.closedUnmergedPrs ++ ")") ]
+                    [ text (String.fromInt m.mergedPrs) ]
+                , td [ class "mono", title "Most recent GitHub PR or issue contribution date" ]
+                    [ text lastContribText ]
+                , td [ class "mono", title activityTooltip ]
+                    [ div [] [ text activity30dLabel ]
+                    , if String.isEmpty activitySub then
+                        text ""
+
+                      else
+                        div [ class "contributor-sub" ] [ text activitySub ]
+                    ]
                 , td []
-                    [ span [ class ("tier-badge tier-" ++ row.metrics.activityTier) ]
-                        [ text row.metrics.activityTier ]
+                    [ span
+                        [ class ("tier-badge tier-" ++ m.activityTier)
+                        , title (describeTierReason m)
+                        ]
+                        [ text m.activityTier ]
                     ]
                 , td []
                     [ button
@@ -4945,7 +5046,7 @@ viewContributorRowPair expandedKey row =
                                 "Hide"
 
                              else
-                                "Details (" ++ String.fromInt (List.length row.evidence) ++ ")"
+                                "Details (" ++ String.fromInt (List.length visibleEvidence) ++ ")"
                             )
                         ]
                     ]
@@ -5050,7 +5151,14 @@ viewCandidateRowPair expandedKey cand =
         mainRow =
             tr [ class "contributor-row" ]
                 [ td []
-                    [ div [ class "contributor-primary" ] [ text discordLabel ]
+                    [ div [ class "contributor-primary" ]
+                        [ text discordLabel
+                        , if cand.discordLeftServer then
+                            span [ class "left-server-badge", title "No longer a member of this Discord server" ] [ text "left server" ]
+
+                          else
+                            text ""
+                        ]
                     , div [ class "contributor-sub mono" ] [ text ("ID " ++ cand.discordUserId) ]
                     ]
                 , td []

@@ -225,8 +225,10 @@ def _discord_request_allowed(method: str, path: str) -> bool:
     if method == "GET" and (
         re.fullmatch(rf"/api/v10/guilds/{_SNOWFLAKE}/channels", path)
         or re.fullmatch(rf"/api/v10/guilds/{_SNOWFLAKE}/members", path)
+        or re.fullmatch(rf"/api/v10/guilds/{_SNOWFLAKE}/members/{_SNOWFLAKE}", path)
         or re.fullmatch(rf"/api/v10/guilds/{_SNOWFLAKE}/members/search", path)
         or re.fullmatch(rf"/api/v10/guilds/{_SNOWFLAKE}/messages/search", path)
+        or re.fullmatch(rf"/api/v10/users/{_SNOWFLAKE}", path)
     ):
         return True
     # Add or remove an existing contributor role on a member. Creating/deleting
@@ -1563,6 +1565,70 @@ def search_guild_members(
     if not isinstance(payload, list):
         return []
     return [item for item in payload if isinstance(item, dict)]
+
+
+def discord_get_guild_member(
+    guild_id: str,
+    user_id: str,
+    token: str,
+    *,
+    timeout: float = 15.0,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Read-only lookup of one guild member via ``GET /guilds/{guild_id}/members/{user_id}``.
+
+    Returns ``(member_dict, False)`` when found in the guild, ``(None, True)`` on
+    HTTP 404 (user is not in the guild / left server), and ``(None, False)`` on
+    other non-retryable client errors. Re-raises ``TransientAPIError`` on 429/5xx.
+    """
+    if not is_discord_id(guild_id) or not is_discord_id(user_id):
+        raise ValueError("Unexpected Discord guild or user ID")
+    try:
+        payload = _request_json(
+            Request(
+                f"{DISCORD_API}/guilds/{guild_id}/members/{user_id}",
+                headers=_discord_headers(token),
+            ),
+            attempts=1,
+            timeout=timeout,
+            max_retry_delay=5.0,
+        )
+    except RuntimeError as err:
+        cause = err.__cause__
+        if isinstance(cause, HTTPError) and cause.code == 404:
+            return None, True
+        if "HTTP 404" in str(err):
+            return None, True
+        return None, False
+    return (payload, False) if isinstance(payload, dict) else (None, False)
+
+
+def discord_get_user(
+    user_id: str,
+    token: str,
+    *,
+    timeout: float = 15.0,
+) -> dict[str, Any] | None:
+    """Read-only lookup of a Discord user via ``GET /users/{user_id}``.
+
+    Used as a fallback when a user has left the guild so we can still display
+    their username with a ``left server`` tag. Returns ``None`` on 404/4xx and
+    re-raises ``TransientAPIError`` on 429/5xx.
+    """
+    if not is_discord_id(user_id):
+        raise ValueError("Unexpected Discord user ID")
+    try:
+        payload = _request_json(
+            Request(
+                f"{DISCORD_API}/users/{user_id}",
+                headers=_discord_headers(token),
+            ),
+            attempts=1,
+            timeout=timeout,
+            max_retry_delay=5.0,
+        )
+    except RuntimeError:
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 def search_guild_messages(

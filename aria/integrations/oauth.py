@@ -55,5 +55,11 @@ def callback_page(config: Config, store: Store, query: str) -> tuple[int, str]:
     failure = store.link_account(discord_id, user["login"], user["id"], iso(datetime.now(UTC)))
     if failure:
         return 400, failure
+    try:
+        from aria.engagement.contributors import ensure_contributor_discord_profile
+
+        ensure_contributor_discord_profile(config, store, discord_id)
+    except Exception:
+        logging.debug("OAuth Discord profile lookup skipped for %s", discord_id, exc_info=True)
     schedule_author_sync(config, store, user["login"], user["id"], discord_id)
     return 200, f"linked github account {user['login']}. you can close this tab and go back to discord."

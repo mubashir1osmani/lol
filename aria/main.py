@@ -478,7 +478,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
     next_kb_refresh = 0.0
     next_kg_refresh = 0.0
     next_e2e_sweep = 0.0
-    next_contributor_metrics_refresh = time.monotonic() + 300.0
+    next_contributor_metrics_refresh = 0.0
     boot_backfill_started = False
     boot_weekly_repost_started = False
     grants_rehydrated = False
@@ -615,7 +615,7 @@ def _run_loop(config, stop_event: threading.Event, store=None, gateway=None) -> 
             try:
                 from aria.engagement.contributors import refresh_contributor_metrics
 
-                refresh_contributor_metrics(config, store)
+                refresh_contributor_metrics(config, store, guild=guild, loop=loop)
             except Exception:
                 logging.exception("Contributor metrics refresh failed")
         if e2e_active:
