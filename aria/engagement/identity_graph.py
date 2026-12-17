@@ -209,6 +209,22 @@ _SIGNAL_DESCRIPTIONS: dict[str, str] = {
     "manual_config_map": "Configured manually in GITHUB_DISCORD_MAP",
     "manual_override": "Linked manually by a maintainer",
     "manual": "Manually verified contributor mapping",
+    "legacy_match": "Legacy match carried over from prior GitHub-Discord matcher",
+    "legacy:exact_login": "Legacy match: GitHub username matched Discord username",
+    "legacy:exact_username": "Legacy match: GitHub username matched Discord username",
+    "legacy:exact_handle": "Legacy match: GitHub username matched Discord handle",
+    "legacy:bio_discord": "Legacy match: Discord handle listed in GitHub profile",
+    "legacy:discord_id_in_profile": "Legacy match: Discord ID listed in GitHub profile",
+    "legacy:pr_author_first_person": "Legacy match: shared a pull request they authored in Discord",
+    "legacy:pr_link_poster": "Legacy match: posted a GitHub PR link in Discord",
+    "legacy:profile_url": "Legacy match: pasted their GitHub profile URL in Discord",
+    "legacy:self_claim": "Legacy match: stated their GitHub username in Discord",
+    "exact_login": "Legacy match: GitHub username matched Discord username",
+    "exact_username": "Legacy match: GitHub username matched Discord username",
+    "exact_handle": "Legacy match: GitHub username matched Discord handle",
+    "bio_discord": "Legacy match: Discord handle listed in GitHub profile",
+    "pr_author_first_person": "Legacy match: shared a pull request they authored in Discord",
+    "pr_link_poster": "Legacy match: posted a GitHub PR link in Discord",
 }
 
 
@@ -254,6 +270,9 @@ def describe_evidence_signal(signal: str, *, url: str = "") -> str:
     if key.startswith("back_edge:"):
         tail = key.split(":", 1)[1].replace("_", " ").strip()
         return f"Profile cross-check: {tail}"
+    if key.startswith("legacy:"):
+        tail = key.split(":", 1)[1].replace("_", " ").strip()
+        return f"Legacy match ({tail})" if tail else "Legacy match carried over from prior GitHub-Discord matcher"
     cleaned = raw.replace(":", " — ").replace("_", " ").strip()
     if cleaned:
         return cleaned[0].upper() + cleaned[1:]
