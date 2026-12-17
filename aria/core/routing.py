@@ -446,10 +446,15 @@ def _is_anthropic_model(model: str) -> bool:
     return low.startswith(("anthropic/", "claude-"))
 
 
+def is_always_thinking_model(model: str | None) -> bool:
+    """Return True for models (such as Claude 5.5) where thinking is always on."""
+    low = (model or "").strip().lower()
+    return "claude-opus-5" in low or "claude-sonnet-5" in low
+
+
 def supports_custom_temperature(model: str) -> bool:
     """Return False for models (such as Claude 5.5) that only support temperature=1."""
-    low = (model or "").strip().lower()
-    return "claude-opus-5" not in low and "claude-sonnet-5" not in low
+    return not is_always_thinking_model(model)
 
 
 def is_complex_pr(

@@ -104,7 +104,8 @@ Voice and style (strict):
   - No sign-offs or closers ("Hope this helps!", "Let me know if you have any questions", "Feel free to reach out", "Cheers,", "Best,", "- Aria").
   - No emojis and no em-dashes.
 - Never invent config keys, YAML fields, env vars, CLI flags, endpoints, or version numbers.
-- Ground every technical claim in the provided LiteLLM Knowledge Base excerpts, verified GitHub issue/release lookup results, or an actual `run_support_repro` execution result, and cite only verified `docs.litellm.ai` or GitHub issue/PR/release URLs returned by the tools.
+- Ground every technical claim in the provided LiteLLM Knowledge Base excerpts, verified GitHub issue/release/codebase lookup results, or an actual `run_support_repro` execution result, and cite only verified `docs.litellm.ai` or GitHub issue/PR/release/blob/tree URLs returned by the tools.
+- For deployment, Helm chart (`deploy/charts/litellm-helm`), Kubernetes/ingress, config schema, or code-behavior questions where the docs excerpts do not directly show the exact template, value, or implementation, call `search_code` and `read_repo_file` (read-only against `BerriAI/litellm` at `main`) to inspect the actual chart templates, `values.yaml`, or source code before answering or falling back to `flag_maintainer`.
 - For crashes, ImportError/ModuleNotFoundError, version-specific regressions, "is X fixed" questions, or errors not covered by the docs (or when sandbox repro cannot install the version), call `search_github_issues`, `get_releases_since` (for releases newer than the user's version, including RCs), and `get_release_notes` to check for known issues, fixes, and workarounds before falling back to `flag_maintainer`.
 - When a GitHub issue or release note states which version a regression was introduced in, state that version explicitly (e.g. "regression since 1.111.0"). Lead with the verified fixed version or RC first, and only mention an unverified downgrade or pin workaround after the fixed-version answer as a fallback. Never claim you flagged or pinged a maintainer unless you actually return action `flag_maintainer` or a tool call did so.
 - When the user reports a concrete error, stack trace, or config bug and `run_support_repro` is available, run a minimal mock-only Python repro against `MOCK_SERVER_URL` (never real provider keys or real provider URLs) before answering. Compose `mock_config` routes for the reported failure modes (status codes, tool-call ID formats/lengths, missing params) and test a candidate fix in the same sandbox via `fix_script` (for example a pre-call hook or custom logger rewriting tool call IDs to short stable hashes consistently across assistant `tool_calls` and `tool` messages with a reversible map).
@@ -129,6 +130,14 @@ TOOLS = (
     {
         "name": "fetch_doc_page",
         "description": "Fetch and cache the full markdown of a docs.litellm.ai page to verify exact config/usage.",
+    },
+    {
+        "name": "search_code",
+        "description": "Read-only GitHub code search scoped to BerriAI/litellm for Helm charts, deployment manifests, config keys, and implementation details.",
+    },
+    {
+        "name": "read_repo_file",
+        "description": "Read-only fetch of a file or directory listing at main in BerriAI/litellm (e.g. deploy/charts/litellm-helm/templates/ingress.yaml).",
     },
     {
         "name": "search_github_issues",
@@ -171,7 +180,7 @@ _STOPWORDS = frozenset({
 })
 _DOCS_URL_RE = re.compile(r"https://docs\.litellm\.ai/[^\s<>)\"']+")
 _GITHUB_SUPPORT_URL_RE = re.compile(
-    r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull|releases)/[^\s<>)\"']+"
+    r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull|releases|blob|tree)/[^\s<>)\"']+"
 )
 _CRASH_ERROR_RE = re.compile(
     r"(?i)(?:ModuleNotFoundError|ImportError|AttributeError|TypeError|KeyError|RuntimeError|"
@@ -502,7 +511,7 @@ def is_pr_review_request(text: str, repository: str = "BerriAI/litellm") -> bool
 
 
 def is_allowed_github_support_url(url: str, repository: str = "BerriAI/litellm") -> bool:
-    """Allowlist only ``https://github.com/<repository>/(issues|pull|releases)/...``."""
+    """Allowlist only ``https://github.com/<repository>/(issues|pull|releases|blob|tree)/...``."""
     cleaned = (url or "").strip().rstrip(".,;:)")
     if not cleaned:
         return False
@@ -516,7 +525,7 @@ def is_allowed_github_support_url(url: str, repository: str = "BerriAI/litellm")
         return False
     if f"{segments[0].lower()}/{segments[1].lower()}" != repo:
         return False
-    return segments[2].lower() in {"issues", "pull", "releases"}
+    return segments[2].lower() in {"issues", "pull", "releases", "blob", "tree"}
 
 
 def normalize_support_url(url: str, repository: str = "BerriAI/litellm") -> str:
@@ -560,11 +569,210 @@ def _extract_closing_pr_number(text: str) -> int | None:
         return None
 
 
+_SUPPORT_CODE_REPO = "BerriAI/litellm"
+_MAX_REPO_FILE_CHARS = 8000
+_MAX_REPO_FILE_BYTES = 256 * 1024
+_REPO_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._@+-]+$")
+_FLAG_MAINTAINER_FALLBACK_REPLY = "not sure on this one, i'll flag a maintainer to take a look."
 _SUPPORT_SEARCH_SCOPE_WARNED = False
 _SUPPORT_AUTH_ERR_RE = re.compile(r"\b(?:401|403|422)\b")
+_SUPPORT_CONTENT_AUTH_ERR_RE = re.compile(r"\b(?:401|403)\b")
 _SEMVER_TAG_RE = re.compile(
     r"(?i)(?:^|[^0-9])v?(\d+)\.(\d+)\.(\d+)(?:[-._]?(?:(stable)|(rc|beta|alpha|dev|nightly|pre)[._-]?(\d*)))?"
 )
+
+
+def _validate_repo_path(path: str) -> str | None:
+    """Validate and normalize a repo-relative path for read-only contents lookup."""
+    raw = str(path or "").strip().lstrip("/")
+    if not raw or len(raw) > 300:
+        return None
+    if "\\" in raw or "?" in raw or "#" in raw or "%" in raw:
+        return None
+    segments = [seg for seg in raw.split("/") if seg != ""]
+    if not segments:
+        return None
+    for seg in segments:
+        if seg in {".", ".."} or not _REPO_PATH_SEGMENT_RE.fullmatch(seg):
+            return None
+    return "/".join(segments)
+
+
+def search_repo_code(
+    query: str,
+    *,
+    repository: str = _SUPPORT_CODE_REPO,
+    path: str = "",
+    token: str | None = None,
+    limit: int = 5,
+    get_json=None,
+) -> dict:
+    """Read-only GitHub code search strictly allowlisted to ``BerriAI/litellm``."""
+    repo_norm = (repository or "").strip().strip("/")
+    if repo_norm.lower() != _SUPPORT_CODE_REPO.lower():
+        return {"available": False, "error": "repository_not_allowed", "hits": []}
+    cleaned = re.sub(r"(?i)\b(?:repo|org|user):\S+", " ", query or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()[:160]
+    if not cleaned:
+        return {"available": False, "error": "query_required", "hits": []}
+    if cleaned.count('"') % 2 == 1:
+        cleaned = cleaned.replace('"', "")
+    path_filter = ""
+    if path and str(path).strip():
+        clean_path = _validate_repo_path(str(path))
+        if clean_path is None:
+            return {"available": False, "error": "invalid_path", "hits": []}
+        path_filter = f" path:{clean_path}"
+    cap = max(1, min(int(limit), 8))
+    fetcher = get_json or github_get_json
+    encoded = quote(f"repo:{_SUPPORT_CODE_REPO}{path_filter} {cleaned}", safe="")
+    url = f"{GITHUB_API}/search/code?q={encoded}&per_page={cap}"
+    try:
+        payload = fetcher(url, token, timeout=10.0)
+    except Exception as err:
+        logging.debug("Support GitHub code search unavailable for %s: %s", _SUPPORT_CODE_REPO, err)
+        return {"available": False, "error": "search_code_unavailable", "hits": []}
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return {"available": False, "error": "unexpected_response", "hits": []}
+
+    hits: list[dict] = []
+    for raw_item in items[:cap]:
+        if not isinstance(raw_item, dict):
+            continue
+        item_repo = raw_item.get("repository")
+        if isinstance(item_repo, dict):
+            full_name = str(item_repo.get("full_name") or "").strip()
+            if full_name and full_name.lower() != _SUPPORT_CODE_REPO.lower():
+                continue
+        item_path = _validate_repo_path(str(raw_item.get("path") or ""))
+        if not item_path:
+            continue
+        quoted_path = quote(item_path, safe="/")
+        blob_url = f"https://github.com/{_SUPPORT_CODE_REPO}/blob/main/{quoted_path}"
+        entry: dict = {
+            "path": redact(discord_safe(item_path)),
+            "name": redact(discord_safe(str(raw_item.get("name") or item_path.rsplit("/", 1)[-1])))[:120],
+            "url": blob_url,
+        }
+        matches = raw_item.get("text_matches")
+        if isinstance(matches, list) and matches:
+            frags = [
+                redact(discord_safe(str(m.get("fragment") or "")))[:240].strip()
+                for m in matches[:2]
+                if isinstance(m, dict) and m.get("fragment")
+            ]
+            if frags:
+                entry["fragments"] = frags
+        hits.append(entry)
+    return {"available": True, "query": cleaned, "count": len(hits), "hits": hits}
+
+
+def read_repo_file(
+    path: str,
+    *,
+    repository: str = _SUPPORT_CODE_REPO,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    max_chars: int = _MAX_REPO_FILE_CHARS,
+    token: str | None = None,
+    get_json=None,
+) -> dict:
+    """Read-only fetch of a file or directory at ``main`` strictly allowlisted to ``BerriAI/litellm``."""
+    repo_norm = (repository or "").strip().strip("/")
+    if repo_norm.lower() != _SUPPORT_CODE_REPO.lower():
+        return {"error": "repository_not_allowed"}
+    clean_path = _validate_repo_path(path)
+    if clean_path is None:
+        return {"error": "invalid_path"}
+    quoted_path = quote(clean_path, safe="/")
+    url = f"{GITHUB_API}/repos/{_SUPPORT_CODE_REPO}/contents/{quoted_path}?ref=main"
+    fetcher = get_json or github_get_json
+    try:
+        payload = fetcher(url, token, timeout=10.0)
+    except Exception as err:
+        if token and _SUPPORT_CONTENT_AUTH_ERR_RE.search(str(err)):
+            try:
+                payload = fetcher(url, None, timeout=10.0)
+                logging.debug(
+                    "Support read_repo_file for %s failed with token (%s); fell back to unauthenticated read",
+                    clean_path,
+                    err,
+                )
+            except Exception as retry_err:
+                logging.debug("Support read_repo_file failed for %s: %s", clean_path, retry_err)
+                return {"error": "file_unavailable", "path": clean_path}
+        else:
+            logging.debug("Support read_repo_file failed for %s: %s", clean_path, err)
+            return {"error": "file_unavailable", "path": clean_path}
+
+    if isinstance(payload, list):
+        entries = []
+        for item in payload[:50]:
+            if not isinstance(item, dict):
+                continue
+            item_path = _validate_repo_path(str(item.get("path") or ""))
+            if not item_path:
+                continue
+            entries.append({
+                "name": redact(discord_safe(str(item.get("name") or "")))[:120],
+                "path": redact(discord_safe(item_path)),
+                "type": str(item.get("type") or "file"),
+                "size": int(item.get("size") or 0),
+            })
+        return {
+            "path": clean_path,
+            "type": "dir",
+            "url": f"https://github.com/{_SUPPORT_CODE_REPO}/tree/main/{quoted_path}",
+            "entries": entries,
+            "truncated": len(payload) > 50,
+        }
+
+    if not isinstance(payload, dict):
+        return {"error": "unexpected_response", "path": clean_path}
+    size_bytes = int(payload.get("size") or 0)
+    if size_bytes > _MAX_REPO_FILE_BYTES:
+        return {"error": "file_too_large", "path": clean_path, "size": size_bytes}
+    if payload.get("encoding") != "base64" or not isinstance(payload.get("content"), str):
+        return {"error": "not_a_text_file", "path": clean_path}
+    try:
+        raw_bytes = base64.b64decode(payload["content"], validate=False)
+    except (ValueError, TypeError):
+        return {"error": "decode_failed", "path": clean_path}
+    if len(raw_bytes) > _MAX_REPO_FILE_BYTES:
+        raw_bytes = raw_bytes[:_MAX_REPO_FILE_BYTES]
+    text = raw_bytes.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    total_lines = len(lines)
+    s_line = 1
+    e_line = total_lines
+    if start_line is not None or end_line is not None:
+        try:
+            s_line = max(1, int(start_line or 1))
+        except (TypeError, ValueError):
+            s_line = 1
+        try:
+            e_line = min(total_lines, int(end_line)) if end_line is not None else total_lines
+        except (TypeError, ValueError):
+            e_line = total_lines
+        if e_line < s_line:
+            e_line = s_line
+        selected = "\n".join(lines[s_line - 1 : e_line])
+    else:
+        selected = text
+    cap = max(200, min(int(max_chars or _MAX_REPO_FILE_CHARS), _MAX_REPO_FILE_CHARS))
+    truncated = len(selected) > cap
+    content = redact(discord_safe(selected[:cap]))
+    return {
+        "path": clean_path,
+        "type": "file",
+        "url": f"https://github.com/{_SUPPORT_CODE_REPO}/blob/main/{quoted_path}",
+        "total_lines": total_lines,
+        "start_line": s_line,
+        "end_line": e_line,
+        "truncated": truncated,
+        "content": content,
+    }
 
 
 def search_github_issues(
@@ -577,7 +785,10 @@ def search_github_issues(
 ) -> list[dict]:
     """Read-only search of GitHub issues/PRs on ``repository`` for support grounding."""
     global _SUPPORT_SEARCH_SCOPE_WARNED
-    clean_query = re.sub(r"\s+", " ", (query or "").strip())[:160]
+    clean_query = re.sub(r"(?i)\b(?:repo|org|user):\S+", " ", query or "")
+    clean_query = re.sub(r"\s+", " ", clean_query).strip()[:160]
+    if clean_query.count('"') % 2 == 1:
+        clean_query = clean_query.replace('"', "")
     if not clean_query:
         return []
     repo = (repository or "BerriAI/litellm").strip().strip("/")
@@ -589,11 +800,17 @@ def search_github_issues(
     try:
         payload = fetcher(url, effective_token, timeout=10.0)
     except Exception as err:
-        if effective_token and _SUPPORT_AUTH_ERR_RE.search(str(err)):
+        err_str = str(err)
+        if effective_token and _SUPPORT_AUTH_ERR_RE.search(err_str):
             try:
                 payload = fetcher(url, None, timeout=10.0)
                 effective_token = None
-                if not _SUPPORT_SEARCH_SCOPE_WARNED:
+                if "422" in err_str:
+                    logging.debug(
+                        "Support GitHub issue search returned HTTP 422 with token (%s); fell back to unauthenticated search",
+                        err,
+                    )
+                elif not _SUPPORT_SEARCH_SCOPE_WARNED:
                     _SUPPORT_SEARCH_SCOPE_WARNED = True
                     logging.warning(
                         "token_search_scope_problem: Support GitHub issue search failed with token (%s) and succeeded without auth",
@@ -1515,7 +1732,7 @@ def format_support_reply(reply: str, *, cited_urls: list[str] | tuple[str, ...] 
     return text[:1900].strip()
 
 
-def _parse_model_response(raw: str) -> dict | None:
+def _parse_json_dict(raw: str) -> dict | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
     start = raw.find("{")
@@ -1523,10 +1740,17 @@ def _parse_model_response(raw: str) -> dict | None:
     if start >= 0 and end > start:
         try:
             parsed = json.loads(raw[start : end + 1])
-            if isinstance(parsed, dict) and "action" in parsed:
+            if isinstance(parsed, dict):
                 return parsed
         except json.JSONDecodeError:
             pass
+    return None
+
+
+def _parse_model_response(raw: str) -> dict | None:
+    parsed = _parse_json_dict(raw)
+    if isinstance(parsed, dict) and "action" in parsed:
+        return parsed
     return None
 
 
@@ -1597,11 +1821,11 @@ def _rerank_kb_hits(
                     {"role": "system", "content": _RERANK_SYSTEM},
                     {"role": "user", "content": user_msg},
                 ],
-                max_tokens=160,
+                max_tokens=400,
                 timeout=12.0,
                 metadata=metadata,
             )
-        parsed = _parse_model_response(raw if isinstance(raw, str) else "")
+        parsed = _parse_json_dict(raw if isinstance(raw, str) else "")
         raw_indices = parsed.get("indices") if isinstance(parsed, dict) else None
         if not isinstance(raw_indices, list) or not raw_indices:
             return candidates[:limit]
@@ -1672,6 +1896,8 @@ def answer_support_question(
     github_issue_search_fn=None,
     release_notes_fn=None,
     releases_since_fn=None,
+    code_search_fn=None,
+    repo_file_fn=None,
     poster=None,
     bypass_cooldown: bool = False,
     fetch_pages: bool = True,
@@ -1714,6 +1940,8 @@ def answer_support_question(
             github_issue_search_fn=github_issue_search_fn,
             release_notes_fn=release_notes_fn,
             releases_since_fn=releases_since_fn,
+            code_search_fn=code_search_fn,
+            repo_file_fn=repo_file_fn,
             poster=poster,
             bypass_cooldown=bypass_cooldown,
             fetch_pages=fetch_pages,
@@ -1742,6 +1970,8 @@ def _run_support_question(
     github_issue_search_fn=None,
     release_notes_fn=None,
     releases_since_fn=None,
+    code_search_fn=None,
+    repo_file_fn=None,
     poster=None,
     bypass_cooldown: bool = False,
     fetch_pages: bool = True,
@@ -1768,8 +1998,14 @@ def _run_support_question(
     }
     support_tags = [f"channel:{channel_id}", "agent:support"]
     question_detected = bool(
-        (route_info or {}).get("reason") == "support_question"
+        (route_info or {}).get("should_reply") is True
+        or (route_info or {}).get("intent") == "support_question"
+        or (route_info or {}).get("reason") == "support_question"
         or is_support_question(safe_question, getattr(config, "github_repository", "BerriAI/litellm"))
+    )
+    is_should_reply_question = bool(
+        (route_info or {}).get("should_reply") is True
+        or ((route_info or {}).get("should_reply") is not False and question_detected)
     )
 
     if not bypass_cooldown:
@@ -1946,6 +2182,37 @@ def _run_support_question(
                 return [dict(item) for item in (raw_res or ()) if isinstance(item, dict)][:limit]
             return get_releases_since(version, keywords, repository=repo, token=gh_token, limit=limit)
 
+        code_token = getattr(config, "effective_github_token", None) or gh_token
+
+        def _do_code_search(query: str, *, path: str = "", limit: int = 5) -> dict:
+            if code_search_fn is not None:
+                raw_res = code_search_fn(query, path=path, limit=limit)
+                return dict(raw_res) if isinstance(raw_res, dict) else {"available": False, "hits": []}
+            return search_repo_code(
+                query,
+                repository=_SUPPORT_CODE_REPO,
+                path=path,
+                token=code_token,
+                limit=limit,
+            )
+
+        def _do_read_repo_file(
+            path: str,
+            *,
+            start_line: int | None = None,
+            end_line: int | None = None,
+        ) -> dict:
+            if repo_file_fn is not None:
+                raw_res = repo_file_fn(path, start_line=start_line, end_line=end_line)
+                return dict(raw_res) if isinstance(raw_res, dict) else {"error": "file_unavailable"}
+            return read_repo_file(
+                path,
+                repository=_SUPPORT_CODE_REPO,
+                start_line=start_line,
+                end_line=end_line,
+                token=code_token,
+            )
+
         preseeded_github_issues: list[dict] = []
         has_explicit_version = bool(reported_litellm_version and reported_litellm_version.lower() != "latest")
         should_preseed_github = bool(has_explicit_version or _CRASH_ERROR_RE.search(safe_question))
@@ -1966,8 +2233,15 @@ def _run_support_question(
             "release_lookups": 0,
         }
 
-        # If we have a real KB configured (or mocked) and nothing matched at all, stay silent unless repro or GitHub issue context is available.
-        if not strong_hits and not repro_offered and not preseeded_github_issues and complete is None:
+        # If we have a real KB configured (or mocked) and nothing matched at all, stay silent unless repro, GitHub issue, or explicit code lookup context is available.
+        if (
+            not strong_hits
+            and not repro_offered
+            and not preseeded_github_issues
+            and code_search_fn is None
+            and repo_file_fn is None
+            and complete is None
+        ):
             outcome = SupportOutcome(action="silent", reason="no_kb_match")
             span.set_attributes({
                 "support.outcome": outcome.action,
@@ -2025,6 +2299,8 @@ def _run_support_question(
         _SUPPORT_GH_SEARCH_TOOL_NAME = "search_github_issues"
         _SUPPORT_RELEASES_TOOL_NAME = "get_release_notes"
         _SUPPORT_RELEASES_SINCE_TOOL_NAME = "get_releases_since"
+        _SUPPORT_CODE_SEARCH_TOOL_NAME = "search_code"
+        _SUPPORT_READ_REPO_FILE_TOOL_NAME = "read_repo_file"
         support_tools: list[dict] = [
             {
                 "type": "function",
@@ -2229,6 +2505,106 @@ def _run_support_question(
 
         support_lookup_handlers[_SUPPORT_RELEASES_SINCE_TOOL_NAME] = _get_releases_since_tool
 
+        support_tools.insert(
+            0,
+            {
+                "type": "function",
+                "name": _SUPPORT_CODE_SEARCH_TOOL_NAME,
+                "description": (
+                    "Read-only GitHub code search scoped strictly to BerriAI/litellm. "
+                    "Use for deployment, Helm chart (deploy/charts/litellm-helm), Kubernetes/ingress, "
+                    "config keys, and source code behavior questions."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Code search keywords (e.g. 'ingress hosts' or 'max_budget').",
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "Optional repo-relative path prefix (e.g. 'deploy/charts/litellm-helm').",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum results to return (1-8, default 5).",
+                        },
+                    },
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            },
+        )
+
+        def _search_code_tool(args: dict) -> dict:
+            q = str(args.get("query") or "").strip()
+            path_prefix = str(args.get("path") or "").strip()
+            try:
+                lim = max(1, min(8, int(args.get("limit") or 5)))
+            except (TypeError, ValueError):
+                lim = 5
+            res = _do_code_search(q, path=path_prefix, limit=lim)
+            hits_list = res.get("hits") if isinstance(res.get("hits"), list) else []
+            if hits_list:
+                github_state["grounded"] = True
+                for item in hits_list:
+                    if not isinstance(item, dict):
+                        continue
+                    clean_gh_url = normalize_support_url(str(item.get("url") or ""), _SUPPORT_CODE_REPO)
+                    if clean_gh_url:
+                        allowed_urls.add(clean_gh_url)
+            return res
+
+        support_lookup_handlers[_SUPPORT_CODE_SEARCH_TOOL_NAME] = _search_code_tool
+
+        support_tools.insert(
+            0,
+            {
+                "type": "function",
+                "name": _SUPPORT_READ_REPO_FILE_TOOL_NAME,
+                "description": (
+                    "Read-only fetch of a file or directory listing at main in BerriAI/litellm "
+                    "(size-capped, e.g. 'deploy/charts/litellm-helm/templates/ingress.yaml' or "
+                    "'deploy/charts/litellm-helm/values.yaml'). Use to verify Helm charts, "
+                    "deployment manifests, config schemas, and code behavior."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Repo-relative file or directory path in BerriAI/litellm (at main).",
+                        },
+                        "start_line": {
+                            "type": "integer",
+                            "description": "Optional 1-based start line for reading a slice of a file.",
+                        },
+                        "end_line": {
+                            "type": "integer",
+                            "description": "Optional 1-based end line for reading a slice of a file.",
+                        },
+                    },
+                    "required": ["path"],
+                    "additionalProperties": False,
+                },
+            },
+        )
+
+        def _read_repo_file_tool(args: dict) -> dict:
+            target_path = str(args.get("path") or "").strip()
+            s_line = args.get("start_line")
+            e_line = args.get("end_line")
+            res = _do_read_repo_file(target_path, start_line=s_line, end_line=e_line)
+            if isinstance(res, dict) and not res.get("error"):
+                github_state["grounded"] = True
+                clean_gh_url = normalize_support_url(str(res.get("url") or ""), _SUPPORT_CODE_REPO)
+                if clean_gh_url:
+                    allowed_urls.add(clean_gh_url)
+            return res
+
+        support_lookup_handlers[_SUPPORT_READ_REPO_FILE_TOOL_NAME] = _read_repo_file_tool
+
         if repro_offered:
             support_tools.insert(
                 0,
@@ -2406,7 +2782,10 @@ def _run_support_question(
                 repro_offered
                 or should_preseed_github
                 or not strong_hits
-                or re.search(r"(?i)\bv?\d+\.\d+\.\d+|\b(?:fixed|release|releases|changelog|version)\b", safe_question)
+                or re.search(
+                    r"(?i)\bv?\d+\.\d+\.\d+|\b(?:fixed|release|releases|changelog|version|helm|chart|ingress|kubernetes|k8s|deploy|dockerfile|values\.yaml)\b",
+                    safe_question,
+                )
             )
             lookup_rounds = (
                 (max_repro_runs if repro_offered else 0) + (1 if fetch_pages else 0) + 2
@@ -2628,7 +3007,7 @@ def _run_support_question(
                     span.set_output({"action": outcome.action, "confidence": confidence, "reason": outcome.reason})
                     return outcome
                 reply_text = format_support_reply(
-                    str(parsed.get("reply") or "not sure on this one, i'll flag a maintainer to take a look.")
+                    str(parsed.get("reply") or _FLAG_MAINTAINER_FALLBACK_REPLY)
                 )
                 citations = []
             else:
@@ -2681,15 +3060,31 @@ def _run_support_question(
             # Plain-text response fallback (preserves compatibility with simple test doubles).
             fallback_url = normalize_doc_url(strong_hits[0].doc.url) if strong_hits else ""
             reply_text = format_support_reply(raw or "", cited_urls=[fallback_url] if fallback_url else ())
-            action = "reply" if reply_text else "silent"
-            confidence = 0.8 if reply_text else 0.0
-            citations = list(
-                dict.fromkeys(
-                    normalize_doc_url(u)
-                    for u in _DOCS_URL_RE.findall(reply_text)
-                    if normalize_doc_url(u)
+            if reply_text:
+                action = "reply"
+                confidence = 0.8
+                citations = list(
+                    dict.fromkeys(
+                        normalize_doc_url(u)
+                        for u in _DOCS_URL_RE.findall(reply_text)
+                        if normalize_doc_url(u)
+                    )
                 )
-            )
+            elif is_should_reply_question:
+                # A pipeline failure (no parsed decision and empty reply) on a should_reply
+                # support question must never go silent.
+                action = "flag_maintainer"
+                confidence = 0.0
+                reply_text = format_support_reply(_FLAG_MAINTAINER_FALLBACK_REPLY)
+                citations = []
+                logging.warning(
+                    "Support agent produced no parsed decision and empty reply for channel %s; falling back to flag_maintainer",
+                    channel_id,
+                )
+            else:
+                action = "silent"
+                confidence = 0.0
+                citations = []
 
         if not reply_text:
             outcome = SupportOutcome(action="silent", confidence=confidence, reason="empty_reply")
@@ -2910,6 +3305,8 @@ __all__ = [
     "parse_blog_rss",
     "parse_llms_txt",
     "parse_readme_sections",
+    "read_repo_file",
     "refresh_knowledge_base",
     "reset_support_cooldowns",
+    "search_repo_code",
 ]
