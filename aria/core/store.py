@@ -465,6 +465,85 @@ CREATE TABLE IF NOT EXISTS insights_meta (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS contributors (
+    contributor_key TEXT PRIMARY KEY,
+    discord_user_id TEXT UNIQUE,
+    discord_username TEXT NOT NULL DEFAULT '',
+    discord_display_name TEXT NOT NULL DEFAULT '',
+    github_login TEXT,
+    github_id INTEGER UNIQUE,
+    mapping_source TEXT NOT NULL DEFAULT 'unmapped',
+    confidence REAL NOT NULL DEFAULT 0.0,
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_contributors_github_login_lower
+    ON contributors (lower(github_login))
+    WHERE github_login IS NOT NULL AND github_login != '';
+CREATE INDEX IF NOT EXISTS idx_contributors_mapping_source
+    ON contributors (mapping_source, confidence DESC);
+
+CREATE TABLE IF NOT EXISTS contributor_candidates (
+    discord_user_id TEXT NOT NULL,
+    github_login_lower TEXT NOT NULL,
+    github_login TEXT NOT NULL,
+    github_id INTEGER,
+    score REAL NOT NULL DEFAULT 0.0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    discord_username TEXT NOT NULL DEFAULT '',
+    discord_display_name TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (discord_user_id, github_login_lower)
+);
+CREATE INDEX IF NOT EXISTS idx_contributor_candidates_status_score
+    ON contributor_candidates (status, score DESC, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS contributor_metrics (
+    contributor_key TEXT NOT NULL,
+    repository TEXT NOT NULL,
+    merged_prs INTEGER NOT NULL DEFAULT 0,
+    open_prs INTEGER NOT NULL DEFAULT 0,
+    closed_unmerged_prs INTEGER NOT NULL DEFAULT 0,
+    issues_opened INTEGER NOT NULL DEFAULT 0,
+    reviews_comments INTEGER NOT NULL DEFAULT 0,
+    first_contribution_at TEXT NOT NULL DEFAULT '',
+    last_contribution_at TEXT NOT NULL DEFAULT '',
+    contributions_30d INTEGER NOT NULL DEFAULT 0,
+    contributions_90d INTEGER NOT NULL DEFAULT 0,
+    discord_messages_30d INTEGER NOT NULL DEFAULT 0,
+    discord_messages_90d INTEGER NOT NULL DEFAULT 0,
+    discord_active_days_30d INTEGER NOT NULL DEFAULT 0,
+    discord_active_days_90d INTEGER NOT NULL DEFAULT 0,
+    aria_reviewed_prs INTEGER NOT NULL DEFAULT 0,
+    coauthored_prs INTEGER NOT NULL DEFAULT 0,
+    merge_rate REAL NOT NULL DEFAULT 0.0,
+    earned_roles_json TEXT NOT NULL DEFAULT '[]',
+    activity_tier TEXT NOT NULL DEFAULT 'new',
+    refreshed_at TEXT NOT NULL,
+    PRIMARY KEY (contributor_key, repository)
+);
+CREATE INDEX IF NOT EXISTS idx_contributor_metrics_repo_tier
+    ON contributor_metrics (repository, activity_tier, merged_prs DESC);
+
+CREATE TABLE IF NOT EXISTS contributor_discord_daily (
+    guild_id TEXT NOT NULL,
+    discord_user_id TEXT NOT NULL,
+    day TEXT NOT NULL,
+    messages INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, discord_user_id, day)
+);
+CREATE INDEX IF NOT EXISTS idx_contributor_discord_daily_user_day
+    ON contributor_discord_daily (discord_user_id, day);
+
+CREATE TABLE IF NOT EXISTS github_entity_cache (
+    cache_key TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    fetched_at TEXT NOT NULL
+);
 """
 
 
@@ -564,6 +643,7 @@ class Store:
                     "INSERT OR IGNORE INTO schema_migrations (name, applied_at) VALUES (?, datetime('now'))",
                     (migration_name,),
                 )
+            self._migrate_contributors_identity_v1()
             self._conn.commit()
         if path != ":memory:":
             os.chmod(path, 0o600)
@@ -607,6 +687,16 @@ class Store:
                         "INSERT INTO github_links (discord_id, github_login, github_user_id, linked_at) VALUES (?, ?, ?, ?)",
                         (discord_id, github_login, github_user_id, linked_at),
                     )
+                self._upsert_contributor_locked(
+                    discord_user_id=discord_id,
+                    github_login=github_login,
+                    github_id=github_user_id,
+                    mapping_source="verified_oauth",
+                    confidence=1.0,
+                    evidence=[{"signal": "verified_oauth", "github_login": github_login, "github_id": github_user_id}],
+                    seen_at=linked_at,
+                    updated_at=linked_at,
+                )
                 self._conn.commit()
             except sqlite3.IntegrityError:
                 self._conn.rollback()
@@ -616,6 +706,21 @@ class Store:
     def unlink(self, discord_id: str) -> bool:
         with self._lock:
             cursor = self._conn.execute("DELETE FROM github_links WHERE discord_id = ?", (discord_id,))
+            if cursor.rowcount == 1:
+                now_ts = iso(datetime.now(UTC))
+                self._conn.execute(
+                    """
+                    UPDATE contributors
+                    SET github_login = NULL,
+                        github_id = NULL,
+                        mapping_source = 'unmapped',
+                        confidence = 0.0,
+                        evidence_json = '[]',
+                        updated_at = ?
+                    WHERE discord_user_id = ? AND mapping_source = 'verified_oauth'
+                    """,
+                    (now_ts, discord_id),
+                )
             self._conn.commit()
             return cursor.rowcount == 1
 
@@ -4107,6 +4212,1132 @@ class Store:
         if row["status"] == "active":
             return self.retire_lesson(lesson_id, reason=reason)
         return row
+
+    # -- Contributor identity, candidates, daily Discord activity, and metrics --
+
+    _MAPPING_AUTHORITY = {
+        "verified_oauth": 3,
+        "manual": 2,
+        "inferred": 1,
+        "github_only": 0,
+        "unmapped": 0,
+    }
+
+    @staticmethod
+    def _canonical_contributor_key(
+        *,
+        github_id: int | None = None,
+        github_login: str | None = None,
+        discord_user_id: str | None = None,
+    ) -> str:
+        if isinstance(github_id, int) and not isinstance(github_id, bool) and github_id > 0:
+            return f"gh:{github_id}"
+        clean_login = (github_login or "").strip().lower()
+        if clean_login:
+            return f"gh_login:{clean_login}"
+        clean_discord = str(discord_user_id or "").strip()
+        if clean_discord:
+            return f"discord:{clean_discord}"
+        raise ValueError("Contributor requires github_id, github_login, or discord_user_id")
+
+    @staticmethod
+    def _decode_contributor(row: sqlite3.Row) -> dict:
+        data = dict(row)
+        try:
+            raw_ev = json.loads(data.get("evidence_json") or "[]")
+            evidence = raw_ev if isinstance(raw_ev, list) else []
+        except ValueError:
+            evidence = []
+        raw_gh_id = data.get("github_id")
+        gh_id = int(raw_gh_id) if isinstance(raw_gh_id, int) and raw_gh_id > 0 else None
+        raw_login = data.get("github_login")
+        gh_login = str(raw_login).strip() if isinstance(raw_login, str) and raw_login.strip() else None
+        raw_did = data.get("discord_user_id")
+        did = str(raw_did).strip() if isinstance(raw_did, str) and raw_did.strip() else None
+        return {
+            "contributor_key": str(data["contributor_key"]),
+            "discord_user_id": did,
+            "discord_username": str(data.get("discord_username") or ""),
+            "discord_display_name": str(data.get("discord_display_name") or ""),
+            "github_login": gh_login,
+            "github_id": gh_id,
+            "mapping_source": str(data.get("mapping_source") or "unmapped"),
+            "confidence": float(data.get("confidence") or 0.0),
+            "evidence": evidence,
+            "first_seen": str(data.get("first_seen") or ""),
+            "last_seen": str(data.get("last_seen") or ""),
+            "updated_at": str(data.get("updated_at") or ""),
+        }
+
+    @staticmethod
+    def _decode_candidate(row: sqlite3.Row) -> dict:
+        data = dict(row)
+        try:
+            raw_ev = json.loads(data.get("evidence_json") or "[]")
+            evidence = raw_ev if isinstance(raw_ev, list) else []
+        except ValueError:
+            evidence = []
+        raw_gh_id = data.get("github_id")
+        gh_id = int(raw_gh_id) if isinstance(raw_gh_id, int) and raw_gh_id > 0 else None
+        return {
+            "discord_user_id": str(data["discord_user_id"]),
+            "github_login": str(data["github_login"]),
+            "github_id": gh_id,
+            "score": float(data.get("score") or 0.0),
+            "status": str(data.get("status") or "pending"),
+            "evidence": evidence,
+            "discord_username": str(data.get("discord_username") or ""),
+            "discord_display_name": str(data.get("discord_display_name") or ""),
+            "updated_at": str(data.get("updated_at") or ""),
+        }
+
+    @staticmethod
+    def _decode_contributor_metrics(row: sqlite3.Row) -> dict:
+        data = dict(row)
+        try:
+            raw_roles = json.loads(data.get("earned_roles_json") or "[]")
+            earned_roles = [str(r) for r in raw_roles if str(r).strip()] if isinstance(raw_roles, list) else []
+        except ValueError:
+            earned_roles = []
+        return {
+            "contributor_key": str(data["contributor_key"]),
+            "repository": str(data["repository"]),
+            "merged_prs": int(data.get("merged_prs") or 0),
+            "open_prs": int(data.get("open_prs") or 0),
+            "closed_unmerged_prs": int(data.get("closed_unmerged_prs") or 0),
+            "issues_opened": int(data.get("issues_opened") or 0),
+            "reviews_comments": int(data.get("reviews_comments") or 0),
+            "first_contribution_at": str(data.get("first_contribution_at") or ""),
+            "last_contribution_at": str(data.get("last_contribution_at") or ""),
+            "contributions_30d": int(data.get("contributions_30d") or 0),
+            "contributions_90d": int(data.get("contributions_90d") or 0),
+            "discord_messages_30d": int(data.get("discord_messages_30d") or 0),
+            "discord_messages_90d": int(data.get("discord_messages_90d") or 0),
+            "discord_active_days_30d": int(data.get("discord_active_days_30d") or 0),
+            "discord_active_days_90d": int(data.get("discord_active_days_90d") or 0),
+            "aria_reviewed_prs": int(data.get("aria_reviewed_prs") or 0),
+            "coauthored_prs": int(data.get("coauthored_prs") or 0),
+            "merge_rate": float(data.get("merge_rate") or 0.0),
+            "earned_roles": earned_roles,
+            "activity_tier": str(data.get("activity_tier") or "new"),
+            "refreshed_at": str(data.get("refreshed_at") or ""),
+        }
+
+    def _migrate_contributors_identity_v1(self) -> None:
+        migration_name = "contributors_identity_v1"
+        already = self._conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE name = ?",
+            (migration_name,),
+        ).fetchone()
+        if already is not None:
+            return
+        now_ts = iso(datetime.now(UTC))
+        for row in self._conn.execute(
+            "SELECT discord_id, github_login, github_user_id, linked_at FROM github_links"
+        ).fetchall():
+            did = str(row["discord_id"] or "").strip()
+            login = str(row["github_login"] or "").strip()
+            gh_id = row["github_user_id"]
+            linked_at = str(row["linked_at"] or now_ts)
+            if not is_discord_id(did) or not login or not _LOGIN.fullmatch(login):
+                continue
+            self._upsert_contributor_locked(
+                discord_user_id=did,
+                github_login=login,
+                github_id=int(gh_id) if isinstance(gh_id, int) and gh_id > 0 else None,
+                mapping_source="verified_oauth",
+                confidence=1.0,
+                evidence=[{"signal": "verified_oauth", "migrated_from": "github_links"}],
+                seen_at=linked_at,
+                updated_at=linked_at,
+            )
+        for row in self._conn.execute(
+            "SELECT github_login, github_user_id, discord_id, method, confidence, matched_at, evidence "
+            "FROM github_discord_matches"
+        ).fetchall():
+            did = str(row["discord_id"] or "").strip()
+            login = str(row["github_login"] or "").strip()
+            gh_id = row["github_user_id"]
+            method = str(row["method"] or "").strip().lower()
+            conf = float(row["confidence"] or 0.0)
+            matched_at = str(row["matched_at"] or now_ts)
+            ev_text = str(row["evidence"] or "").strip()
+            if not is_discord_id(did) or not login or not _LOGIN.fullmatch(login):
+                continue
+            source = "manual" if method in {"manual", "config"} else "inferred"
+            ev_list = [{"signal": method or source, "detail": ev_text[:240], "migrated_from": "github_discord_matches"}]
+            self._upsert_contributor_locked(
+                discord_user_id=did,
+                github_login=login,
+                github_id=int(gh_id) if isinstance(gh_id, int) and gh_id > 0 else None,
+                mapping_source=source,
+                confidence=1.0 if source == "manual" else max(0.0, min(1.0, conf)),
+                evidence=ev_list,
+                seen_at=matched_at,
+                updated_at=matched_at,
+            )
+        for row in self._conn.execute(
+            "SELECT discord_id, inferred_github_login, evidence_json, confidence, updated_at "
+            "FROM member_identity_notes WHERE inferred_github_login IS NOT NULL AND inferred_github_login != ''"
+        ).fetchall():
+            did = str(row["discord_id"] or "").strip()
+            login = str(row["inferred_github_login"] or "").strip()
+            if not is_discord_id(did) or not login or not _LOGIN.fullmatch(login):
+                continue
+            existing = self._conn.execute(
+                "SELECT mapping_source FROM contributors WHERE discord_user_id = ?",
+                (did,),
+            ).fetchone()
+            if existing is not None and str(existing["mapping_source"] or "") in {"verified_oauth", "manual", "inferred"}:
+                continue
+            try:
+                raw_ev = json.loads(row["evidence_json"] or "[]")
+                ev = [{"signal": "member_identity_note", "detail": str(x)[:200]} for x in raw_ev[:10]] if isinstance(raw_ev, list) else []
+            except ValueError:
+                ev = []
+            score = max(0.0, min(1.0, float(row["confidence"] or 0.0)))
+            self._conn.execute(
+                """
+                INSERT INTO contributor_candidates (
+                    discord_user_id, github_login_lower, github_login, github_id,
+                    score, status, evidence_json, discord_username, discord_display_name, updated_at
+                )
+                VALUES (?, ?, ?, NULL, ?, 'pending', ?, '', '', ?)
+                ON CONFLICT(discord_user_id, github_login_lower) DO NOTHING
+                """,
+                (did, login.lower(), login, score, json.dumps(ev), str(row["updated_at"] or now_ts)),
+            )
+        self._conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+            (migration_name, now_ts),
+        )
+
+    def _rekey_contributor_metrics_locked(self, old_key: str, new_key: str) -> None:
+        if not old_key or not new_key or old_key == new_key:
+            return
+        rows = self._conn.execute(
+            "SELECT * FROM contributor_metrics WHERE contributor_key = ?",
+            (old_key,),
+        ).fetchall()
+        for row in rows:
+            exists = self._conn.execute(
+                "SELECT 1 FROM contributor_metrics WHERE contributor_key = ? AND repository = ?",
+                (new_key, row["repository"]),
+            ).fetchone()
+            if exists is None:
+                self._conn.execute(
+                    "UPDATE contributor_metrics SET contributor_key = ? WHERE contributor_key = ? AND repository = ?",
+                    (new_key, old_key, row["repository"]),
+                )
+            else:
+                self._conn.execute(
+                    "DELETE FROM contributor_metrics WHERE contributor_key = ? AND repository = ?",
+                    (old_key, row["repository"]),
+                )
+
+    def _upsert_contributor_locked(
+        self,
+        *,
+        discord_user_id: str | None = None,
+        discord_username: str = "",
+        discord_display_name: str = "",
+        github_login: str | None = None,
+        github_id: int | None = None,
+        mapping_source: str = "unmapped",
+        confidence: float = 0.0,
+        evidence: list[dict] | tuple[dict, ...] | list[str] = (),
+        seen_at: str = "",
+        updated_at: str = "",
+    ) -> dict:
+        did = str(discord_user_id).strip() if discord_user_id is not None and str(discord_user_id).strip() else None
+        if did is not None and not is_discord_id(did):
+            raise ValueError("Invalid Discord user ID")
+        gh_login = str(github_login).strip() if github_login is not None and str(github_login).strip() else None
+        if gh_login is not None and not _LOGIN.fullmatch(gh_login):
+            raise ValueError("Invalid GitHub login")
+        gh_id: int | None = None
+        if github_id is not None:
+            if isinstance(github_id, bool) or not isinstance(github_id, int) or github_id <= 0:
+                raise ValueError("Invalid GitHub user ID")
+            gh_id = github_id
+        source = (mapping_source or "unmapped").strip().lower()
+        if source not in self._MAPPING_AUTHORITY:
+            raise ValueError(f"Unsupported mapping_source: {mapping_source}")
+        now_ts = (updated_at or "").strip() or iso(datetime.now(UTC))
+        seen_ts = (seen_at or "").strip() or now_ts
+        conf = max(0.0, min(1.0, float(confidence)))
+        if source in {"verified_oauth", "manual"}:
+            conf = 1.0
+        uname = str(discord_username or "").strip()[:100]
+        dname = str(discord_display_name or "").strip()[:100]
+        ev_list = list(evidence)[:30] if isinstance(evidence, (list, tuple)) else []
+
+        existing_by_discord = (
+            self._conn.execute("SELECT * FROM contributors WHERE discord_user_id = ?", (did,)).fetchone()
+            if did is not None
+            else None
+        )
+        existing_by_gh_id = (
+            self._conn.execute("SELECT * FROM contributors WHERE github_id = ?", (gh_id,)).fetchone()
+            if gh_id is not None
+            else None
+        )
+        existing_by_login = (
+            self._conn.execute(
+                "SELECT * FROM contributors WHERE lower(github_login) = ?",
+                (gh_login.lower(),),
+            ).fetchone()
+            if gh_login is not None
+            else None
+        )
+
+        # Enforce precedence: never overwrite or downgrade a higher-authority mapping.
+        incoming_rank = self._MAPPING_AUTHORITY[source]
+        if existing_by_discord is not None:
+            cur_source = str(existing_by_discord["mapping_source"] or "unmapped")
+            cur_rank = self._MAPPING_AUTHORITY.get(cur_source, 0)
+            if cur_rank > incoming_rank:
+                # Preserve existing verified/manual mapping; only refresh Discord profile metadata & timestamps.
+                new_uname = uname or str(existing_by_discord["discord_username"] or "")
+                new_dname = dname or str(existing_by_discord["discord_display_name"] or "")
+                first_seen = min(
+                    [t for t in (str(existing_by_discord["first_seen"] or ""), seen_ts) if t]
+                )
+                last_seen = max(
+                    [t for t in (str(existing_by_discord["last_seen"] or ""), seen_ts) if t]
+                )
+                self._conn.execute(
+                    """
+                    UPDATE contributors
+                    SET discord_username = ?, discord_display_name = ?,
+                        first_seen = ?, last_seen = ?, updated_at = ?
+                    WHERE contributor_key = ?
+                    """,
+                    (new_uname, new_dname, first_seen, last_seen, now_ts, existing_by_discord["contributor_key"]),
+                )
+                refreshed = self._conn.execute(
+                    "SELECT * FROM contributors WHERE contributor_key = ?",
+                    (existing_by_discord["contributor_key"],),
+                ).fetchone()
+                return self._decode_contributor(refreshed)
+
+        # Also protect an existing GitHub row owned by a DIFFERENT Discord user with higher/equal authority.
+        gh_row = existing_by_gh_id or existing_by_login
+        if gh_row is not None and did is not None:
+            other_did = str(gh_row["discord_user_id"] or "").strip()
+            if other_did and other_did != did:
+                other_rank = self._MAPPING_AUTHORITY.get(str(gh_row["mapping_source"] or "unmapped"), 0)
+                if other_rank >= incoming_rank and incoming_rank < 3:
+                    # Do not steal a GitHub identity from another Discord user unless verified_oauth overrides.
+                    if existing_by_discord is not None:
+                        return self._decode_contributor(existing_by_discord)
+                    return self._upsert_contributor_locked(
+                        discord_user_id=did,
+                        discord_username=uname,
+                        discord_display_name=dname,
+                        github_login=None,
+                        github_id=None,
+                        mapping_source="unmapped",
+                        confidence=0.0,
+                        evidence=[],
+                        seen_at=seen_ts,
+                        updated_at=now_ts,
+                    )
+                # verified_oauth (or higher authority) takes over the GitHub identity; unlink old row.
+                self._conn.execute(
+                    """
+                    UPDATE contributors
+                    SET github_login = NULL, github_id = NULL, mapping_source = 'unmapped',
+                        confidence = 0.0, evidence_json = '[]', updated_at = ?
+                    WHERE contributor_key = ?
+                    """,
+                    (now_ts, gh_row["contributor_key"]),
+                )
+                gh_row = None
+
+        # Merge rows when a Discord-only row and a GitHub-only row both exist for the same contributor.
+        primary_row = existing_by_discord or gh_row
+        merged_gh_id = gh_id or (
+            int(primary_row["github_id"])
+            if primary_row is not None and isinstance(primary_row["github_id"], int) and primary_row["github_id"] > 0
+            else (int(gh_row["github_id"]) if gh_row is not None and isinstance(gh_row["github_id"], int) and gh_row["github_id"] > 0 else None)
+        )
+        merged_gh_login = gh_login or (
+            str(primary_row["github_login"]).strip()
+            if primary_row is not None and primary_row["github_login"]
+            else (str(gh_row["github_login"]).strip() if gh_row is not None and gh_row["github_login"] else None)
+        )
+        merged_did = did or (
+            str(primary_row["discord_user_id"]).strip()
+            if primary_row is not None and primary_row["discord_user_id"]
+            else None
+        )
+        merged_uname = uname or (
+            str(existing_by_discord["discord_username"] or "") if existing_by_discord is not None else (
+                str(primary_row["discord_username"] or "") if primary_row is not None else ""
+            )
+        )
+        merged_dname = dname or (
+            str(existing_by_discord["discord_display_name"] or "") if existing_by_discord is not None else (
+                str(primary_row["discord_display_name"] or "") if primary_row is not None else ""
+            )
+        )
+
+        # Preserve existing GitHub mapping if incoming call is just refreshing Discord presence (unmapped).
+        final_source = source
+        final_conf = conf
+        final_ev_json = json.dumps(ev_list)
+        if source == "unmapped" and primary_row is not None and str(primary_row["mapping_source"] or "unmapped") != "unmapped":
+            final_source = str(primary_row["mapping_source"])
+            final_conf = float(primary_row["confidence"] or 0.0)
+            final_ev_json = str(primary_row["evidence_json"] or "[]")
+
+        first_candidates = [seen_ts]
+        last_candidates = [seen_ts]
+        for r in (existing_by_discord, existing_by_gh_id, existing_by_login):
+            if r is not None:
+                if r["first_seen"]:
+                    first_candidates.append(str(r["first_seen"]))
+                if r["last_seen"]:
+                    last_candidates.append(str(r["last_seen"]))
+        first_seen = min(first_candidates)
+        last_seen = max(last_candidates)
+
+        new_key = self._canonical_contributor_key(
+            github_id=merged_gh_id,
+            github_login=merged_gh_login,
+            discord_user_id=merged_did,
+        )
+
+        old_keys = {
+            str(r["contributor_key"])
+            for r in (existing_by_discord, existing_by_gh_id, existing_by_login)
+            if r is not None and str(r["contributor_key"]) != new_key
+        }
+        # Delete old superseded rows after moving their metrics to new_key.
+        for old_key in old_keys:
+            self._rekey_contributor_metrics_locked(old_key, new_key)
+            self._conn.execute("DELETE FROM contributors WHERE contributor_key = ?", (old_key,))
+
+        self._conn.execute(
+            """
+            INSERT INTO contributors (
+                contributor_key, discord_user_id, discord_username, discord_display_name,
+                github_login, github_id, mapping_source, confidence, evidence_json,
+                first_seen, last_seen, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(contributor_key) DO UPDATE SET
+                discord_user_id = COALESCE(excluded.discord_user_id, contributors.discord_user_id),
+                discord_username = CASE WHEN excluded.discord_username != '' THEN excluded.discord_username ELSE contributors.discord_username END,
+                discord_display_name = CASE WHEN excluded.discord_display_name != '' THEN excluded.discord_display_name ELSE contributors.discord_display_name END,
+                github_login = COALESCE(excluded.github_login, contributors.github_login),
+                github_id = COALESCE(excluded.github_id, contributors.github_id),
+                mapping_source = excluded.mapping_source,
+                confidence = excluded.confidence,
+                evidence_json = excluded.evidence_json,
+                first_seen = CASE WHEN excluded.first_seen < contributors.first_seen THEN excluded.first_seen ELSE contributors.first_seen END,
+                last_seen = CASE WHEN excluded.last_seen > contributors.last_seen THEN excluded.last_seen ELSE contributors.last_seen END,
+                updated_at = excluded.updated_at
+            """,
+            (
+                new_key,
+                merged_did,
+                merged_uname,
+                merged_dname,
+                merged_gh_login,
+                merged_gh_id,
+                final_source,
+                final_conf,
+                final_ev_json,
+                first_seen,
+                last_seen,
+                now_ts,
+            ),
+        )
+        # Keep candidate statuses coherent when a verified/manual/inferred mapping is accepted.
+        if merged_did is not None and merged_gh_login is not None and final_source in {"verified_oauth", "manual", "inferred"}:
+            self._conn.execute(
+                """
+                UPDATE contributor_candidates
+                SET status = CASE WHEN github_login_lower = ? THEN 'accepted' ELSE 'superseded' END,
+                    updated_at = ?
+                WHERE discord_user_id = ? AND status = 'pending'
+                """,
+                (merged_gh_login.lower(), now_ts, merged_did),
+            )
+        saved = self._conn.execute(
+            "SELECT * FROM contributors WHERE contributor_key = ?",
+            (new_key,),
+        ).fetchone()
+        return self._decode_contributor(saved)
+
+    def upsert_contributor_identity(
+        self,
+        *,
+        discord_user_id: str | None = None,
+        discord_username: str = "",
+        discord_display_name: str = "",
+        github_login: str | None = None,
+        github_id: int | None = None,
+        mapping_source: str = "unmapped",
+        confidence: float = 0.0,
+        evidence: list[dict] | tuple[dict, ...] | list[str] = (),
+        seen_at: str = "",
+        updated_at: str = "",
+    ) -> dict:
+        """Create or update a contributor identity while enforcing verified_oauth > manual > inferred."""
+        with self._lock:
+            result = self._upsert_contributor_locked(
+                discord_user_id=discord_user_id,
+                discord_username=discord_username,
+                discord_display_name=discord_display_name,
+                github_login=github_login,
+                github_id=github_id,
+                mapping_source=mapping_source,
+                confidence=confidence,
+                evidence=evidence,
+                seen_at=seen_at,
+                updated_at=updated_at,
+            )
+            self._conn.commit()
+            return result
+
+    def record_contributor_discord_activity(
+        self,
+        guild_id: str,
+        discord_user_id: str,
+        *,
+        day: str,
+        username: str = "",
+        display_name: str = "",
+        seen_at: str = "",
+    ) -> None:
+        """Increment a Discord user's daily message counter and upsert their Discord presence."""
+        gid = str(guild_id or "").strip()
+        uid = str(discord_user_id or "").strip()
+        if not is_discord_id(gid) or not is_discord_id(uid) or not _ISO_DAY.fullmatch(day):
+            return
+        ts = (seen_at or "").strip() or iso(datetime.now(UTC))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO contributor_discord_daily (guild_id, discord_user_id, day, messages)
+                VALUES (?, ?, ?, 1)
+                ON CONFLICT(guild_id, discord_user_id, day) DO UPDATE SET
+                    messages = contributor_discord_daily.messages + 1
+                """,
+                (gid, uid, day),
+            )
+            self._upsert_contributor_locked(
+                discord_user_id=uid,
+                discord_username=username,
+                discord_display_name=display_name,
+                mapping_source="unmapped",
+                confidence=0.0,
+                seen_at=ts,
+                updated_at=ts,
+            )
+            self._conn.commit()
+
+    def get_contributor(self, contributor_key: str) -> dict | None:
+        key = (contributor_key or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM contributors WHERE contributor_key = ?",
+                (key,),
+            ).fetchone()
+        return self._decode_contributor(row) if row else None
+
+    def get_contributor_by_discord(self, discord_user_id: str) -> dict | None:
+        uid = str(discord_user_id or "").strip()
+        if not is_discord_id(uid):
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM contributors WHERE discord_user_id = ?",
+                (uid,),
+            ).fetchone()
+        return self._decode_contributor(row) if row else None
+
+    def get_contributor_by_github_login(self, github_login: str) -> dict | None:
+        login = (github_login or "").strip().lower()
+        if not login:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM contributors WHERE lower(github_login) = ?",
+                (login,),
+            ).fetchone()
+        return self._decode_contributor(row) if row else None
+
+    def get_contributor_by_github_id(self, github_id: int) -> dict | None:
+        if isinstance(github_id, bool) or not isinstance(github_id, int) or github_id <= 0:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM contributors WHERE github_id = ?",
+                (github_id,),
+            ).fetchone()
+        return self._decode_contributor(row) if row else None
+
+    def lookup_contributor(self, query: str) -> dict | None:
+        """Look up a contributor by Discord ID, mention (<@id>), GitHub login, Discord username, or key."""
+        raw = (query or "").strip()
+        if not raw:
+            return None
+        mention = re.fullmatch(r"<@!?([1-9][0-9]{0,19})>", raw)
+        if mention:
+            raw = mention.group(1)
+        if raw.startswith("@"):
+            raw = raw[1:].strip()
+        if not raw:
+            return None
+        with self._lock:
+            if is_discord_id(raw):
+                row = self._conn.execute(
+                    "SELECT * FROM contributors WHERE discord_user_id = ?",
+                    (raw,),
+                ).fetchone()
+                if row:
+                    return self._decode_contributor(row)
+            row = self._conn.execute(
+                "SELECT * FROM contributors WHERE contributor_key = ?",
+                (raw,),
+            ).fetchone()
+            if row:
+                return self._decode_contributor(row)
+            lowered = raw.lower()
+            row = self._conn.execute(
+                "SELECT * FROM contributors WHERE lower(github_login) = ?",
+                (lowered,),
+            ).fetchone()
+            if row:
+                return self._decode_contributor(row)
+            row = self._conn.execute(
+                "SELECT * FROM contributors WHERE lower(discord_username) = ? OR lower(discord_display_name) = ? LIMIT 1",
+                (lowered, lowered),
+            ).fetchone()
+            if row:
+                return self._decode_contributor(row)
+        return None
+
+    def list_contributors(
+        self,
+        *,
+        repository: str | None = None,
+        limit: int = 1000,
+    ) -> list[dict]:
+        """Return contributors with optional LEFT JOINed metrics for ``repository``."""
+        bounded = max(1, min(int(limit), 5000))
+        repo_key = (repository or "").strip().lower()
+        with self._lock:
+            if repo_key:
+                rows = self._conn.execute(
+                    """
+                    SELECT c.*,
+                           m.repository AS m_repository,
+                           m.merged_prs AS m_merged_prs,
+                           m.open_prs AS m_open_prs,
+                           m.closed_unmerged_prs AS m_closed_unmerged_prs,
+                           m.issues_opened AS m_issues_opened,
+                           m.reviews_comments AS m_reviews_comments,
+                           m.first_contribution_at AS m_first_contribution_at,
+                           m.last_contribution_at AS m_last_contribution_at,
+                           m.contributions_30d AS m_contributions_30d,
+                           m.contributions_90d AS m_contributions_90d,
+                           m.discord_messages_30d AS m_discord_messages_30d,
+                           m.discord_messages_90d AS m_discord_messages_90d,
+                           m.discord_active_days_30d AS m_discord_active_days_30d,
+                           m.discord_active_days_90d AS m_discord_active_days_90d,
+                           m.aria_reviewed_prs AS m_aria_reviewed_prs,
+                           m.coauthored_prs AS m_coauthored_prs,
+                           m.merge_rate AS m_merge_rate,
+                           m.earned_roles_json AS m_earned_roles_json,
+                           m.activity_tier AS m_activity_tier,
+                           m.refreshed_at AS m_refreshed_at
+                    FROM contributors c
+                    LEFT JOIN contributor_metrics m
+                        ON m.contributor_key = c.contributor_key AND lower(m.repository) = ?
+                    ORDER BY COALESCE(m.merged_prs, 0) DESC, c.confidence DESC, c.last_seen DESC
+                    LIMIT ?
+                    """,
+                    (repo_key, bounded),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM contributors
+                    ORDER BY confidence DESC, last_seen DESC
+                    LIMIT ?
+                    """,
+                    (bounded,),
+                ).fetchall()
+        out: list[dict] = []
+        for row in rows:
+            item = self._decode_contributor(row)
+            if repo_key:
+                if row["m_repository"] is not None:
+                    try:
+                        roles = json.loads(row["m_earned_roles_json"] or "[]")
+                    except ValueError:
+                        roles = []
+                    item["metrics"] = {
+                        "repository": str(row["m_repository"]),
+                        "merged_prs": int(row["m_merged_prs"] or 0),
+                        "open_prs": int(row["m_open_prs"] or 0),
+                        "closed_unmerged_prs": int(row["m_closed_unmerged_prs"] or 0),
+                        "issues_opened": int(row["m_issues_opened"] or 0),
+                        "reviews_comments": int(row["m_reviews_comments"] or 0),
+                        "first_contribution_at": str(row["m_first_contribution_at"] or ""),
+                        "last_contribution_at": str(row["m_last_contribution_at"] or ""),
+                        "contributions_30d": int(row["m_contributions_30d"] or 0),
+                        "contributions_90d": int(row["m_contributions_90d"] or 0),
+                        "discord_messages_30d": int(row["m_discord_messages_30d"] or 0),
+                        "discord_messages_90d": int(row["m_discord_messages_90d"] or 0),
+                        "discord_active_days_30d": int(row["m_discord_active_days_30d"] or 0),
+                        "discord_active_days_90d": int(row["m_discord_active_days_90d"] or 0),
+                        "aria_reviewed_prs": int(row["m_aria_reviewed_prs"] or 0),
+                        "coauthored_prs": int(row["m_coauthored_prs"] or 0),
+                        "merge_rate": float(row["m_merge_rate"] or 0.0),
+                        "earned_roles": [str(r) for r in roles if str(r).strip()] if isinstance(roles, list) else [],
+                        "activity_tier": str(row["m_activity_tier"] or "new"),
+                        "refreshed_at": str(row["m_refreshed_at"] or ""),
+                    }
+                else:
+                    item["metrics"] = None
+            out.append(item)
+        return out
+
+    def upsert_contributor_candidate(
+        self,
+        *,
+        discord_user_id: str,
+        github_login: str,
+        score: float,
+        status: str = "pending",
+        github_id: int | None = None,
+        evidence: list[dict] | tuple[dict, ...] = (),
+        discord_username: str = "",
+        discord_display_name: str = "",
+        updated_at: str = "",
+    ) -> None:
+        uid = str(discord_user_id or "").strip()
+        login = (github_login or "").strip()
+        if not is_discord_id(uid) or not login or not _LOGIN.fullmatch(login):
+            return
+        st = (status or "pending").strip().lower()
+        if st not in {"pending", "accepted", "rejected", "superseded"}:
+            st = "pending"
+        gh_id = github_id if isinstance(github_id, int) and not isinstance(github_id, bool) and github_id > 0 else None
+        ts = (updated_at or "").strip() or iso(datetime.now(UTC))
+        ev_list = list(evidence)[:30] if isinstance(evidence, (list, tuple)) else []
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO contributor_candidates (
+                    discord_user_id, github_login_lower, github_login, github_id,
+                    score, status, evidence_json, discord_username, discord_display_name, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(discord_user_id, github_login_lower) DO UPDATE SET
+                    github_login = excluded.github_login,
+                    github_id = COALESCE(excluded.github_id, contributor_candidates.github_id),
+                    score = excluded.score,
+                    status = CASE
+                        WHEN contributor_candidates.status = 'rejected' AND excluded.status = 'pending'
+                        THEN 'rejected'
+                        ELSE excluded.status
+                    END,
+                    evidence_json = excluded.evidence_json,
+                    discord_username = CASE WHEN excluded.discord_username != '' THEN excluded.discord_username ELSE contributor_candidates.discord_username END,
+                    discord_display_name = CASE WHEN excluded.discord_display_name != '' THEN excluded.discord_display_name ELSE contributor_candidates.discord_display_name END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    uid,
+                    login.lower(),
+                    login,
+                    gh_id,
+                    max(0.0, min(1.0, float(score))),
+                    st,
+                    json.dumps(ev_list),
+                    str(discord_username or "").strip()[:100],
+                    str(discord_display_name or "").strip()[:100],
+                    ts,
+                ),
+            )
+            self._conn.commit()
+
+    def list_contributor_candidates(
+        self,
+        *,
+        discord_user_id: str | None = None,
+        status: str | None = None,
+        max_score: float | None = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        bounded = max(1, min(int(limit), 1000))
+        clauses: list[str] = []
+        params: list[object] = []
+        if discord_user_id is not None and str(discord_user_id).strip():
+            clauses.append("discord_user_id = ?")
+            params.append(str(discord_user_id).strip())
+        if status is not None and str(status).strip():
+            clauses.append("status = ?")
+            params.append(str(status).strip().lower())
+        if max_score is not None:
+            clauses.append("score <= ?")
+            params.append(float(max_score))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(bounded)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM contributor_candidates
+                {where}
+                ORDER BY score DESC, updated_at DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [self._decode_candidate(row) for row in rows]
+
+    def upsert_contributor_metrics(
+        self,
+        contributor_key: str,
+        repository: str,
+        metrics: dict,
+    ) -> dict:
+        key = (contributor_key or "").strip()
+        repo = (repository or "").strip().lower()
+        if not key or not _REPO.fullmatch(repo):
+            raise ValueError("Invalid contributor_key or repository")
+        refreshed = str(metrics.get("refreshed_at") or "").strip() or iso(datetime.now(UTC))
+        earned = metrics.get("earned_roles")
+        earned_list = [str(r) for r in earned if str(r).strip()] if isinstance(earned, (list, tuple)) else []
+        tier = str(metrics.get("activity_tier") or "new").strip().lower()
+        if tier not in {"core", "active", "new", "dormant"}:
+            tier = "new"
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO contributor_metrics (
+                    contributor_key, repository, merged_prs, open_prs, closed_unmerged_prs,
+                    issues_opened, reviews_comments, first_contribution_at, last_contribution_at,
+                    contributions_30d, contributions_90d, discord_messages_30d, discord_messages_90d,
+                    discord_active_days_30d, discord_active_days_90d, aria_reviewed_prs,
+                    coauthored_prs, merge_rate, earned_roles_json, activity_tier, refreshed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(contributor_key, repository) DO UPDATE SET
+                    merged_prs = excluded.merged_prs,
+                    open_prs = excluded.open_prs,
+                    closed_unmerged_prs = excluded.closed_unmerged_prs,
+                    issues_opened = excluded.issues_opened,
+                    reviews_comments = excluded.reviews_comments,
+                    first_contribution_at = excluded.first_contribution_at,
+                    last_contribution_at = excluded.last_contribution_at,
+                    contributions_30d = excluded.contributions_30d,
+                    contributions_90d = excluded.contributions_90d,
+                    discord_messages_30d = excluded.discord_messages_30d,
+                    discord_messages_90d = excluded.discord_messages_90d,
+                    discord_active_days_30d = excluded.discord_active_days_30d,
+                    discord_active_days_90d = excluded.discord_active_days_90d,
+                    aria_reviewed_prs = excluded.aria_reviewed_prs,
+                    coauthored_prs = excluded.coauthored_prs,
+                    merge_rate = excluded.merge_rate,
+                    earned_roles_json = excluded.earned_roles_json,
+                    activity_tier = excluded.activity_tier,
+                    refreshed_at = excluded.refreshed_at
+                """,
+                (
+                    key,
+                    repo,
+                    max(0, int(metrics.get("merged_prs") or 0)),
+                    max(0, int(metrics.get("open_prs") or 0)),
+                    max(0, int(metrics.get("closed_unmerged_prs") or 0)),
+                    max(0, int(metrics.get("issues_opened") or 0)),
+                    max(0, int(metrics.get("reviews_comments") or 0)),
+                    str(metrics.get("first_contribution_at") or "").strip(),
+                    str(metrics.get("last_contribution_at") or "").strip(),
+                    max(0, int(metrics.get("contributions_30d") or 0)),
+                    max(0, int(metrics.get("contributions_90d") or 0)),
+                    max(0, int(metrics.get("discord_messages_30d") or 0)),
+                    max(0, int(metrics.get("discord_messages_90d") or 0)),
+                    max(0, int(metrics.get("discord_active_days_30d") or 0)),
+                    max(0, int(metrics.get("discord_active_days_90d") or 0)),
+                    max(0, int(metrics.get("aria_reviewed_prs") or 0)),
+                    max(0, int(metrics.get("coauthored_prs") or 0)),
+                    max(0.0, min(1.0, float(metrics.get("merge_rate") or 0.0))),
+                    json.dumps(earned_list),
+                    tier,
+                    refreshed,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM contributor_metrics WHERE contributor_key = ? AND repository = ?",
+                (key, repo),
+            ).fetchone()
+        return self._decode_contributor_metrics(row)
+
+    def get_contributor_metrics(self, contributor_key: str, repository: str) -> dict | None:
+        key = (contributor_key or "").strip()
+        repo = (repository or "").strip().lower()
+        if not key or not repo:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM contributor_metrics WHERE contributor_key = ? AND lower(repository) = ?",
+                (key, repo),
+            ).fetchone()
+        return self._decode_contributor_metrics(row) if row else None
+
+    def contributor_discord_activity_stats(
+        self,
+        discord_user_id: str,
+        *,
+        guild_id: str | None = None,
+        start_day_30d: str,
+        start_day_90d: str,
+        end_day: str,
+        member_hash: str = "",
+    ) -> dict:
+        """Compute 30d/90d Discord message counts and active days from daily logs + insights_active_members."""
+        uid = str(discord_user_id or "").strip()
+        if not is_discord_id(uid):
+            return {
+                "discord_messages_30d": 0,
+                "discord_messages_90d": 0,
+                "discord_active_days_30d": 0,
+                "discord_active_days_90d": 0,
+            }
+        gid = str(guild_id or "").strip() if guild_id else ""
+        with self._lock:
+            if gid:
+                daily_rows = self._conn.execute(
+                    """
+                    SELECT day, SUM(messages) AS msgs
+                    FROM contributor_discord_daily
+                    WHERE guild_id = ? AND discord_user_id = ? AND day >= ? AND day <= ?
+                    GROUP BY day
+                    """,
+                    (gid, uid, start_day_90d, end_day),
+                ).fetchall()
+            else:
+                daily_rows = self._conn.execute(
+                    """
+                    SELECT day, SUM(messages) AS msgs
+                    FROM contributor_discord_daily
+                    WHERE discord_user_id = ? AND day >= ? AND day <= ?
+                    GROUP BY day
+                    """,
+                    (uid, start_day_90d, end_day),
+                ).fetchall()
+
+            insight_days: set[str] = set()
+            if member_hash:
+                if gid:
+                    i_rows = self._conn.execute(
+                        """
+                        SELECT DISTINCT day FROM insights_active_members
+                        WHERE guild_id = ? AND member_hash = ? AND day >= ? AND day <= ?
+                        """,
+                        (gid, member_hash, start_day_90d, end_day),
+                    ).fetchall()
+                else:
+                    i_rows = self._conn.execute(
+                        """
+                        SELECT DISTINCT day FROM insights_active_members
+                        WHERE member_hash = ? AND day >= ? AND day <= ?
+                        """,
+                        (member_hash, start_day_90d, end_day),
+                    ).fetchall()
+                insight_days = {str(r["day"]) for r in i_rows if r["day"]}
+
+        msgs_30 = 0
+        msgs_90 = 0
+        days_30: set[str] = set()
+        days_90: set[str] = set()
+        for row in daily_rows:
+            day = str(row["day"])
+            count = int(row["msgs"] or 0)
+            if count > 0:
+                msgs_90 += count
+                days_90.add(day)
+                if day >= start_day_30d:
+                    msgs_30 += count
+                    days_30.add(day)
+        for day in insight_days:
+            days_90.add(day)
+            if day >= start_day_30d:
+                days_30.add(day)
+        return {
+            "discord_messages_30d": msgs_30,
+            "discord_messages_90d": msgs_90,
+            "discord_active_days_30d": len(days_30),
+            "discord_active_days_90d": len(days_90),
+        }
+
+    def aria_reviewed_pr_count(
+        self,
+        repository: str,
+        *,
+        github_user_id: int | None = None,
+        github_login: str | None = None,
+        discord_user_id: str | None = None,
+    ) -> int:
+        """Count distinct PRs on ``repository`` that Aria pre-reviewed for this contributor."""
+        repo_lower = (repository or "").strip().lower()
+        if not repo_lower:
+            return 0
+        pr_nums: set[int] = set()
+        with self._lock:
+            if isinstance(github_user_id, int) and github_user_id > 0:
+                for row in self._conn.execute(
+                    """
+                    SELECT DISTINCT rt.number
+                    FROM review_threads rt
+                    INNER JOIN merged_pull_requests mpr
+                        ON lower(mpr.repository) = lower(rt.repository) AND mpr.number = rt.number
+                    WHERE lower(rt.repository) = ? AND mpr.github_user_id = ?
+                    """,
+                    (repo_lower, github_user_id),
+                ).fetchall():
+                    pr_nums.add(int(row["number"]))
+            if github_login and github_login.strip():
+                for row in self._conn.execute(
+                    """
+                    SELECT DISTINCT rt.number
+                    FROM review_threads rt
+                    INNER JOIN merged_pull_requests mpr
+                        ON lower(mpr.repository) = lower(rt.repository) AND mpr.number = rt.number
+                    WHERE lower(rt.repository) = ? AND lower(mpr.github_login) = ?
+                    """,
+                    (repo_lower, github_login.strip().lower()),
+                ).fetchall():
+                    pr_nums.add(int(row["number"]))
+            if discord_user_id and is_discord_id(str(discord_user_id)):
+                for row in self._conn.execute(
+                    """
+                    SELECT DISTINCT rt.number
+                    FROM review_threads rt
+                    INNER JOIN pr_link_posters plp
+                        ON lower(plp.repo) = lower(rt.repository) AND plp.pr_number = rt.number
+                    WHERE lower(rt.repository) = ? AND plp.discord_id = ?
+                    """,
+                    (repo_lower, str(discord_user_id)),
+                ).fetchall():
+                    pr_nums.add(int(row["number"]))
+        return len(pr_nums)
+
+    def coauthored_pr_count(
+        self,
+        repository: str,
+        *,
+        github_user_id: int | None = None,
+        github_login: str | None = None,
+    ) -> int:
+        repo_lower = (repository or "").strip().lower()
+        if not repo_lower:
+            return 0
+        with self._lock:
+            if github_login and github_login.strip():
+                row = self._conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT number) AS c
+                    FROM pull_request_coauthors
+                    WHERE lower(repository) = ? AND github_login_lower = ?
+                    """,
+                    (repo_lower, github_login.strip().lower()),
+                ).fetchone()
+                return int(row["c"] or 0) if row else 0
+            if isinstance(github_user_id, int) and github_user_id > 0:
+                row = self._conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT number) AS c
+                    FROM pull_request_coauthors
+                    WHERE lower(repository) = ? AND github_user_id = ?
+                    """,
+                    (repo_lower, github_user_id),
+                ).fetchone()
+                return int(row["c"] or 0) if row else 0
+        return 0
+
+    def earned_roles_for_contributor(
+        self,
+        repository: str,
+        *,
+        discord_user_id: str | None = None,
+        github_login: str | None = None,
+    ) -> list[str]:
+        roles: list[str] = []
+        with self._lock:
+            if discord_user_id and is_discord_id(str(discord_user_id)):
+                for row in self._conn.execute(
+                    "SELECT role_key FROM role_grants WHERE discord_id = ? ORDER BY granted_at",
+                    (str(discord_user_id),),
+                ).fetchall():
+                    rk = str(row["role_key"] or "").strip()
+                    if rk and rk not in roles:
+                        roles.append(rk)
+            if github_login and github_login.strip():
+                row = self._conn.execute(
+                    """
+                    SELECT roles_json FROM contributor_role_snapshots
+                    WHERE lower(repository) = ? AND github_login_lower = ?
+                    """,
+                    ((repository or "").strip().lower(), github_login.strip().lower()),
+                ).fetchone()
+                if row and row["roles_json"]:
+                    try:
+                        snap_roles = json.loads(row["roles_json"])
+                        if isinstance(snap_roles, list):
+                            for r in snap_roles:
+                                rk = str(r or "").strip()
+                                if rk and rk not in roles:
+                                    roles.append(rk)
+                    except ValueError:
+                        pass
+        return roles
+
+    def get_github_entity_cache(self, cache_key: str) -> tuple[object, str] | None:
+        key = (cache_key or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json, fetched_at FROM github_entity_cache WHERE cache_key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["payload_json"])
+        except ValueError:
+            return None
+        return payload, str(row["fetched_at"] or "")
+
+    def save_github_entity_cache(self, cache_key: str, payload: object, fetched_at: str) -> None:
+        key = (cache_key or "").strip()
+        if not key:
+            return
+        ts = (fetched_at or "").strip() or iso(datetime.now(UTC))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO github_entity_cache (cache_key, payload_json, fetched_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    fetched_at = excluded.fetched_at
+                """,
+                (key, json.dumps(payload), ts),
+            )
+            self._conn.commit()
 
     @staticmethod
     def _review_key(repository: str, number: int) -> None:

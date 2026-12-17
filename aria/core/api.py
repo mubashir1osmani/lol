@@ -186,11 +186,14 @@ def _github_request_allowed(method: str, path: str) -> bool:
         or re.fullmatch(check_run, path)
         or re.fullmatch(check_run + r"/annotations", path)
         or re.fullmatch(rf"/repos/{_OWNER_REPO}/contents(?:/[^/]+)+", path)
+        or re.fullmatch(rf"/repos/{_OWNER_REPO}", path)
         or re.fullmatch(rf"/repos/{_OWNER_REPO}/pulls", path)
         or re.fullmatch(rf"/repos/{_OWNER_REPO}/releases", path)
         or re.fullmatch(rf"/repos/{_OWNER_REPO}/collaborators/[A-Za-z0-9-]+/permission", path)
         or re.fullmatch(r"/orgs/[A-Za-z0-9._-]+/public_members", path)
         or re.fullmatch(r"/users/[A-Za-z0-9-]+", path)
+        or re.fullmatch(r"/users/[A-Za-z0-9-]+/repos", path)
+        or re.fullmatch(r"/gists/[0-9a-fA-F]{8,64}", path)
         or path in {"/search/issues", "/search/code", "/search/users", "/user"}
     ):
         return True
@@ -798,6 +801,80 @@ def fetch_commit(
     )
     if not isinstance(payload, dict):
         raise RuntimeError("GitHub returned an unexpected commit response")
+    return payload
+
+
+def fetch_issue(repository: str, number: int, token: str | None) -> dict[str, Any]:
+    """Fetch one GitHub issue by number (read-only, rate-limit paced)."""
+    if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+        raise ValueError("Issue lookup requires a positive integer number")
+    payload = github_get_json(
+        f"{GITHUB_API}/repos/{repository}/issues/{number}",
+        token,
+        pace=True,
+    )
+    if not isinstance(payload, dict):
+        raise RuntimeError("GitHub returned an unexpected issue response")
+    return payload
+
+
+def fetch_repository_info(repository: str, token: str | None) -> dict[str, Any]:
+    """Fetch read-only repository metadata (owner, fork parent, etc.)."""
+    if not re.fullmatch(_OWNER_REPO, repository or ""):
+        raise ValueError("Repository lookup requires owner/repo format")
+    payload = github_get_json(
+        f"{GITHUB_API}/repos/{repository}",
+        token,
+        pace=True,
+    )
+    if not isinstance(payload, dict):
+        raise RuntimeError("GitHub returned an unexpected repository response")
+    return payload
+
+
+def fetch_user_profile(login: str, token: str | None) -> dict[str, Any]:
+    """Fetch read-only public GitHub user profile by login."""
+    clean = (login or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9-]+", clean):
+        raise ValueError("Unexpected GitHub login")
+    payload = github_get_json(
+        f"{GITHUB_API}/users/{clean}",
+        token,
+        pace=True,
+    )
+    if not isinstance(payload, dict):
+        raise RuntimeError("GitHub returned an unexpected user response")
+    return payload
+
+
+def fetch_user_repos(login: str, token: str | None, *, per_page: int = 50) -> list[dict[str, Any]]:
+    """Fetch public repositories for a GitHub user (read-only, rate-limit paced)."""
+    clean = (login or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9-]+", clean):
+        raise ValueError("Unexpected GitHub login")
+    bounded = max(1, min(int(per_page), 100))
+    payload = github_get_json(
+        f"{GITHUB_API}/users/{clean}/repos?per_page={bounded}&sort=updated",
+        token,
+        pace=True,
+    )
+    if not isinstance(payload, list):
+        return []
+    return [item for item in payload if isinstance(item, dict)]
+
+
+def fetch_gist(gist_id: str, token: str | None) -> dict[str, Any]:
+    """Fetch read-only metadata for a public GitHub gist."""
+    clean = (gist_id or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{8,64}", clean):
+        raise ValueError("Unexpected GitHub gist ID")
+    payload = github_get_json(
+        f"{GITHUB_API}/gists/{clean}",
+        token,
+        pace=True,
+    )
+    if not isinstance(payload, dict):
+        raise RuntimeError("GitHub returned an unexpected gist response")
     return payload
 
 

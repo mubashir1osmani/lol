@@ -207,6 +207,8 @@ class Config:
     kg_build_mode: str = _DEFAULT_KG_BUILD_MODE
     kg_manifest_url: str = _DEFAULT_KG_MANIFEST_URL
     kg_artifact_url: str = _DEFAULT_KG_ARTIFACT_URL
+    contributor_infer_threshold: float = 0.70
+    contributor_metrics_refresh_seconds: int = 21600
 
     @property
     def kg_active(self) -> bool:
@@ -389,6 +391,20 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         "KG_ARTIFACT_URL",
         values.get("KG_ARTIFACT_URL", "").strip() or _DEFAULT_KG_ARTIFACT_URL,
     )
+    contributor_infer_threshold = _bounded_float(
+        values,
+        "CONTRIBUTOR_INFER_THRESHOLD",
+        0.70,
+        0.10,
+        0.99,
+    )
+    contributor_metrics_refresh_seconds = _bounded_int(
+        values,
+        "CONTRIBUTOR_METRICS_REFRESH_SECONDS",
+        21600,
+        300,
+        86400,
+    )
 
     return Config(
         discord_token=token,
@@ -512,6 +528,8 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         kg_build_mode=kg_build_mode,
         kg_manifest_url=kg_manifest_url,
         kg_artifact_url=kg_artifact_url,
+        contributor_infer_threshold=contributor_infer_threshold,
+        contributor_metrics_refresh_seconds=contributor_metrics_refresh_seconds,
     )
 
 
@@ -590,6 +608,19 @@ def _bounded_int(values: dict[str, str], name: str, default: int, low: int, high
         raise ValueError(f"{name} must be an integer")
     number = int(raw)
     if not low <= number <= high:
+        raise ValueError(f"{name} must be between {low} and {high}")
+    return number
+
+
+def _bounded_float(values: dict[str, str], name: str, default: float, low: float, high: float) -> float:
+    raw = values.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        number = float(raw)
+    except ValueError as error:
+        raise ValueError(f"{name} must be a number between {low} and {high}") from error
+    if not math.isfinite(number) or not low <= number <= high:
         raise ValueError(f"{name} must be between {low} and {high}")
     return number
 
