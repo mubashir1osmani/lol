@@ -8,8 +8,10 @@ import Html.Events exposing (onClick, onInput, onMouseEnter, onMouseLeave, onSub
 import Http
 import Json.Decode as Decode exposing (Decoder)
 import Json.Encode as Encode
+import Process
 import Svg exposing (Svg)
 import Svg.Attributes as SvgAttr
+import Task
 import Time
 
 
@@ -392,11 +394,20 @@ type alias ContributorCandidate =
     }
 
 
+type alias ContributorsRoleCounts =
+    { contributor : Int
+    , ossChampion : Int
+    , agentBuilder : Int
+    , providerWizard : Int
+    }
+
+
 type alias ContributorsSummary =
     { total : Int
     , mapped : Int
     , active30d : Int
     , lowConfidenceCandidates : Int
+    , byRole : ContributorsRoleCounts
     }
 
 
@@ -405,9 +416,19 @@ type alias ContributorsPayload =
     , repository : String
     , detail : String
     , summary : ContributorsSummary
+    , total : Int
+    , page : Int
+    , pageSize : Int
+    , totalPages : Int
+    , hasMore : Bool
     , contributors : List ContributorRow
     , candidates : List ContributorCandidate
     }
+
+
+defaultContributorsPageSize : Int
+defaultContributorsPageSize =
+    50
 
 
 type ContributorsRemote
@@ -472,9 +493,15 @@ type alias Model =
     , contributorsTierFilter : String
     , contributorsSourceFilter : String
     , contributorsLinkFilter : ContributorsLinkFilter
+    , contributorsRoleFilter : String
     , contributorsViewMode : ContributorsViewMode
     , contributorsSortField : ContributorSortField
     , contributorsSortDesc : Bool
+    , contributorsPage : Int
+    , contributorsPageSize : Int
+    , contributorsRefreshing : Bool
+    , contributorsRequestSeq : Int
+    , contributorsSearchSeq : Int
     , expandedContributorKey : Maybe String
     , contributorPrs : Dict String ContributorPrsState
     , contributorsCardMonth : String
@@ -507,13 +534,16 @@ type Msg
     | SelectInsightsDays Int
     | HoverInsights InsightsChart Int
     | ClearHoverInsights
-    | GotContributors (Result ApiError ContributorsPayload)
+    | GotContributors Int (Result ApiError ContributorsPayload)
     | ContributorsFilterChanged String
+    | ContributorsSearchDebounced Int
     | ContributorsTierFilterChanged String
     | ContributorsSourceFilterChanged String
     | SelectContributorsLinkFilter ContributorsLinkFilter
+    | SelectContributorsRoleFilter String
     | SelectContributorsViewMode ContributorsViewMode
     | SortContributorsBy ContributorSortField
+    | SelectContributorsPage Int
     | ToggleExpandContributor String
     | LoadMoreContributorPrs String
     | GotContributorPrs String Bool (Result ApiError ContributorPrsPage)
@@ -709,9 +739,15 @@ init flags =
             , contributorsTierFilter = ""
             , contributorsSourceFilter = ""
             , contributorsLinkFilter = LinkAll
+            , contributorsRoleFilter = ""
             , contributorsViewMode = ViewAllContributors
             , contributorsSortField = SortMergedPrs
             , contributorsSortDesc = True
+            , contributorsPage = 1
+            , contributorsPageSize = defaultContributorsPageSize
+            , contributorsRefreshing = False
+            , contributorsRequestSeq = 0
+            , contributorsSearchSeq = 0
             , expandedContributorKey = Nothing
             , contributorPrs = Dict.empty
             , contributorsCardMonth = String.left 7 today
@@ -835,6 +871,10 @@ update msg model =
                 , insights = InsightsIdle
                 , insightsHover = Nothing
                 , contributors = ContributorsIdle
+                , contributorsRoleFilter = ""
+                , contributorsPage = 1
+                , contributorsRefreshing = False
+                , contributorsRequestSeq = model.contributorsRequestSeq + 1
                 , expandedContributorKey = Nothing
                 , passwordInput = ""
                 , loginError = Nothing
@@ -932,16 +972,22 @@ update msg model =
                                 ( model, Cmd.none )
 
                             else
-                                ( { model
-                                    | contributors = ContributorsRestarting { state | requestInFlight = True, countdownSeconds = 0 }
-                                  }
-                                , fetchContributors
+                                let
+                                    nextSeq =
+                                        model.contributorsRequestSeq + 1
+
+                                    nextModel =
+                                        { model
+                                            | contributors = ContributorsRestarting { state | requestInFlight = True, countdownSeconds = 0 }
+                                            , contributorsRequestSeq = nextSeq
+                                        }
+                                in
+                                ( nextModel
+                                , fetchContributors nextModel nextSeq
                                 )
 
                         _ ->
-                            ( { model | contributors = ContributorsLoading }
-                            , fetchContributors
-                            )
+                            requestContributors False model
 
         HoverDay idx ->
             ( { model | hoveredDayIndex = Just idx }, Cmd.none )
@@ -1010,25 +1056,29 @@ update msg model =
                 Contributors ->
                     case model.contributors of
                         ContributorsIdle ->
-                            ( { model | tab = Contributors, contributors = ContributorsLoading }
-                            , fetchContributors
-                            )
+                            requestContributors True { model | tab = Contributors }
 
                         ContributorsFailed _ ->
-                            ( { model | tab = Contributors, contributors = ContributorsLoading }
-                            , fetchContributors
-                            )
+                            requestContributors True { model | tab = Contributors }
 
                         ContributorsRestarting state ->
                             if state.requestInFlight then
                                 ( { model | tab = Contributors }, Cmd.none )
 
                             else
-                                ( { model
-                                    | tab = Contributors
-                                    , contributors = ContributorsRestarting { state | requestInFlight = True, countdownSeconds = 0 }
-                                  }
-                                , fetchContributors
+                                let
+                                    nextSeq =
+                                        model.contributorsRequestSeq + 1
+
+                                    nextModel =
+                                        { model
+                                            | tab = Contributors
+                                            , contributors = ContributorsRestarting { state | requestInFlight = True, countdownSeconds = 0 }
+                                            , contributorsRequestSeq = nextSeq
+                                        }
+                                in
+                                ( nextModel
+                                , fetchContributors nextModel nextSeq
                                 )
 
                         _ ->
@@ -1170,80 +1220,184 @@ update msg model =
         ClearHoverInsights ->
             ( { model | insightsHover = Nothing }, Cmd.none )
 
-        GotContributors (Ok payload) ->
-            ( { model
-                | authState = Authenticated
-                , contributors = ContributorsLoaded payload
-              }
-            , Cmd.none
-            )
+        GotContributors reqSeq (Ok payload) ->
+            if reqSeq /= model.contributorsRequestSeq then
+                ( model, Cmd.none )
 
-        GotContributors (Err Unauthorized) ->
-            ( { model
-                | authState = Unauthenticated
-                , contributors = ContributorsIdle
-                , loginSubmitting = False
-              }
-            , Cmd.none
-            )
+            else if payload.totalPages > 0 && payload.page > payload.totalPages then
+                requestContributors False
+                    { model
+                        | authState = Authenticated
+                        , contributors = ContributorsLoaded payload
+                        , contributorsPage = payload.totalPages
+                    }
 
-        GotContributors (Err (WorkerRestarting retryAfter)) ->
-            let
-                existing =
-                    case model.contributors of
-                        ContributorsRestarting state ->
-                            Just state
+            else
+                ( { model
+                    | authState = Authenticated
+                    , contributors = ContributorsLoaded payload
+                    , contributorsPage = payload.page
+                    , contributorsRefreshing = False
+                  }
+                , Cmd.none
+                )
 
-                        _ ->
-                            Nothing
-            in
-            ( { model
-                | authState = Authenticated
-                , contributors = nextRestartingAfterResponse existing retryAfter ContributorsRestarting ContributorsFailed
-              }
-            , Cmd.none
-            )
+        GotContributors reqSeq (Err Unauthorized) ->
+            if reqSeq /= model.contributorsRequestSeq then
+                ( model, Cmd.none )
 
-        GotContributors (Err (ServerMessage _ detail)) ->
-            ( { model
-                | authState = Authenticated
-                , contributors = ContributorsFailed detail
-              }
-            , Cmd.none
-            )
+            else
+                ( { model
+                    | authState = Unauthenticated
+                    , contributors = ContributorsIdle
+                    , contributorsRefreshing = False
+                    , loginSubmitting = False
+                  }
+                , Cmd.none
+                )
 
-        GotContributors (Err (NetworkProblem detail)) ->
-            ( { model
-                | authState = Authenticated
-                , contributors = ContributorsFailed detail
-              }
-            , Cmd.none
-            )
+        GotContributors reqSeq (Err (WorkerRestarting retryAfter)) ->
+            if reqSeq /= model.contributorsRequestSeq then
+                ( model, Cmd.none )
+
+            else
+                let
+                    existing =
+                        case model.contributors of
+                            ContributorsRestarting state ->
+                                Just state
+
+                            _ ->
+                                Nothing
+                in
+                ( { model
+                    | authState = Authenticated
+                    , contributors = nextRestartingAfterResponse existing retryAfter ContributorsRestarting ContributorsFailed
+                    , contributorsRefreshing = False
+                  }
+                , Cmd.none
+                )
+
+        GotContributors reqSeq (Err (ServerMessage _ detail)) ->
+            if reqSeq /= model.contributorsRequestSeq then
+                ( model, Cmd.none )
+
+            else
+                ( { model
+                    | authState = Authenticated
+                    , contributors = ContributorsFailed detail
+                    , contributorsRefreshing = False
+                  }
+                , Cmd.none
+                )
+
+        GotContributors reqSeq (Err (NetworkProblem detail)) ->
+            if reqSeq /= model.contributorsRequestSeq then
+                ( model, Cmd.none )
+
+            else
+                ( { model
+                    | authState = Authenticated
+                    , contributors = ContributorsFailed detail
+                    , contributorsRefreshing = False
+                  }
+                , Cmd.none
+                )
 
         ContributorsFilterChanged val ->
-            ( { model | contributorsFilter = val }, Cmd.none )
+            let
+                nextSearchSeq =
+                    model.contributorsSearchSeq + 1
+            in
+            ( { model
+                | contributorsFilter = val
+                , contributorsPage = 1
+                , contributorsSearchSeq = nextSearchSeq
+                , expandedContributorKey = Nothing
+              }
+            , Process.sleep 250
+                |> Task.perform (\_ -> ContributorsSearchDebounced nextSearchSeq)
+            )
+
+        ContributorsSearchDebounced seq ->
+            if seq == model.contributorsSearchSeq then
+                requestContributors False model
+
+            else
+                ( model, Cmd.none )
 
         ContributorsCardMonthChanged val ->
             ( { model | contributorsCardMonth = val }, Cmd.none )
 
         ContributorsTierFilterChanged val ->
-            ( { model | contributorsTierFilter = val }, Cmd.none )
+            requestContributors False
+                { model
+                    | contributorsTierFilter = val
+                    , contributorsPage = 1
+                    , expandedContributorKey = Nothing
+                }
 
         ContributorsSourceFilterChanged val ->
-            ( { model | contributorsSourceFilter = val }, Cmd.none )
+            requestContributors False
+                { model
+                    | contributorsSourceFilter = val
+                    , contributorsPage = 1
+                    , expandedContributorKey = Nothing
+                }
 
         SelectContributorsLinkFilter linkFilter ->
-            ( { model | contributorsLinkFilter = linkFilter }, Cmd.none )
+            requestContributors False
+                { model
+                    | contributorsLinkFilter = linkFilter
+                    , contributorsPage = 1
+                    , expandedContributorKey = Nothing
+                }
+
+        SelectContributorsRoleFilter roleVal ->
+            requestContributors False
+                { model
+                    | contributorsRoleFilter = roleVal
+                    , contributorsPage = 1
+                    , expandedContributorKey = Nothing
+                }
 
         SelectContributorsViewMode mode ->
             ( { model | contributorsViewMode = mode, expandedContributorKey = Nothing }, Cmd.none )
 
         SortContributorsBy field ->
-            if model.contributorsSortField == field then
-                ( { model | contributorsSortDesc = not model.contributorsSortDesc }, Cmd.none )
+            let
+                nextModel =
+                    if model.contributorsSortField == field then
+                        { model
+                            | contributorsSortDesc = not model.contributorsSortDesc
+                            , contributorsPage = 1
+                            , expandedContributorKey = Nothing
+                        }
+
+                    else
+                        { model
+                            | contributorsSortField = field
+                            , contributorsSortDesc = True
+                            , contributorsPage = 1
+                            , expandedContributorKey = Nothing
+                        }
+            in
+            requestContributors False nextModel
+
+        SelectContributorsPage targetPage ->
+            let
+                clampedPage =
+                    max 1 targetPage
+            in
+            if clampedPage == model.contributorsPage && model.contributorsRefreshing then
+                ( model, Cmd.none )
 
             else
-                ( { model | contributorsSortField = field, contributorsSortDesc = True }, Cmd.none )
+                requestContributors False
+                    { model
+                        | contributorsPage = clampedPage
+                        , expandedContributorKey = Nothing
+                    }
 
         ToggleExpandContributor key ->
             if model.expandedContributorKey == Just key then
@@ -1375,7 +1529,7 @@ update msg model =
                 ( nextContributors, contributorsCmd ) =
                     case ( model.tab, model.contributors ) of
                         ( Contributors, ContributorsRestarting state ) ->
-                            stepRestarting state fetchContributors ContributorsRestarting ContributorsFailed
+                            stepRestarting state (fetchContributors model model.contributorsRequestSeq) ContributorsRestarting ContributorsFailed
 
                         _ ->
                             ( model.contributors, Cmd.none )
@@ -1383,6 +1537,34 @@ update msg model =
             ( { model | todo = nextTodo, insights = nextInsights, contributors = nextContributors }
             , Cmd.batch [ todoCmd, insightsCmd, contributorsCmd ]
             )
+
+
+requestContributors : Bool -> Model -> ( Model, Cmd Msg )
+requestContributors showFullLoader model =
+    let
+        nextSeq =
+            model.contributorsRequestSeq + 1
+
+        nextRemote =
+            if showFullLoader then
+                ContributorsLoading
+
+            else
+                case model.contributors of
+                    ContributorsLoaded _ ->
+                        model.contributors
+
+                    _ ->
+                        ContributorsLoading
+
+        nextModel =
+            { model
+                | contributors = nextRemote
+                , contributorsRefreshing = True
+                , contributorsRequestSeq = nextSeq
+            }
+    in
+    ( nextModel, fetchContributors nextModel nextSeq )
 
 
 
@@ -1449,14 +1631,86 @@ fetchInsights days =
         }
 
 
-fetchContributors : Cmd Msg
-fetchContributors =
+contributorSortQueryValue : ContributorSortField -> String
+contributorSortQueryValue field =
+    case field of
+        SortMergedPrs ->
+            "merged_prs"
+
+        SortActivity30d ->
+            "contributions_30d"
+
+        SortLastContribution ->
+            "last_contribution"
+
+        SortConfidence ->
+            "confidence"
+
+        SortTier ->
+            "tier"
+
+        SortDiscordName ->
+            "discord_name"
+
+        SortGithubLogin ->
+            "github_login"
+
+
+contributorLinkQueryValue : ContributorsLinkFilter -> String
+contributorLinkQueryValue linkFilter =
+    case linkFilter of
+        LinkAll ->
+            ""
+
+        LinkDiscordMapped ->
+            "discord_mapped"
+
+        LinkGithubOnly ->
+            "github_only"
+
+
+fetchContributors : Model -> Int -> Cmd Msg
+fetchContributors model reqSeq =
+    let
+        orderVal =
+            if model.contributorsSortDesc then
+                "desc"
+
+            else
+                "asc"
+
+        baseParams =
+            [ "page=" ++ String.fromInt (max 1 model.contributorsPage)
+            , "page_size=" ++ String.fromInt model.contributorsPageSize
+            , "sort=" ++ contributorSortQueryValue model.contributorsSortField
+            , "order=" ++ orderVal
+            ]
+
+        optionalParams =
+            [ ( "role", String.trim model.contributorsRoleFilter )
+            , ( "tier", String.trim model.contributorsTierFilter )
+            , ( "source", String.trim model.contributorsSourceFilter )
+            , ( "link", contributorLinkQueryValue model.contributorsLinkFilter )
+            , ( "q", String.trim model.contributorsFilter )
+            ]
+                |> List.filterMap
+                    (\( k, v ) ->
+                        if String.isEmpty v then
+                            Nothing
+
+                        else
+                            Just (k ++ "=" ++ encodeQueryKey v)
+                    )
+
+        url =
+            "/api/contributors?" ++ String.join "&" (baseParams ++ optionalParams)
+    in
     Http.request
         { method = "GET"
         , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
-        , url = "/api/contributors?limit=500"
+        , url = url
         , body = Http.emptyBody
-        , expect = expectApiJson GotContributors contributorsDecoder
+        , expect = expectApiJson (GotContributors reqSeq) contributorsDecoder
         , timeout = Just 25000
         , tracker = Nothing
         }
@@ -1471,6 +1725,8 @@ encodeQueryKey raw =
         |> String.replace "?" "%3F"
         |> String.replace "&" "%26"
         |> String.replace "#" "%23"
+        |> String.replace "+" "%2B"
+        |> String.replace "=" "%3D"
         |> String.replace " " "%20"
 
 
@@ -1810,6 +2066,24 @@ insightsMetricsDecoder =
         (Decode.field "top_channels" Decode.string)
 
 
+emptyRoleCounts : ContributorsRoleCounts
+emptyRoleCounts =
+    { contributor = 0
+    , ossChampion = 0
+    , agentBuilder = 0
+    , providerWizard = 0
+    }
+
+
+contributorsRoleCountsDecoder : Decoder ContributorsRoleCounts
+contributorsRoleCountsDecoder =
+    Decode.map4 ContributorsRoleCounts
+        (Decode.oneOf [ Decode.field "contributor" Decode.int, Decode.succeed 0 ])
+        (Decode.oneOf [ Decode.field "oss_champion" Decode.int, Decode.succeed 0 ])
+        (Decode.oneOf [ Decode.field "agent_builder" Decode.int, Decode.succeed 0 ])
+        (Decode.oneOf [ Decode.field "provider_wizard" Decode.int, Decode.succeed 0 ])
+
+
 contributorsDecoder : Decoder ContributorsPayload
 contributorsDecoder =
     Decode.succeed ContributorsPayload
@@ -1817,17 +2091,23 @@ contributorsDecoder =
         |> andMap (Decode.field "repository" Decode.string)
         |> andMap (Decode.field "detail" Decode.string)
         |> andMap (Decode.field "summary" contributorsSummaryDecoder)
+        |> andMap (Decode.oneOf [ Decode.field "total" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "page" Decode.int, Decode.succeed 1 ])
+        |> andMap (Decode.oneOf [ Decode.field "page_size" Decode.int, Decode.succeed defaultContributorsPageSize ])
+        |> andMap (Decode.oneOf [ Decode.field "total_pages" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "has_more" Decode.bool, Decode.succeed False ])
         |> andMap (Decode.field "contributors" (Decode.list contributorRowDecoder))
         |> andMap (Decode.field "candidates" (Decode.list contributorCandidateDecoder))
 
 
 contributorsSummaryDecoder : Decoder ContributorsSummary
 contributorsSummaryDecoder =
-    Decode.map4 ContributorsSummary
-        (Decode.field "total" Decode.int)
-        (Decode.field "mapped" Decode.int)
-        (Decode.field "active_30d" Decode.int)
-        (Decode.field "low_confidence_candidates" Decode.int)
+    Decode.succeed ContributorsSummary
+        |> andMap (Decode.field "total" Decode.int)
+        |> andMap (Decode.field "mapped" Decode.int)
+        |> andMap (Decode.field "active_30d" Decode.int)
+        |> andMap (Decode.field "low_confidence_candidates" Decode.int)
+        |> andMap (Decode.oneOf [ Decode.field "by_role" contributorsRoleCountsDecoder, Decode.succeed emptyRoleCounts ])
 
 
 contributorEvidenceDecoder : Decoder ContributorEvidence
@@ -4889,10 +5169,8 @@ viewContributorsLoaded model payload =
         needle =
             String.toLower (String.trim model.contributorsFilter)
 
-        filteredContributors =
+        visibleContributors =
             payload.contributors
-                |> List.filter (contributorMatchesFilters needle model.contributorsTierFilter model.contributorsSourceFilter model.contributorsLinkFilter)
-                |> sortContributors model.contributorsSortField model.contributorsSortDesc
 
         filteredCandidates =
             payload.candidates
@@ -4978,7 +5256,7 @@ viewContributorsLoaded model payload =
                             )
                         , onClick (SelectContributorsViewMode ViewAllContributors)
                         ]
-                        [ text ("Contributors (" ++ String.fromInt (List.length filteredContributors) ++ ")") ]
+                        [ text ("Contributors (" ++ String.fromInt payload.total ++ ")") ]
                     , button
                         [ type_ "button"
                         , class
@@ -5076,14 +5354,124 @@ viewContributorsLoaded model payload =
                         text ""
                     ]
                 ]
+            , if model.contributorsViewMode == ViewAllContributors then
+                viewContributorsRoleBar model payload
+
+              else
+                text ""
             , case model.contributorsViewMode of
                 ViewAllContributors ->
-                    viewContributorsTable model filteredContributors payload.available
+                    div []
+                        [ viewContributorsTable model visibleContributors payload.available
+                        , viewContributorsPagination model payload
+                        ]
 
                 ViewLowConfidenceCandidates ->
                     viewCandidatesTable model filteredCandidates payload.available
             ]
         ]
+
+
+viewContributorsRoleBar : Model -> ContributorsPayload -> Html Msg
+viewContributorsRoleBar model payload =
+    let
+        counts =
+            payload.summary.byRole
+
+        roleOption valueKey labelText countVal =
+            button
+                [ type_ "button"
+                , class
+                    (if model.contributorsRoleFilter == valueKey then
+                        "preset-btn active"
+
+                     else
+                        "preset-btn"
+                    )
+                , onClick (SelectContributorsRoleFilter valueKey)
+                ]
+                [ text labelText
+                , span [ class "role-filter-count mono" ] [ text (" " ++ String.fromInt countVal) ]
+                ]
+    in
+    div [ class "contributors-role-bar" ]
+        [ span [ class "contributors-role-label" ] [ text "Role" ]
+        , div [ class "preset-group" ]
+            [ roleOption "" "All" payload.summary.total
+            , roleOption "contributor" "Contributor" counts.contributor
+            , roleOption "oss_champion" "OSS Champion" counts.ossChampion
+            , roleOption "agent_builder" "Agent Builder" counts.agentBuilder
+            , roleOption "provider_wizard" "Provider Wizard" counts.providerWizard
+            ]
+        , if model.contributorsRefreshing then
+            span [ class "contributors-updating mono" ] [ text "Updating..." ]
+
+          else
+            text ""
+        ]
+
+
+viewContributorsPagination : Model -> ContributorsPayload -> Html Msg
+viewContributorsPagination model payload =
+    let
+        shouldShow =
+            payload.available && (payload.totalPages > 1 || (payload.page > 1 && payload.total > 0))
+
+        shownCount =
+            List.length payload.contributors
+
+        startIdx =
+            ((payload.page - 1) * payload.pageSize) + 1
+
+        endIdx =
+            min payload.total (startIdx + shownCount - 1)
+
+        summaryText =
+            if shownCount > 0 then
+                "Showing "
+                    ++ String.fromInt startIdx
+                    ++ "–"
+                    ++ String.fromInt endIdx
+                    ++ " of "
+                    ++ String.fromInt payload.total
+
+            else
+                "Showing 0 of " ++ String.fromInt payload.total
+
+        totalPagesDisplay =
+            max 1 payload.totalPages
+
+        canPrev =
+            payload.page > 1 && not model.contributorsRefreshing
+
+        canNext =
+            payload.hasMore && payload.page < payload.totalPages && not model.contributorsRefreshing
+    in
+    if not shouldShow then
+        text ""
+
+    else
+        div [ class "contributors-pagination" ]
+            [ div [ class "pagination-summary mono" ] [ text summaryText ]
+            , div [ class "pagination-controls" ]
+                [ button
+                    [ type_ "button"
+                    , class "btn btn-ghost btn-compact"
+                    , disabled (not canPrev)
+                    , onClick (SelectContributorsPage (max 1 (payload.page - 1)))
+                    ]
+                    [ text "Previous" ]
+                , span [ class "pagination-page mono" ]
+                    [ text ("Page " ++ String.fromInt payload.page ++ " of " ++ String.fromInt totalPagesDisplay) ]
+                , button
+                    [ type_ "button"
+                    , class "btn btn-ghost btn-compact"
+                    , disabled (not canNext)
+                    , onClick (SelectContributorsPage (payload.page + 1))
+                    ]
+                    [ text "Next" ]
+                ]
+            ]
 
 
 viewContributorsTable : Model -> List ContributorRow -> Bool -> Html Msg
@@ -5324,6 +5712,12 @@ viewContributorRowPair expandedKey prsByKey row =
                         , title (describeTierReason m)
                         ]
                         [ text m.activityTier ]
+                    , if List.isEmpty m.earnedRoles then
+                        text ""
+
+                      else
+                        div [ class "contributor-role-tags" ]
+                            (List.map viewEarnedRoleBadge m.earnedRoles)
                     ]
                 , td []
                     [ button
@@ -5366,7 +5760,7 @@ viewContributorDetails maybePrs row =
                 "None"
 
             else
-                String.join ", " m.earnedRoles
+                String.join ", " (List.map formatRoleLabel m.earnedRoles)
     in
     div [ class "evidence-drawer" ]
         [ div [ class "evidence-metrics-grid" ]
@@ -5836,52 +6230,38 @@ formatMappingSource src =
             src
 
 
+formatRoleLabel : String -> String
+formatRoleLabel roleKey =
+    case String.toLower (String.trim roleKey) of
+        "contributor" ->
+            "Contributor"
+
+        "oss_champion" ->
+            "OSS Champion"
+
+        "agent_builder" ->
+            "Agent Builder"
+
+        "provider_wizard" ->
+            "Provider Wizard"
+
+        other ->
+            String.replace "_" " " other
+
+
+viewEarnedRoleBadge : String -> Html Msg
+viewEarnedRoleBadge roleKey =
+    let
+        cleanKey =
+            String.toLower (String.trim roleKey)
+    in
+    span [ class ("role-badge role-" ++ cleanKey) ]
+        [ text (formatRoleLabel cleanKey) ]
+
+
 formatConfidencePct : Float -> String
 formatConfidencePct value =
     String.fromInt (round (clamp 0 1 value * 100)) ++ "%"
-
-
-contributorMatchesFilters : String -> String -> String -> ContributorsLinkFilter -> ContributorRow -> Bool
-contributorMatchesFilters needle tierFilter sourceFilter linkFilter row =
-    let
-        tierOk =
-            String.isEmpty tierFilter || row.metrics.activityTier == tierFilter
-
-        sourceOk =
-            String.isEmpty sourceFilter || row.mappingSource == sourceFilter
-
-        linkOk =
-            case linkFilter of
-                LinkAll ->
-                    True
-
-                LinkDiscordMapped ->
-                    row.discordUserId
-                        /= Nothing
-                        && (row.mappingSource == "verified_oauth"
-                                || row.mappingSource == "manual"
-                                || row.mappingSource == "inferred"
-                           )
-
-                LinkGithubOnly ->
-                    row.mappingSource == "github_only"
-
-        haystack =
-            String.toLower
-                (String.join " "
-                    [ row.discordDisplayName
-                    , row.discordUsername
-                    , Maybe.withDefault "" row.discordUserId
-                    , Maybe.withDefault "" row.githubLogin
-                    , row.mappingSource
-                    , row.metrics.activityTier
-                    ]
-                )
-
-        searchOk =
-            String.isEmpty needle || String.contains needle haystack
-    in
-    tierOk && sourceOk && linkOk && searchOk
 
 
 candidateMatchesSearch : String -> ContributorCandidate -> Bool
@@ -5903,78 +6283,6 @@ candidateMatchesSearch needle cand =
                     )
         in
         String.contains needle haystack
-
-
-tierRank : String -> Int
-tierRank tier =
-    case tier of
-        "core" ->
-            4
-
-        "active" ->
-            3
-
-        "new" ->
-            2
-
-        _ ->
-            1
-
-
-sortContributors : ContributorSortField -> Bool -> List ContributorRow -> List ContributorRow
-sortContributors field desc rows =
-    let
-        cmp a b =
-            let
-                base =
-                    case field of
-                        SortMergedPrs ->
-                            compare a.metrics.mergedPrs b.metrics.mergedPrs
-
-                        SortActivity30d ->
-                            compare
-                                (a.metrics.contributions30d + a.metrics.discordMessages30d)
-                                (b.metrics.contributions30d + b.metrics.discordMessages30d)
-
-                        SortLastContribution ->
-                            compare a.metrics.lastContributionAt b.metrics.lastContributionAt
-
-                        SortConfidence ->
-                            compare a.confidence b.confidence
-
-                        SortTier ->
-                            compare (tierRank a.metrics.activityTier) (tierRank b.metrics.activityTier)
-
-                        SortDiscordName ->
-                            compare
-                                (String.toLower (if String.isEmpty a.discordDisplayName then a.discordUsername else a.discordDisplayName))
-                                (String.toLower (if String.isEmpty b.discordDisplayName then b.discordUsername else b.discordDisplayName))
-
-                        SortGithubLogin ->
-                            compare
-                                (String.toLower (Maybe.withDefault "" a.githubLogin))
-                                (String.toLower (Maybe.withDefault "" b.githubLogin))
-            in
-            if desc then
-                case base of
-                    LT ->
-                        GT
-
-                    GT ->
-                        LT
-
-                    EQ ->
-                        compare a.contributorKey b.contributorKey
-
-            else
-                case base of
-                    EQ ->
-                        compare a.contributorKey b.contributorKey
-
-                    other ->
-                        other
-    in
-    List.sortWith cmp rows
 
 
 sortCandidates : Bool -> List ContributorCandidate -> List ContributorCandidate

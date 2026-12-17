@@ -373,27 +373,45 @@ class WorkerApiClient:
         tier: str = "",
         source: str = "",
         link: str = "",
+        role: str = "",
         q: str = "",
         sort: str = "merged_prs",
         order: str = "desc",
-        limit: int = 500,
+        limit: int | None = None,
+        offset: int | None = None,
+        page: int | None = None,
+        page_size: int | None = None,
     ) -> dict[str, Any]:
         repo = (repository or "").strip()
         if not _REPO_RE.fullmatch(repo):
             raise ValueError("Invalid repository")
+        eff_limit = (
+            int(page_size)
+            if page_size is not None
+            else (int(limit) if limit is not None else (50 if page is not None else 500))
+        )
         params = [
             f"repo={quote(repo, safe='')}",
             f"view={quote(view or 'all', safe='')}",
             f"sort={quote(sort or 'merged_prs', safe='')}",
             f"order={quote(order or 'desc', safe='')}",
-            f"limit={int(limit)}",
+            f"limit={eff_limit}",
         ]
+        if page is not None:
+            params.append(f"page={int(page)}")
+            params.append(f"page_size={eff_limit}")
+        elif offset is not None:
+            params.append(f"offset={max(0, int(offset))}")
+        elif page_size is not None:
+            params.append(f"page_size={int(page_size)}")
         if tier:
             params.append(f"tier={quote(tier, safe='')}")
         if source:
             params.append(f"source={quote(source, safe='')}")
         if link:
             params.append(f"link={quote(link, safe='')}")
+        if role:
+            params.append(f"role={quote(role, safe='')}")
         if q:
             params.append(f"q={quote(q, safe='')}")
         payload = self._request_json("GET", f"/internal/contributors?{'&'.join(params)}")
