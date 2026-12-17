@@ -1220,6 +1220,157 @@ class DashboardServerApiTests(unittest.TestCase):
         self.assertEqual(w_resp.json()["total"], 4)
         self.assertEqual([p["pr_number"] for p in w_resp.json()["prs"]], [804, 803])
 
+    def test_contributor_card_png_endpoint_auth_validation_sqlite_and_worker(self) -> None:
+        import struct
+        from urllib.parse import urlsplit
+        from aria.core.internal_api import dispatch_internal_request
+        from aria.core.store import Store
+
+        db_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(db_dir.cleanup)
+        db_path = Path(db_dir.name) / "contributor_card_api.db"
+        store = Store(str(db_path))
+        store.upsert_contributor_identity(
+            discord_user_id="1038142549266808931",
+            discord_username="card_dc",
+            discord_display_name="Card User",
+            github_login="card-hero",
+            github_id=77001,
+            mapping_source="verified_oauth",
+            confidence=1.0,
+        )
+        store.record_grant(
+            "1038142549266808931",
+            "oss_champion",
+            "OSS Champion",
+            "2026-03-01T00:00:00+00:00",
+        )
+        for i in range(1, 4):
+            store.upsert_contributor_pr(
+                repository="BerriAI/litellm",
+                pr_number=900 + i,
+                contributor_key="gh:77001",
+                role="author",
+                title=f"Card PR #{i}",
+                state="merged",
+                created_at=f"2026-03-0{i}T00:00:00+00:00",
+                merged_at=f"2026-03-0{i}T08:00:00+00:00",
+            )
+        store.close()
+
+        basic = {"Authorization": "Basic " + base64.b64encode(b":test-pass").decode("ascii")}
+
+        # 503 when password not configured
+        unconfigured = create_app(
+            env={"DASHBOARD_DB_PATH": str(db_path)},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            card_avatar_fetcher=lambda _login: None,
+            card_background_fetcher=lambda _m, _s: None,
+        )
+        self.assertEqual(TestClient(unconfigured).get("/api/contributors/card.png").status_code, 503)
+
+        # SQLite mode
+        sqlite_app = create_app(
+            env={"DASHBOARD_PASSWORD": "test-pass", "DASHBOARD_DB_PATH": str(db_path)},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            card_avatar_fetcher=lambda _login: None,
+            card_background_fetcher=lambda _m, _s: None,
+        )
+        client = TestClient(sqlite_app)
+
+        # Auth required
+        unauth = client.get("/api/contributors/card.png?month=2026-03&n=8", headers={"X-Requested-With": "ElmDashboard"})
+        self.assertEqual(unauth.status_code, 401)
+
+        # Validation errors -> 400
+        self.assertEqual(client.get("/api/contributors/card.png?month=2026-99", headers=basic).status_code, 400)
+        self.assertEqual(client.get("/api/contributors/card.png?month=2026-03&n=99", headers=basic).status_code, 400)
+        self.assertEqual(client.get("/api/contributors/card.png?month=2026-03&size=banner", headers=basic).status_code, 400)
+
+        # Valid portrait PNG
+        resp = client.get("/api/contributors/card.png?month=2026-03&n=8", headers=basic)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers["content-type"], "image/png")
+        self.assertIn("inline;", resp.headers["content-disposition"])
+        self.assertIn("litellm-top-contributors-2026-03.png", resp.headers["content-disposition"])
+        self.assertEqual(resp.headers["cache-control"], "no-store")
+        self.assertTrue(resp.content.startswith(b"\x89PNG\r\n\x1a\n"))
+        w, h = struct.unpack(">II", resp.content[16:24])
+        self.assertEqual((w, h), (1080, 1350))
+
+        # Valid story PNG with download=1
+        story_resp = client.get("/api/contributors/card.png?month=2026-03&n=8&size=story&download=1", headers=basic)
+        self.assertEqual(story_resp.status_code, 200)
+        self.assertIn("attachment;", story_resp.headers["content-disposition"])
+        self.assertIn("litellm-top-contributors-2026-03-story.png", story_resp.headers["content-disposition"])
+        sw, sh = struct.unpack(">II", story_resp.content[16:24])
+        self.assertEqual((sw, sh), (1080, 1920))
+
+        # Worker API proxy mode
+        worker_store = Store(str(db_path))
+        self.addCleanup(worker_store.close)
+        worker_token = "internal-secret-token"
+
+        class _FakeResp:
+            def __init__(self, status: int, data: bytes) -> None:
+                self.status = status
+                self._data = data
+            def read(self, _n: int = -1) -> bytes:
+                return self._data
+            def __enter__(self):
+                return self
+            def __exit__(self, *_a):
+                return False
+
+        def fake_opener(req, timeout=8.0):
+            parts = urlsplit(req.full_url)
+            target = parts.path + (f"?{parts.query}" if parts.query else "")
+            status, payload = dispatch_internal_request(
+                worker_store,
+                "BerriAI/litellm",
+                worker_token,
+                method=req.get_method(),
+                target=target,
+                authorization=req.get_header("Authorization"),
+            )
+            return _FakeResp(status, json.dumps(payload).encode("utf-8"))
+
+        worker = WorkerApiClient(WorkerApiSettings("http://lol-worker:10000", worker_token), opener=fake_opener)
+        worker_app = create_app(
+            env={"DASHBOARD_PASSWORD": "test-pass"},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            worker_client_factory=lambda: worker,
+            card_avatar_fetcher=lambda _login: None,
+            card_background_fetcher=lambda _m, _s: None,
+        )
+        w_resp = TestClient(worker_app).get("/api/contributors/card.png?month=2026-03&n=8", headers=basic)
+        self.assertEqual(w_resp.status_code, 200)
+        self.assertEqual(w_resp.headers["content-type"], "image/png")
+        ww, wh = struct.unpack(">II", w_resp.content[16:24])
+        self.assertEqual((ww, wh), (1080, 1350))
+
+        # Worker restarting -> 503 JSON
+        from urllib.error import URLError
+
+        def down_opener(_req, timeout=8.0):
+            raise URLError("Connection refused")
+
+        down_worker = WorkerApiClient(WorkerApiSettings("http://lol-worker:10000", worker_token), opener=down_opener)
+        down_app = create_app(
+            env={"DASHBOARD_PASSWORD": "test-pass"},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            worker_client_factory=lambda: down_worker,
+            card_avatar_fetcher=lambda _login: None,
+            card_background_fetcher=lambda _m, _s: None,
+        )
+        down_resp = TestClient(down_app).get("/api/contributors/card.png?month=2026-03&n=8", headers=basic)
+        self.assertEqual(down_resp.status_code, 503)
+        self.assertEqual(down_resp.json(), {"status": "worker_restarting", "retry_after": 10})
+
 
 if __name__ == "__main__":
     unittest.main()
