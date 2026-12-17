@@ -6,6 +6,7 @@ roles keep working when the package is not installed.
 
 import contextvars
 import json
+import logging
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -864,6 +865,30 @@ def responses_litellm(
     return parse_responses_output(response)
 
 
+_DEFAULT_DECISION_ACTION_ENUM = frozenset({"reply", "flag_maintainer", "silent"})
+
+
+def _decision_action_enum_values(tools: list[dict], decision_tool_name: str) -> frozenset[str]:
+    """Return valid ``action`` enum values declared on ``decision_tool_name``."""
+    found_tool = False
+    values: set[str] = set()
+    for tool in tools or ():
+        if not isinstance(tool, dict) or tool.get("name") != decision_tool_name:
+            continue
+        found_tool = True
+        params = tool.get("parameters")
+        props = params.get("properties") if isinstance(params, dict) else None
+        action_prop = props.get("action") if isinstance(props, dict) else None
+        raw_enum = action_prop.get("enum") if isinstance(action_prop, dict) else None
+        if isinstance(raw_enum, (list, tuple)):
+            for item in raw_enum:
+                if isinstance(item, str) and item.strip():
+                    values.add(item.strip())
+    if found_tool:
+        return frozenset(values)
+    return _DEFAULT_DECISION_ACTION_ENUM
+
+
 def run_responses_pipeline(
     model: str,
     *,
@@ -890,11 +915,22 @@ def run_responses_pipeline(
        the final structured decision via ``decision_tool_name``.
     3. Return ``(parsed_decision_dict, raw_text, response_id, decision_call_id)``.
     """
+    from aria.core.routing import is_always_thinking_model
+
     caller = responses_fn or responses_litellm
     handlers = lookup_handlers or {}
-    initial_tool_choice: str | dict = (
-        "required" if handlers else {"type": "function", "name": decision_tool_name}
-    )
+    always_thinking = is_always_thinking_model(model)
+    action_enum_values = _decision_action_enum_values(tools, decision_tool_name)
+    decision_only_tools = [
+        t for t in (tools or ()) if isinstance(t, dict) and t.get("name") == decision_tool_name
+    ] or list(tools or ())
+
+    if always_thinking:
+        initial_tool_choice: str | dict = "auto"
+    else:
+        initial_tool_choice = (
+            "required" if handlers else {"type": "function", "name": decision_tool_name}
+        )
     stateless_history: list[dict] = [{"role": "user", "content": user_input}]
     used_previous_response_id = False
 
@@ -957,9 +993,33 @@ def run_responses_pipeline(
         for tc in res.tool_calls:
             if tc.name == decision_tool_name:
                 return True, tc.parsed_arguments, tc.arguments, res.id, tc.call_id
+        for tc in res.tool_calls:
+            if tc.name not in handlers and tc.name in action_enum_values:
+                args = dict(tc.parsed_arguments) if isinstance(tc.parsed_arguments, dict) else {}
+                reply_val = args.get("reply")
+                if reply_val is None:
+                    reply_val = res.text.strip() if tc.name == "reply" and (res.text or "").strip() else ""
+                default_conf = 0.8 if tc.name == "reply" and str(reply_val).strip() else 0.0
+                coerced: dict = {
+                    "action": tc.name,
+                    "confidence": args.get("confidence", default_conf),
+                    "reply": reply_val,
+                    "citations": args.get("citations", []),
+                }
+                for key, value in args.items():
+                    if key not in coerced:
+                        coerced[key] = value
+                logging.warning(
+                    "Coercing action-named tool call %r to %s(action=%r)",
+                    tc.name,
+                    decision_tool_name,
+                    tc.name,
+                )
+                return True, coerced, tc.arguments or json.dumps(coerced, ensure_ascii=False), res.id, tc.call_id
         return False, _extract_json_dict(res.text), res.text, res.id, None
 
     retried_stateless = False
+    retried_decision_nudge = False
     rounds = 0
     while True:
         found_decision, parsed_dec, raw_dec, resp_id, call_id = _extract_decision(result)
@@ -970,11 +1030,12 @@ def run_responses_pipeline(
                 if used_previous_response_id and not retried_stateless:
                     retried_stateless = True
                     used_previous_response_id = False
-                    retry_choice: str | dict = (
-                        {"type": "function", "name": decision_tool_name}
-                        if rounds >= max(0, int(max_lookup_rounds))
-                        else initial_tool_choice
-                    )
+                    if always_thinking:
+                        retry_choice: str | dict = "auto"
+                    elif rounds >= max(0, int(max_lookup_rounds)):
+                        retry_choice = {"type": "function", "name": decision_tool_name}
+                    else:
+                        retry_choice = initial_tool_choice
                     result = caller(
                         model,
                         list(stateless_history),
@@ -989,6 +1050,52 @@ def run_responses_pipeline(
                     )
                     continue
                 raise RuntimeError("responses_pipeline_lost_context: model reported missing user message")
+            if (
+                not found_decision
+                and parsed_dec is None
+                and not retried_decision_nudge
+                and (rounds > 0 or not (raw_dec or "").strip())
+            ):
+                retried_decision_nudge = True
+                used_previous_response_id = False
+                if (result.text or "").strip():
+                    stateless_history.append({"role": "assistant", "content": result.text})
+                for idx, tc in enumerate(result.tool_calls):
+                    nudge_call_id = tc.call_id or f"call_nudge_{rounds}_{idx}"
+                    stateless_history.append({
+                        "type": "function_call",
+                        "call_id": nudge_call_id,
+                        "name": tc.name,
+                        "arguments": tc.arguments or "{}",
+                    })
+                    stateless_history.append({
+                        "type": "function_call_output",
+                        "call_id": nudge_call_id,
+                        "output": json.dumps(
+                            {"message": f"call {decision_tool_name} now"},
+                            ensure_ascii=False,
+                        ),
+                    })
+                stateless_history.append({
+                    "role": "user",
+                    "content": f"Call {decision_tool_name} now with your final structured decision.",
+                })
+                nudge_choice: str | dict = (
+                    "auto" if always_thinking else {"type": "function", "name": decision_tool_name}
+                )
+                result = caller(
+                    model,
+                    list(stateless_history),
+                    instructions=instructions,
+                    tools=decision_only_tools,
+                    tool_choice=nudge_choice,
+                    previous_response_id=None,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                    timeout=timeout,
+                    metadata=metadata,
+                )
+                continue
             return parsed_dec, raw_dec, resp_id, call_id
 
         rounds += 1
@@ -1020,11 +1127,14 @@ def run_responses_pipeline(
                 "output": out_str,
             })
 
-        next_choice: str | dict = (
-            {"type": "function", "name": decision_tool_name}
-            if rounds >= max_lookup_rounds
-            else "required"
-        )
+        is_final_turn = rounds >= max_lookup_rounds
+        if always_thinking:
+            next_choice: str | dict = "auto"
+        elif is_final_turn:
+            next_choice = {"type": "function", "name": decision_tool_name}
+        else:
+            next_choice = "required"
+        next_tools = decision_only_tools if (always_thinking and is_final_turn) else tools
         # Always send full stateless history (user prompt + prior tool calls + tool outputs)
         # on follow-up turns so non-OpenAI providers (e.g. Anthropic via LiteLLM) never lose
         # the original user question when chaining after a tool call.
@@ -1033,7 +1143,7 @@ def run_responses_pipeline(
             model,
             list(stateless_history),
             instructions=instructions,
-            tools=tools,
+            tools=next_tools,
             tool_choice=next_choice,
             previous_response_id=None,
             temperature=temperature,

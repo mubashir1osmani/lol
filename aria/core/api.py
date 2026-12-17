@@ -158,8 +158,7 @@ def _graphql_query_allowed(request: Request) -> bool:
         return False
     if re.search(r"\bmutation\b", folded, re.I):
         return _allowed_project_v2_mutation(folded)
-    lowered = folded.lower()
-    return lowered.startswith(("query ", "{"))
+    return re.match(r"^(?:query(?:\s|\(|\{)|\{)", folded, re.I) is not None
 
 
 def _github_request_allowed(method: str, path: str) -> bool:
