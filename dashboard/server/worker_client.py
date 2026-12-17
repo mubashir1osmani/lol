@@ -364,3 +364,36 @@ class WorkerApiClient:
         if not isinstance(payload.get("daily"), list) or not isinstance(payload.get("totals"), Mapping):
             raise WorkerApiError("Worker API returned a malformed insights payload.")
         return payload
+
+    def fetch_contributors(
+        self,
+        repository: str,
+        *,
+        view: str = "all",
+        tier: str = "",
+        source: str = "",
+        q: str = "",
+        sort: str = "merged_prs",
+        order: str = "desc",
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        repo = (repository or "").strip()
+        if not _REPO_RE.fullmatch(repo):
+            raise ValueError("Invalid repository")
+        params = [
+            f"repo={quote(repo, safe='')}",
+            f"view={quote(view or 'all', safe='')}",
+            f"sort={quote(sort or 'merged_prs', safe='')}",
+            f"order={quote(order or 'desc', safe='')}",
+            f"limit={int(limit)}",
+        ]
+        if tier:
+            params.append(f"tier={quote(tier, safe='')}")
+        if source:
+            params.append(f"source={quote(source, safe='')}")
+        if q:
+            params.append(f"q={quote(q, safe='')}")
+        payload = self._request_json("GET", f"/internal/contributors?{'&'.join(params)}")
+        if not isinstance(payload.get("contributors"), list) or not isinstance(payload.get("summary"), Mapping):
+            raise WorkerApiError("Worker API returned a malformed contributors payload.")
+        return payload

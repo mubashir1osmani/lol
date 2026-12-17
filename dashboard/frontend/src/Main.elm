@@ -1,8 +1,8 @@
 module Main exposing (main)
 
 import Browser
-import Html exposing (Html, a, button, div, form, h1, h2, h3, header, img, input, label, main_, p, section, span, table, tbody, td, text, th, thead, tr)
-import Html.Attributes exposing (attribute, class, disabled, for, href, id, placeholder, rel, target, type_, value)
+import Html exposing (Html, a, button, div, form, h1, h2, h3, header, img, input, label, main_, option, p, section, select, span, table, tbody, td, text, th, thead, tr)
+import Html.Attributes exposing (attribute, class, colspan, disabled, for, href, id, placeholder, rel, selected, target, type_, value)
 import Html.Events exposing (onClick, onInput, onMouseEnter, onMouseLeave, onSubmit)
 import Http
 import Json.Decode as Decode exposing (Decoder)
@@ -273,10 +273,118 @@ type InsightsChart
     | ChartActive
 
 
+type alias ContributorEvidence =
+    { signal : String
+    , score : Float
+    , depth : Int
+    , path : List String
+    , url : String
+    , snippet : String
+    , modifiers : List String
+    }
+
+
+type alias ContributorMetrics =
+    { mergedPrs : Int
+    , openPrs : Int
+    , closedUnmergedPrs : Int
+    , issuesOpened : Int
+    , reviewsComments : Int
+    , firstContributionAt : String
+    , lastContributionAt : String
+    , contributions30d : Int
+    , contributions90d : Int
+    , discordMessages30d : Int
+    , discordMessages90d : Int
+    , discordActiveDays30d : Int
+    , discordActiveDays90d : Int
+    , ariaReviewedPrs : Int
+    , coauthoredPrs : Int
+    , mergeRate : Float
+    , earnedRoles : List String
+    , activityTier : String
+    , refreshedAt : String
+    }
+
+
+type alias ContributorRow =
+    { contributorKey : String
+    , discordUserId : Maybe String
+    , discordUsername : String
+    , discordDisplayName : String
+    , githubLogin : Maybe String
+    , githubId : Maybe Int
+    , githubUrl : String
+    , mappingSource : String
+    , confidence : Float
+    , evidence : List ContributorEvidence
+    , firstSeen : String
+    , lastSeen : String
+    , updatedAt : String
+    , metrics : ContributorMetrics
+    }
+
+
+type alias ContributorCandidate =
+    { discordUserId : String
+    , discordUsername : String
+    , discordDisplayName : String
+    , githubLogin : String
+    , githubId : Maybe Int
+    , githubUrl : String
+    , score : Float
+    , status : String
+    , evidence : List ContributorEvidence
+    , updatedAt : String
+    }
+
+
+type alias ContributorsSummary =
+    { total : Int
+    , mapped : Int
+    , active30d : Int
+    , lowConfidenceCandidates : Int
+    }
+
+
+type alias ContributorsPayload =
+    { available : Bool
+    , repository : String
+    , detail : String
+    , summary : ContributorsSummary
+    , contributors : List ContributorRow
+    , candidates : List ContributorCandidate
+    }
+
+
+type ContributorsRemote
+    = ContributorsIdle
+    | ContributorsLoading
+    | ContributorsRestarting RestartingState
+    | ContributorsLoaded ContributorsPayload
+    | ContributorsFailed String
+
+
+type ContributorsViewMode
+    = ViewAllContributors
+    | ViewLowConfidenceCandidates
+
+
+type ContributorSortField
+    = SortMergedPrs
+    | SortActivity30d
+    | SortLastContribution
+    | SortConfidence
+    | SortTier
+    | SortDiscordName
+    | SortGithubLogin
+
+
 type DashboardTab
     = Reviews
     | Todo
     | Insights
+    | Contributors
 
 
 type alias Model =
@@ -300,6 +408,14 @@ type alias Model =
     , insights : InsightsRemote
     , insightsDays : Int
     , insightsHover : Maybe ( InsightsChart, Int )
+    , contributors : ContributorsRemote
+    , contributorsFilter : String
+    , contributorsTierFilter : String
+    , contributorsSourceFilter : String
+    , contributorsViewMode : ContributorsViewMode
+    , contributorsSortField : ContributorSortField
+    , contributorsSortDesc : Bool
+    , expandedContributorKey : Maybe String
     }
 
 
@@ -329,6 +445,13 @@ type Msg
     | SelectInsightsDays Int
     | HoverInsights InsightsChart Int
     | ClearHoverInsights
+    | GotContributors (Result ApiError ContributorsPayload)
+    | ContributorsFilterChanged String
+    | ContributorsTierFilterChanged String
+    | ContributorsSourceFilterChanged String
+    | SelectContributorsViewMode ContributorsViewMode
+    | SortContributorsBy ContributorSortField
+    | ToggleExpandContributor String
     | RestartingTick
 
 
@@ -442,14 +565,32 @@ subscriptions model =
     else
         let
             needsTick =
-                case ( model.tab, model.todo, model.insights ) of
-                    ( Todo, TodoRestarting _, _ ) ->
-                        True
+                case model.tab of
+                    Todo ->
+                        case model.todo of
+                            TodoRestarting _ ->
+                                True
 
-                    ( Insights, _, InsightsRestarting _ ) ->
-                        True
+                            _ ->
+                                False
 
-                    _ ->
+                    Insights ->
+                        case model.insights of
+                            InsightsRestarting _ ->
+                                True
+
+                            _ ->
+                                False
+
+                    Contributors ->
+                        case model.contributors of
+                            ContributorsRestarting _ ->
+                                True
+
+                            _ ->
+                                False
+
+                    Reviews ->
                         False
         in
         if needsTick then
@@ -497,6 +638,14 @@ init flags =
             , insights = InsightsIdle
             , insightsDays = 30
             , insightsHover = Nothing
+            , contributors = ContributorsIdle
+            , contributorsFilter = ""
+            , contributorsTierFilter = ""
+            , contributorsSourceFilter = ""
+            , contributorsViewMode = ViewAllContributors
+            , contributorsSortField = SortMergedPrs
+            , contributorsSortDesc = True
+            , expandedContributorKey = Nothing
             }
     in
     ( initialModel, fetchDashboard mtdStart today )
@@ -616,6 +765,8 @@ update msg model =
                 , todo = TodoIdle
                 , insights = InsightsIdle
                 , insightsHover = Nothing
+                , contributors = ContributorsIdle
+                , expandedContributorKey = Nothing
                 , passwordInput = ""
                 , loginError = Nothing
               }
@@ -705,6 +856,24 @@ update msg model =
                     , fetchDashboard model.startInput model.endInput
                     )
 
+                Contributors ->
+                    case model.contributors of
+                        ContributorsRestarting state ->
+                            if state.requestInFlight then
+                                ( model, Cmd.none )
+
+                            else
+                                ( { model
+                                    | contributors = ContributorsRestarting { state | requestInFlight = True, countdownSeconds = 0 }
+                                  }
+                                , fetchContributors
+                                )
+
+                        _ ->
+                            ( { model | contributors = ContributorsLoading }
+                            , fetchContributors
+                            )
+
         HoverDay idx ->
             ( { model | hoveredDayIndex = Just idx }, Cmd.none )
 
@@ -768,6 +937,33 @@ update msg model =
 
                         _ ->
                             ( { model | tab = Insights }, Cmd.none )
+
+                Contributors ->
+                    case model.contributors of
+                        ContributorsIdle ->
+                            ( { model | tab = Contributors, contributors = ContributorsLoading }
+                            , fetchContributors
+                            )
+
+                        ContributorsFailed _ ->
+                            ( { model | tab = Contributors, contributors = ContributorsLoading }
+                            , fetchContributors
+                            )
+
+                        ContributorsRestarting state ->
+                            if state.requestInFlight then
+                                ( { model | tab = Contributors }, Cmd.none )
+
+                            else
+                                ( { model
+                                    | tab = Contributors
+                                    , contributors = ContributorsRestarting { state | requestInFlight = True, countdownSeconds = 0 }
+                                  }
+                                , fetchContributors
+                                )
+
+                        _ ->
+                            ( { model | tab = Contributors }, Cmd.none )
 
         GotTodo (Ok payload) ->
             ( { model | authState = Authenticated, todo = TodoLoaded payload, claimBusy = Nothing }, Cmd.none )
@@ -905,6 +1101,82 @@ update msg model =
         ClearHoverInsights ->
             ( { model | insightsHover = Nothing }, Cmd.none )
 
+        GotContributors (Ok payload) ->
+            ( { model
+                | authState = Authenticated
+                , contributors = ContributorsLoaded payload
+              }
+            , Cmd.none
+            )
+
+        GotContributors (Err Unauthorized) ->
+            ( { model
+                | authState = Unauthenticated
+                , contributors = ContributorsIdle
+                , loginSubmitting = False
+              }
+            , Cmd.none
+            )
+
+        GotContributors (Err (WorkerRestarting retryAfter)) ->
+            let
+                existing =
+                    case model.contributors of
+                        ContributorsRestarting state ->
+                            Just state
+
+                        _ ->
+                            Nothing
+            in
+            ( { model
+                | authState = Authenticated
+                , contributors = nextRestartingAfterResponse existing retryAfter ContributorsRestarting ContributorsFailed
+              }
+            , Cmd.none
+            )
+
+        GotContributors (Err (ServerMessage _ detail)) ->
+            ( { model
+                | authState = Authenticated
+                , contributors = ContributorsFailed detail
+              }
+            , Cmd.none
+            )
+
+        GotContributors (Err (NetworkProblem detail)) ->
+            ( { model
+                | authState = Authenticated
+                , contributors = ContributorsFailed detail
+              }
+            , Cmd.none
+            )
+
+        ContributorsFilterChanged val ->
+            ( { model | contributorsFilter = val }, Cmd.none )
+
+        ContributorsTierFilterChanged val ->
+            ( { model | contributorsTierFilter = val }, Cmd.none )
+
+        ContributorsSourceFilterChanged val ->
+            ( { model | contributorsSourceFilter = val }, Cmd.none )
+
+        SelectContributorsViewMode mode ->
+            ( { model | contributorsViewMode = mode, expandedContributorKey = Nothing }, Cmd.none )
+
+        SortContributorsBy field ->
+            if model.contributorsSortField == field then
+                ( { model | contributorsSortDesc = not model.contributorsSortDesc }, Cmd.none )
+
+            else
+                ( { model | contributorsSortField = field, contributorsSortDesc = True }, Cmd.none )
+
+        ToggleExpandContributor key ->
+            if model.expandedContributorKey == Just key then
+                ( { model | expandedContributorKey = Nothing }, Cmd.none )
+
+            else
+                ( { model | expandedContributorKey = Just key }, Cmd.none )
+
         RestartingTick ->
             let
                 ( nextTodo, todoCmd ) =
@@ -922,9 +1194,17 @@ update msg model =
 
                         _ ->
                             ( model.insights, Cmd.none )
+
+                ( nextContributors, contributorsCmd ) =
+                    case ( model.tab, model.contributors ) of
+                        ( Contributors, ContributorsRestarting state ) ->
+                            stepRestarting state fetchContributors ContributorsRestarting ContributorsFailed
+
+                        _ ->
+                            ( model.contributors, Cmd.none )
             in
-            ( { model | todo = nextTodo, insights = nextInsights }
-            , Cmd.batch [ todoCmd, insightsCmd ]
+            ( { model | todo = nextTodo, insights = nextInsights, contributors = nextContributors }
+            , Cmd.batch [ todoCmd, insightsCmd, contributorsCmd ]
             )
 
 
@@ -987,6 +1267,19 @@ fetchInsights days =
         , url = "/api/insights?days=" ++ String.fromInt days
         , body = Http.emptyBody
         , expect = expectApiJson GotInsights insightsDecoder
+        , timeout = Just 25000
+        , tracker = Nothing
+        }
+
+
+fetchContributors : Cmd Msg
+fetchContributors =
+    Http.request
+        { method = "GET"
+        , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
+        , url = "/api/contributors?limit=500"
+        , body = Http.emptyBody
+        , expect = expectApiJson GotContributors contributorsDecoder
         , timeout = Just 25000
         , tracker = Nothing
         }
@@ -1287,6 +1580,96 @@ insightsMetricsDecoder =
         (Decode.field "top_channels" Decode.string)
 
 
+contributorsDecoder : Decoder ContributorsPayload
+contributorsDecoder =
+    Decode.succeed ContributorsPayload
+        |> andMap (Decode.field "available" Decode.bool)
+        |> andMap (Decode.field "repository" Decode.string)
+        |> andMap (Decode.field "detail" Decode.string)
+        |> andMap (Decode.field "summary" contributorsSummaryDecoder)
+        |> andMap (Decode.field "contributors" (Decode.list contributorRowDecoder))
+        |> andMap (Decode.field "candidates" (Decode.list contributorCandidateDecoder))
+
+
+contributorsSummaryDecoder : Decoder ContributorsSummary
+contributorsSummaryDecoder =
+    Decode.map4 ContributorsSummary
+        (Decode.field "total" Decode.int)
+        (Decode.field "mapped" Decode.int)
+        (Decode.field "active_30d" Decode.int)
+        (Decode.field "low_confidence_candidates" Decode.int)
+
+
+contributorEvidenceDecoder : Decoder ContributorEvidence
+contributorEvidenceDecoder =
+    Decode.succeed ContributorEvidence
+        |> andMap (Decode.field "signal" Decode.string)
+        |> andMap (Decode.field "score" Decode.float)
+        |> andMap (Decode.field "depth" Decode.int)
+        |> andMap (Decode.field "path" (Decode.list Decode.string))
+        |> andMap (Decode.field "url" Decode.string)
+        |> andMap (Decode.field "snippet" Decode.string)
+        |> andMap (Decode.field "modifiers" (Decode.list Decode.string))
+
+
+contributorMetricsDecoder : Decoder ContributorMetrics
+contributorMetricsDecoder =
+    Decode.succeed ContributorMetrics
+        |> andMap (Decode.field "merged_prs" Decode.int)
+        |> andMap (Decode.field "open_prs" Decode.int)
+        |> andMap (Decode.field "closed_unmerged_prs" Decode.int)
+        |> andMap (Decode.field "issues_opened" Decode.int)
+        |> andMap (Decode.field "reviews_comments" Decode.int)
+        |> andMap (Decode.field "first_contribution_at" Decode.string)
+        |> andMap (Decode.field "last_contribution_at" Decode.string)
+        |> andMap (Decode.field "contributions_30d" Decode.int)
+        |> andMap (Decode.field "contributions_90d" Decode.int)
+        |> andMap (Decode.field "discord_messages_30d" Decode.int)
+        |> andMap (Decode.field "discord_messages_90d" Decode.int)
+        |> andMap (Decode.field "discord_active_days_30d" Decode.int)
+        |> andMap (Decode.field "discord_active_days_90d" Decode.int)
+        |> andMap (Decode.field "aria_reviewed_prs" Decode.int)
+        |> andMap (Decode.field "coauthored_prs" Decode.int)
+        |> andMap (Decode.field "merge_rate" Decode.float)
+        |> andMap (Decode.field "earned_roles" (Decode.list Decode.string))
+        |> andMap (Decode.field "activity_tier" Decode.string)
+        |> andMap (Decode.field "refreshed_at" Decode.string)
+
+
+contributorRowDecoder : Decoder ContributorRow
+contributorRowDecoder =
+    Decode.succeed ContributorRow
+        |> andMap (Decode.field "contributor_key" Decode.string)
+        |> andMap (Decode.field "discord_user_id" (Decode.nullable Decode.string))
+        |> andMap (Decode.field "discord_username" Decode.string)
+        |> andMap (Decode.field "discord_display_name" Decode.string)
+        |> andMap (Decode.field "github_login" (Decode.nullable Decode.string))
+        |> andMap (Decode.field "github_id" (Decode.nullable Decode.int))
+        |> andMap (Decode.field "github_url" Decode.string)
+        |> andMap (Decode.field "mapping_source" Decode.string)
+        |> andMap (Decode.field "confidence" Decode.float)
+        |> andMap (Decode.field "evidence" (Decode.list contributorEvidenceDecoder))
+        |> andMap (Decode.field "first_seen" Decode.string)
+        |> andMap (Decode.field "last_seen" Decode.string)
+        |> andMap (Decode.field "updated_at" Decode.string)
+        |> andMap (Decode.field "metrics" contributorMetricsDecoder)
+
+
+contributorCandidateDecoder : Decoder ContributorCandidate
+contributorCandidateDecoder =
+    Decode.succeed ContributorCandidate
+        |> andMap (Decode.field "discord_user_id" Decode.string)
+        |> andMap (Decode.field "discord_username" Decode.string)
+        |> andMap (Decode.field "discord_display_name" Decode.string)
+        |> andMap (Decode.field "github_login" Decode.string)
+        |> andMap (Decode.field "github_id" (Decode.nullable Decode.int))
+        |> andMap (Decode.field "github_url" Decode.string)
+        |> andMap (Decode.field "score" Decode.float)
+        |> andMap (Decode.field "status" Decode.string)
+        |> andMap (Decode.field "evidence" (Decode.list contributorEvidenceDecoder))
+        |> andMap (Decode.field "updated_at" Decode.string)
+
+
 insightsTotalsDecoder : Decoder InsightsTotals
 insightsTotalsDecoder =
     Decode.succeed InsightsTotals
@@ -1450,6 +1833,9 @@ viewDashboardShell model =
 
                 Insights ->
                     viewInsights model
+
+                Contributors ->
+                    viewContributors model
             ]
         ]
 
@@ -1484,6 +1870,9 @@ viewTopbar model =
                         , insightsRangeButton model.insightsDays 30 "30d"
                         , insightsRangeButton model.insightsDays 90 "90d"
                         ]
+
+                Contributors ->
+                    text ""
             , case model.tab of
                 Reviews ->
                     dateRangeForm model
@@ -1492,6 +1881,9 @@ viewTopbar model =
                     text ""
 
                 Insights ->
+                    text ""
+
+                Contributors ->
                     text ""
             , button [ class "btn btn-ghost", type_ "button", onClick RefreshNow ] [ text "Refresh" ]
             , button [ class "btn btn-ghost", type_ "button", onClick ClickLogout ] [ text "Sign out" ]
@@ -1543,6 +1935,7 @@ viewTabs active =
         [ tabButton active Reviews "Reviews"
         , tabButton active Todo "Todo"
         , tabButton active Insights "Insights"
+        , tabButton active Contributors "Contributors"
         ]
 
 
@@ -4047,6 +4440,657 @@ getAt targetIdx items =
     items
         |> List.drop targetIdx
         |> List.head
+
+
+viewContributors : Model -> Html Msg
+viewContributors model =
+    case model.contributors of
+        ContributorsIdle ->
+            div [ class "loading-state" ] [ text "Loading contributors..." ]
+
+        ContributorsLoading ->
+            div [ class "loading-state" ] [ text "Loading contributors..." ]
+
+        ContributorsRestarting state ->
+            viewWorkerRestarting "Contributors" "Identity & Activity" state
+
+        ContributorsFailed errMsg ->
+            div [ class "banner banner-error" ]
+                [ span [] [ text errMsg ]
+                , button [ class "btn btn-ghost", type_ "button", onClick RefreshNow ] [ text "Retry" ]
+                ]
+
+        ContributorsLoaded payload ->
+            viewContributorsLoaded model payload
+
+
+viewContributorsLoaded : Model -> ContributorsPayload -> Html Msg
+viewContributorsLoaded model payload =
+    let
+        needle =
+            String.toLower (String.trim model.contributorsFilter)
+
+        filteredContributors =
+            payload.contributors
+                |> List.filter (contributorMatchesFilters needle model.contributorsTierFilter model.contributorsSourceFilter)
+                |> sortContributors model.contributorsSortField model.contributorsSortDesc
+
+        filteredCandidates =
+            payload.candidates
+                |> List.filter (candidateMatchesSearch needle)
+                |> sortCandidates model.contributorsSortDesc
+    in
+    div []
+        [ section [ class "hero-panel hero-panel-compact" ]
+            [ div [ class "hero-header" ]
+                [ h2 [ class "hero-title" ] [ text "Contributors" ]
+                , div [ class "hero-meta" ]
+                    [ span [] [ text payload.repository ]
+                    , span [] [ text "·" ]
+                    , span [] [ text "Discord & GitHub Identity" ]
+                    ]
+                ]
+            , div [ class "hero-cards hero-cards-4" ]
+                [ todoKpi "Contributors" (String.fromInt payload.summary.total) "Tracked contributor records"
+                , todoKpi "Mapped" (String.fromInt payload.summary.mapped) "Linked to a GitHub login"
+                , todoKpi "Active (30d)" (String.fromInt payload.summary.active30d) "GitHub or Discord activity in 30d"
+                , todoKpi "Low-Confidence" (String.fromInt payload.summary.lowConfidenceCandidates) "Pending identity candidates"
+                ]
+            ]
+        , if not payload.available then
+            div [ class "banner banner-error" ]
+                [ text
+                    (if String.isEmpty payload.detail then
+                        "Contributor database is not configured."
+
+                     else
+                        payload.detail
+                    )
+                ]
+
+          else
+            text ""
+        , section [ class "card" ]
+            [ div [ class "contributors-toolbar" ]
+                [ div [ class "preset-group" ]
+                    [ button
+                        [ type_ "button"
+                        , class
+                            (if model.contributorsViewMode == ViewAllContributors then
+                                "preset-btn active"
+
+                             else
+                                "preset-btn"
+                            )
+                        , onClick (SelectContributorsViewMode ViewAllContributors)
+                        ]
+                        [ text ("Contributors (" ++ String.fromInt (List.length filteredContributors) ++ ")") ]
+                    , button
+                        [ type_ "button"
+                        , class
+                            (if model.contributorsViewMode == ViewLowConfidenceCandidates then
+                                "preset-btn active"
+
+                             else
+                                "preset-btn"
+                            )
+                        , onClick (SelectContributorsViewMode ViewLowConfidenceCandidates)
+                        ]
+                        [ text ("Low-Confidence Candidates (" ++ String.fromInt (List.length filteredCandidates) ++ ")") ]
+                    ]
+                , div [ class "contributors-filters" ]
+                    [ input
+                        [ class "filter-input"
+                        , type_ "search"
+                        , placeholder "Filter by Discord name, ID, or GitHub login..."
+                        , value model.contributorsFilter
+                        , onInput ContributorsFilterChanged
+                        ]
+                        []
+                    , if model.contributorsViewMode == ViewAllContributors then
+                        select
+                            [ class "filter-select"
+                            , value model.contributorsTierFilter
+                            , onInput ContributorsTierFilterChanged
+                            ]
+                            [ option [ value "", selected (model.contributorsTierFilter == "") ] [ text "All tiers" ]
+                            , option [ value "core", selected (model.contributorsTierFilter == "core") ] [ text "Core" ]
+                            , option [ value "active", selected (model.contributorsTierFilter == "active") ] [ text "Active" ]
+                            , option [ value "new", selected (model.contributorsTierFilter == "new") ] [ text "New" ]
+                            , option [ value "dormant", selected (model.contributorsTierFilter == "dormant") ] [ text "Dormant" ]
+                            ]
+
+                      else
+                        text ""
+                    , if model.contributorsViewMode == ViewAllContributors then
+                        select
+                            [ class "filter-select"
+                            , value model.contributorsSourceFilter
+                            , onInput ContributorsSourceFilterChanged
+                            ]
+                            [ option [ value "", selected (model.contributorsSourceFilter == "") ] [ text "All sources" ]
+                            , option [ value "verified_oauth", selected (model.contributorsSourceFilter == "verified_oauth") ] [ text "Verified OAuth" ]
+                            , option [ value "manual", selected (model.contributorsSourceFilter == "manual") ] [ text "Manual" ]
+                            , option [ value "inferred", selected (model.contributorsSourceFilter == "inferred") ] [ text "Inferred" ]
+                            , option [ value "github_only", selected (model.contributorsSourceFilter == "github_only") ] [ text "GitHub only" ]
+                            , option [ value "unmapped", selected (model.contributorsSourceFilter == "unmapped") ] [ text "Unmapped" ]
+                            ]
+
+                      else
+                        text ""
+                    ]
+                ]
+            , case model.contributorsViewMode of
+                ViewAllContributors ->
+                    viewContributorsTable model filteredContributors payload.available
+
+                ViewLowConfidenceCandidates ->
+                    viewCandidatesTable model filteredCandidates payload.available
+            ]
+        ]
+
+
+viewContributorsTable : Model -> List ContributorRow -> Bool -> Html Msg
+viewContributorsTable model rows available =
+    if not available then
+        viewTodoEmpty "Contributors appear once the dashboard can reach Aria or the contributor database."
+
+    else if List.isEmpty rows then
+        viewTodoEmpty "No contributors match the current filters."
+
+    else
+        div [ class "table-wrap" ]
+            [ table [ class "data-table" ]
+                [ thead []
+                    [ tr []
+                        [ viewSortableTh model SortDiscordName "Discord"
+                        , viewSortableTh model SortGithubLogin "GitHub"
+                        , viewSortableTh model SortConfidence "Mapping"
+                        , viewSortableTh model SortMergedPrs "Merged PRs"
+                        , viewSortableTh model SortLastContribution "Last Contribution"
+                        , viewSortableTh model SortActivity30d "30d Activity"
+                        , viewSortableTh model SortTier "Tier"
+                        , th [] [ text "Evidence" ]
+                        ]
+                    ]
+                , tbody [] (List.concatMap (viewContributorRowPair model.expandedContributorKey) rows)
+                ]
+            ]
+
+
+viewSortableTh : Model -> ContributorSortField -> String -> Html Msg
+viewSortableTh model field labelText =
+    let
+        indicator =
+            if model.contributorsSortField == field then
+                if model.contributorsSortDesc then
+                    " ↓"
+
+                else
+                    " ↑"
+
+            else
+                ""
+    in
+    th []
+        [ button
+            [ type_ "button"
+            , class "sort-header-btn"
+            , onClick (SortContributorsBy field)
+            ]
+            [ text (labelText ++ indicator) ]
+        ]
+
+
+viewContributorRowPair : Maybe String -> ContributorRow -> List (Html Msg)
+viewContributorRowPair expandedKey row =
+    let
+        isExpanded =
+            expandedKey == Just row.contributorKey
+
+        discordLabel =
+            if not (String.isEmpty row.discordDisplayName) then
+                row.discordDisplayName
+
+            else if not (String.isEmpty row.discordUsername) then
+                "@" ++ row.discordUsername
+
+            else
+                case row.discordUserId of
+                    Just did ->
+                        "Discord #" ++ did
+
+                    Nothing ->
+                        "GitHub only"
+
+        discordSub =
+            if not (String.isEmpty row.discordUsername) && row.discordUsername /= row.discordDisplayName then
+                "@" ++ row.discordUsername
+
+            else
+                case row.discordUserId of
+                    Just did ->
+                        "ID " ++ did
+
+                    Nothing ->
+                        "No Discord link"
+
+        lastContribText =
+            if String.isEmpty row.metrics.lastContributionAt then
+                "—"
+
+            else
+                String.left 10 row.metrics.lastContributionAt
+
+        activity30dLabel =
+            String.fromInt row.metrics.contributions30d
+                ++ " GH · "
+                ++ String.fromInt row.metrics.discordMessages30d
+                ++ " msg"
+
+        mainRow =
+            tr [ class "contributor-row" ]
+                [ td []
+                    [ div [ class "contributor-primary" ] [ text discordLabel ]
+                    , div [ class "contributor-sub mono" ] [ text discordSub ]
+                    ]
+                , td []
+                    [ case row.githubLogin of
+                        Just login ->
+                            if String.isEmpty row.githubUrl then
+                                span [ class "mono" ] [ text ("@" ++ login) ]
+
+                            else
+                                a
+                                    [ href row.githubUrl
+                                    , target "_blank"
+                                    , rel "noopener noreferrer"
+                                    , class "pr-link mono"
+                                    ]
+                                    [ text ("@" ++ login) ]
+
+                        Nothing ->
+                            span [ class "contributor-sub" ] [ text "Unmapped" ]
+                    ]
+                , td []
+                    [ span [ class ("source-badge source-" ++ row.mappingSource) ]
+                        [ text (formatMappingSource row.mappingSource) ]
+                    , span [ class "confidence-pct mono" ]
+                        [ text (" " ++ formatConfidencePct row.confidence) ]
+                    ]
+                , td [ class "mono" ] [ text (String.fromInt row.metrics.mergedPrs) ]
+                , td [ class "mono" ] [ text lastContribText ]
+                , td [ class "mono" ] [ text activity30dLabel ]
+                , td []
+                    [ span [ class ("tier-badge tier-" ++ row.metrics.activityTier) ]
+                        [ text row.metrics.activityTier ]
+                    ]
+                , td []
+                    [ button
+                        [ type_ "button"
+                        , class "btn btn-ghost btn-compact"
+                        , onClick (ToggleExpandContributor row.contributorKey)
+                        ]
+                        [ text
+                            (if isExpanded then
+                                "Hide"
+
+                             else
+                                "Details (" ++ String.fromInt (List.length row.evidence) ++ ")"
+                            )
+                        ]
+                    ]
+                ]
+    in
+    if isExpanded then
+        [ mainRow
+        , tr [ class "evidence-detail-row" ]
+            [ td [ colspan 8 ] [ viewContributorDetails row ] ]
+        ]
+
+    else
+        [ mainRow ]
+
+
+viewContributorDetails : ContributorRow -> Html Msg
+viewContributorDetails row =
+    let
+        m =
+            row.metrics
+
+        mergePct =
+            String.fromInt (round (m.mergeRate * 100)) ++ "%"
+
+        rolesText =
+            if List.isEmpty m.earnedRoles then
+                "None"
+
+            else
+                String.join ", " m.earnedRoles
+    in
+    div [ class "evidence-drawer" ]
+        [ div [ class "evidence-metrics-grid" ]
+            [ viewMiniMetric "PRs (merged/open/closed)" (String.fromInt m.mergedPrs ++ " / " ++ String.fromInt m.openPrs ++ " / " ++ String.fromInt m.closedUnmergedPrs)
+            , viewMiniMetric "Merge rate" mergePct
+            , viewMiniMetric "Issues / Reviews" (String.fromInt m.issuesOpened ++ " / " ++ String.fromInt m.reviewsComments)
+            , viewMiniMetric "90d GH / Discord" (String.fromInt m.contributions90d ++ " GH · " ++ String.fromInt m.discordMessages90d ++ " msg (" ++ String.fromInt m.discordActiveDays90d ++ "d)")
+            , viewMiniMetric "Aria-reviewed / Coauthored" (String.fromInt m.ariaReviewedPrs ++ " / " ++ String.fromInt m.coauthoredPrs)
+            , viewMiniMetric "Earned roles" rolesText
+            ]
+        , div [ class "evidence-section-title" ] [ text "Identity evidence" ]
+        , viewEvidenceList row.evidence
+        ]
+
+
+viewMiniMetric : String -> String -> Html Msg
+viewMiniMetric labelText valText =
+    div [ class "evidence-metric-item" ]
+        [ div [ class "evidence-metric-label" ] [ text labelText ]
+        , div [ class "evidence-metric-val mono" ] [ text valText ]
+        ]
+
+
+viewCandidatesTable : Model -> List ContributorCandidate -> Bool -> Html Msg
+viewCandidatesTable model candidates available =
+    if not available then
+        viewTodoEmpty "Candidates appear once the dashboard can reach Aria or the contributor database."
+
+    else if List.isEmpty candidates then
+        viewTodoEmpty "No low-confidence identity candidates pending review."
+
+    else
+        div [ class "table-wrap" ]
+            [ table [ class "data-table" ]
+                [ thead []
+                    [ tr []
+                        [ th [] [ text "Discord" ]
+                        , th [] [ text "Candidate GitHub" ]
+                        , th [] [ text "Confidence" ]
+                        , th [] [ text "Status" ]
+                        , th [] [ text "Updated" ]
+                        , th [] [ text "Evidence" ]
+                        ]
+                    ]
+                , tbody [] (List.concatMap (viewCandidateRowPair model.expandedContributorKey) candidates)
+                ]
+            ]
+
+
+viewCandidateRowPair : Maybe String -> ContributorCandidate -> List (Html Msg)
+viewCandidateRowPair expandedKey cand =
+    let
+        rowKey =
+            "cand:" ++ cand.discordUserId ++ ":" ++ String.toLower cand.githubLogin
+
+        isExpanded =
+            expandedKey == Just rowKey
+
+        discordLabel =
+            if not (String.isEmpty cand.discordDisplayName) then
+                cand.discordDisplayName
+
+            else if not (String.isEmpty cand.discordUsername) then
+                "@" ++ cand.discordUsername
+
+            else
+                "Discord #" ++ cand.discordUserId
+
+        mainRow =
+            tr [ class "contributor-row" ]
+                [ td []
+                    [ div [ class "contributor-primary" ] [ text discordLabel ]
+                    , div [ class "contributor-sub mono" ] [ text ("ID " ++ cand.discordUserId) ]
+                    ]
+                , td []
+                    [ if String.isEmpty cand.githubUrl then
+                        span [ class "mono" ] [ text ("@" ++ cand.githubLogin) ]
+
+                      else
+                        a
+                            [ href cand.githubUrl
+                            , target "_blank"
+                            , rel "noopener noreferrer"
+                            , class "pr-link mono"
+                            ]
+                            [ text ("@" ++ cand.githubLogin) ]
+                    ]
+                , td [ class "mono" ] [ text (formatConfidencePct cand.score) ]
+                , td [] [ span [ class "source-badge source-inferred" ] [ text cand.status ] ]
+                , td [ class "mono" ] [ text (String.left 10 cand.updatedAt) ]
+                , td []
+                    [ button
+                        [ type_ "button"
+                        , class "btn btn-ghost btn-compact"
+                        , onClick (ToggleExpandContributor rowKey)
+                        ]
+                        [ text
+                            (if isExpanded then
+                                "Hide"
+
+                             else
+                                "Evidence (" ++ String.fromInt (List.length cand.evidence) ++ ")"
+                            )
+                        ]
+                    ]
+                ]
+    in
+    if isExpanded then
+        [ mainRow
+        , tr [ class "evidence-detail-row" ]
+            [ td [ colspan 6 ]
+                [ div [ class "evidence-drawer" ]
+                    [ div [ class "evidence-section-title" ] [ text "Candidate DFS evidence" ]
+                    , viewEvidenceList cand.evidence
+                    ]
+                ]
+            ]
+        ]
+
+    else
+        [ mainRow ]
+
+
+viewEvidenceList : List ContributorEvidence -> Html Msg
+viewEvidenceList items =
+    if List.isEmpty items then
+        div [ class "contributor-sub" ] [ text "No graph evidence items recorded." ]
+
+    else
+        div [ class "evidence-list" ] (List.map viewEvidenceItem items)
+
+
+viewEvidenceItem : ContributorEvidence -> Html Msg
+viewEvidenceItem item =
+    let
+        scorePrefix =
+            if item.score >= 0 then
+                "+"
+
+            else
+                ""
+
+        scoreText =
+            scorePrefix ++ String.fromInt (round (item.score * 100)) ++ "%"
+    in
+    div [ class "evidence-item" ]
+        [ div [ class "evidence-item-head" ]
+            [ span [ class "mono evidence-signal" ] [ text item.signal ]
+            , span [ class "mono evidence-score" ] [ text scoreText ]
+            , span [ class "contributor-sub mono" ] [ text ("depth " ++ String.fromInt item.depth) ]
+            , if List.isEmpty item.modifiers then
+                text ""
+
+              else
+                span [ class "contributor-sub" ] [ text ("[" ++ String.join ", " item.modifiers ++ "]") ]
+            ]
+        , if List.isEmpty item.path then
+            text ""
+
+          else
+            div [ class "evidence-path mono" ] [ text (String.join " -> " item.path) ]
+        , if String.isEmpty item.url then
+            text ""
+
+          else
+            div [ class "evidence-url" ]
+                [ a [ href item.url, target "_blank", rel "noopener noreferrer", class "pr-link mono" ] [ text item.url ] ]
+        , if String.isEmpty item.snippet then
+            text ""
+
+          else
+            div [ class "evidence-snippet" ] [ text item.snippet ]
+        ]
+
+
+formatMappingSource : String -> String
+formatMappingSource src =
+    case src of
+        "verified_oauth" ->
+            "verified"
+
+        "github_only" ->
+            "github only"
+
+        _ ->
+            src
+
+
+formatConfidencePct : Float -> String
+formatConfidencePct value =
+    String.fromInt (round (clamp 0 1 value * 100)) ++ "%"
+
+
+contributorMatchesFilters : String -> String -> String -> ContributorRow -> Bool
+contributorMatchesFilters needle tierFilter sourceFilter row =
+    let
+        tierOk =
+            String.isEmpty tierFilter || row.metrics.activityTier == tierFilter
+
+        sourceOk =
+            String.isEmpty sourceFilter || row.mappingSource == sourceFilter
+
+        haystack =
+            String.toLower
+                (String.join " "
+                    [ row.discordDisplayName
+                    , row.discordUsername
+                    , Maybe.withDefault "" row.discordUserId
+                    , Maybe.withDefault "" row.githubLogin
+                    , row.mappingSource
+                    , row.metrics.activityTier
+                    ]
+                )
+
+        searchOk =
+            String.isEmpty needle || String.contains needle haystack
+    in
+    tierOk && sourceOk && searchOk
+
+
+candidateMatchesSearch : String -> ContributorCandidate -> Bool
+candidateMatchesSearch needle cand =
+    if String.isEmpty needle then
+        True
+
+    else
+        let
+            haystack =
+                String.toLower
+                    (String.join " "
+                        [ cand.discordDisplayName
+                        , cand.discordUsername
+                        , cand.discordUserId
+                        , cand.githubLogin
+                        , cand.status
+                        ]
+                    )
+        in
+        String.contains needle haystack
+
+
+tierRank : String -> Int
+tierRank tier =
+    case tier of
+        "core" ->
+            4
+
+        "active" ->
+            3
+
+        "new" ->
+            2
+
+        _ ->
+            1
+
+
+sortContributors : ContributorSortField -> Bool -> List ContributorRow -> List ContributorRow
+sortContributors field desc rows =
+    let
+        cmp a b =
+            let
+                base =
+                    case field of
+                        SortMergedPrs ->
+                            compare a.metrics.mergedPrs b.metrics.mergedPrs
+
+                        SortActivity30d ->
+                            compare
+                                (a.metrics.contributions30d + a.metrics.discordMessages30d)
+                                (b.metrics.contributions30d + b.metrics.discordMessages30d)
+
+                        SortLastContribution ->
+                            compare a.metrics.lastContributionAt b.metrics.lastContributionAt
+
+                        SortConfidence ->
+                            compare a.confidence b.confidence
+
+                        SortTier ->
+                            compare (tierRank a.metrics.activityTier) (tierRank b.metrics.activityTier)
+
+                        SortDiscordName ->
+                            compare
+                                (String.toLower (if String.isEmpty a.discordDisplayName then a.discordUsername else a.discordDisplayName))
+                                (String.toLower (if String.isEmpty b.discordDisplayName then b.discordUsername else b.discordDisplayName))
+
+                        SortGithubLogin ->
+                            compare
+                                (String.toLower (Maybe.withDefault "" a.githubLogin))
+                                (String.toLower (Maybe.withDefault "" b.githubLogin))
+            in
+            if desc then
+                case base of
+                    LT ->
+                        GT
+
+                    GT ->
+                        LT
+
+                    EQ ->
+                        compare a.contributorKey b.contributorKey
+
+            else
+                case base of
+                    EQ ->
+                        compare a.contributorKey b.contributorKey
+
+                    other ->
+                        other
+    in
+    List.sortWith cmp rows
+
+
+sortCandidates : Bool -> List ContributorCandidate -> List ContributorCandidate
+sortCandidates desc cands =
+    let
+        cmp a b =
+            if desc then
+                compare b.score a.score
+
+            else
+                compare a.score b.score
+    in
+    List.sortWith cmp cands
 
 
 monthStart : String -> String

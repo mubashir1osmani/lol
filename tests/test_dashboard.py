@@ -751,5 +751,75 @@ class WorkerRestartingClassificationTests(unittest.TestCase):
         self.assertNotIn(token, str(ctx.exception))
 
 
+class DashboardContributorsModuleTests(unittest.TestCase):
+    def test_parse_query_and_load_contributors_from_store_and_worker(self) -> None:
+        from dashboard.server.contributors import (
+            load_contributors_from_store,
+            load_contributors_from_worker,
+            parse_contributors_query,
+        )
+
+        params = parse_contributors_query(
+            view="all",
+            q="alice",
+            tier="core",
+            source="verified_oauth",
+            sort="merged_prs",
+            order="desc",
+            limit="50",
+        )
+        self.assertEqual(params["view"], "all")
+        self.assertEqual(params["q"], "alice")
+        self.assertEqual(params["tier"], "core")
+        self.assertEqual(params["source"], "verified_oauth")
+        self.assertEqual(params["sort"], "merged_prs")
+        self.assertEqual(params["order"], "desc")
+        self.assertEqual(params["limit"], 50)
+
+        with self.assertRaises(ValueError):
+            parse_contributors_query(tier="invalid_tier")
+        with self.assertRaises(ValueError):
+            parse_contributors_query(sort="unknown_col")
+        with self.assertRaises(ValueError):
+            parse_contributors_query(view="bogus")
+
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        store.upsert_contributor_identity(
+            discord_user_id="9001",
+            discord_username="alice",
+            discord_display_name="Alice @everyone",
+            github_login="alice-gh",
+            github_id=90010,
+            mapping_source="verified_oauth",
+            confidence=1.0,
+        )
+        store.upsert_contributor_metrics(
+            "gh:90010",
+            "BerriAI/litellm",
+            {"merged_prs": 5, "contributions_30d": 2, "activity_tier": "core"},
+        )
+        store.upsert_contributor_candidate(
+            discord_user_id="9002",
+            github_login="low-conf",
+            score=0.45,
+            discord_username="bob",
+        )
+
+        payload = load_contributors_from_store(store, "BerriAI/litellm")
+        self.assertTrue(payload["available"])
+        self.assertEqual(payload["summary"]["total"], 1)
+        self.assertEqual(payload["summary"]["low_confidence_candidates"], 1)
+        self.assertNotIn("@everyone", payload["contributors"][0]["discord_display_name"])
+
+        class _FakeWorkerClient:
+            def fetch_contributors(self, _repository, **_kwargs):
+                return payload
+
+        worker_payload = load_contributors_from_worker(_FakeWorkerClient(), "BerriAI/litellm")
+        self.assertTrue(worker_payload["available"])
+        self.assertEqual(worker_payload["contributors"][0]["github_login"], "alice-gh")
+
+
 if __name__ == "__main__":
     unittest.main()
