@@ -9,6 +9,7 @@ import re
 import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -34,6 +35,7 @@ from aria.engagement.coauthors import (
     is_bot_or_automation_login,
 )
 from aria.engagement.matcher import MatchDetail, MatchDiagnostics, match_community_contributors_with_diagnostics
+from aria.engagement.roles import DEFAULT_ROLE_NAMES, ROLE_KEYS, MergedPull, earned_role_keys
 from aria.core.routing import FAST_MODEL
 from aria.core.schedule import UTC, iso, parse_time
 from aria.pr_review.reviews import discord_safe, redact_secrets
@@ -131,6 +133,7 @@ class WeeklyReport:
     issues_url: str = ""
     diagnostics: MatchDiagnostics | None = None
     contributor_count: int | None = None
+    role_callouts: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @property
     def total_contributors(self) -> int:
@@ -686,12 +689,26 @@ def community_groups(
         pull_number = item["number"]
         if any(pull.get("number") == pull_number for pull in bucket["pulls"]):
             continue
+        raw_labels = item.get("labels") or ()
+        labels = tuple(
+            lbl["name"].strip()
+            if isinstance(lbl, dict) and isinstance(lbl.get("name"), str)
+            else str(lbl).strip()
+            for lbl in raw_labels
+            if (isinstance(lbl, dict) and isinstance(lbl.get("name"), str) and lbl["name"].strip())
+            or (isinstance(lbl, str) and lbl.strip())
+        )
+        raw_files = item.get("files") or ()
+        files = tuple(str(path).strip() for path in raw_files if isinstance(path, str) and path.strip())
         bucket["pulls"].append({
             "number": pull_number,
             "title": item.get("title") or f"#{pull_number}",
             "url": item.get("url") or "",
             "author_association": association,
             "is_coauthor": is_coauthor,
+            "merged_at": item.get("merged_at") or item.get("closed_at") or "",
+            "labels": labels,
+            "files": files,
         })
     return sorted(grouped.values(), key=lambda group: (-len(group["pulls"]), group["login"].lower()))
 
@@ -731,6 +748,35 @@ def _pull_entry(pull: dict, summaries: dict[int, str] | None = None) -> str:
     return f"{summary} (<{url}>)" if url else summary
 
 
+def _clean_role_name(raw: object) -> str:
+    text = discord_safe(redact_secrets(str(raw or "")))
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    text = text.replace("<", "").replace(">", "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def format_role_callout(role_names: Sequence[str]) -> str:
+    """Format newly earned role names into a compact inline callout (e.g. 'new Contributor & OSS Champion')."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in role_names or ():
+        name = _clean_role_name(raw)
+        key = name.casefold()
+        if not name or key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(name)
+    if not cleaned:
+        return ""
+    if len(cleaned) == 1:
+        joined = cleaned[0]
+    elif len(cleaned) == 2:
+        joined = f"{cleaned[0]} & {cleaned[1]}"
+    else:
+        joined = f"{', '.join(cleaned[:-1])} & {cleaned[-1]}"
+    return f"new {joined}"
+
+
 def _contributor_lines(
     group: dict,
     *,
@@ -743,7 +789,9 @@ def _contributor_lines(
     if not label:
         raise ValueError("Weekly contributor lines require a resolved Discord user ID")
     badge = " 🎉" if group.get("first_time") else ""
-    prefix = f"{label}{badge} - "
+    role_callout = format_role_callout(group.get("new_roles") or ())
+    role_tag = f" ({role_callout})" if role_callout else ""
+    prefix = f"{label}{badge}{role_tag} - "
     entries = [_pull_entry(pull, summaries) for pull in group.get("pulls", ())]
     if not entries:
         return []
@@ -1013,6 +1061,14 @@ def _search_merged_pages(
                 if not isinstance(number, int) or number in seen_numbers:
                     continue
                 seen_numbers.add(number)
+                pr_meta = item.get("pull_request") if isinstance(item.get("pull_request"), dict) else {}
+                raw_labels = item.get("labels") if isinstance(item.get("labels"), list) else []
+                label_names: list[str] = []
+                for lbl in raw_labels:
+                    if isinstance(lbl, dict) and isinstance(lbl.get("name"), str) and lbl["name"].strip():
+                        label_names.append(lbl["name"].strip())
+                    elif isinstance(lbl, str) and lbl.strip():
+                        label_names.append(lbl.strip())
                 found.append({
                     "number": number,
                     "title": item.get("title") if isinstance(item.get("title"), str) else "",
@@ -1024,6 +1080,8 @@ def _search_merged_pages(
                     "author_association": item.get("author_association")
                     if isinstance(item.get("author_association"), str) else "",
                     "closed_at": item.get("closed_at") if isinstance(item.get("closed_at"), str) else "",
+                    "merged_at": pr_meta.get("merged_at") if isinstance(pr_meta.get("merged_at"), str) else "",
+                    "labels": tuple(label_names),
                 })
             items = None
             if page_item_count < 100:
@@ -1092,6 +1150,7 @@ def _mark_first_time_contributors(
             updated.append(group)
             continue
         first_time = False
+        lifetime_total: int | None = None
         try:
             params = urlencode({
                 "q": f"repo:{repository} is:pr is:merged author:{login}",
@@ -1107,14 +1166,316 @@ def _mark_first_time_contributors(
                 max_retry_delay=65.0 if deadline is None else 0.0,
             )
             total = payload.get("total_count") if isinstance(payload, dict) else None
-            if isinstance(total, int) and total > 0 and total <= authored_count:
-                first_time = True
+            if isinstance(total, int) and total > 0:
+                lifetime_total = total
+                if total <= authored_count:
+                    first_time = True
         except Exception as error:
             if _is_rate_limit_error(error):
                 rate_limited = True
             logging.info("Could not check prior merged PR count for %s: %s", login, error)
-        updated.append({**group, "first_time": first_time} if first_time else group)
+        if first_time or lifetime_total is not None:
+            patched = dict(group)
+            if first_time:
+                patched["first_time"] = True
+            if lifetime_total is not None:
+                patched["lifetime_merged_count"] = lifetime_total
+            updated.append(patched)
+        else:
+            updated.append(group)
     return updated
+
+
+_BACKFILLED_GRANT_MARKERS = frozenset({"rehydrated", "already_held"})
+
+
+def _parse_optional_utc(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return parse_time(raw)
+    except Exception:
+        return None
+
+
+def _role_display_name(config, role_key: str, grant_name: str | None = None) -> str:
+    role_names = getattr(config, "role_names", None)
+    if isinstance(role_names, dict):
+        configured = str(role_names.get(role_key) or "").strip()
+        if configured:
+            return configured
+    if grant_name and grant_name.strip():
+        return grant_name.strip()
+    return DEFAULT_ROLE_NAMES.get(role_key, role_key)
+
+
+def _extract_live_role_keys(config, discord_role_ids: Sequence[str] | None) -> set[str]:
+    role_ids_cfg = getattr(config, "role_ids", None)
+    if discord_role_ids is None or not isinstance(role_ids_cfg, dict) or not role_ids_cfg:
+        return set()
+    held = {str(rid).strip() for rid in discord_role_ids if str(rid).strip()}
+    live_keys: set[str] = set()
+    for role_key in ROLE_KEYS:
+        configured_id = str(role_ids_cfg.get(role_key) or "").strip()
+        if configured_id and configured_id in held:
+            live_keys.add(role_key)
+    return live_keys
+
+
+def _uncounted_week_prs(group: dict, cached_at: datetime | None, *, authored_only: bool = True) -> int:
+    if cached_at is None:
+        return 0
+    count = 0
+    for pull in group.get("pulls") or ():
+        if authored_only and pull.get("is_coauthor"):
+            continue
+        merged_dt = _parse_optional_utc(pull.get("merged_at") or pull.get("closed_at"))
+        if merged_dt is not None and merged_dt > cached_at:
+            count += 1
+    return count
+
+
+def _resolve_contributor_new_roles(
+    group: dict,
+    config,
+    store,
+    *,
+    window_since: datetime,
+    window_until: datetime,
+    target_week_key: str | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return ``(role_keys, role_names)`` newly earned this week for one Discord-matched contributor.
+
+    Combines:
+    1. Roles granted during ``[window_since, window_until]`` in ``role_grants`` (ignoring boot
+       rehydration / already-held backfills and roles already announced in earlier weekly posts).
+    2. Roles the contributor now qualifies for (from stored PR history, ``contributors`` metrics,
+       role snapshots, and this week's merged PRs) that they do not already hold on Discord or
+       in prior ``role_grants`` / earlier weekly callouts — so both the Friday post (which runs
+       before Friday's daily role sync) and ``/merged-this-week`` previews stay accurate.
+    """
+    discord_id = str(group.get("discord_id") or "").strip()
+    if not is_discord_id(discord_id):
+        return (), ()
+
+    since_utc = window_since.astimezone(UTC)
+    until_utc = window_until.astimezone(UTC)
+    repository = str(getattr(config, "github_repository", "") or "").strip()
+    role_ids_cfg = getattr(config, "role_ids", None)
+    role_ids_map = role_ids_cfg if isinstance(role_ids_cfg, dict) else {}
+    roles_enabled = bool(getattr(config, "contributor_roles_enabled", False)) or bool(role_ids_map)
+
+    previously_announced: set[str] = set()
+    if store is not None and repository and hasattr(store, "weekly_announced_role_keys"):
+        try:
+            previously_announced = set(
+                store.weekly_announced_role_keys(
+                    repository,
+                    discord_id,
+                    exclude_week_key=target_week_key,
+                )
+            )
+        except Exception as error:
+            logging.warning("Could not read weekly_role_callouts for discord_id=%s: %s", discord_id, error)
+
+    window_grant_keys: set[str] = set()
+    window_grant_names: dict[str, str] = {}
+    prior_grant_keys: set[str] = set()
+    if store is not None and hasattr(store, "grants_for_discord"):
+        try:
+            grants = store.grants_for_discord(discord_id) or []
+        except Exception as error:
+            logging.warning("Could not read role_grants for discord_id=%s: %s", discord_id, error)
+            grants = []
+        for grant in grants:
+            rkey = str(grant.get("role_key") or "").strip()
+            if rkey not in ROLE_KEYS:
+                continue
+            announced_marker = str(grant.get("announced_at") or "").strip().lower()
+            if announced_marker in _BACKFILLED_GRANT_MARKERS:
+                prior_grant_keys.add(rkey)
+                continue
+            granted_dt = _parse_optional_utc(grant.get("granted_at"))
+            if granted_dt is not None and since_utc <= granted_dt <= until_utc:
+                window_grant_keys.add(rkey)
+                gname = str(grant.get("role_name") or "").strip()
+                if gname:
+                    window_grant_names[rkey] = gname
+            elif granted_dt is None or granted_dt < since_utc:
+                prior_grant_keys.add(rkey)
+
+    new_keys: set[str] = set(window_grant_keys - previously_announced)
+
+    if roles_enabled:
+        raw_member_roles = group.get("discord_role_ids")
+        member_role_ids: tuple[str, ...] | None = (
+            tuple(str(r) for r in raw_member_roles if str(r).strip())
+            if isinstance(raw_member_roles, (list, tuple, set, frozenset))
+            else None
+        )
+        live_role_keys = _extract_live_role_keys(config, member_role_ids)
+
+        login = str(group.get("login") or "").strip()
+        user_id = group.get("user_id")
+        stored_models: list[MergedPull] = []
+        if store is not None and repository:
+            stored_rows: list[dict] = []
+            try:
+                if isinstance(user_id, int) and user_id > 0 and hasattr(store, "pulls_for_author"):
+                    stored_rows = store.pulls_for_author(repository, user_id, github_login=login or None) or []
+                elif login and hasattr(store, "pulls_for_author_login"):
+                    stored_rows = store.pulls_for_author_login(repository, login) or []
+            except Exception as error:
+                logging.warning("Could not read stored pulls for %s: %s", login or discord_id, error)
+                stored_rows = []
+            for row in stored_rows:
+                try:
+                    num = int(row["number"])
+                    merged_dt = parse_time(str(row["merged_at"]))
+                except Exception:
+                    continue
+                labels = tuple(str(lbl) for lbl in (row.get("labels") or ()) if str(lbl).strip())
+                files = tuple(str(path) for path in (row.get("files") or ()) if str(path).strip())
+                stored_models.append(MergedPull(number=num, merged_at=merged_dt, labels=labels, files=files))
+
+        week_models: list[MergedPull] = []
+        for pull in group.get("pulls") or ():
+            num = pull.get("number")
+            if isinstance(num, bool) or not isinstance(num, int):
+                continue
+            merged_dt = _parse_optional_utc(pull.get("merged_at") or pull.get("closed_at")) or until_utc
+            labels = tuple(str(lbl) for lbl in (pull.get("labels") or ()) if str(lbl).strip())
+            files = tuple(str(path) for path in (pull.get("files") or ()) if str(path).strip())
+            week_models.append(MergedPull(number=num, merged_at=merged_dt, labels=labels, files=files))
+
+        all_models = stored_models + week_models
+        lifetime_merged = len({m.number for m in all_models})
+
+        group_lifetime = group.get("lifetime_merged_count")
+        if isinstance(group_lifetime, int) and not isinstance(group_lifetime, bool) and group_lifetime > 0:
+            lifetime_merged = max(lifetime_merged, group_lifetime)
+
+        qualifying_keys: set[str] = set()
+        if store is not None and repository and login:
+            if hasattr(store, "get_author_merged_count"):
+                try:
+                    count_row = store.get_author_merged_count(repository, login)
+                except Exception as error:
+                    logging.warning("Could not read author_merged_counts for %s: %s", login, error)
+                    count_row = None
+                if isinstance(count_row, dict) and isinstance(count_row.get("total_count"), int):
+                    fetched_dt = _parse_optional_utc(count_row.get("fetched_at"))
+                    lifetime_merged = max(
+                        lifetime_merged,
+                        int(count_row["total_count"]) + _uncounted_week_prs(group, fetched_dt, authored_only=True),
+                    )
+
+            if hasattr(store, "get_contributor_role_snapshot"):
+                try:
+                    snap = store.get_contributor_role_snapshot(repository, login)
+                except Exception as error:
+                    logging.warning("Could not read contributor_role_snapshot for %s: %s", login, error)
+                    snap = None
+                if isinstance(snap, dict):
+                    snap_updated = _parse_optional_utc(snap.get("updated_at"))
+                    snap_total = int(snap.get("total_prs") or 0) + _uncounted_week_prs(
+                        group, snap_updated, authored_only=False
+                    )
+                    lifetime_merged = max(lifetime_merged, snap_total)
+                    for rk in snap.get("roles") or ():
+                        rk_clean = str(rk or "").strip()
+                        if rk_clean in ROLE_KEYS:
+                            qualifying_keys.add(rk_clean)
+
+        if store is not None and repository and hasattr(store, "get_contributor_metrics"):
+            contrib = None
+            try:
+                if hasattr(store, "get_contributor_by_discord"):
+                    contrib = store.get_contributor_by_discord(discord_id)
+                if contrib is None and login and hasattr(store, "get_contributor_by_github_login"):
+                    contrib = store.get_contributor_by_github_login(login)
+            except Exception as error:
+                logging.warning("Could not look up contributor row for %s: %s", login or discord_id, error)
+                contrib = None
+            ckey = str(contrib.get("contributor_key") or "").strip() if isinstance(contrib, dict) else ""
+            if ckey:
+                try:
+                    metrics = store.get_contributor_metrics(ckey, repository)
+                except Exception as error:
+                    logging.warning("Could not read contributor_metrics for %s: %s", ckey, error)
+                    metrics = None
+                if isinstance(metrics, dict):
+                    refreshed_dt = _parse_optional_utc(metrics.get("refreshed_at"))
+                    metrics_total = int(metrics.get("merged_prs") or 0) + _uncounted_week_prs(
+                        group, refreshed_dt, authored_only=True
+                    )
+                    lifetime_merged = max(lifetime_merged, metrics_total)
+                    for rk in metrics.get("earned_roles") or ():
+                        rk_clean = str(rk or "").strip()
+                        if rk_clean in ROLE_KEYS:
+                            qualifying_keys.add(rk_clean)
+
+        for rk in earned_role_keys(all_models, lifetime_merged_count=lifetime_merged):
+            qualifying_keys.add(rk)
+
+        prior_earned: set[str] | None = None
+        for rk in qualifying_keys:
+            if rk in new_keys or rk in prior_grant_keys or rk in previously_announced or rk in live_role_keys:
+                continue
+            has_live_check = bool(str(role_ids_map.get(rk) or "").strip()) and member_role_ids is not None
+            if has_live_check:
+                new_keys.add(rk)
+                continue
+            if rk == "contributor" and group.get("first_time"):
+                new_keys.add(rk)
+                continue
+            if stored_models:
+                if prior_earned is None:
+                    prior_models = [m for m in stored_models if m.merged_at < since_utc]
+                    prior_earned = set(earned_role_keys(prior_models))
+                if rk not in prior_earned:
+                    new_keys.add(rk)
+
+    ordered_keys = tuple(rk for rk in ROLE_KEYS if rk in new_keys)
+    ordered_names = tuple(_role_display_name(config, rk, window_grant_names.get(rk)) for rk in ordered_keys)
+    return ordered_keys, ordered_names
+
+
+def _attach_weekly_role_callouts(
+    matched: list[dict],
+    config,
+    store,
+    *,
+    window_since: datetime,
+    window_until: datetime,
+    target_week_key: str | None = None,
+) -> tuple[list[dict], tuple[tuple[str, tuple[str, ...]], ...]]:
+    """Attach newly earned ``new_roles`` / ``new_role_keys`` onto each matched contributor group."""
+    if not matched:
+        return matched, ()
+    updated: list[dict] = []
+    callouts: list[tuple[str, tuple[str, ...]]] = []
+    for group in matched:
+        role_keys, role_names = _resolve_contributor_new_roles(
+            group,
+            config,
+            store,
+            window_since=window_since,
+            window_until=window_until,
+            target_week_key=target_week_key,
+        )
+        if role_keys:
+            discord_id = str(group.get("discord_id") or "").strip()
+            if is_discord_id(discord_id):
+                callouts.append((discord_id, role_keys))
+            updated.append({
+                **group,
+                "new_role_keys": role_keys,
+                "new_roles": role_names,
+            })
+        else:
+            updated.append(group)
+    return updated, tuple(callouts)
 
 
 def build_weekly_report(
@@ -1124,6 +1485,7 @@ def build_weekly_report(
     *,
     since: datetime | None = None,
     until: datetime | None = None,
+    target_week_key: str | None = None,
     guild=None,
     loop=None,
     pace: bool = False,
@@ -1231,13 +1593,32 @@ def build_weekly_report(
             token,
             deadline=(deadline - 10.0) if deadline is not None else None,
         )
+    resolved_week_key = (target_week_key or "").strip().upper() or None
+    if resolved_week_key is None:
+        tz_name = getattr(config, "merged_timezone", None)
+        try:
+            tz_obj = ZoneInfo(tz_name) if isinstance(tz_name, str) and tz_name.strip() else UTC
+        except Exception:
+            tz_obj = UTC
+        resolved_week_key = week_key(window_until.astimezone(tz_obj))
+    role_callouts: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    if matched:
+        matched, role_callouts = _attach_weekly_role_callouts(
+            matched,
+            config,
+            store,
+            window_since=window_since,
+            window_until=window_until,
+            target_week_key=resolved_week_key,
+        )
     logging.info(
         "Weekly merge summary: %d contributors matched in Discord, %d unmatched skipped "
-        "(matched=%d/%d, elapsed=%.2fs, members=%d, source=%s, llm=%s)",
+        "(matched=%d/%d, role_callouts=%d, elapsed=%.2fs, members=%d, source=%s, llm=%s)",
         len(matched),
         skipped,
         len(matched),
         len(raw_groups),
+        len(role_callouts),
         time.monotonic() - t_match,
         diagnostics.member_count,
         diagnostics.members_source,
@@ -1285,6 +1666,7 @@ def build_weekly_report(
         issues_url=issues_url,
         diagnostics=diagnostics,
         contributor_count=len(raw_groups),
+        role_callouts=role_callouts,
     )
 
 
@@ -1857,6 +2239,8 @@ def _post_weekly_locked(
                 build_kwargs["since"] = since_override
             if until_override is not None:
                 build_kwargs["until"] = until_override
+            if week_key_override is not None:
+                build_kwargs["target_week_key"] = week_key_override
             report = build_weekly_report(
                 config,
                 store,
@@ -1961,6 +2345,17 @@ def _post_weekly_locked(
     except Exception:
         logging.exception("Weekly merge summary failed while posting to channel %s for %s", channel, key)
         raise
+    if store is not None and report.role_callouts and hasattr(store, "record_weekly_role_callouts"):
+        callout_pairs = [
+            (discord_id, role_key)
+            for discord_id, role_keys in report.role_callouts
+            for role_key in role_keys
+        ]
+        if callout_pairs:
+            try:
+                store.record_weekly_role_callouts(repo, key, callout_pairs, iso(moment))
+            except Exception as error:
+                logging.warning("Could not persist weekly role callouts for %s: %s", key, error)
     if store is not None and hasattr(store, "save_confirmed_match"):
         for detail in report.match_details:
             try:

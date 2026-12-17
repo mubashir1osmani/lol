@@ -845,7 +845,7 @@ def rehydrate_grants_from_discord(
                 if meta is None:
                     continue
                 role_key, role_name = meta
-                if store.record_grant(discord_id, role_key, role_name, moment_iso, announced_at=moment_iso):
+                if store.record_grant(discord_id, role_key, role_name, moment_iso, announced_at="rehydrated"):
                     roles_rehydrated += 1
                 else:
                     already_recorded += 1

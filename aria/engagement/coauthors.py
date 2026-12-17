@@ -956,6 +956,8 @@ def expand_rows_with_coauthors_with_status(
                     "user_id": person.get("user_id"),
                     "author_association": "",
                     "closed_at": item.get("closed_at") or "",
+                    "merged_at": item.get("merged_at") or "",
+                    "labels": item.get("labels") or (),
                     "is_coauthor": True,
                 })
 

@@ -80,6 +80,15 @@ CREATE TABLE IF NOT EXISTS role_grants (
     PRIMARY KEY (discord_id, role_key)
 );
 
+CREATE TABLE IF NOT EXISTS weekly_role_callouts (
+    repository TEXT NOT NULL,
+    discord_id TEXT NOT NULL,
+    role_key TEXT NOT NULL,
+    week_key TEXT NOT NULL,
+    announced_at TEXT NOT NULL,
+    PRIMARY KEY (repository, discord_id, role_key)
+);
+
 CREATE TABLE IF NOT EXISTS oauth_states (
     state TEXT PRIMARY KEY,
     discord_id TEXT NOT NULL,
@@ -1320,6 +1329,77 @@ class Store:
             )
             self._conn.commit()
 
+    def weekly_announced_role_keys(
+        self,
+        repository: str,
+        discord_id: str,
+        *,
+        exclude_week_key: str | None = None,
+    ) -> set[str]:
+        """Return role keys already called out for ``discord_id`` in an earlier weekly shoutout."""
+        repo = (repository or "").strip().lower()
+        uid = str(discord_id or "").strip()
+        if not repo or not is_discord_id(uid):
+            return set()
+        skip_week = (exclude_week_key or "").strip().upper()
+        with self._lock:
+            if skip_week:
+                rows = self._conn.execute(
+                    """
+                    SELECT role_key FROM weekly_role_callouts
+                    WHERE lower(repository) = ? AND discord_id = ? AND upper(week_key) != ?
+                    """,
+                    (repo, uid, skip_week),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT role_key FROM weekly_role_callouts
+                    WHERE lower(repository) = ? AND discord_id = ?
+                    """,
+                    (repo, uid),
+                ).fetchall()
+        return {str(row["role_key"]).strip() for row in rows if row["role_key"]}
+
+    def record_weekly_role_callouts(
+        self,
+        repository: str,
+        week_key: str,
+        callouts: list[tuple[str, str]] | tuple[tuple[str, str], ...],
+        announced_at: str,
+    ) -> int:
+        """Persist role keys called out in a published weekly shoutout so later weeks do not repeat them."""
+        repo = (repository or "").strip()
+        wk = (week_key or "").strip().upper()
+        if not repo or not wk or not callouts:
+            return 0
+        rows_to_insert: list[tuple[str, str, str, str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for discord_id, role_key in callouts:
+            uid = str(discord_id or "").strip()
+            rkey = str(role_key or "").strip()
+            if not is_discord_id(uid) or not rkey or (uid, rkey) in seen:
+                continue
+            seen.add((uid, rkey))
+            rows_to_insert.append((repo, uid, rkey, wk, announced_at))
+        if not rows_to_insert:
+            return 0
+        inserted = 0
+        with self._lock:
+            for params in rows_to_insert:
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO weekly_role_callouts (
+                        repository, discord_id, role_key, week_key, announced_at
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    params,
+                )
+                inserted += int(cur.rowcount or 0)
+            self._conn.commit()
+        return inserted
+
     def mark_shoutout(self, repository: str, number: int, shoutout_at: str) -> None:
         with self._lock:
             self._conn.execute(
@@ -1532,6 +1612,43 @@ class Store:
                     params,
                 )
             self._conn.commit()
+
+    def get_contributor_role_snapshot(self, repository: str, github_login: str) -> dict | None:
+        """Return the persisted contributor role snapshot for one login, if present."""
+        repo = (repository or "").strip().lower()
+        login_key = (github_login or "").strip().lower()
+        if not repo or not login_key:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT github_login, github_user_id, authored_prs, coauthor_credits,
+                       total_prs, max_prs_in_month, roles_json, in_discord, discord_id, updated_at
+                FROM contributor_role_snapshots
+                WHERE lower(repository) = ? AND github_login_lower = ?
+                """,
+                (repo, login_key),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            roles = json.loads(row["roles_json"])
+            if not isinstance(roles, list):
+                roles = []
+        except ValueError:
+            roles = []
+        return {
+            "github_login": str(row["github_login"]),
+            "github_user_id": int(row["github_user_id"] or 0),
+            "authored_prs": int(row["authored_prs"] or 0),
+            "coauthor_credits": int(row["coauthor_credits"] or 0),
+            "total_prs": int(row["total_prs"] or 0),
+            "max_prs_in_month": int(row["max_prs_in_month"] or 0),
+            "roles": roles,
+            "in_discord": bool(row["in_discord"]),
+            "discord_id": str(row["discord_id"] or ""),
+            "updated_at": str(row["updated_at"] or ""),
+        }
 
     def list_contributor_role_snapshots(
         self,
