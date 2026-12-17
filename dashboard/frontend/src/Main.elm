@@ -293,10 +293,12 @@ type InsightsChart
 
 type alias ContributorEvidence =
     { signal : String
+    , description : String
     , score : Float
     , depth : Int
     , path : List String
     , url : String
+    , messageUrl : String
     , snippet : String
     , modifiers : List String
     }
@@ -1646,10 +1648,12 @@ contributorEvidenceDecoder : Decoder ContributorEvidence
 contributorEvidenceDecoder =
     Decode.succeed ContributorEvidence
         |> andMap (Decode.field "signal" Decode.string)
+        |> andMap (Decode.oneOf [ Decode.field "description" Decode.string, Decode.succeed "" ])
         |> andMap (Decode.field "score" Decode.float)
         |> andMap (Decode.field "depth" Decode.int)
         |> andMap (Decode.field "path" (Decode.list Decode.string))
         |> andMap (Decode.field "url" Decode.string)
+        |> andMap (Decode.oneOf [ Decode.field "message_url" Decode.string, Decode.succeed "" ])
         |> andMap (Decode.field "snippet" Decode.string)
         |> andMap (Decode.field "modifiers" (Decode.list Decode.string))
 
@@ -4681,6 +4685,7 @@ viewContributorsLoaded model payload =
 
         filteredCandidates =
             payload.candidates
+                |> List.filter (\c -> c.score > 0 && hasPositiveEvidence c.evidence)
                 |> List.filter (candidateMatchesSearch needle)
                 |> sortCandidates model.contributorsSortDesc
     in
@@ -5039,6 +5044,9 @@ viewCandidateRowPair expandedKey cand =
             else
                 "Discord #" ++ cand.discordUserId
 
+        visibleEvidence =
+            nonZeroEvidence cand.evidence
+
         mainRow =
             tr [ class "contributor-row" ]
                 [ td []
@@ -5072,7 +5080,7 @@ viewCandidateRowPair expandedKey cand =
                                 "Hide"
 
                              else
-                                "Evidence (" ++ String.fromInt (List.length cand.evidence) ++ ")"
+                                "Evidence (" ++ String.fromInt (List.length visibleEvidence) ++ ")"
                             )
                         ]
                     ]
@@ -5083,8 +5091,8 @@ viewCandidateRowPair expandedKey cand =
         , tr [ class "evidence-detail-row" ]
             [ td [ colspan 6 ]
                 [ div [ class "evidence-drawer" ]
-                    [ div [ class "evidence-section-title" ] [ text "Candidate DFS evidence" ]
-                    , viewEvidenceList cand.evidence
+                    [ div [ class "evidence-section-title" ] [ text "Identity evidence" ]
+                    , viewEvidenceList visibleEvidence
                     ]
                 ]
             ]
@@ -5094,13 +5102,128 @@ viewCandidateRowPair expandedKey cand =
         [ mainRow ]
 
 
+nonZeroEvidence : List ContributorEvidence -> List ContributorEvidence
+nonZeroEvidence items =
+    List.filter (\e -> abs e.score >= 0.0001) items
+
+
+hasPositiveEvidence : List ContributorEvidence -> Bool
+hasPositiveEvidence items =
+    List.foldl
+        (\e acc ->
+            if e.score > 0 then
+                acc + e.score
+
+            else
+                acc
+        )
+        0
+        items
+        > 0
+
+
+describeEvidenceFallback : String -> String
+describeEvidenceFallback sig =
+    case sig of
+        "self_handle_claim" ->
+            "Stated their GitHub username in a message"
+
+        "github_handle_claim" ->
+            "Stated their GitHub username in a message"
+
+        "profile_url_first_person" ->
+            "Pasted their own GitHub profile URL"
+
+        "self_claim_profile_url" ->
+            "Pasted their own GitHub profile URL"
+
+        "profile_url_bare" ->
+            "Pasted a GitHub profile URL"
+
+        "github_profile_url" ->
+            "Pasted a GitHub profile URL"
+
+        "litellm_fork_url" ->
+            "Linked their fork of BerriAI/litellm"
+
+        "github_fork_url" ->
+            "Linked their fork of BerriAI/litellm"
+
+        "pr_authored_first_person" ->
+            "Shared a pull request they authored (first-person)"
+
+        "pr_ownership" ->
+            "Shared a pull request they authored (first-person)"
+
+        "pr_paste_neutral" ->
+            "Linked a pull request authored by this GitHub user"
+
+        "pr_url_author" ->
+            "Linked a pull request authored by this GitHub user"
+
+        "pr_link" ->
+            "Linked a pull request authored by this GitHub user"
+
+        "issue_opened_first_person" ->
+            "Shared a GitHub issue they opened (first-person)"
+
+        "issue_paste_neutral" ->
+            "Linked a GitHub issue opened by this GitHub user"
+
+        "issue_url_author" ->
+            "Linked a GitHub issue opened by this GitHub user"
+
+        "commit_authored_first_person" ->
+            "Shared a commit they authored (first-person)"
+
+        "commit_paste_neutral" ->
+            "Linked a commit authored by this GitHub user"
+
+        "gist_url_first_person" ->
+            "Shared their own GitHub Gist"
+
+        "back_edge:discord_id_in_profile" ->
+            "GitHub profile lists this exact Discord user ID"
+
+        "back_edge:discord_handle_in_profile" ->
+            "GitHub profile mentions this Discord handle"
+
+        "back_edge:exact_handle" ->
+            "GitHub username matches Discord handle"
+
+        "back_edge:near_handle" ->
+            "GitHub username closely matches Discord handle"
+
+        "back_edge:name_similarity" ->
+            "GitHub display name matches Discord display name"
+
+        "verified_oauth" ->
+            "Verified via GitHub OAuth account link"
+
+        "manual_config_map" ->
+            "Configured manually in GITHUB_DISCORD_MAP"
+
+        "manual_override" ->
+            "Linked manually by a maintainer"
+
+        "manual" ->
+            "Manually verified contributor mapping"
+
+        _ ->
+            String.replace "_" " " sig
+
+
 viewEvidenceList : List ContributorEvidence -> Html Msg
 viewEvidenceList items =
-    if List.isEmpty items then
-        div [ class "contributor-sub" ] [ text "No graph evidence items recorded." ]
+    let
+        visible =
+            nonZeroEvidence items
+    in
+    if List.isEmpty visible then
+        div [ class "contributor-sub" ] [ text "No positive evidence items recorded." ]
 
     else
-        div [ class "evidence-list" ] (List.map viewEvidenceItem items)
+        div [ class "evidence-list" ] (List.map viewEvidenceItem visible)
 
 
 viewEvidenceItem : ContributorEvidence -> Html Msg
@@ -5115,34 +5238,80 @@ viewEvidenceItem item =
 
         scoreText =
             scorePrefix ++ String.fromInt (round (item.score * 100)) ++ "%"
+
+        scoreClass =
+            if item.score < 0 then
+                "mono evidence-score evidence-score-neg"
+
+            else
+                "mono evidence-score"
+
+        headline =
+            if not (String.isEmpty item.description) then
+                item.description
+
+            else
+                describeEvidenceFallback item.signal
+
+        showEntityUrl =
+            not (String.isEmpty item.url) && item.url /= item.messageUrl
+
+        showMessageUrl =
+            not (String.isEmpty item.messageUrl)
     in
     div [ class "evidence-item" ]
         [ div [ class "evidence-item-head" ]
-            [ span [ class "mono evidence-signal" ] [ text item.signal ]
-            , span [ class "mono evidence-score" ] [ text scoreText ]
-            , span [ class "contributor-sub mono" ] [ text ("depth " ++ String.fromInt item.depth) ]
+            [ span [ class "evidence-description" ] [ text headline ]
+            , span [ class scoreClass ] [ text scoreText ]
+            , if item.depth > 0 then
+                span [ class "contributor-sub mono" ] [ text ("depth " ++ String.fromInt item.depth) ]
+
+              else
+                text ""
             , if List.isEmpty item.modifiers then
                 text ""
 
               else
                 span [ class "contributor-sub" ] [ text ("[" ++ String.join ", " item.modifiers ++ "]") ]
             ]
-        , if List.isEmpty item.path then
-            text ""
+        , if showMessageUrl || showEntityUrl then
+            div [ class "evidence-links" ]
+                [ if showMessageUrl then
+                    a
+                        [ href item.messageUrl
+                        , target "_blank"
+                        , rel "noopener noreferrer"
+                        , class "pr-link"
+                        ]
+                        [ text "Source message" ]
+
+                  else
+                    text ""
+                , if showEntityUrl then
+                    a
+                        [ href item.url
+                        , target "_blank"
+                        , rel "noopener noreferrer"
+                        , class "pr-link mono"
+                        ]
+                        [ text item.url ]
+
+                  else
+                    text ""
+                ]
 
           else
-            div [ class "evidence-path mono" ] [ text (String.join " -> " item.path) ]
-        , if String.isEmpty item.url then
             text ""
-
-          else
-            div [ class "evidence-url" ]
-                [ a [ href item.url, target "_blank", rel "noopener noreferrer", class "pr-link mono" ] [ text item.url ] ]
         , if String.isEmpty item.snippet then
             text ""
 
           else
             div [ class "evidence-snippet" ] [ text item.snippet ]
+        , if List.isEmpty item.path then
+            text ""
+
+          else
+            div [ class "evidence-path mono" ] [ text (String.join " -> " item.path) ]
         ]
 
 

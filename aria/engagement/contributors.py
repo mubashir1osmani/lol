@@ -38,8 +38,11 @@ from aria.engagement.identity_graph import (
     DiscordUserNode,
     InferenceResult,
     MessageNode,
+    describe_evidence_signal,
     has_github_signal,
     infer_contributor_identity,
+    is_non_identity_evidence,
+    positive_evidence_weight,
 )
 from aria.pr_review.reviews import discord_safe, redact_secrets
 
@@ -229,6 +232,15 @@ def infer_and_persist_for_discord_user(
     uid = discord_user.discord_user_id
     if not is_discord_id(uid):
         return None
+    if store.is_non_user_discord_id(uid):
+        return None
+    has_profile_names = bool(
+        (discord_user.username or "").strip()
+        or (discord_user.display_name or "").strip()
+        or (discord_user.nick or "").strip()
+    )
+    if not has_profile_names and uid not in store.known_discord_author_ids():
+        return None
     moment = now or datetime.now(UTC)
     now_iso = iso(moment)
 
@@ -276,7 +288,7 @@ def infer_and_persist_for_discord_user(
     )
 
     display_name = discord_user.display_name or discord_user.nick
-    if result.accepted_login:
+    if result.accepted_login and positive_evidence_weight(result.accepted_evidence) > 0.0:
         store.upsert_contributor_identity(
             discord_user_id=uid,
             discord_username=discord_user.username,
@@ -289,7 +301,7 @@ def infer_and_persist_for_discord_user(
             seen_at=now_iso,
             updated_at=now_iso,
         )
-    else:
+    elif has_profile_names or existing is not None:
         store.upsert_contributor_identity(
             discord_user_id=uid,
             discord_username=discord_user.username,
@@ -299,9 +311,11 @@ def infer_and_persist_for_discord_user(
             updated_at=now_iso,
         )
 
-    # Persist all non-trivial candidates (including unaccepted/low-confidence ones for maintainer review).
+    # Persist only non-trivial candidates with strictly positive evidence weight.
     accepted_low = (result.accepted_login or "").lower()
     for cand in result.candidates:
+        if cand.score <= 0.0 or positive_evidence_weight(cand.evidence) <= 0.0:
+            continue
         cand_status = "accepted" if accepted_low and cand.github_login.lower() == accepted_low else "pending"
         store.upsert_contributor_candidate(
             discord_user_id=uid,
@@ -340,6 +354,10 @@ def process_discord_message_for_identity(
     """Record Discord daily activity and trigger incremental DFS inference if a GitHub signal is present."""
     if store is None or not is_discord_id(discord_user_id) or not is_discord_id(guild_id):
         return False
+    cid_str = str(channel_id or "").strip()
+    mid_str = str(message_id or "").strip()
+    if discord_user_id in {guild_id, cid_str, mid_str} or store.is_non_user_discord_id(discord_user_id):
+        return False
     moment = created_at or datetime.now(UTC)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
@@ -360,6 +378,11 @@ def process_discord_message_for_identity(
     if not has_github_signal(content, embeds):
         return False
 
+    msg_url = (
+        f"https://discord.com/channels/{guild_id}/{cid_str}/{mid_str}"
+        if is_discord_id(guild_id) and is_discord_id(cid_str) and is_discord_id(mid_str)
+        else ""
+    )
     user_node = DiscordUserNode(
         discord_user_id=discord_user_id,
         username=safe_username,
@@ -367,12 +390,13 @@ def process_discord_message_for_identity(
         nick=_safe_text(nick, limit=100),
     )
     msg_node = MessageNode(
-        message_id=str(message_id),
+        message_id=mid_str,
         content=content or "",
-        channel_id=str(channel_id or ""),
+        channel_id=cid_str,
         timestamp=iso(moment),
         is_reply=bool(is_reply),
         embeds=tuple(dict(e) for e in (embeds or ()) if isinstance(e, dict)),
+        message_url=msg_url,
     )
 
     def _run() -> None:
@@ -424,26 +448,34 @@ def backfill_contributors_from_history(
     # 1. Seed any manual config.github_discord_map entries (never overrides verified_oauth).
     manual_synced = 0
     for login, did in (config.github_discord_map or {}).items():
-        if is_discord_id(did) and _SAFE_LOGIN_RE.fullmatch(login or ""):
+        if is_discord_id(did) and not store.is_non_user_discord_id(did) and _SAFE_LOGIN_RE.fullmatch(login or ""):
             store.upsert_contributor_identity(
                 discord_user_id=did,
                 github_login=login,
                 mapping_source="manual",
                 confidence=1.0,
-                evidence=[{"signal": "manual_config_map", "source": "GITHUB_DISCORD_MAP"}],
+                evidence=[{"signal": "manual_config_map", "score": 1.0, "source": "GITHUB_DISCORD_MAP"}],
                 seen_at=now_iso,
                 updated_at=now_iso,
             )
             manual_synced += 1
 
-    # 2. Group stored pr_link_posters messages by discord_id and run DFS inference.
+    # 2. Group stored pr_link_posters messages by discord_id (guarded to real authors only) and run DFS.
+    known_authors = store.known_discord_author_ids()
+    guild_id_str = str(config.discord_guild_id or "").strip()
     rows = store.all_pr_link_posters(config.github_repository)
     by_user: dict[str, list[MessageNode]] = {}
     for row in rows:
         did = str(row.get("discord_id") or "").strip()
-        if not is_discord_id(did):
-            continue
         mid = str(row.get("message_id") or "").strip()
+        if (
+            not is_discord_id(did)
+            or did == mid
+            or (guild_id_str and did == guild_id_str)
+            or store.is_non_user_discord_id(did)
+            or did not in known_authors
+        ):
+            continue
         text = str(row.get("message_text") or "").strip()
         pr_num = row.get("pr_number")
         if config.github_repository and isinstance(pr_num, int) and pr_num > 0 and f"/pull/{pr_num}" not in text:
@@ -834,38 +866,50 @@ def _sanitize_evidence_list(raw_list: object) -> list[dict[str, Any]]:
     if not isinstance(raw_list, list):
         return out
     for item in raw_list[:20]:
-        if isinstance(item, dict):
-            path_vals = item.get("path")
-            clean_path = [
-                _safe_text(p, limit=80)
-                for p in (path_vals if isinstance(path_vals, list) else [])
-                if _safe_text(p, limit=80)
-            ]
-            mods_vals = item.get("modifiers")
-            clean_mods = [
-                _safe_text(m, limit=40)
-                for m in (mods_vals if isinstance(mods_vals, list) else [])
-                if _safe_text(m, limit=40)
-            ]
-            out.append({
-                "signal": _safe_text(item.get("signal") or "evidence", limit=60),
-                "score": round(float(item.get("score") or 0.0), 4),
-                "depth": int(item.get("depth") or 0),
-                "path": clean_path,
-                "url": _safe_text(item.get("url") or "", limit=180),
-                "snippet": _safe_text(item.get("snippet") or item.get("detail") or "", limit=160),
-                "modifiers": clean_mods,
-            })
-        elif isinstance(item, str) and item.strip():
-            out.append({
-                "signal": "note",
-                "score": 0.0,
-                "depth": 0,
-                "path": [],
-                "url": "",
-                "snippet": _safe_text(item, limit=160),
-                "modifiers": [],
-            })
+        if not isinstance(item, dict) or is_non_identity_evidence(item):
+            continue
+        sig = _safe_text(item.get("signal") or "evidence", limit=60)
+        raw_score = item.get("score")
+        if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+            score = round(float(raw_score), 4)
+        elif sig in {"verified_oauth", "manual_config_map", "manual_override"}:
+            score = 1.0
+        else:
+            score = 0.0
+        # Drop zero-weight evidence rows from the drawer.
+        if abs(score) < 1e-6:
+            continue
+        path_vals = item.get("path")
+        clean_path = [
+            _safe_text(p, limit=80)
+            for p in (path_vals if isinstance(path_vals, list) else [])
+            if _safe_text(p, limit=80)
+        ]
+        mods_vals = item.get("modifiers")
+        clean_mods = [
+            _safe_text(m, limit=40)
+            for m in (mods_vals if isinstance(mods_vals, list) else [])
+            if _safe_text(m, limit=40)
+        ]
+        raw_url = _safe_text(item.get("url") or "", limit=180)
+        raw_msg_url = _safe_text(item.get("message_url") or "", limit=180)
+        if not raw_msg_url and raw_url.startswith("https://discord.com/channels/"):
+            raw_msg_url = raw_url
+        desc = _safe_text(
+            item.get("description") or describe_evidence_signal(sig, url=raw_url),
+            limit=160,
+        )
+        out.append({
+            "signal": sig,
+            "description": desc,
+            "score": score,
+            "depth": int(item.get("depth") or 0),
+            "path": clean_path,
+            "url": raw_url,
+            "message_url": raw_msg_url,
+            "snippet": _safe_text(item.get("snippet") or item.get("detail") or "", limit=160),
+            "modifiers": clean_mods,
+        })
     return out
 
 
@@ -1014,25 +1058,34 @@ def build_contributors_snapshot(
 
     filtered.sort(key=_sort_key, reverse=(order_clean == "desc"))
 
+    valid_candidates_total = 0
     candidates_out: list[dict[str, Any]] = []
     for cand in raw_candidates:
+        c_uid = str(cand.get("discord_user_id") or "").strip()
+        if not is_discord_id(c_uid) or store.is_non_user_discord_id(c_uid):
+            continue
+        c_score = round(float(cand.get("score") or 0.0), 4)
+        clean_ev = _sanitize_evidence_list(cand.get("evidence"))
+        if c_score <= 0.0 or positive_evidence_weight(clean_ev) <= 0.0:
+            continue
+        valid_candidates_total += 1
         c_login = _safe_text(cand.get("github_login") or "", limit=80)
         c_uname = _safe_text(cand.get("discord_username") or "", limit=80)
         c_dname = _safe_text(cand.get("discord_display_name") or "", limit=80)
         if needle:
-            c_hay = f"{cand.get('discord_user_id', '')} {c_uname} {c_dname} {c_login}".lower()
+            c_hay = f"{c_uid} {c_uname} {c_dname} {c_login}".lower()
             if needle not in c_hay:
                 continue
         candidates_out.append({
-            "discord_user_id": str(cand["discord_user_id"]),
+            "discord_user_id": c_uid,
             "discord_username": c_uname,
             "discord_display_name": c_dname,
             "github_login": c_login,
             "github_id": cand.get("github_id"),
             "github_url": f"https://github.com/{c_login}" if c_login else "",
-            "score": round(float(cand.get("score") or 0.0), 4),
+            "score": c_score,
             "status": str(cand.get("status") or "pending"),
-            "evidence": _sanitize_evidence_list(cand.get("evidence")),
+            "evidence": clean_ev,
             "updated_at": str(cand.get("updated_at") or ""),
         })
 
@@ -1044,7 +1097,7 @@ def build_contributors_snapshot(
             "total": len(normalized_rows),
             "mapped": mapped_count,
             "active_30d": active_30d_count,
-            "low_confidence_candidates": len(raw_candidates),
+            "low_confidence_candidates": valid_candidates_total,
             "by_tier": by_tier,
             "by_source": by_source,
         },
@@ -1110,11 +1163,15 @@ def format_contributor_lookup(
             lines.append(f"- `{ev['signal']}` ({ev['score']:+.2f}){detail}")
 
     if row.get("discord_user_id"):
-        pending = store.list_contributor_candidates(
-            discord_user_id=row["discord_user_id"],
-            status="pending",
-            limit=5,
-        )
+        pending = [
+            c for c in store.list_contributor_candidates(
+                discord_user_id=row["discord_user_id"],
+                status="pending",
+                limit=5,
+            )
+            if float(c.get("score") or 0.0) > 0.0
+            and positive_evidence_weight(_sanitize_evidence_list(c.get("evidence"))) > 0.0
+        ]
         if pending:
             lines.append("**Other pending candidates:**")
             for c in pending[:3]:
@@ -1130,14 +1187,18 @@ def format_low_confidence_candidates(
     limit: int = 15,
 ) -> str:
     """Format an ephemeral maintainer-only list of low-confidence candidates."""
-    cands = store.list_contributor_candidates(status="pending", max_score=max_score, limit=limit)
+    raw_cands = store.list_contributor_candidates(status="pending", max_score=max_score, limit=limit)
+    cands: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    for c in raw_cands:
+        ev = _sanitize_evidence_list(c.get("evidence"))
+        if float(c.get("score") or 0.0) > 0.0 and positive_evidence_weight(ev) > 0.0:
+            cands.append((c, ev))
     if not cands:
         return f"No pending low-confidence candidates (score <= {max_score:.2f})."
     lines = [f"**Pending low-confidence candidates (score <= {max_score:.2f}):**"]
-    for c in cands:
+    for c, ev in cands:
         who = _safe_text(c["discord_display_name"] or c["discord_username"] or c["discord_user_id"], limit=40)
         login = _safe_text(c["github_login"], limit=40)
-        ev = _sanitize_evidence_list(c.get("evidence"))
-        top_sig = ev[0]["signal"] if ev else "inferred"
-        lines.append(f"- `{c['discord_user_id']}` ({who}) -> `{login}` | score **{c['score']:.2f}** (`{top_sig}`)")
+        top_desc = ev[0]["description"] if ev else "Inferred identity signal"
+        lines.append(f"- `{c['discord_user_id']}` ({who}) -> `{login}` | score **{c['score']:.2f}** ({top_desc})")
     return "\n".join(lines)[:1950]

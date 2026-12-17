@@ -18,6 +18,11 @@ from aria.engagement.contributors import (
     VALID_SORT_FIELDS,
     build_contributors_snapshot,
 )
+from aria.engagement.identity_graph import (
+    describe_evidence_signal,
+    is_non_identity_evidence,
+    positive_evidence_weight,
+)
 from aria.pr_review.reviews import discord_safe, redact_secrets
 from dashboard.server.worker_client import WorkerApiClient
 
@@ -117,26 +122,51 @@ def unavailable_contributors(repository: str, detail: str) -> dict[str, Any]:
     }
 
 
+def _safe_evidence_url(raw: object) -> str:
+    url = _clean_text(raw or "", limit=180)
+    if url.startswith(("https://discord.com/channels/", "https://github.com/", "https://gist.github.com/")):
+        return url
+    return ""
+
+
 def _normalize_evidence(raw_list: object) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     if not isinstance(raw_list, list):
         return out
     for item in raw_list[:20]:
-        if not isinstance(item, Mapping):
+        if not isinstance(item, Mapping) or is_non_identity_evidence(item):
+            continue
+        sig = _clean_text(item.get("signal") or "evidence", limit=60)
+        raw_score = item.get("score")
+        if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+            score = round(float(raw_score), 4)
+        elif sig in {"verified_oauth", "manual_config_map", "manual_override"}:
+            score = 1.0
+        else:
+            score = 0.0
+        if abs(score) < 1e-6:
             continue
         raw_path = item.get("path")
         path = [_clean_text(p, limit=80) for p in raw_path[:8]] if isinstance(raw_path, list) else []
         raw_mods = item.get("modifiers")
         mods = [_clean_text(m, limit=40) for m in raw_mods[:8]] if isinstance(raw_mods, list) else []
-        raw_score = item.get("score")
-        score = round(float(raw_score), 4) if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) else 0.0
+        url = _safe_evidence_url(item.get("url"))
+        msg_url = _safe_evidence_url(item.get("message_url"))
+        if not msg_url and url.startswith("https://discord.com/channels/"):
+            msg_url = url
+        desc = _clean_text(
+            item.get("description") or describe_evidence_signal(sig, url=url),
+            limit=160,
+        )
         out.append({
-            "signal": _clean_text(item.get("signal") or "evidence", limit=60),
+            "signal": sig,
+            "description": desc,
             "score": score,
             "depth": _nonneg_int(item.get("depth")),
             "path": [p for p in path if p],
-            "url": _clean_text(item.get("url") or "", limit=180),
-            "snippet": _clean_text(item.get("snippet") or "", limit=160),
+            "url": url,
+            "message_url": msg_url,
+            "snippet": _clean_text(item.get("snippet") or item.get("detail") or "", limit=160),
             "modifiers": [m for m in mods if m],
         })
     return out
@@ -222,13 +252,18 @@ def normalize_contributors_payload(
             })
 
     candidates: list[dict[str, Any]] = []
+    dropped_candidates = 0
     raw_cands = raw.get("candidates")
     if isinstance(raw_cands, list):
         for cand in raw_cands[:500]:
             if not isinstance(cand, Mapping):
+                dropped_candidates += 1
                 continue
             c_login = _clean_text(cand.get("github_login") or "", limit=80)
-            if not c_login:
+            c_score = _unit_float(cand.get("score"))
+            clean_ev = _normalize_evidence(cand.get("evidence"))
+            if not c_login or c_score <= 0.0 or positive_evidence_weight(clean_ev) <= 0.0:
+                dropped_candidates += 1
                 continue
             candidates.append({
                 "discord_user_id": _clean_text(cand.get("discord_user_id") or "", limit=32),
@@ -237,11 +272,13 @@ def normalize_contributors_payload(
                 "github_login": c_login,
                 "github_id": _opt_pos_int(cand.get("github_id")),
                 "github_url": f"https://github.com/{c_login}",
-                "score": _unit_float(cand.get("score")),
+                "score": c_score,
                 "status": _clean_text(cand.get("status") or "pending", limit=24),
-                "evidence": _normalize_evidence(cand.get("evidence")),
+                "evidence": clean_ev,
                 "updated_at": _clean_text(cand.get("updated_at") or "", limit=40),
             })
+    if dropped_candidates > 0:
+        summary["low_confidence_candidates"] = max(0, summary["low_confidence_candidates"] - dropped_candidates)
 
     return {
         "available": bool(raw.get("available", True)),

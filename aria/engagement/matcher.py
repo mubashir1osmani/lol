@@ -3132,10 +3132,11 @@ def _flatten_search_messages(payload: object, discord_id: str) -> list[dict]:
     authored: list[dict] = []
     for msg in raw_messages:
         author = msg.get("author")
-        if isinstance(author, dict):
-            author_uid = str(author.get("id") or "").strip()
-            if author_uid and author_uid != discord_id:
-                continue
+        if not isinstance(author, dict):
+            continue
+        author_uid = str(author.get("id") or "").strip()
+        if not author_uid or author_uid != discord_id:
+            continue
         msg_id = str(msg.get("id") or "").strip()
         if msg_id:
             if msg_id in seen_ids:
@@ -3283,12 +3284,13 @@ def analyze_member_messages(
         text = "\n".join(parts).strip()
         if not text:
             continue
+        mention_free_text = re.sub(r"<(?:@!?|@&|#)[0-9]{1,22}>", " ", text).strip()
         snippet = _snippet(content or text)
-        has_ownership = bool(_MSG_OWNERSHIP_RE.search(text))
+        has_ownership = bool(_MSG_OWNERSHIP_RE.search(mention_free_text))
 
         # 1. Explicit self-claimed GitHub handle ("my github is @foo", "github: foo", "I'm foo on github").
         for pattern in (_GITHUB_SELF_HANDLE_RE, _GITHUB_IM_ON_GH_RE):
-            for match in pattern.finditer(text):
+            for match in pattern.finditer(mention_free_text):
                 handle = match.group(1).strip().lower()
                 if handle and handle not in _GITHUB_RESERVED_PATHS and handle != repo_org:
                     claimed_logins.setdefault(handle, []).append((f"github_handle_claim:{handle}: {snippet}", link))
@@ -3337,10 +3339,12 @@ def analyze_member_messages(
                     (f"pr_ownership:#{num}: {snippet}", link)
                 )
 
-        # 4. Code paths and distinctive PR topic discussion.
+        # 4. Code paths mentioned that align with a sole merged-PR author's changed files.
+        #    Topic-word overlap (code_topic:...) is intentionally excluded because casual discussion
+        #    of common terms (e.g. "proxy", "server") is not identity evidence.
         mentioned_paths = {
             m.group(1).strip().lstrip("./").lower()
-            for m in _CODE_PATH_RE.finditer(text)
+            for m in _CODE_PATH_RE.finditer(mention_free_text)
             if m.group(1).rsplit("/", 1)[-1].lower() not in _GENERIC_CODE_BASENAMES
         }
         for path in sorted(mentioned_paths):
@@ -3350,20 +3354,6 @@ def analyze_member_messages(
                 code_hits_by_author.setdefault(sole_author, []).append(
                     (f"code_path:{path}: {snippet}", link)
                 )
-
-        if title_tokens_by_author and (mentioned_paths or has_ownership or "pr" in text.lower() or "fix" in text.lower()):
-            msg_tokens = _distinctive_title_tokens(text)
-            if len(msg_tokens) >= 2:
-                overlap_hits: list[tuple[str, set[str]]] = []
-                for author_login, author_toks in title_tokens_by_author.items():
-                    shared = msg_tokens & author_toks
-                    if len(shared) >= 2:
-                        overlap_hits.append((author_login, shared))
-                if len(overlap_hits) == 1:
-                    sole_author, shared = overlap_hits[0]
-                    code_hits_by_author.setdefault(sole_author, []).append(
-                        (f"code_topic:{','.join(sorted(shared)[:4])}: {snippet}", link)
-                    )
 
     is_multi_author = (discord_id in multi_author_ids) or (len(linked_pr_authors) >= 2)
 
@@ -3554,21 +3544,24 @@ def scan_member_message_evidence(
 
     # Record any newly discovered tracked-repo PR links in pr_link_posters as well.
     if store is not None and repository and hasattr(store, "record_pr_link_poster"):
-        for pr_num, cid, mid, snippet in analysis.get("tracked_pr_links", ()):
+        for pr_num, _cid, mid, snippet in analysis.get("tracked_pr_links", ()):
             try:
                 store.record_pr_link_poster(
                     repository,
                     pr_num,
                     uid,
-                    cid,
                     mid,
-                    snippet,
-                    posted_at=moment_iso,
+                    moment_iso,
+                    message_text=snippet,
                 )
             except Exception:
                 pass
 
-    if store is not None and hasattr(store, "upsert_contributor_identity"):
+    if (
+        store is not None
+        and hasattr(store, "upsert_contributor_identity")
+        and not (hasattr(store, "is_non_user_discord_id") and store.is_non_user_discord_id(uid))
+    ):
         try:
             from aria.engagement.identity_graph import (
                 CachedGitHubEvidenceResolver,
@@ -3577,6 +3570,7 @@ def scan_member_message_evidence(
                 GitHubUserNode,
                 MessageNode,
                 infer_contributor_identity,
+                positive_evidence_weight,
             )
 
             class _LocalScanResolver:
@@ -3611,6 +3605,7 @@ def scan_member_message_evidence(
                     channel_id=str(m.get("channel_id") or ""),
                     is_reply=bool(m.get("type") == 19 or m.get("message_reference") or m.get("referenced_message")),
                     embeds=tuple(e for e in (m.get("embeds") or ()) if isinstance(e, dict)),
+                    message_url=_discord_message_link(guild_id, m.get("channel_id"), m.get("id")),
                 )
                 for m in _flatten_search_messages(fetched_messages, uid)
             ]
@@ -3627,7 +3622,7 @@ def scan_member_message_evidence(
                     resolver=_LocalScanResolver(),
                     tracked_repository=repository,
                 )
-                if dfs_result.accepted_login:
+                if dfs_result.accepted_login and positive_evidence_weight(dfs_result.accepted_evidence) > 0.0:
                     store.upsert_contributor_identity(
                         discord_user_id=uid,
                         github_login=dfs_result.accepted_login,
@@ -3639,6 +3634,8 @@ def scan_member_message_evidence(
                         updated_at=moment_iso,
                     )
                 for cand in dfs_result.candidates:
+                    if positive_evidence_weight(cand.evidence) <= 0.0 or cand.score <= 0.0:
+                        continue
                     cand_status = (
                         "accepted"
                         if dfs_result.accepted_login and cand.github_login.lower() == dfs_result.accepted_login.lower()

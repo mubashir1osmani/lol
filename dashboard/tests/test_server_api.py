@@ -1023,6 +1023,13 @@ class DashboardServerApiTests(unittest.TestCase):
             github_login="maybe-contrib",
             score=0.51,
             discord_username="charlie",
+            evidence=[{
+                "signal": "pr_url_author",
+                "score": 0.51,
+                "depth": 2,
+                "url": "https://github.com/BerriAI/litellm/pull/8103",
+                "message_url": "https://discord.com/channels/999/888/777",
+            }],
         )
 
         # 1) Local SQLite mode + auth + validation

@@ -1172,6 +1172,13 @@ class DashboardContributorsModuleTests(unittest.TestCase):
             github_login="low-conf",
             score=0.45,
             discord_username="bob",
+            evidence=[{
+                "signal": "pr_url_author",
+                "score": 0.45,
+                "depth": 2,
+                "url": "https://github.com/BerriAI/litellm/pull/45",
+                "message_url": "https://discord.com/channels/111/222/333",
+            }],
         )
 
         payload = load_contributors_from_store(store, "BerriAI/litellm")
@@ -1187,6 +1194,95 @@ class DashboardContributorsModuleTests(unittest.TestCase):
         worker_payload = load_contributors_from_worker(_FakeWorkerClient(), "BerriAI/litellm")
         self.assertTrue(worker_payload["available"])
         self.assertEqual(worker_payload["contributors"][0]["github_login"], "alice-gh")
+
+    def test_normalize_contributors_drops_zero_weight_evidence_and_candidates_and_formats_drawer(self) -> None:
+        from dashboard.server.contributors import normalize_contributors_payload
+
+        raw = {
+            "available": True,
+            "repository": "BerriAI/litellm",
+            "summary": {
+                "total": 1,
+                "mapped": 1,
+                "active_30d": 1,
+                "low_confidence_candidates": 2,
+                "by_tier": {"core": 1, "active": 0, "new": 0, "dormant": 0},
+                "by_source": {"verified_oauth": 1, "manual": 0, "inferred": 0, "github_only": 0, "unmapped": 0},
+            },
+            "contributors": [
+                {
+                    "contributor_key": "gh:1001",
+                    "discord_user_id": "557567844511121410",
+                    "discord_username": "mubashir",
+                    "discord_display_name": "Mubashir",
+                    "github_login": "mubashir1osmani",
+                    "github_id": 1001,
+                    "mapping_source": "verified_oauth",
+                    "confidence": 1.0,
+                    "evidence": [
+                        {"signal": "verified_oauth"},
+                        {
+                            "signal": "member_identity_note",
+                            "score": 0.0,
+                            "detail": "code_topic:proxy,server: <@557567844511121410> We are using a proxy server",
+                        },
+                    ],
+                    "metrics": {"activity_tier": "core"},
+                }
+            ],
+            "candidates": [
+                {
+                    "discord_user_id": "1516152630953639936",
+                    "discord_username": "",
+                    "discord_display_name": "",
+                    "github_login": "mubashir1osmani",
+                    "score": 0.55,
+                    "status": "pending",
+                    "evidence": [
+                        {
+                            "signal": "member_identity_note",
+                            "score": 0.0,
+                            "depth": 0,
+                            "detail": "code_topic:proxy,server: <@557567844511121410> We are using a proxy server",
+                        }
+                    ],
+                },
+                {
+                    "discord_user_id": "557567844511121412",
+                    "discord_username": "realuser",
+                    "discord_display_name": "Real User",
+                    "github_login": "real-cand",
+                    "score": 0.52,
+                    "status": "pending",
+                    "evidence": [
+                        {"signal": "member_identity_note", "score": 0.0, "detail": "code_topic:proxy,server: hi"},
+                        {
+                            "signal": "self_claim_profile_url",
+                            "score": 0.52,
+                            "depth": 1,
+                            "url": "https://github.com/real-cand",
+                            "message_url": "https://discord.com/channels/111/222/333",
+                        },
+                    ],
+                },
+            ],
+        }
+
+        norm = normalize_contributors_payload(raw)
+        # Zero-weight / code_topic candidate dropped and summary decremented.
+        self.assertEqual(norm["summary"]["low_confidence_candidates"], 1)
+        self.assertEqual(len(norm["candidates"]), 1)
+        cand = norm["candidates"][0]
+        self.assertEqual(cand["github_login"], "real-cand")
+        self.assertEqual(len(cand["evidence"]), 1)
+        self.assertEqual(cand["evidence"][0]["description"], "Pasted their own GitHub profile URL")
+        self.assertEqual(cand["evidence"][0]["message_url"], "https://discord.com/channels/111/222/333")
+        # Verified OAuth evidence retained with readable description; zero-weight note stripped.
+        contrib_ev = norm["contributors"][0]["evidence"]
+        self.assertEqual(len(contrib_ev), 1)
+        self.assertEqual(contrib_ev[0]["signal"], "verified_oauth")
+        self.assertEqual(contrib_ev[0]["score"], 1.0)
+        self.assertIn("OAuth", contrib_ev[0]["description"])
 
 
 if __name__ == "__main__":
