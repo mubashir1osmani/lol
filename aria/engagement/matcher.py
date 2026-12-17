@@ -3765,6 +3765,30 @@ def _match_is_fresh(matched_at: object, now: datetime, ttl_days: int = MATCH_CAC
     return (now - recorded) <= timedelta(days=ttl_days)
 
 
+def _contributor_row_for_login(store, login: str, user_id: int | None = None) -> dict | None:
+    if store is None:
+        return None
+    contrib = None
+    if isinstance(user_id, int) and user_id > 0 and hasattr(store, "get_contributor_by_github_id"):
+        contrib = store.get_contributor_by_github_id(user_id)
+    if contrib is None and hasattr(store, "get_contributor_by_github_login"):
+        contrib = store.get_contributor_by_github_login(login)
+    return contrib if isinstance(contrib, dict) else None
+
+
+def _contributor_updated_after(contrib: dict | None, attempted_at: object) -> bool:
+    """True when a ``contributors`` row's ``updated_at`` is strictly newer than ``attempted_at``."""
+    if not isinstance(contrib, dict) or not isinstance(attempted_at, str) or not attempted_at.strip():
+        return False
+    updated_at = contrib.get("updated_at")
+    if not isinstance(updated_at, str) or not updated_at.strip():
+        return False
+    try:
+        return parse_time(updated_at) > parse_time(attempted_at)
+    except Exception:
+        return False
+
+
 def _search_rest_candidates_for_author(
     profile: GitHubAuthorProfile,
     guild_id: str,
@@ -4038,29 +4062,24 @@ def _match_community_contributors_with_diagnostics_impl(
             continue
 
         # Authoritative contributor mapping (verified OAuth or manual override).
-        contrib = None
-        if store is not None and hasattr(store, "get_contributor_by_github_login"):
-            if isinstance(user_id, int) and user_id > 0 and hasattr(store, "get_contributor_by_github_id"):
-                contrib = store.get_contributor_by_github_id(user_id)
-            if contrib is None:
-                contrib = store.get_contributor_by_github_login(login)
-            if (
-                contrib
-                and is_discord_id(contrib.get("discord_user_id"))
-                and contrib.get("mapping_source") in {"verified_oauth", "manual"}
-                and float(contrib.get("confidence") or 0.0) >= 0.70
-            ):
-                cid = str(contrib["discord_user_id"])
-                if (login_key, cid) not in rejected_pairs:
-                    src = str(contrib["mapping_source"])
-                    resolved[login_key] = (
-                        group,
-                        cid,
-                        f"contributor:{src}",
-                        float(contrib.get("confidence") or 1.0),
-                    )
-                    evidence_by_login[login_key] = (f"contributors:{src}",)
-                    continue
+        contrib = _contributor_row_for_login(store, login, user_id if isinstance(user_id, int) else None)
+        if (
+            contrib
+            and is_discord_id(contrib.get("discord_user_id"))
+            and contrib.get("mapping_source") in {"verified_oauth", "manual"}
+            and float(contrib.get("confidence") or 0.0) >= 0.70
+        ):
+            cid = str(contrib["discord_user_id"])
+            if (login_key, cid) not in rejected_pairs:
+                src = str(contrib["mapping_source"])
+                resolved[login_key] = (
+                    group,
+                    cid,
+                    f"contributor:{src}",
+                    float(contrib.get("confidence") or 1.0),
+                )
+                evidence_by_login[login_key] = (f"contributors:{src}",)
+                continue
 
         # Persisted SQLite automatic match (computed once, expires after MATCH_CACHE_TTL_DAYS).
         if store is not None and hasattr(store, "get_confirmed_match"):
@@ -4399,6 +4418,14 @@ def _match_community_contributors_with_diagnostics_impl(
                     and prev.get("outcome") == "no_match"
                     and prev.get("signature") == sig
                     and _match_is_fresh(prev.get("attempted_at"), moment, ttl_days=NEGATIVE_CACHE_TTL_DAYS)
+                    and not _contributor_updated_after(
+                        _contributor_row_for_login(
+                            store,
+                            login,
+                            group.get("user_id") if isinstance(group.get("user_id"), int) else None,
+                        ),
+                        prev.get("attempted_at"),
+                    )
                 ):
                     cached_negative_keys.add(login_key)
                     skip_reason_by_login[login_key] = "cached_negative"

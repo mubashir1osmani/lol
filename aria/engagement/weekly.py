@@ -27,6 +27,8 @@ from aria.core.api import (
 from aria.core.api import fetch_recent_messages as _real_fetch_recent_messages
 from aria.core.api import github_get_json as _real_github_get_json
 from aria.core.config import is_discord_id
+from aria.engagement import contributors as _contributors_mod
+from aria.engagement import links_backfill as _links_backfill_mod
 from aria.engagement.coauthors import (
     expand_rows_with_coauthors_with_status,
     is_bot_or_automation_login,
@@ -35,6 +37,10 @@ from aria.engagement.matcher import MatchDetail, MatchDiagnostics, match_communi
 from aria.core.routing import FAST_MODEL
 from aria.core.schedule import UTC, iso, parse_time
 from aria.pr_review.reviews import discord_safe, redact_secrets
+
+_real_run_links_backfill = _links_backfill_mod.run_links_backfill
+_real_search_guild_messages = _links_backfill_mod.search_guild_messages
+_real_backfill_contributors = _contributors_mod.backfill_contributors_from_history
 
 _WEEKDAYS = {
     "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
@@ -51,6 +57,7 @@ _POSTABLE_CHANNEL_TYPES = frozenset({0, 5})  # GUILD_TEXT, GUILD_ANNOUNCEMENT
 WEEKLY_LOOKBACK_MAX_DAYS = 14
 WEEKLY_ZERO_MATCH_RETRY_SECONDS = 900.0
 WEEKLY_BUILD_DEADLINE_SECONDS: float | None = None
+WEEKLY_CONTRIBUTOR_REFRESH_TIMEOUT_SECONDS = 90.0
 
 COMMUNITY_AUTHOR_ASSOCIATIONS = frozenset({"CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"})
 EXCLUDED_AUTHOR_ASSOCIATIONS = frozenset({"MEMBER", "OWNER", "COLLABORATOR"})
@@ -1622,6 +1629,39 @@ def should_run_weekly_repost_once(config, store) -> bool:
     return not weekly_repost_marker_path(config, store, target_week).exists()
 
 
+def _refresh_contributors_for_weekly(
+    config,
+    store,
+    *,
+    guild=None,
+    loop=None,
+    timeout_seconds: float = WEEKLY_CONTRIBUTOR_REFRESH_TIMEOUT_SECONDS,
+) -> dict | None:
+    """Best-effort bounded links + contributor-history refresh before building the weekly report."""
+    from aria.engagement.github_crawl import run_contributor_mapping_refresh
+
+    try:
+        return run_contributor_mapping_refresh(
+            config,
+            store,
+            deadline_seconds=timeout_seconds,
+            persist_crawl_state=False,
+            guild=guild,
+            loop=loop,
+            reason="weekly_pre_post",
+        )
+    except Exception as error:
+        logging.warning(
+            "Weekly pre-post contributor refresh failed (continuing with weekly report): %s",
+            error,
+            exc_info=True,
+        )
+        return None
+
+
+_real_refresh_contributors_for_weekly = _refresh_contributors_for_weekly
+
+
 def _post_weekly_locked(
     config,
     store,
@@ -1756,6 +1796,31 @@ def _post_weekly_locked(
         local.strftime("%Y-%m-%d %H:%M %Z"),
         channel,
     )
+    should_refresh_contributors = (
+        store is not None
+        and (
+            post is None
+            or _refresh_contributors_for_weekly is not _real_refresh_contributors_for_weekly
+            or _links_backfill_mod.run_links_backfill is not _real_run_links_backfill
+            or _links_backfill_mod.search_guild_messages is not _real_search_guild_messages
+            or _contributors_mod.backfill_contributors_from_history is not _real_backfill_contributors
+        )
+    )
+    if should_refresh_contributors:
+        try:
+            _refresh_contributors_for_weekly(
+                config,
+                store,
+                guild=guild,
+                loop=loop,
+                timeout_seconds=WEEKLY_CONTRIBUTOR_REFRESH_TIMEOUT_SECONDS,
+            )
+        except Exception as error:
+            logging.warning(
+                "Weekly pre-post contributor refresh raised unexpectedly (continuing with weekly report): %s",
+                error,
+                exc_info=True,
+            )
     from contextlib import nullcontext
     from aria.core.tracing import (
         AGENT_ENGAGEMENT,

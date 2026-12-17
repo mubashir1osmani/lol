@@ -712,14 +712,22 @@ def backfill_contributors_from_history(
     loop: Any = None,
     member_getter: Callable[[str, str, str], tuple[dict[str, Any] | None, bool]] | None = None,
     user_getter: Callable[[str, str], dict[str, Any] | None] | None = None,
+    deadline_seconds: float | None = None,
 ) -> dict[str, int]:
     """One-off backfill of contributor identities from stored DB history and config map."""
     moment = now or datetime.now(UTC)
     now_iso = iso(moment)
+    deadline = (
+        time.monotonic() + max(0.0, float(deadline_seconds))
+        if deadline_seconds is not None
+        else None
+    )
 
     # 1. Seed any manual config.github_discord_map entries (never overrides verified_oauth).
     manual_synced = 0
     for login, did in (config.github_discord_map or {}).items():
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         if is_discord_id(did) and not store.is_non_user_discord_id(did) and _SAFE_LOGIN_RE.fullmatch(login or ""):
             store.upsert_contributor_identity(
                 discord_user_id=did,
@@ -779,6 +787,8 @@ def backfill_contributors_from_history(
     inferred_accepted = 0
     candidates_found = 0
     for did, msgs in list(by_user.items())[: max(1, int(max_users))]:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         existing = store.get_contributor_by_discord(did)
         if existing is not None and existing.get("mapping_source") in {"verified_oauth", "manual"}:
             continue
@@ -795,6 +805,10 @@ def backfill_contributors_from_history(
             resolver=ev_resolver,
             allow_network=allow_network,
             now=moment,
+            guild=guild,
+            loop=loop,
+            member_getter=member_getter,
+            user_getter=user_getter,
         )
         scanned += 1
         if res is not None:
