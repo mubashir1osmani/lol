@@ -245,6 +245,11 @@ def create_app(
         worker, worker_config_error = _resolve_worker_client()
         if worker_config_error is not None:
             return unavailable_contributors(repo, worker_config_error)
+        pagination_kwargs = (
+            {"limit": params["limit"], "offset": params["offset"]}
+            if params.get("use_offset")
+            else {"page": params["page"], "page_size": params["page_size"]}
+        )
         if worker is not None:
             try:
                 return load_contributors_from_worker(
@@ -254,10 +259,11 @@ def create_app(
                     tier=params["tier"],
                     source=params["source"],
                     link=params["link"],
+                    role=params["role"],
                     q=params["q"],
                     sort=params["sort"],
                     order=params["order"],
-                    limit=params["limit"],
+                    **pagination_kwargs,
                 )
             except WorkerRestartingError:
                 raise
@@ -277,10 +283,11 @@ def create_app(
             tier=params["tier"],
             source=params["source"],
             link=params["link"],
+            role=params["role"],
             q=params["q"],
             sort=params["sort"],
             order=params["order"],
-            limit=params["limit"],
+            **pagination_kwargs,
         )
 
     def _load_contributor_prs(params: Mapping[str, Any]) -> dict[str, Any]:
@@ -578,10 +585,14 @@ def create_app(
         tier: str | None = Query(default=None),
         source: str | None = Query(default=None),
         link: str | None = Query(default=None),
+        role: str | None = Query(default=None),
         q: str | None = Query(default=None),
         sort: str | None = Query(default=None),
         order: str | None = Query(default=None),
         limit: str | None = Query(default=None),
+        offset: str | None = Query(default=None),
+        page: str | None = Query(default=None),
+        page_size: str | None = Query(default=None),
     ) -> Any:
         unauthorized = _require_auth(request)
         if unauthorized is not None:
@@ -592,10 +603,14 @@ def create_app(
                 tier=tier,
                 source=source,
                 link=link,
+                role=role,
                 q=q,
                 sort=sort,
                 order=order,
                 limit=limit,
+                offset=offset,
+                page=page,
+                page_size=page_size,
             )
         except ValueError as err:
             return _add_security_headers(

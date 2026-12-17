@@ -2012,11 +2012,6 @@ def dispatch_internal_request(
                 _single_query_param(query, "repo"),
                 default=default_repository,
             )
-            limit = _parse_limit(
-                _single_query_param(query, "limit"),
-                default=500,
-                maximum=1000,
-            )
             return 200, build_contributors_snapshot(
                 store,
                 repository=repo,
@@ -2024,10 +2019,14 @@ def dispatch_internal_request(
                 tier=_single_query_param(query, "tier") or "",
                 source=_single_query_param(query, "source") or "",
                 link=_single_query_param(query, "link") or "",
+                role=_single_query_param(query, "role") or "",
                 query=_single_query_param(query, "q") or "",
                 sort_by=_single_query_param(query, "sort") or "merged_prs",
                 order=_single_query_param(query, "order") or "desc",
-                limit=limit,
+                limit=_single_query_param(query, "limit"),
+                offset=_single_query_param(query, "offset"),
+                page=_single_query_param(query, "page"),
+                page_size=_single_query_param(query, "page_size"),
             )
 
         if path == "/internal/contributors/prs":

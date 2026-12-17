@@ -740,6 +740,7 @@ def route_and_dispatch_message(
     *,
     kb: LiteLLMKnowledgeBase | None = None,
     support_complete=None,
+    support_responses_fn=None,
     support_poster=None,
     recent_messages: list[dict[str, object]] | None = None,
     jev_transport=None,
@@ -826,6 +827,7 @@ def route_and_dispatch_message(
             message,
             kb=kb,
             complete=support_complete,
+            responses_fn=support_responses_fn,
             poster=support_poster,
             route_info=decision.to_trace_dict(),
         )

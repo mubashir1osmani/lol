@@ -1103,6 +1103,160 @@ class DashboardServerApiTests(unittest.TestCase):
         self.assertEqual(restarting_resp.status_code, 503)
         self.assertEqual(restarting_resp.json(), {"status": "worker_restarting", "retry_after": 10})
 
+    def test_contributors_role_filtering_and_pagination_sqlite_and_worker(self) -> None:
+        from aria.core.config import Config
+        from aria.core.internal_api import start_internal_api_server, stop_internal_api_server
+
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        repo = "BerriAI/litellm"
+
+        fixtures = [
+            ("8201", "alice", "Alice Champ", "alice-champ", 82010, "verified_oauth", 20, "core", ["contributor", "oss_champion"]),
+            ("8202", "bob", "Bob Agent", "bob-agent", 82020, "verified_oauth", 15, "core", ["contributor", "oss_champion", "agent_builder"]),
+            ("8203", "carol", "Carol Wiz", "carol-wiz", 82030, "manual", 12, "core", ["contributor", "oss_champion", "provider_wizard"]),
+            (None, "", "", "dave-wiz", 82040, "github_only", 6, "active", ["contributor", "provider_wizard"]),
+            ("8205", "erin", "Erin Contrib", "erin-contrib", 82050, "verified_oauth", 2, "active", ["contributor"]),
+            ("8206", "frank", "Frank New", "frank-new", 82060, "verified_oauth", 0, "new", []),
+        ]
+        for did, uname, dname, login, gh_id, src, merged, tier, roles in fixtures:
+            store.upsert_contributor_identity(
+                discord_user_id=did,
+                discord_username=uname,
+                discord_display_name=dname,
+                github_login=login,
+                github_id=gh_id,
+                mapping_source=src,
+                confidence=1.0,
+                evidence=[{"signal": src, "score": 1.0}] if src != "github_only" else [],
+            )
+            store.upsert_contributor_metrics(
+                f"gh:{gh_id}",
+                repo,
+                {
+                    "merged_prs": merged,
+                    "contributions_30d": 1 if merged else 0,
+                    "activity_tier": tier,
+                    "earned_roles": roles,
+                },
+            )
+
+        basic = {"Authorization": "Basic " + base64.b64encode(b":test-pass").decode("ascii")}
+
+        sqlite_app = create_app(
+            env={"DASHBOARD_PASSWORD": "test-pass"},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            store_factory=lambda: store,
+        )
+        worker_token = "worker-role-page-secret"
+        cfg = Config(
+            "discord-tok",
+            "111",
+            "222",
+            discord_guild_id="999",
+            internal_api_token=worker_token,
+            internal_api_port=0,
+        )
+        srv = start_internal_api_server(cfg, store=store, host="127.0.0.1", port=0, prefer_aiohttp=False)
+        self.addCleanup(stop_internal_api_server, srv)
+        worker_app = create_app(
+            env={
+                "DASHBOARD_PASSWORD": "test-pass",
+                "WORKER_API_URL": f"http://127.0.0.1:{srv.port}",
+                "INTERNAL_API_TOKEN": worker_token,
+            },
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+        )
+
+        for mode_name, app_instance in (("sqlite", sqlite_app), ("worker", worker_app)):
+            client = TestClient(app_instance)
+            with self.subTest(mode=mode_name):
+                # Role filtering for every role + all + invalid role.
+                r_all = client.get("/api/contributors?role=all", headers=basic)
+                self.assertEqual(r_all.status_code, 200)
+                b_all = r_all.json()
+                self.assertEqual(b_all["total"], 6)
+                self.assertEqual(
+                    b_all["summary"]["by_role"],
+                    {
+                        "contributor": 5,
+                        "oss_champion": 3,
+                        "agent_builder": 1,
+                        "provider_wizard": 2,
+                    },
+                )
+
+                r_champ = client.get("/api/contributors?role=oss_champion", headers=basic)
+                self.assertEqual(r_champ.status_code, 200)
+                self.assertEqual(r_champ.json()["total"], 3)
+                self.assertEqual(
+                    [c["github_login"] for c in r_champ.json()["contributors"]],
+                    ["alice-champ", "bob-agent", "carol-wiz"],
+                )
+
+                r_contrib = client.get("/api/contributors?role=contributor", headers=basic)
+                self.assertEqual(r_contrib.status_code, 200)
+                self.assertEqual(r_contrib.json()["total"], 5)
+
+                r_agent = client.get("/api/contributors?role=agent_builder", headers=basic)
+                self.assertEqual(r_agent.status_code, 200)
+                self.assertEqual([c["github_login"] for c in r_agent.json()["contributors"]], ["bob-agent"])
+
+                r_wiz = client.get("/api/contributors?role=provider_wizard", headers=basic)
+                self.assertEqual(r_wiz.status_code, 200)
+                self.assertEqual(
+                    [c["github_login"] for c in r_wiz.json()["contributors"]],
+                    ["carol-wiz", "dave-wiz"],
+                )
+
+                # Combine role filter with q search and link filter.
+                r_combo = client.get("/api/contributors?role=oss_champion&q=carol", headers=basic)
+                self.assertEqual(r_combo.status_code, 200)
+                b_combo = r_combo.json()
+                self.assertEqual(b_combo["total"], 1)
+                self.assertEqual(b_combo["total_pages"], 1)
+                self.assertEqual([c["github_login"] for c in b_combo["contributors"]], ["carol-wiz"])
+
+                r_wiz_dc = client.get("/api/contributors?role=provider_wizard&link=discord_mapped", headers=basic)
+                self.assertEqual(r_wiz_dc.status_code, 200)
+                self.assertEqual([c["github_login"] for c in r_wiz_dc.json()["contributors"]], ["carol-wiz"])
+
+                # Pagination across pages + out-of-range page.
+                p1 = client.get("/api/contributors?page=1&page_size=2", headers=basic).json()
+                p2 = client.get("/api/contributors?page=2&page_size=2", headers=basic).json()
+                p3 = client.get("/api/contributors?page=3&page_size=2", headers=basic).json()
+                p_oob = client.get("/api/contributors?page=9&page_size=2", headers=basic).json()
+
+                self.assertEqual((p1["total"], p1["page"], p1["page_size"], p1["total_pages"], p1["has_more"]), (6, 1, 2, 3, True))
+                self.assertEqual([c["github_login"] for c in p1["contributors"]], ["alice-champ", "bob-agent"])
+                self.assertEqual((p2["total"], p2["page"], p2["page_size"], p2["total_pages"], p2["has_more"]), (6, 2, 2, 3, True))
+                self.assertEqual([c["github_login"] for c in p2["contributors"]], ["carol-wiz", "dave-wiz"])
+                self.assertEqual((p3["total"], p3["page"], p3["page_size"], p3["total_pages"], p3["has_more"]), (6, 3, 2, 3, False))
+                self.assertEqual([c["github_login"] for c in p3["contributors"]], ["erin-contrib", "frank-new"])
+                self.assertEqual((p_oob["total"], p_oob["page"], p_oob["page_size"], p_oob["total_pages"], p_oob["has_more"]), (6, 9, 2, 3, False))
+                self.assertEqual(p_oob["contributors"], [])
+
+                # Pagination combined with role filter reports accurate filtered total & total_pages.
+                rp1 = client.get("/api/contributors?role=oss_champion&page=1&page_size=2", headers=basic).json()
+                rp2 = client.get("/api/contributors?role=oss_champion&page=2&page_size=2", headers=basic).json()
+                self.assertEqual((rp1["total"], rp1["total_pages"], rp1["has_more"]), (3, 2, True))
+                self.assertEqual([c["github_login"] for c in rp1["contributors"]], ["alice-champ", "bob-agent"])
+                self.assertEqual((rp2["total"], rp2["total_pages"], rp2["has_more"]), (3, 2, False))
+                self.assertEqual([c["github_login"] for c in rp2["contributors"]], ["carol-wiz"])
+
+                # Backward-compatible limit + offset.
+                off = client.get("/api/contributors?limit=2&offset=3", headers=basic).json()
+                self.assertEqual(off["total"], 6)
+                self.assertEqual([c["github_login"] for c in off["contributors"]], ["dave-wiz", "erin-contrib"])
+                self.assertTrue(off["has_more"])
+
+                # Validation rejects invalid role / page / page_size / offset with 400.
+                for bad_qs in ("role=bogus", "page=0", "page=-2", "page_size=0", "page_size=5000", "offset=-1"):
+                    bad_resp = client.get(f"/api/contributors?{bad_qs}", headers=basic)
+                    self.assertEqual(bad_resp.status_code, 400, f"Expected 400 for ?{bad_qs}")
+
     def test_contributor_prs_endpoint_auth_sqlite_worker_and_link_filter(self) -> None:
         from aria.core.internal_api import dispatch_internal_request
         from aria.core.store import Store

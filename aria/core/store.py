@@ -7089,6 +7089,46 @@ class Store:
                         pass
         return roles
 
+    def list_earned_roles_maps(
+        self,
+        repository: str,
+    ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+        """Return ``(role_grants_by_discord, role_snapshots_by_login)`` for ``repository``."""
+        repo = (repository or "").strip().lower()
+        role_grants_by_discord: dict[str, list[str]] = {}
+        role_snapshots_by_login: dict[str, list[str]] = {}
+        with self._lock:
+            for row in self._conn.execute(
+                "SELECT discord_id, role_key FROM role_grants ORDER BY granted_at"
+            ).fetchall():
+                did = str(row["discord_id"] or "").strip()
+                rk = str(row["role_key"] or "").strip()
+                if did and rk:
+                    bucket = role_grants_by_discord.setdefault(did, [])
+                    if rk not in bucket:
+                        bucket.append(rk)
+            if repo:
+                for row in self._conn.execute(
+                    """
+                    SELECT github_login_lower, roles_json
+                    FROM contributor_role_snapshots
+                    WHERE lower(repository) = ?
+                    """,
+                    (repo,),
+                ).fetchall():
+                    login_low = str(row["github_login_lower"] or "").strip().lower()
+                    if not login_low:
+                        continue
+                    try:
+                        parsed = json.loads(row["roles_json"] or "[]")
+                    except ValueError:
+                        parsed = []
+                    if isinstance(parsed, list):
+                        role_snapshots_by_login[login_low] = [
+                            str(item).strip() for item in parsed if str(item or "").strip()
+                        ]
+        return role_grants_by_discord, role_snapshots_by_login
+
     def get_github_entity_cache(self, cache_key: str) -> tuple[object, str] | None:
         key = (cache_key or "").strip()
         if not key:
