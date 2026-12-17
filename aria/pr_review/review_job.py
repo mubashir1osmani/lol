@@ -37,6 +37,7 @@ from aria.pr_review.review_planner import (
     ReviewPlan,
     compose_consolidated_review,
     plan_review_request,
+    should_override_maintainer_request_to_review,
 )
 from aria.pr_review.reviews import (
     MAX_PRS_PER_MESSAGE,
@@ -486,9 +487,19 @@ def perform_review(
                 _record_request_outcome(
                     store, repository, number, message_id, status="failed", error=str(error), increment_attempts=True,
                 )
-                outcome = {"status": "error", "thread_id": None, "detail": "the reviewer hit an error. try /recheck in a bit."}
+                outcome = {
+                    "status": "error",
+                    "thread_id": None,
+                    "detail": "the reviewer hit an error. try /recheck in a bit.",
+                    "skip_reason": "unexpected_error",
+                }
+                target_span = outer_span if outer_span is not None else current_span()
+                target_span.set_attributes({
+                    "review.status": "error",
+                    "review.skip_reason": "unexpected_error",
+                    "review.error": str(error)[:240],
+                })
                 if outer_span is not None:
-                    outer_span.set_attributes({"review.status": "error"})
                     outer_span.set_output(outcome)
                 return outcome
             finally:
@@ -542,14 +553,17 @@ def _perform_review(
         })
         if record and record.get("last_reviewed_at"):
             _record_request_outcome(store, repository, number, request_message_id, status="done")
-        if post_to_discord and source == "recheck" and record:
+        cooldown_thread = (record["thread_id"] if record else None) or (
+            str(thread_id_override) if thread_id_override and is_discord_id(thread_id_override) else None
+        )
+        if post_to_discord and source == "recheck" and cooldown_thread:
             try:
-                _post(record["thread_id"], config.discord_token, detail)
+                _post(cooldown_thread, config.discord_token, detail)
             except Exception:
                 logging.warning("Could not post the cooldown note for #%s", number)
         return {
             "status": "cooldown",
-            "thread_id": record["thread_id"] if record else None,
+            "thread_id": cooldown_thread,
             "detail": detail,
             "skip_reason": "cooldown",
             "cooldown_seconds": int(remaining),
@@ -576,14 +590,17 @@ def _perform_review(
         _record_request_outcome(
             store, repository, number, request_message_id, status="failed", error=detail, increment_attempts=True,
         )
-        if post_to_discord and record:
+        budget_thread = (record["thread_id"] if record else None) or (
+            str(thread_id_override) if thread_id_override and is_discord_id(thread_id_override) else None
+        )
+        if post_to_discord and budget_thread:
             try:
-                _post(record["thread_id"], config.discord_token, detail)
+                _post(budget_thread, config.discord_token, detail)
             except Exception:
                 logging.exception("Could not post the daily budget note for #%s", number)
         return {
             "status": "budget",
-            "thread_id": record["thread_id"] if record else None,
+            "thread_id": budget_thread,
             "detail": detail,
             "skip_reason": "daily_budget",
             "pr_number": int(number),
@@ -612,10 +629,36 @@ def _perform_review(
         try:
             thread_id = _ensure_thread(config, store, number, thread_channel or "", thread_message or "")
         except ReviewError as error:
+            skip_reason = "thread_resolution_failed"
+            log_decision(
+                "review_skipped",
+                "PR review for #%s skipped (%s); could not resolve thread: %s",
+                number,
+                source,
+                error,
+                attributes={
+                    "pr.number": int(number),
+                    "review.source": source,
+                    "review.skip_reason": skip_reason,
+                    "review.error": str(error)[:240],
+                },
+            )
+            current_span().set_attributes({
+                "pr.number": int(number),
+                "review.status": "error",
+                "review.skip_reason": skip_reason,
+                "review.error": str(error)[:240],
+            })
             _record_request_outcome(
                 store, repository, number, request_message_id, status="failed", error=str(error), increment_attempts=True,
             )
-            return {"status": "error", "thread_id": None, "detail": str(error), "pr_number": int(number)}
+            return {
+                "status": "error",
+                "thread_id": None,
+                "detail": str(error),
+                "skip_reason": skip_reason,
+                "pr_number": int(number),
+            }
     if source == "recovery":
         healed = reconcile_review_from_discord(
             config,
@@ -627,6 +670,18 @@ def _perform_review(
             candidate_numbers=candidate_numbers,
         )
         if healed is not None:
+            log_decision(
+                "review_skipped",
+                "PR review for #%s skipped (%s); already reviewed in discord history",
+                number,
+                source,
+                attributes={
+                    "pr.number": int(number),
+                    "discord.thread_id": str(thread_id),
+                    "review.source": source,
+                    "review.skip_reason": "channel_self_heal",
+                },
+            )
             current_span().set_attributes({
                 "pr.number": int(number),
                 "discord.thread_id": str(thread_id),
@@ -667,10 +722,23 @@ def _perform_review(
         result = run_review_session(config, store, number, thread_id, **session_kwargs)
     except Exception as error:
         logging.exception("Review agent failed for #%s", number)
+        current_span().set_attributes({
+            "pr.number": int(number),
+            "discord.thread_id": str(thread_id),
+            "review.status": "error",
+            "review.skip_reason": "review_session_error",
+            "review.error": str(error)[:240],
+        })
         _record_request_outcome(
             store, repository, number, request_message_id, status="failed", error=str(error), increment_attempts=True,
         )
-        return {"status": "error", "thread_id": thread_id, "detail": "the reviewer hit an error. try /recheck in a bit.", "pr_number": int(number)}
+        return {
+            "status": "error",
+            "thread_id": thread_id,
+            "detail": "the reviewer hit an error. try /recheck in a bit.",
+            "skip_reason": "review_session_error",
+            "pr_number": int(number),
+        }
     posted_ids = list(getattr(result, "posted_message_ids", ()) or ())
     primary_msg_id = posted_ids[0] if posted_ids else ""
     findings = list(getattr(result, "findings", ()) or ())
@@ -2884,7 +2952,11 @@ def decide_thread_action(
     )
     recheck_by_phrase = wants_recheck(text)
     explicit_bot_mention = mentions_bot_in_text(config, message)
-    is_maintainer_ask = plan.intent == "maintainer_request" and not recheck_by_phrase
+    is_maintainer_ask = (
+        plan.intent == "maintainer_request"
+        and not recheck_by_phrase
+        and not should_override_maintainer_request_to_review(text)
+    )
     recheck_by_mention = explicit_bot_mention and (
         asks_for_review(text)
         or bool(matched)
@@ -2984,6 +3056,11 @@ def _handle_thread_message_body(
                 "review.plan_intent": plan.intent,
             },
         )
+        current_span().set_attributes({
+            "discord.thread_id": channel_id,
+            "review.skip_reason": decision.reason,
+            "review.plan_intent": plan.intent,
+        })
         return
     if decision.action == "maintainer_request":
         from dataclasses import replace as _dc_replace
@@ -3039,8 +3116,40 @@ def _handle_thread_message_body(
                     source="thread_ask",
                 )
                 if recheck_result.get("ok") or recheck_result.get("skipped") == "already_rechecked":
+                    if recheck_result.get("skipped") == "already_rechecked":
+                        log_decision(
+                            "review_skipped",
+                            "PR recheck for #%s skipped in thread %s; already rechecked at head SHA",
+                            target_num,
+                            channel_id,
+                            attributes={
+                                "pr.number": int(target_num),
+                                "discord.thread_id": channel_id,
+                                "review.skip_reason": "already_rechecked",
+                            },
+                        )
+                        current_span().set_attributes({
+                            "pr.number": int(target_num),
+                            "discord.thread_id": channel_id,
+                            "review.skip_reason": "already_rechecked",
+                        })
                     return
             kwargs: dict = {"source": "recheck"}
+            if is_discord_id(channel_id):
+                kwargs["thread_id_override"] = channel_id
+            parent_channel = next(
+                (str(rec.get("channel_id") or "") for rec in records if is_discord_id(rec.get("channel_id"))),
+                channel_id,
+            )
+            if is_discord_id(parent_channel):
+                kwargs["channel_id"] = parent_channel
+            resolved_msg_id = message_id if is_discord_id(message_id) else (
+                next((str(rec.get("message_id") or "") for rec in records if is_discord_id(rec.get("message_id"))), "")
+                if target_rec is None
+                else ""
+            )
+            if is_discord_id(resolved_msg_id):
+                kwargs["message_id"] = resolved_msg_id
             if plan.specific_asks:
                 kwargs["specific_asks"] = plan.specific_asks
             perform_review(config, store, target_num, **kwargs)
@@ -3088,9 +3197,31 @@ def _handle_thread_message_body(
                 "review.cooldown_remaining_seconds": int(remaining),
             },
         )
+        current_span().set_attributes({
+            "pr.number": number,
+            "discord.thread_id": channel_id,
+            "review.skip_reason": "followup_cooldown",
+            "review.cooldown_remaining_seconds": int(remaining),
+        })
         return
     day = datetime.now(UTC).date().isoformat()
     if not store.claim_daily_run(day, config.review_daily_run_budget):
+        log_decision(
+            "review_skipped",
+            "Skipping follow-up on #%s in thread %s; daily run budget exhausted",
+            number,
+            channel_id,
+            attributes={
+                "pr.number": number,
+                "discord.thread_id": channel_id,
+                "review.skip_reason": "daily_budget",
+            },
+        )
+        current_span().set_attributes({
+            "pr.number": number,
+            "discord.thread_id": channel_id,
+            "review.skip_reason": "daily_budget",
+        })
         _ack(config, channel_id, message_id or None, message)
         _post(channel_id, config.discord_token, "ran out of budget for today. try again tomorrow.")
         return
@@ -3261,7 +3392,12 @@ def _handle_review_channel_message_body(
         })
         return outcome
 
-    if asked and plan.intent == "maintainer_request" and numbers:
+    if (
+        asked
+        and plan.intent == "maintainer_request"
+        and numbers
+        and not should_override_maintainer_request_to_review(plan.raw_text)
+    ):
         _ack(config, channel_id, message_id, message)
         req_outcome = handle_maintainer_request(
             config,

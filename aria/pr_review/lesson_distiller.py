@@ -2019,7 +2019,7 @@ def run_lesson_cycle(
             return out
 
         def _default_complete(msgs: list[dict]) -> str:
-            return str(complete_litellm(model, msgs, max_tokens=600, temperature=0.0) or "")
+            return str(complete_litellm(model, msgs, max_tokens=2048, temperature=0.0) or "")
 
         fn = _default_complete
 

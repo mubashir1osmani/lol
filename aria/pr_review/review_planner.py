@@ -59,8 +59,10 @@ from aria.core.routing import complete_with_fallback, select_review_model
 VALID_INTENTS = frozenset({"review", "re_review", "question", "maintainer_request", "other"})
 MAX_PRS_PER_PLAN = MAX_PRS_PER_MESSAGE
 _SAFE_CHUNK_LIMIT = 1900
-_PLAN_MAX_TOKENS = 1024
-_PLAN_RETRY_MAX_TOKENS = 2048
+_PLAN_MAX_TOKENS = 2048
+_PLAN_RETRY_MAX_TOKENS = 4096
+_RISK_MAP_MAX_TOKENS = 2048
+_RISK_MAP_RETRY_MAX_TOKENS = 4096
 
 _QUESTION_HINT_RE = re.compile(
     r"(?i)(?:\?|\b(?:why|how|what|where|which|should i|can you explain|could you explain|is this|do we need|did #\d+)\b)"
@@ -75,26 +77,38 @@ _PRECEDENT_PR_RE = re.compile(
     r"just\s+like|inspired\s+by|fixes|closes|resolves)\s+(?:pr\s+)?#([1-9][0-9]*)\b"
 )
 _WORKFLOW_APPROVAL_RE = re.compile(
-    r"(?i)(?:\b(?:approve|approving|approval\s+(?:for|of))\s+(?:the\s+)?(?:ci\s+|github\s+actions?\s+)?(?:workflows?|workflow\s+runs?|actions?|ci\s+runs?)\b"
-    r"|\b(?:workflow|actions?)\s+(?:runs?\s+)?(?:need(?:s|ing)?|awaiting|waiting\s+(?:for|on))\s+(?:a\s+)?(?:maintainer\s+)?approval\b)"
-)
-_STRONG_MAINTAINER_ASK_RE = re.compile(
     r"(?i)(?:"
-    r"\b(?:needs?|waiting\s+(?:for|on)|awaiting)\s+(?:a\s+)?maintainers?\b"
-    r"|\bmaintainer\s+(?:to\s+(?:approve|review|take\s+a\s+look|look|pick|merge)|review|approval|attention|eyes)\b"
-    r"|\b(?:pick\s+(?:it|this|that)\s+up|pick\s+up\s+(?:this|the|my|our)\s+pr)\b"
-    r"|\b(?:could|can|would)\s+(?:a\s+maintainer|someone)\s+(?:please\s+)?(?:pick\s+(?:it|this|that)\s+up|merge\s+(?:it|this|that))\b"
-    r"|\b(?:flag|ping)\s+(?:a\s+)?maintainers?\b"
+    r"\b(?:approve|approving|approval\s+(?:for|of))\s+(?:the\s+)?(?:(?:ci|github\s+actions?)\s+)?(?:workflows?|workflow\s+runs?|actions?|ci\s+runs?)\b"
+    r"|\b(?:approve|approving|run|trigger|unblock)\s+(?:the\s+)?(?:ci|github\s+actions?)\b"
+    r"|\b(?:ci|workflow|actions?)\s+(?:runs?\s+)?(?:need(?:s|ing)?|awaiting|waiting\s+(?:for|on))\s+(?:a\s+)?(?:maintainer\s+)?approval\b"
     r")"
 )
-_SOFT_MAINTAINER_LOOK_RE = re.compile(
+_MAINTAINER_ONLY_ACTION_RE = re.compile(
     r"(?i)(?:"
-    r"\b(?:can|could|would)\s+someone\s+(?:please\s+)?(?:take\s+a\s+look|look\s+at)\b"
-    r"|\bplease\s+take\s+a\s+look\b"
+    r"\b(?:ready\s+to\s+merge|ready\s+for\s+merge|merge\s+(?:this|it|that|the\s+pr|when\s+you))\b"
+    r"|\b(?:could|can|would)\s+(?:a\s+maintainer|maintainers?|someone(?:\s+from\s+the\s+team)?|you)\s+(?:please\s+)?(?:merge|backport|cherry-?pick|release|cut\s+a\s+release|add\s+(?:a\s+)?labels?|apply\s+(?:a\s+)?labels?|update\s+labels?|re-?run\s+cla|override\s+cla|grant\s+permissions?)\b"
+    r"|\b(?:needs?|waiting\s+(?:for|on)|awaiting)\s+(?:a\s+)?(?:maintainer\s+)?(?:merge|backport|release|cla(?:\s+(?:check|override|approval))?|labels?|permissions?)\b"
+    r"|\bmaintainer\s+(?:to\s+(?:approve|merge|backport|release|label|pick\s+up)|approval)\b"
+    r"|\b(?:flag|ping)\s+(?:a\s+)?maintainers?\b"
+    r"|\b(?:cla\s+(?:bot|check|override|stuck|failing)|(?:add|apply)\s+(?:the\s+)?\S*\s*labels?|need(?:s)?\s+(?:write|merge|repo)\s+permissions?)\b"
+    r")"
+)
+_MAINTAINER_STALE_HANDOFF_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:needs?|waiting\s+(?:for|on)|awaiting)\s+(?:a\s+)?maintainers?\s+(?:to\s+(?:take\s+a\s+look|look|pick\s+(?:it|this|that)\s+up)|attention|eyes)\b"
+    r"|\b(?:pick\s+(?:it|this|that)\s+up|pick\s+up\s+(?:this|the|my|our)\s+pr)\b"
     r")"
 )
 _EXPLICIT_CODE_REVIEW_ASK_RE = re.compile(
-    r"(?i)\b(?:code\s+review|pre-?review|re-?review|re-?check|review\s+(?:this|these|the|my|our|pr|pull/|https?://|#\d+)|help\s+review|can\s+you\s+review|could\s+you\s+review|please\s+review)\b"
+    r"(?i)\b(?:"
+    r"code\s+review|pre-?review|re-?review|re-?check"
+    r"|review\s+(?:this|these|the|my|our|pr|pull/|https?://|#\d+)"
+    r"|(?:help|can\s+(?:you|someone)|could\s+(?:you|someone)|please|would\s+love\s+a)\s+(?:[^\n.!?]{0,40}\s+)?review\b"
+    r"|please\s+review\b"
+    r")"
+)
+_REVIEW_REQUEST_PHRASE_RE = re.compile(
+    r"(?i)\b(?:reviews?|reviewer|ptal|pre-?review|re-?review|code\s+review|feedback\s+on)\b"
 )
 _EMOJI_RE = re.compile(
     "["
@@ -133,10 +147,12 @@ _PLAN_SYSTEM_PROMPT = (
     '"specific_asks": [string, ...], '
     '"reason": "short phrase"}\n'
     "Rules:\n"
-    '- "review": user wants Aria to run a code review on one or more PRs or shared PR link(s) for review.\n'
+    '- "review": user wants a code review on one or more PRs or shared PR link(s) for review, including when they ask '
+    'the team or maintainers to review an open PR (e.g. "Could someone from the team please review our LiteLLM integration?").\n'
     '- "re_review": user pushed fixes or asks Aria to recheck / review again (e.g. "is it fixed?", "re-check").\n'
-    '- "maintainer_request": user is asking for maintainer action on an open PR rather than an automated code review '
-    '(e.g. approve GitHub Actions workflow runs, please take a look, could someone pick it up, needs a maintainer review/merge).\n'
+    '- "maintainer_request": user is asking strictly for a non-review maintainer-only action that Aria cannot perform '
+    '(e.g. approve GitHub Actions / CI workflow runs, merge/backport/release a PR, CLA/labels/permissions, or admin actions). '
+    'NEVER classify a code-review request as maintainer_request just because it asks "someone from the team" or "a maintainer" to review a PR.\n'
     '- "question": user directly asks Aria a question about a prior review, finding, or PR (including release/merge questions about a specific PR).\n'
     '- "other": thanks or acknowledgments (e.g. "thanks.", "thank you!", "got it", "will do"), merge announcements, '
     'chatter, jokes, unrelated talk, OR messages addressed to another user / maintainer instructions telling the '
@@ -147,7 +163,7 @@ _PLAN_SYSTEM_PROMPT = (
     '"similar to #N", "modeled after #N", "same as #N"). A PR cited as an example/precedent is ALWAYS a reference, '
     'NEVER a target in pr_numbers. However, if the user is directly asking about that PR (e.g. "was #N in v1.114.0?"), '
     'put it in pr_numbers instead of reference_prs.\n'
-    '- specific_asks: up to 3 concise user asks (e.g. "approve workflow runs", "maintainer review / pick up PR", '
+    '- specific_asks: up to 3 concise user asks (e.g. "approve workflow runs", "merge PR", '
     '"check retry backoff", "verify streaming error path"), or [] if none.'
 )
 _RISK_PLAN_PROMPT = (
@@ -321,16 +337,38 @@ def _extract_json_object(raw: str) -> dict:
     return parse_json_object_tolerant(raw) or {}
 
 
-def _is_maintainer_request(text: str, config, message: dict) -> bool:
-    """True when the user is asking for maintainer action (workflow approval, pick up, maintainer review/look)."""
+def _has_non_review_maintainer_action(text: str) -> bool:
+    """True when the message explicitly asks for a non-review maintainer-only action (CI approval, merge, admin)."""
     body = text or ""
     if not body.strip():
         return False
-    if _WORKFLOW_APPROVAL_RE.search(body) or _STRONG_MAINTAINER_ASK_RE.search(body):
+    return bool(_WORKFLOW_APPROVAL_RE.search(body) or _MAINTAINER_ONLY_ACTION_RE.search(body))
+
+
+def _is_maintainer_request(text: str, config, message: dict) -> bool:
+    """True when the user is asking strictly for a non-review maintainer-only action."""
+    body = text or ""
+    if not body.strip():
+        return False
+    if _has_non_review_maintainer_action(body):
         return True
-    if _SOFT_MAINTAINER_LOOK_RE.search(body):
-        if mentions_bot_in_text(config, message) or _EXPLICIT_CODE_REVIEW_ASK_RE.search(body):
+    if _MAINTAINER_STALE_HANDOFF_RE.search(body):
+        if mentions_bot_in_text(config, message) or _EXPLICIT_CODE_REVIEW_ASK_RE.search(body) or _REVIEW_REQUEST_PHRASE_RE.search(body):
             return False
+        return True
+    return False
+
+
+def should_override_maintainer_request_to_review(text: str) -> bool:
+    """True when a ``maintainer_request`` classification is actually an ordinary PR review request."""
+    body = text or ""
+    if not body.strip():
+        return False
+    if _has_non_review_maintainer_action(body):
+        return False
+    if _EXPLICIT_CODE_REVIEW_ASK_RE.search(body) or _REVIEW_REQUEST_PHRASE_RE.search(body):
+        return True
+    if asks_for_review(body) and not _MAINTAINER_STALE_HANDOFF_RE.search(body):
         return True
     return False
 
@@ -413,6 +451,9 @@ def _heuristic_plan(
                 return "maintainer_request", explicit_prs, refs, asks, "thread_maintainer_request"
             if asks_for_review(text):
                 return "review", explicit_prs, refs, asks, "thread_new_pr_review"
+            non_url_text = re.sub(r"https?://\S+", "", text).strip(" \t\r\n.,!?;:-")
+            if not non_url_text and any(n not in thread_pr_numbers for n in explicit_prs):
+                return "review", explicit_prs, refs, asks, "thread_bare_pr_url"
             if _QUESTION_HINT_RE.search(text):
                 return "question", explicit_prs, refs, asks, "thread_followup_question"
             if (mentions_bot_in_text(config, message) or replies_to_bot(config, message)) and text.strip():
@@ -616,21 +657,32 @@ def plan_review_request(
             ]
             try:
                 call_meta: dict = {}
-                raw, used_model, _fb = complete_with_fallback(
-                    config,
-                    route,
-                    messages,
-                    metadata=build_trace_metadata(
-                        current_agent_name() or AGENT_PR_REVIEW,
-                        extra={"step": "pr_review_plan"},
-                    ),
-                    temperature=0.0,
-                    max_tokens=_PLAN_MAX_TOKENS,
-                    complete_fn=complete_fn,
-                    meta_out=call_meta,
-                )
+                raw = ""
+                used_model = route.primary
+                first_err: Exception | None = None
+                try:
+                    raw, used_model, _fb = complete_with_fallback(
+                        config,
+                        route,
+                        messages,
+                        metadata=build_trace_metadata(
+                            current_agent_name() or AGENT_PR_REVIEW,
+                            extra={"step": "pr_review_plan"},
+                        ),
+                        temperature=0.0,
+                        max_tokens=_PLAN_MAX_TOKENS,
+                        complete_fn=complete_fn,
+                        meta_out=call_meta,
+                    )
+                except Exception as err:
+                    first_finish = str(call_meta.get("finish_reason") or "").strip().lower()
+                    if first_finish in {"length", "max_tokens"} or "empty" in str(err).lower():
+                        first_err = err
+                    else:
+                        raise
+
                 last_finish_reason = str(call_meta.get("finish_reason") or "").strip().lower()
-                if _response_truncated(raw, call_meta):
+                if first_err is not None or _response_truncated(raw, call_meta):
                     logging.warning(
                         "PR review planner output truncated or invalid (model=%s, finish_reason=%s); retrying once with max_tokens=%d",
                         used_model,
@@ -656,6 +708,11 @@ def plan_review_request(
                 parsed = _extract_json_object(raw)
                 parsed_intent = str(parsed.get("intent") or "").strip().lower()
                 if parsed_intent in VALID_INTENTS:
+                    if parsed_intent == "maintainer_request" and should_override_maintainer_request_to_review(text):
+                        logging.info(
+                            "PR review planner classified a review ask as maintainer_request; routing to review instead"
+                        )
+                        parsed_intent = "review"
                     intent = parsed_intent
                     source = "fast_llm"
                     model_used = used_model
@@ -797,6 +854,16 @@ def _compact_risk_map_input(title: str, files: list[dict]) -> dict:
     }
 
 
+def _risk_map_truncated_or_invalid(raw: str, meta: dict) -> bool:
+    finish = str(meta.get("finish_reason") or "").strip().lower()
+    if finish in {"length", "max_tokens"}:
+        return True
+    stripped = (raw or "").strip()
+    if not stripped:
+        return True
+    return parse_json_object_tolerant(stripped) is None
+
+
 def plan_pr_risk_map(
     config,
     *,
@@ -806,9 +873,9 @@ def plan_pr_risk_map(
     pr_number: int = 0,
     complete_fn=None,
 ) -> dict:
-    """Cheap Haiku risk-area mapping call backed by deterministic_risk_map (RUBRIC §4b).
+    """Risk-area mapping call backed by deterministic_risk_map (RUBRIC §4b).
 
-    A bad or failed Haiku output can only add checks/symbols/hints, never drop
+    A bad or failed LLM output can only add checks/symbols/hints, never drop
     any deterministic check.
     """
     from aria.core.tracing import (
@@ -843,18 +910,67 @@ def plan_pr_risk_map(
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ]
             try:
-                raw, used_model, _fb = complete_with_fallback(
-                    config,
-                    route,
-                    messages,
-                    metadata=build_trace_metadata(
-                        current_agent_name() or AGENT_PR_REVIEW,
-                        extra={"step": "pr_review_risk_map", "pr_number": int(pr_number)},
-                    ),
-                    temperature=0.0,
-                    max_tokens=400,
-                    complete_fn=complete_fn,
-                )
+                call_meta: dict = {}
+                raw = ""
+                used_model = route.primary
+                first_err: Exception | None = None
+                try:
+                    raw, used_model, _fb = complete_with_fallback(
+                        config,
+                        route,
+                        messages,
+                        metadata=build_trace_metadata(
+                            current_agent_name() or AGENT_PR_REVIEW,
+                            extra={"step": "pr_review_risk_map", "pr_number": int(pr_number)},
+                        ),
+                        temperature=0.0,
+                        max_tokens=_RISK_MAP_MAX_TOKENS,
+                        complete_fn=complete_fn,
+                        meta_out=call_meta,
+                    )
+                except Exception as err:
+                    first_finish = str(call_meta.get("finish_reason") or "").strip().lower()
+                    if first_finish in {"length", "max_tokens"} or "empty" in str(err).lower():
+                        first_err = err
+                    else:
+                        raise
+
+                last_finish = str(call_meta.get("finish_reason") or "").strip().lower()
+                if first_err is not None or _risk_map_truncated_or_invalid(raw, call_meta):
+                    logging.warning(
+                        "PR #%s risk map output truncated or invalid (model=%s, finish_reason=%s, max_tokens=%d); "
+                        "retrying once with max_tokens=%d",
+                        pr_number,
+                        used_model,
+                        last_finish or "unknown",
+                        _RISK_MAP_MAX_TOKENS,
+                        _RISK_MAP_RETRY_MAX_TOKENS,
+                    )
+                    retry_meta: dict = {}
+                    raw, used_model, _fb = complete_with_fallback(
+                        config,
+                        route,
+                        messages,
+                        metadata=build_trace_metadata(
+                            current_agent_name() or AGENT_PR_REVIEW,
+                            extra={"step": "pr_review_risk_map_retry", "pr_number": int(pr_number)},
+                        ),
+                        temperature=0.0,
+                        max_tokens=_RISK_MAP_RETRY_MAX_TOKENS,
+                        complete_fn=complete_fn,
+                        meta_out=retry_meta,
+                    )
+                    retry_finish = str(retry_meta.get("finish_reason") or last_finish or "").strip().lower()
+                    if _risk_map_truncated_or_invalid(raw, retry_meta):
+                        logging.warning(
+                            "PR #%s risk map retry still truncated or invalid (model=%s, finish_reason=%s, max_tokens=%d); "
+                            "falling back to deterministic map",
+                            pr_number,
+                            used_model,
+                            retry_finish or "unknown",
+                            _RISK_MAP_RETRY_MAX_TOKENS,
+                        )
+
                 parsed = _extract_json_object(raw)
                 if parsed:
                     merged = merge_risk_maps(det_map, parsed)

@@ -68,7 +68,7 @@ DEFAULT_CALIBRATION_MAX_CASES = 30
 DEFAULT_CALIBRATION_MAX_AGE_DAYS = 7.0
 DEFAULT_CALIBRATION_RETRY_HOURS = 6.0
 DEFAULT_CALIBRATION_MAX_COST_USD = 1.0
-DEFAULT_JUDGE_MAX_TOKENS = 1000
+DEFAULT_JUDGE_MAX_TOKENS = 2048
 _DAILY_SPEND_LOCK = threading.Lock()
 DEFAULT_LESSON_AB_MAX_CASES = 4
 DEFAULT_LESSON_AB_MIN_CASES = 4
@@ -849,7 +849,7 @@ def verify_ab_judge_ready(
                     {"role": "system", "content": _JUDGE_PREFLIGHT_SYSTEM},
                     {"role": "user", "content": _JUDGE_PREFLIGHT_USER},
                 ],
-                max_tokens=64,
+                max_tokens=2048,
                 timeout=20.0,
                 temperature=0.0,
                 enable_prompt_caching=False,
