@@ -1701,6 +1701,205 @@ class DashboardServerApiTests(unittest.TestCase):
         self.assertEqual(w_move.json()["items"][0]["stage"], "ready_for_maintainer")
         self.assertEqual(w_move.json()["items"][0]["claimed_by"], "Mubashir")
 
+    def test_todo_mutations_never_fetch_github_on_cache_miss_and_reuse_app_cache(self) -> None:
+        from unittest.mock import patch
+        from urllib.parse import urlsplit
+
+        from aria.core.internal_api import dispatch_internal_request
+        from aria.core.store import Store
+
+        repo = "BerriAI/litellm"
+        db_path = Path(self._tmp.name) / "cache_only_mutations.sqlite3"
+        store = Store(db_path)
+        for idx, pr_num in enumerate((59801, 59802, 59803), start=1):
+            store.record_pr_link_poster(
+                repo,
+                pr_num,
+                f"20000000000000000{idx}",
+                f"90000000000000000{idx}",
+                f"2026-12-1{idx}T10:00:00Z",
+            )
+        store.close()
+
+        github_calls: list[int] = []
+
+        class _GHResp:
+            status = 200
+
+            def __init__(self, payload: object) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> _GHResp:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        def fake_github_open(req, timeout=4.0):
+            pr_num = int(req.full_url.rsplit("/", 1)[-1])
+            github_calls.append(pr_num)
+            return _GHResp({
+                "title": f"GitHub Title #{pr_num}",
+                "state": "open",
+                "merged": False,
+                "draft": False,
+                "created_at": "2026-12-09T09:00:00Z",
+                "user": {"login": f"dev{pr_num}", "avatar_url": ""},
+            })
+
+        basic = {"Authorization": "Basic " + base64.b64encode(b":test-pass").decode("ascii")}
+
+        with patch("dashboard.server.todo._open_request", fake_github_open):
+            app = create_app(
+                env={
+                    "DASHBOARD_PASSWORD": "test-pass",
+                    "DASHBOARD_DB_PATH": str(db_path),
+                    "GITHUB_REPOSITORY": repo,
+                },
+                lens_client_factory=_make_mock_lens_client,
+                frontend_dir=self.frontend_dir,
+            )
+            client = TestClient(app)
+
+            # Cold cache: /card, /claim, and /release must make ZERO outbound GitHub requests.
+            r_card = client.post(
+                "/api/todo/card",
+                json={"number": 59801, "stage": "testing", "claimed_by": "Mubashir"},
+                headers=basic,
+            )
+            self.assertEqual(r_card.status_code, 200)
+            self.assertEqual(github_calls, [])
+
+            r_claim = client.post(
+                "/api/todo/claim",
+                json={"number": 59802, "claimed_by": "Ishaan"},
+                headers=basic,
+            )
+            self.assertEqual(r_claim.status_code, 200)
+            self.assertEqual(github_calls, [])
+
+            r_release = client.post(
+                "/api/todo/release",
+                json={"number": 59802},
+                headers=basic,
+            )
+            self.assertEqual(r_release.status_code, 200)
+            self.assertEqual(github_calls, [])
+
+            # /api/todo/add fetches ONLY the newly added PR (#59804), not the 3 existing PRs.
+            r_add = client.post(
+                "/api/todo/add",
+                json={"pr": "#59804", "stage": "to_test"},
+                headers=basic,
+            )
+            self.assertEqual(r_add.status_code, 200)
+            self.assertEqual(github_calls, [59804])
+            by_num_add = {item["pr_number"]: item for item in r_add.json()["items"]}
+            self.assertEqual(by_num_add[59804]["title"], "GitHub Title #59804")
+            self.assertEqual(by_num_add[59801]["title"], "PR #59801")
+
+            # GET /api/todo populates the app-level cache for the remaining 3 PRs.
+            r_get1 = client.get("/api/todo", headers=basic)
+            self.assertEqual(r_get1.status_code, 200)
+            self.assertEqual(set(github_calls), {59801, 59802, 59803, 59804})
+            self.assertEqual(len(github_calls), 4)
+
+            # Second GET /api/todo hits the app-level cache (0 new GitHub calls).
+            r_get2 = client.get("/api/todo", headers=basic)
+            self.assertEqual(r_get2.status_code, 200)
+            self.assertEqual(len(github_calls), 4)
+
+            # Subsequent mutation reuses cached GitHub metadata with 0 network calls.
+            r_move = client.post(
+                "/api/todo/card",
+                json={"number": 59801, "stage": "ready_for_maintainer", "maintainer": "Krrish"},
+                headers=basic,
+            )
+            self.assertEqual(r_move.status_code, 200)
+            self.assertEqual(len(github_calls), 4)
+            by_num_move = {item["pr_number"]: item for item in r_move.json()["items"]}
+            self.assertEqual(by_num_move[59801]["title"], "GitHub Title #59801")
+            self.assertEqual(by_num_move[59801]["stage"], "ready_for_maintainer")
+
+        # Worker mode: mutation uses a single worker HTTP hop when worker supports include_queue=1,
+        # and falls back cleanly when talking to an older worker without include_queue support.
+        worker_store = Store(db_path)
+        self.addCleanup(worker_store.close)
+        worker_token = "worker-single-hop-secret"
+
+        for strip_queue, expected_hops in ((False, 1), (True, 2)):
+            with self.subTest(strip_queue=strip_queue):
+                worker_calls: list[str] = []
+                spy_gh_calls: list[int] = []
+
+                class _FakeWorkerResp:
+                    status = 200
+
+                    def __init__(self, data: bytes) -> None:
+                        self._data = data
+
+                    def read(self, _n: int = -1) -> bytes:
+                        return self._data
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *_a):
+                        return False
+
+                def fake_worker_open(
+                    req,
+                    timeout=8.0,
+                    calls=worker_calls,
+                    should_strip=strip_queue,
+                ):
+                    parts = urlsplit(req.full_url)
+                    target = parts.path + (f"?{parts.query}" if parts.query else "")
+                    calls.append(f"{req.get_method()} {parts.path}")
+                    status_code, payload = dispatch_internal_request(
+                        worker_store,
+                        repo,
+                        worker_token,
+                        method=req.get_method(),
+                        target=target,
+                        authorization=req.get_header("Authorization"),
+                        body=req.data or b"",
+                    )
+                    self.assertEqual(status_code, 200)
+                    if should_strip and "queue" in payload:
+                        payload = {k: v for k, v in payload.items() if k != "queue"}
+                    return _FakeWorkerResp(json.dumps(payload).encode("utf-8"))
+
+                def spy_lookup(_repo: str, number: int, calls=spy_gh_calls):
+                    calls.append(number)
+                    return {"title": f"Spy #{number}", "state": "open", "merged": False, "draft": False}
+
+                worker = WorkerApiClient(
+                    WorkerApiSettings("http://lol-worker:10000", worker_token),
+                    opener=fake_worker_open,
+                )
+                w_app = create_app(
+                    env={"DASHBOARD_PASSWORD": "test-pass", "GITHUB_REPOSITORY": repo},
+                    lens_client_factory=_make_mock_lens_client,
+                    frontend_dir=self.frontend_dir,
+                    worker_client_factory=lambda w=worker: w,
+                    github_pr_lookup=spy_lookup,
+                )
+                w_client = TestClient(w_app)
+                resp = w_client.post(
+                    "/api/todo/card",
+                    json={"number": 59801, "stage": "done"},
+                    headers=basic,
+                )
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(len(worker_calls), expected_hops)
+                self.assertEqual(spy_gh_calls, [])
+                by_num = {item["pr_number"]: item for item in resp.json()["items"]}
+                self.assertEqual(by_num[59801]["stage"], "done")
+
 
 if __name__ == "__main__":
     unittest.main()
