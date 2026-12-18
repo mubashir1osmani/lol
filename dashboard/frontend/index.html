@@ -31,6 +31,13 @@
       } else if (mount) {
         mount.textContent = "Failed to load Aria dashboard bundle.";
       }
+      document.addEventListener("dragstart", function (event) {
+        var el = event.target;
+        if (el && el.getAttribute && el.getAttribute("data-pr-drag") && event.dataTransfer) {
+          event.dataTransfer.setData("text/plain", el.getAttribute("data-pr-drag"));
+          event.dataTransfer.effectAllowed = "move";
+        }
+      });
     })();
   </script>
 </body>
