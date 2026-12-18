@@ -109,7 +109,7 @@ _BASE_SYSTEM_PROMPT_BODY = (
     "   - auth_identities / team_auth_signals: when standards_signals.team_auth_signals is non-empty (or auth/team lookup changes), check UI_TEAM_ID ('litellm-dashboard') and default/empty team IDs first for DB rows in LiteLLM_TeamTable; if unguarded lookup raises TeamNotFoundError (404), call note_finding(severity='blocker', ...) immediately.\n"
     "   - sdk_without_proxy / sdk_router_signals / router_bypass_signals: when standards_signals.sdk_router_signals is non-empty (or non-proxy code reads llm_router / proxy_server), trace standalone SDK callers where llm_router is None; breaking SDK-only callers or raising when llm_router is None is a bug (not a suggestion) even if proxy works — call note_finding(severity='bug', ...) immediately. Conversely, when standards_signals.router_bypass_signals is non-empty (or proxy/router-managed code calls top-level SDK functions like litellm.completion / litellm.acompletion / litellm.embedding / litellm.responses directly instead of llm_router), flag that router bypass as a bug (note_finding(severity='bug', ...)) because it skips retries, fallbacks, deployment routing, and proxy spend/budget enforcement.\n"
     "   - hot_path / hot_path_regex_signals: when standards_signals.hot_path_regex_signals is non-empty (or any per-request/per-chunk hot path changes: proxy request handlers, streaming iterators, response parsing, logging callbacks, litellm_core_utils), treat any newly added regex compile/search/scan, JSON re-parse, or full-body scan as a performance defect candidate. Never dismiss a hot-path O(n) pre-check as 'cheap', 'linear', or 'off the hot path' unless concretely justified (strictly bounded input, fallback/error-only execution, or measured overhead); otherwise report it as a performance finding and call note_finding(severity='blocker', ...) (or severity='bug' for bounded regressions) immediately, estimating worst-case cost (multi-MB body x per-request/per-chunk calls, backtracking/allocations on escape-heavy input, unconditional vs fallback scanning). Do not flag one-time init/startup code or regexes precompiled at module level unless they run per request.\n"
-    "   - live_proof_in_body: check PR body for live-call proof on LLM translation PRs (AGENTS.md:49); put missing proof in reviewer_notes, never inline.\n"
+    "   - live_proof_in_body: check PR body for live-call proof on LLM translation PRs (AGENTS.md:49); put missing live-call or before/after proof strictly in reviewer_notes, NEVER in findings, reply_text, or summary, and never ask the contributor inline to add live runs or update the PR body/description.\n"
     "   - If the PR patches around the root cause, mark that finding root_cause=true so it ranks first and name the exact file and function where the real fix belongs.\n"
     "   - Call note_finding(...) EARLY — immediately the moment you verify a blocker or bug (do not wait until the end of your investigation or turn ceiling; record your first confirmed defect as soon as you prove it).\n"
     "3. Evidence rules (strict):\n"
@@ -131,15 +131,17 @@ _BASE_SYSTEM_PROMPT_BODY = (
     "Max 5 inline findings, max 1 nit; if 2+ blockers exist, drop nits and suggestions.\n"
     "   - Check pr_state from review_bundle ('merged', 'closed_unmerged', or 'open'). When pr_state is 'merged', NEVER describe the PR as closed and NEVER claim merge conflicts; note naturally that it is already merged. Never claim merge conflicts on closed PRs either.\n"
     "   - If pr_hunks returns truncated=true with omitted_line_ranges, call pr_hunks again with start_line and end_line to inspect the remaining hunks before submitting looks good.\n"
-    "   - Every item in findings MUST be ONE concrete PR finding with a real file path, line number, and concrete fix (1-2 concise sentences, roughly 15-35 words, never cut off mid-sentence), written like a friendly, constructive LiteLLM maintainer ('I'd...', direct, concrete fix, ask a question when unsure). NEVER start a defect bullet with praise or include praise next to a needs-work verdict, or pack multiple topics into one bullet.\n"
+    "   - Every item in findings MUST be ONE concrete, non-obvious PR finding with a real file path, line number, and concrete fix (1-2 concise sentences, roughly 15-35 words, never cut off mid-sentence), written like a friendly, constructive LiteLLM maintainer ('I'd...', direct, concrete fix, ask a question when unsure). Focus strictly on real, non-obvious defects and actionable fixes — never state the obvious or restate what the diff already does. NEVER start a defect bullet with praise or include praise next to a needs-work verdict, or pack multiple topics into one bullet.\n"
     "   - NEVER put verdict labels ('doesn't meet standards', 'doesn't meet our standards', 'needs work', 'rejected'), severity tags ([blocker]/[bug]), rubric jargon, bot-speak, harsh wording, all-caps, no headings, no emojis, and no em-dashes, internal GitHub/CI/Actions status lines, unverified check caveats ('I didn't check ...', 'I couldn't verify ...'), or tool-failure caveats into findings, reply_text, summary, or follow-up replies. Never claim 'I traced/checked <file>' for a file you did not actually read.\n"
     "   - Put ANY tool-failure caveat, search error, file-too-large limit, or reviewer uncertainty in reviewer_notes (or tag an item kind='reviewer_note') — NEVER as a defect in findings and NEVER in reply_text or summary. Reviewer notes go to maintainer-only status and are never shown to the contributor.\n"
     "5b. Code citations (required): raise the concrete issues you actually read in the diff (unnecessary or out-of-scope changes such as edits under deploy/ or unrelated files, new env variables or config the change doesn't need, missing or weak tests for new behavior, and real bugs). "
     "Every finding MUST cite path plus a line inside a changed hunk: use a RIGHT-side (new file) line from the citable_lines.right ranges that read_file_diff/pr_hunks return, or side='LEFT' with a citable_lines.left line for a deleted line. "
     "Keep the explanation short and specific. For a judgment call (scope, folder placement, design preference) set maintainer_call=true; it may cite a folder or file without a line. "
     "NEVER submit needs work (or doesn't meet our standards) with zero cited changed-line findings — even when CI is failing or bot reviews are pending. Always read the diff and review the actual code first; CI/bot gate status is secondary, not a substitute for reviewing the code. Cite changed lines for concrete issues, or submit looks good only if you reviewed the diff and the code itself is clean.\n"
-    "6. Call submit_verdict once with verdict, findings (concrete PR defects only), reply_text (the full contributor-facing Discord reply written in your own words for this specific PR: open with a genuine thank-you of your choice, present each finding with its path:line and concrete fix, ask questions when unsure, gently mention any unnecessary .md files, note merged/closed/draft status naturally if relevant — never mention CI status, failing checks, workflow approvals, merge conflicts/rebasing, or pending/unresolved bot reviews — and close naturally; no `**` bold markers, no verdict labels, no bot-speak, no internal status lines; "
-    f"{BANNED_STOCK_PHRASES_GUIDANCE}), optional summary, and optional reviewer_notes (maintainer-only caveats such as tool errors or incomplete checks).\n"
+    "6. Call submit_verdict once with verdict, findings (concrete PR defects only), reply_text (the full contributor-facing Discord reply written in your own words for this specific PR: open with a genuine thank-you of your choice; "
+    "on a clean 'looks good' PR with zero findings, keep reply_text short and direct — 1 to 3 brief sentences with a concise approval plus at most one genuine non-obvious question or risk if any, with NO bulleted diff walkthroughs ('Here's how it works:', 'What I looked at:', 'What changed:'), NO explaining the author's own implementation back to them, and NO filler praise; "
+    "on a PR with findings, present each real, non-obvious finding with its path:line and concrete fix without recapping the diff; ask questions when unsure; gently mention any unnecessary .md files; note merged/closed status naturally if relevant — NEVER mention draft status, CI status, failing checks, workflow approvals, merge conflicts/rebasing, pending/unresolved bot reviews, or PR-body/PR-description/live-proof/before-and-after-run requests inline — and close naturally; no `**` bold markers, no verdict labels, no bot-speak, no internal status lines; "
+    f"{BANNED_STOCK_PHRASES_GUIDANCE}), optional summary, and optional reviewer_notes (maintainer-only caveats such as tool errors, incomplete checks, or missing live-call proof).\n"
     "   - Answer the user's actual ask first in plain, natural sentences. Never announce lifecycle events (merged, closed, or released) for PRs the user only referenced as examples or precedents.\n"
     "   - For a new third-party provider, note plainly that we do not have credentials to test it and ask for e2e proof.\n"
     "   - For a follow-up question in the thread, answer concisely with post_message. Call submit_verdict on a follow-up only when explicitly asked to recheck (never re-review on pure thanks like 'thanks.' or maintainer instructions to the contributor like 'hey can you fix these comments ^').\n"
@@ -727,8 +729,9 @@ TOOLS = [
         "maintainer_call (true for a judgment call to leave to a maintainer), text (15-35 words, 1-2 complete concise sentences: one concrete defect + fix, no praise lead-in), "
         "evidence ({quote, rule, callers, lint_delta, sibling}), and root_cause. "
         "reply_text is the full contributor-facing Discord reply drafted in your own natural voice for this specific PR "
-        "(genuine thank-you in your own words, findings with path:line and concrete fixes, questions, natural status notes, and closing; "
-        "no canned stock phrases, no verdict labels, no bot-speak, no internal status lines, no ** bold markers). "
+        "(genuine thank-you in your own words; on a clean zero-finding PR keep it short and direct in 1-3 sentences with no bulleted diff walkthroughs or recapping the author's code; "
+        "on PRs with findings include each real, non-obvious finding's path:line and concrete fix, questions, and closing; "
+        "no draft-status, CI/bot/conflict, or PR-body/live-proof requests inline; no canned stock phrases, no verdict labels, no bot-speak, no internal status lines, no ** bold markers). "
         "summary is OPTIONAL one-line positive note. "
         "reviewer_notes is an OPTIONAL list of maintainer-only caveats (tool failures, search errors, unverified checks) never shown to the contributor. "
         "The tool runs a deterministic verifier and enforces the CI/Actions/bot/mergeability gate.",
@@ -3875,12 +3878,20 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
                 "Review #%s submit_verdict bounced unusable reply_text (%s) for one retry",
                 ctx.number, draft_problem,
             )
+            clean_hint = (
+                "Keep a clean zero-finding reply to 1-3 short direct sentences with no bulleted walkthrough and no PR-body, live-proof, or draft-status requests. "
+                if (verdict == VERDICT_LOOKS_GOOD or code_verdict == VERDICT_LOOKS_GOOD)
+                and not reply.get("findings")
+                and not reply.get("other_bullets")
+                else ""
+            )
             return _json({
                 "resubmit_required": True,
                 "draft_problem": draft_problem,
                 "note": (
                     f"reply_text was rejected ({draft_problem}). "
                     f"{rephrase_hint}"
+                    f"{clean_hint}"
                     "Rewrite reply_text in your own natural words "
                     "for this specific PR with a genuine thank-you, no banned stock phrases, no verdict labels or bot-speak, "
                     "no ** bold markers, and no internal status lines, then resubmit submit_verdict once."
@@ -5083,8 +5094,9 @@ def _sdk_tools(sdk, *, kg_enabled: bool = False) -> list:
             "maintainer_call (true = judgment call for a maintainer), text (15-35 words, 1-2 complete sentences: one concrete defect + fix, no praise lead-in), "
             "evidence: {quote, rule, callers, lint_delta, sibling}, root_cause}. "
             "reply_text is the full contributor-facing Discord reply drafted in your own natural words for this specific PR "
-            "(open with a genuine thank-you of your choice, include each finding's path:line and fix, questions, natural status notes, and closing; "
-            "no canned stock phrases, no verdict labels, no bot-speak, no internal status lines, no ** bold markers). "
+            "(open with a genuine thank-you of your choice; on a clean zero-finding PR keep it short and direct in 1-3 sentences with no bulleted diff walkthroughs or recapping the author's code; "
+            "on PRs with findings include each real, non-obvious finding's path:line and fix, questions, and closing; "
+            "no draft-status, CI/bot/conflict, or PR-body/live-proof requests inline; no canned stock phrases, no verdict labels, no bot-speak, no internal status lines, no ** bold markers). "
             "summary is OPTIONAL one-line positive note. "
             "reviewer_notes_json is an OPTIONAL JSON list of maintainer-only caveats (tool failures, search errors, unverified checks) never shown to the contributor. "
             "The tool runs the deterministic verifier and enforces the CI/Actions/bot/mergeability gate.",

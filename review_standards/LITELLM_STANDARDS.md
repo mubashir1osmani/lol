@@ -97,8 +97,8 @@ Enforced by `basedpyright` (`pyproject.toml` `[tool.pyright]`), `.github/linters
 - **No `.md` files in PRs**: Contributors should not add or change `.md` files at all, so Aria flags any added or modified `.md` file in a contributor PR (no exemptions for `AGENTS.md`, `.github/`, or `docs/`, also enforced deterministically).
 - One logical change per PR. Avoid unrelated churn in `deploy/`, root `README.md`, or generated OpenAPI/UI schemas unless required.
 - **PR template placeholder**: `.github/PULL_REQUEST_TEMPLATE/general.md:9-10` explicitly instructs agents to leave `[insert handwritten description here]` untouched — NEVER flag it.
-- **Live proof for LLM translation PRs (`AGENTS.md:49`)**: PRs changing LLM request/response/stream translation should include live-call proof in the PR body (report missing proof in the summary, never anchored to a code line).
-- **Anchoring**: PR-body, CI, Actions-approval, and bot-review findings belong in the top-level summary, never anchored to a source file line.
+- **Live proof for LLM translation PRs (`AGENTS.md:49`)**: PRs changing LLM request/response/stream translation should include live-call proof in the PR body (record missing live-call or before/after proof strictly in `reviewer_notes`, never in contributor-facing `reply_text`, `findings`, or `summary`).
+- **Anchoring**: PR-body, CI, Actions-approval, and bot-review findings belong strictly in `reviewer_notes` (maintainer-only), never anchored to a source file line and never posted inline to the contributor.
 
 ## 10. Tests: Unit + E2E Coverage and Third-Party Provider Proof
 Enforced by `tests/unit/AGENTS.md` and `litellm/scripts/check_test_quality.py` / `litellm/scripts/test_quality_gate.py`:
