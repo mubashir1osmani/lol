@@ -31,6 +31,7 @@ from aria.core.interactions import (
     LINKS_BACKFILL_SLASH_COMMANDS,
     MERGED_SLASH_COMMANDS,
     PR_BOARD_SLASH_COMMANDS,
+    PR_LINK_SLASH_COMMANDS,
     REVIEW_SLASH_COMMANDS,
     handle_interaction,
     role_slash_commands,
@@ -43,6 +44,7 @@ from aria.core.message_router import (
     record_channel_message,
     route_and_dispatch_message,
 )
+from aria.pr_review.pr_link import handle_pr_link_request, is_pr_link_request
 from aria.pr_review.pr_review_agent import handle_thread_followup
 from aria.pr_review.review_job import is_thread_review_request
 from aria.pr_review.lesson_ab_job import LESSON_SLASH_COMMANDS
@@ -392,6 +394,7 @@ class Gateway:
                         content=getattr(message, "content", "") or "",
                         ts=getattr(message, "created_at", None),
                         embeds=raw_embeds,
+                        channel_id=str(payload.get("channel_id") or ""),
                     )
                 except Exception:
                     logging.exception("Could not record PR link poster from message")
@@ -801,6 +804,7 @@ def commands_for_guild(config: Config) -> list[dict]:
         commands.extend(LINKS_BACKFILL_SLASH_COMMANDS)
     if config.discord_guild_id:
         commands.extend(CONTRIBUTOR_SLASH_COMMANDS)
+        commands.extend(PR_LINK_SLASH_COMMANDS)
     if config.pr_board_enabled and config.discord_guild_id:
         commands.extend(PR_BOARD_SLASH_COMMANDS)
     return commands
@@ -934,6 +938,9 @@ def _dispatch_gateway_message(
     payload.setdefault("is_thread", bool(is_thread))
     if is_thread or channel_type in {0, 5}:
         record_channel_message(channel_id, payload)
+        if is_pr_link_request(config, payload):
+            starter(handle_pr_link_request, (config, store, payload), "pr-link")
+            return "pr-link"
     parent_id = str(payload.get("parent_id") or "") or None
     if is_thread:
         if _is_review_thread(
@@ -1002,6 +1009,15 @@ def _message_payload(message, *, loop=None, bot_user_id: str | None = None) -> d
         if ref_author is not None and getattr(ref_author, "id", None):
             ref_info["author_id"] = str(ref_author.id)
             ref_info["author_bot"] = bool(getattr(ref_author, "bot", False))
+        ref_content = getattr(resolved, "content", None) if resolved is not None else None
+        if isinstance(ref_content, str) and ref_content.strip():
+            ref_msg: dict[str, object] = {"content": ref_content}
+            if ref_author is not None and getattr(ref_author, "id", None):
+                ref_msg["author"] = {
+                    "id": str(ref_author.id),
+                    "bot": bool(getattr(ref_author, "bot", False)),
+                }
+            payload["referenced_message"] = ref_msg
         payload["message_reference"] = ref_info
     parent_id = getattr(channel, "parent_id", None) if channel is not None else None
     if parent_id:
@@ -1086,6 +1102,7 @@ def _interaction_payload(interaction, *, guild=None, loop=None) -> dict:
         except (TypeError, ValueError):
             pass
     payload = {
+        "id": str(getattr(interaction, "id", "") or ""),
         "type": 2,
         "guild_id": str(interaction.guild_id or ""),
         "application_id": str(interaction.application_id or ""),
@@ -1115,6 +1132,7 @@ _DEFERRED_COMMAND_EPHEMERAL = {
     "roles-backfill": True,
     "roles-export": True,
     "links-backfill": True,
+    "link-pr": False,
     "aria-feedback": True,
     "lesson": True,
 }
@@ -1307,6 +1325,19 @@ def _bind_command_tree(discord, client, config: Config, store: Store | None):
             described_contrib = contributor
         restricted_contrib = app.default_permissions(manage_messages=True)(described_contrib)
         add(spec, restricted_contrib)
+
+        link_pr_spec = PR_LINK_SLASH_COMMANDS[0]
+
+        async def link_pr(interaction, pr: str):
+            await _dispatch_command(discord, interaction, config, store, client=client)
+
+        if callable(describe):
+            described_link_pr = describe(
+                pr=link_pr_spec["options"][0]["description"],
+            )(link_pr)
+        else:
+            described_link_pr = link_pr
+        add(link_pr_spec, described_link_pr)
     if config.pr_board_enabled and config.discord_guild_id:
         spec = PR_BOARD_SLASH_COMMANDS[0]
 
