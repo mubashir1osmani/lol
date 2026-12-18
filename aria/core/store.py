@@ -24,6 +24,9 @@ from aria.core.schedule import UTC, iso, parse_time
 
 _LOGIN = re.compile(r"[A-Za-z0-9-]+(?:\[bot\])?")
 _INVITE_PENDING = "pending"
+_TODO_UNSET = object()
+VALID_TODO_STAGES = ("to_test", "testing", "ready_for_maintainer", "done")
+TODO_CARD_NOTES_MAX_CHARS = 1000
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS github_links (
@@ -243,6 +246,7 @@ CREATE TABLE IF NOT EXISTS pr_link_posters (
     ts TEXT NOT NULL,
     message_text TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT '',
+    channel_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (repo, pr_number, message_id)
 );
 CREATE INDEX IF NOT EXISTS pr_link_posters_repo_pr
@@ -406,6 +410,20 @@ CREATE TABLE IF NOT EXISTS pr_claims (
     claimed_at TEXT NOT NULL,
     PRIMARY KEY (repository, number)
 );
+
+CREATE TABLE IF NOT EXISTS pr_todo_cards (
+    repository TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    stage TEXT NOT NULL DEFAULT '',
+    maintainer TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    added_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (repository, number)
+);
+CREATE INDEX IF NOT EXISTS pr_todo_cards_repo_updated
+    ON pr_todo_cards (repository, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS eval_idempotency (
     idempotency_key TEXT PRIMARY KEY,
@@ -659,6 +677,8 @@ class Store:
                 self._conn.execute("ALTER TABLE pr_link_posters ADD COLUMN message_text TEXT NOT NULL DEFAULT ''")
             if plp_columns and "source" not in plp_columns:
                 self._conn.execute("ALTER TABLE pr_link_posters ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+            if plp_columns and "channel_id" not in plp_columns:
+                self._conn.execute("ALTER TABLE pr_link_posters ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''")
             gdm_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(github_discord_matches)")}
             if gdm_columns and "evidence" not in gdm_columns:
                 self._conn.execute("ALTER TABLE github_discord_matches ADD COLUMN evidence TEXT NOT NULL DEFAULT ''")
@@ -2929,6 +2949,7 @@ class Store:
         *,
         message_text: str = "",
         source: str = "",
+        channel_id: str = "",
     ) -> bool:
         """Record a non-bot Discord user who posted a PR link. Returns True if newly inserted."""
         norm_repo = (repo or "").strip().lower()
@@ -2941,12 +2962,15 @@ class Store:
         ):
             return False
         clean_source = str(source or "").strip().lower()[:40]
+        clean_channel = str(channel_id or "").strip()
+        if not is_discord_id(clean_channel):
+            clean_channel = ""
         with self._lock:
             cursor = self._conn.execute(
                 """
                 INSERT OR IGNORE INTO pr_link_posters (
-                    repo, pr_number, discord_id, message_id, ts, message_text, source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    repo, pr_number, discord_id, message_id, ts, message_text, source, channel_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     norm_repo,
@@ -2956,8 +2980,18 @@ class Store:
                     str(ts or ""),
                     (message_text or "")[:500],
                     clean_source,
+                    clean_channel,
                 ),
             )
+            if cursor.rowcount == 0 and clean_channel:
+                self._conn.execute(
+                    """
+                    UPDATE pr_link_posters
+                    SET channel_id = ?
+                    WHERE repo = ? AND pr_number = ? AND message_id = ? AND channel_id = ''
+                    """,
+                    (clean_channel, norm_repo, pr_number, str(message_id)),
+                )
             self._conn.commit()
         return cursor.rowcount > 0
 
@@ -2987,7 +3021,7 @@ class Store:
                 rows = self._conn.execute(
                     f"""
                     SELECT
-                        repo, pr_number, discord_id, message_id, ts, message_text, source,
+                        repo, pr_number, discord_id, message_id, ts, message_text, source, channel_id,
                         EXISTS(
                             SELECT 1 FROM review_threads rt
                             WHERE lower(rt.repository) = lower(pr_link_posters.repo)
@@ -3012,7 +3046,7 @@ class Store:
             rows = self._conn.execute(
                 """
                 SELECT
-                    repo, pr_number, discord_id, message_id, ts, message_text, source,
+                    repo, pr_number, discord_id, message_id, ts, message_text, source, channel_id,
                     EXISTS(
                         SELECT 1 FROM review_threads rt
                         WHERE lower(rt.repository) = lower(pr_link_posters.repo)
@@ -3036,7 +3070,7 @@ class Store:
             rows = self._conn.execute(
                 """
                 SELECT
-                    repo, pr_number, discord_id, message_id, ts, message_text, source,
+                    repo, pr_number, discord_id, message_id, ts, message_text, source, channel_id,
                     EXISTS(
                         SELECT 1 FROM review_threads rt
                         WHERE lower(rt.repository) = lower(pr_link_posters.repo)
@@ -3140,6 +3174,203 @@ class Store:
                 (norm,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def pr_todo_cards(self, repository: str) -> list[dict]:
+        """Return persisted Kanban board cards for ``repository``."""
+        norm = (repository or "").strip().lower()
+        if not norm:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT repository, number, stage, maintainer, notes, source, added_at, updated_at
+                FROM pr_todo_cards
+                WHERE repository = ?
+                ORDER BY number ASC
+                """,
+                (norm,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_pr_todo_card(self, repository: str, number: int) -> dict | None:
+        """Return one persisted Kanban card merged with its ``pr_claims`` row, if any."""
+        norm = (repository or "").strip().lower()
+        if not _REPO.fullmatch(norm) or isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            return None
+        with self._lock:
+            card = self._conn.execute(
+                """
+                SELECT repository, number, stage, maintainer, notes, source, added_at, updated_at
+                FROM pr_todo_cards
+                WHERE repository = ? AND number = ?
+                """,
+                (norm, number),
+            ).fetchone()
+            claim = self._conn.execute(
+                """
+                SELECT claimed_by, claimed_at
+                FROM pr_claims
+                WHERE repository = ? AND number = ?
+                """,
+                (norm, number),
+            ).fetchone()
+        if card is None and claim is None:
+            return None
+        return {
+            "repository": norm,
+            "number": number,
+            "stage": str(card["stage"]) if card else "",
+            "claimed_by": str(claim["claimed_by"]) if claim else "",
+            "claimed_at": str(claim["claimed_at"]) if claim else "",
+            "maintainer": str(card["maintainer"]) if card else "",
+            "notes": str(card["notes"]) if card else "",
+            "source": str(card["source"]) if card else "",
+            "added_at": str(card["added_at"]) if card else "",
+            "updated_at": str(card["updated_at"]) if card else "",
+        }
+
+    def upsert_pr_todo_card(
+        self,
+        repository: str,
+        number: int,
+        *,
+        stage: object = _TODO_UNSET,
+        claimed_by: object = _TODO_UNSET,
+        maintainer: object = _TODO_UNSET,
+        notes: object = _TODO_UNSET,
+        source: object = _TODO_UNSET,
+        updated_at: str = "",
+    ) -> dict:
+        """Create or partially update a Kanban board card (and sync ``pr_claims`` when ``claimed_by`` is provided)."""
+        norm = (repository or "").strip().lower()
+        if (
+            not _REPO.fullmatch(norm)
+            or isinstance(number, bool)
+            or not isinstance(number, int)
+            or number <= 0
+            or number > 10_000_000
+        ):
+            raise ValueError("Invalid pull request")
+        when = str(updated_at or "").strip()
+        if not when:
+            when = iso(datetime.now(UTC))
+        if len(when) > 40:
+            raise ValueError("Missing or invalid card timestamp")
+
+        new_stage: str | None = None
+        if stage is not _TODO_UNSET:
+            new_stage = normalize_todo_stage(stage, allow_empty=True)
+        new_claimed_by: str | None = None
+        if claimed_by is not _TODO_UNSET:
+            new_claimed_by = normalize_optional_claim_name(claimed_by, field_name="Assignee")
+        new_maintainer: str | None = None
+        if maintainer is not _TODO_UNSET:
+            new_maintainer = normalize_optional_claim_name(maintainer, field_name="Maintainer")
+        new_notes: str | None = None
+        if notes is not _TODO_UNSET:
+            new_notes = normalize_todo_notes(notes)
+        new_source: str | None = None
+        if source is not _TODO_UNSET:
+            raw_source = str(source or "").strip().lower()
+            if raw_source not in {"", "discord", "manual"}:
+                raise ValueError("Invalid card source")
+            new_source = raw_source
+
+        with self._lock:
+            existing_card = self._conn.execute(
+                """
+                SELECT stage, maintainer, notes, source, added_at, updated_at
+                FROM pr_todo_cards
+                WHERE repository = ? AND number = ?
+                """,
+                (norm, number),
+            ).fetchone()
+            existing_claim = self._conn.execute(
+                """
+                SELECT claimed_by, claimed_at
+                FROM pr_claims
+                WHERE repository = ? AND number = ?
+                """,
+                (norm, number),
+            ).fetchone()
+
+            eff_stage = new_stage if new_stage is not None else (str(existing_card["stage"]) if existing_card else "")
+            eff_maintainer = (
+                new_maintainer
+                if new_maintainer is not None
+                else (str(existing_card["maintainer"]) if existing_card else "")
+            )
+            eff_notes = new_notes if new_notes is not None else (str(existing_card["notes"]) if existing_card else "")
+            prev_source = str(existing_card["source"]) if existing_card else ""
+            if new_source is not None:
+                eff_source = prev_source if prev_source == "discord" else (new_source or prev_source)
+            else:
+                eff_source = prev_source
+            prev_added_at = str(existing_card["added_at"]) if existing_card else ""
+            eff_added_at = prev_added_at or (when if eff_source == "manual" else "")
+
+            if new_claimed_by is not None:
+                if new_claimed_by:
+                    self._conn.execute(
+                        """
+                        INSERT INTO pr_claims (repository, number, claimed_by, claimed_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(repository, number) DO UPDATE SET
+                            claimed_by = excluded.claimed_by,
+                            claimed_at = excluded.claimed_at
+                        """,
+                        (norm, number, new_claimed_by, when),
+                    )
+                    eff_claimed_by = new_claimed_by
+                    eff_claimed_at = when
+                else:
+                    self._conn.execute(
+                        "DELETE FROM pr_claims WHERE repository = ? AND number = ?",
+                        (norm, number),
+                    )
+                    eff_claimed_by = ""
+                    eff_claimed_at = ""
+            else:
+                eff_claimed_by = str(existing_claim["claimed_by"]) if existing_claim else ""
+                eff_claimed_at = str(existing_claim["claimed_at"]) if existing_claim else ""
+
+            self._conn.execute(
+                """
+                INSERT INTO pr_todo_cards (
+                    repository, number, stage, maintainer, notes, source, added_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(repository, number) DO UPDATE SET
+                    stage = excluded.stage,
+                    maintainer = excluded.maintainer,
+                    notes = excluded.notes,
+                    source = excluded.source,
+                    added_at = excluded.added_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    norm,
+                    number,
+                    eff_stage,
+                    eff_maintainer,
+                    eff_notes,
+                    eff_source,
+                    eff_added_at,
+                    when,
+                ),
+            )
+            self._conn.commit()
+        return {
+            "repository": norm,
+            "number": number,
+            "stage": eff_stage,
+            "claimed_by": eff_claimed_by,
+            "claimed_at": eff_claimed_at,
+            "maintainer": eff_maintainer,
+            "notes": eff_notes,
+            "source": eff_source,
+            "added_at": eff_added_at,
+            "updated_at": when,
+        }
 
     def all_review_threads(self, repository: str | None = None) -> list[dict]:
         with self._lock:
@@ -7763,6 +7994,41 @@ def normalize_claim_name(raw: object) -> str:
             continue
         raise ValueError("Claim name has unsupported characters")
     return text
+
+
+def normalize_optional_claim_name(raw: object, *, field_name: str = "Name") -> str:
+    """Validate an optional assignee/maintainer name, allowing empty string to clear."""
+    if raw is None:
+        return ""
+    text = " ".join(str(raw).split())
+    if not text:
+        return ""
+    try:
+        return normalize_claim_name(text)
+    except ValueError as err:
+        raise ValueError(str(err).replace("Claim name", field_name)) from err
+
+
+def normalize_todo_stage(raw: object, *, allow_empty: bool = False) -> str:
+    """Validate a Kanban board stage."""
+    text = str(raw or "").strip().lower()
+    if not text and allow_empty:
+        return ""
+    if text not in VALID_TODO_STAGES:
+        raise ValueError(f"Stage must be one of: {', '.join(VALID_TODO_STAGES)}")
+    return text
+
+
+def normalize_todo_notes(raw: object, *, limit: int = TODO_CARD_NOTES_MAX_CHARS) -> str:
+    """Normalize and bound handoff/test notes (preserving line breaks, stripping control chars)."""
+    if raw is None:
+        return ""
+    text = str(raw).replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = "".join(ch for ch in text if ch == "\n" or ord(ch) >= 32)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if len(cleaned) > limit:
+        raise ValueError(f"Notes must be at most {limit} characters")
+    return cleaned
 
 
 def _lesson_dict(row: sqlite3.Row) -> dict:

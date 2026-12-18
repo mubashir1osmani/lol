@@ -1525,6 +1525,182 @@ class DashboardServerApiTests(unittest.TestCase):
         self.assertEqual(down_resp.status_code, 503)
         self.assertEqual(down_resp.json(), {"status": "worker_restarting", "retry_after": 10})
 
+    def test_todo_kanban_card_and_add_endpoints_sqlite_and_worker(self) -> None:
+        from aria.core.config import Config
+        from aria.core.internal_api import start_internal_api_server, stop_internal_api_server
+        from aria.core.store import Store
+        from dashboard.server.worker_client import WorkerApiClient, WorkerApiSettings
+
+        repo = "BerriAI/litellm"
+        guild_id = "111222333444555666"
+        local_db = Path(self._tmp.name) / "kanban_local.sqlite3"
+        local_store = Store(local_db)
+        local_store.record_pr_link_poster(
+            repo,
+            59601,
+            "123456789012345678",
+            "999000000000000001",
+            "2026-12-10T09:00:00Z",
+            channel_id="888000000000000001",
+        )
+
+        def lookup(_repo: str, number: int):
+            return {
+                "number": number,
+                "title": f"Fix issue #{number}",
+                "state": "open",
+                "merged": False,
+                "draft": False,
+                "created_at": "2026-12-09T09:00:00Z",
+                "login": f"dev{number}",
+                "avatar_url": "",
+            }
+
+        app = create_app(
+            env={
+                "DASHBOARD_PASSWORD": "test-pass",
+                "DASHBOARD_DB_PATH": str(local_db),
+                "GITHUB_REPO": repo,
+                "DISCORD_GUILD_ID": guild_id,
+            },
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            github_pr_lookup=lookup,
+        )
+        client = TestClient(app)
+        basic = {"Authorization": "Basic " + base64.b64encode(b":test-pass").decode("ascii")}
+
+        # Auth required on both endpoints
+        self.assertEqual(client.post("/api/todo/add", json={"pr": "#59602"}).status_code, 401)
+        self.assertEqual(
+            client.post("/api/todo/card", json={"number": 59601, "stage": "testing"}).status_code,
+            401,
+        )
+
+        # Add PR via shorthand and via full GitHub URL
+        add1 = client.post(
+            "/api/todo/add",
+            json={
+                "pr": "#59602",
+                "stage": "testing",
+                "claimed_by": "Mubashir",
+                "maintainer": "Ishaan",
+                "notes": "Verified locally\nno @everyone leak sk-ant-secret1234567890",
+            },
+            headers=basic,
+        )
+        self.assertEqual(add1.status_code, 200)
+        items = {item["pr_number"]: item for item in add1.json()["items"]}
+        self.assertIn(59602, items)
+        self.assertEqual(items[59602]["stage"], "testing")
+        self.assertEqual(items[59602]["claimed_by"], "Mubashir")
+        self.assertEqual(items[59602]["maintainer"], "Ishaan")
+        self.assertNotIn("@everyone", items[59602]["notes"])
+        self.assertNotIn("sk-ant-secret1234567890", items[59602]["notes"])
+
+        add2 = client.post(
+            "/api/todo/add",
+            json={"pr": "https://github.com/BerriAI/litellm/pull/59603"},
+            headers=basic,
+        )
+        self.assertEqual(add2.status_code, 200)
+        self.assertIn(59603, {item["pr_number"] for item in add2.json()["items"]})
+
+        # Wrong-repo PR URL rejected with 400
+        bad_add = client.post(
+            "/api/todo/add",
+            json={"pr": "https://github.com/other/repo/pull/59604"},
+            headers=basic,
+        )
+        self.assertEqual(bad_add.status_code, 400)
+
+        # Move 59601 to ready_for_maintainer with handoff details
+        moved = client.post(
+            "/api/todo/card",
+            json={
+                "number": 59601,
+                "stage": "ready_for_maintainer",
+                "claimed_by": "Mubashir",
+                "maintainer": "Krrish",
+                "notes": "All unit tests pass; ready for CI approval.",
+            },
+            headers=basic,
+        )
+        self.assertEqual(moved.status_code, 200)
+        moved_items = {item["pr_number"]: item for item in moved.json()["items"]}
+        self.assertEqual(moved_items[59601]["stage"], "ready_for_maintainer")
+        self.assertEqual(moved_items[59601]["maintainer"], "Krrish")
+        self.assertEqual(
+            moved_items[59601]["discord_url"],
+            f"https://discord.com/channels/{guild_id}/888000000000000001/999000000000000001",
+        )
+        self.assertEqual(
+            moved.json()["stage_counts"],
+            {"to_test": 1, "testing": 1, "ready_for_maintainer": 1, "done": 0},
+        )
+        self.assertEqual(moved.json()["known_people"], ["Ishaan", "Krrish", "Mubashir"])
+
+        # Bad stage rejected with 400
+        bad_stage = client.post(
+            "/api/todo/card",
+            json={"number": 59601, "stage": "not-a-stage"},
+            headers=basic,
+        )
+        self.assertEqual(bad_stage.status_code, 400)
+
+        # Worker API mode delegates add & card updates to worker_store (not local_store)
+        worker_db = Path(self._tmp.name) / "kanban_worker.sqlite3"
+        worker_store = Store(worker_db)
+        worker_token = "worker-kanban-secret-99999"
+        worker_cfg = Config(
+            "tok",
+            "111",
+            "222",
+            github_repository=repo,
+            discord_guild_id=guild_id,
+            internal_api_token=worker_token,
+            internal_api_port=0,
+        )
+        server = start_internal_api_server(
+            worker_cfg,
+            store=worker_store,
+            host="127.0.0.1",
+            port=0,
+            prefer_aiohttp=False,
+        )
+        self.addCleanup(stop_internal_api_server, server)
+        worker_client = WorkerApiClient(
+            WorkerApiSettings(f"http://127.0.0.1:{server.port}", worker_token)
+        )
+        worker_app = create_app(
+            env={"DASHBOARD_PASSWORD": "test-pass", "DASHBOARD_DB_PATH": str(local_db), "GITHUB_REPO": repo},
+            lens_client_factory=_make_mock_lens_client,
+            frontend_dir=self.frontend_dir,
+            worker_client_factory=lambda: worker_client,
+            github_pr_lookup=lookup,
+        )
+        w_client = TestClient(worker_app)
+
+        w_add = w_client.post(
+            "/api/todo/add",
+            json={"pr": "PR #59701", "maintainer": "Ishaan", "notes": "From worker mode"},
+            headers=basic,
+        )
+        self.assertEqual(w_add.status_code, 200)
+        self.assertNotIn(worker_token, w_add.text)
+        self.assertEqual([item["pr_number"] for item in w_add.json()["items"]], [59701])
+        self.assertIsNotNone(worker_store.get_pr_todo_card(repo, 59701))
+        self.assertIsNone(local_store.get_pr_todo_card(repo, 59701))
+
+        w_move = w_client.post(
+            "/api/todo/card",
+            json={"number": 59701, "stage": "ready_for_maintainer", "claimed_by": "Mubashir"},
+            headers=basic,
+        )
+        self.assertEqual(w_move.status_code, 200)
+        self.assertEqual(w_move.json()["items"][0]["stage"], "ready_for_maintainer")
+        self.assertEqual(w_move.json()["items"][0]["claimed_by"], "Mubashir")
+
 
 if __name__ == "__main__":
     unittest.main()

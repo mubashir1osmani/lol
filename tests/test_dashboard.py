@@ -1406,5 +1406,220 @@ class DashboardContributorsModuleTests(unittest.TestCase):
         self.assertFalse(legacy_norm["has_more"])
 
 
+class TodoKanbanBoardTests(unittest.TestCase):
+    def test_parse_pr_input_supports_numbers_urls_and_rejects_wrong_repo(self) -> None:
+        from dashboard.server.todo import parse_pr_input
+
+        repo = "BerriAI/litellm"
+        for raw, expected in (
+            ("59495", 59495),
+            ("#59495", 59495),
+            ("PR 59495", 59495),
+            ("pr #59495", 59495),
+            ("pull/59495", 59495),
+            ("BerriAI/litellm#59495", 59495),
+            ("https://github.com/BerriAI/litellm/pull/59495", 59495),
+            ("https://github.com/berriai/litellm/pull/59495/files?diff=unified", 59495),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(parse_pr_input(raw, repo), expected)
+
+        for bad in (
+            "",
+            "   ",
+            "0",
+            "-5",
+            "not a pr",
+            "https://github.com/other/repo/pull/59495",
+            "other/repo#59495",
+            "https://example.com/pull/59495",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    parse_pr_input(bad, repo)
+
+    def test_kanban_migration_defaults_auto_done_manual_cards_and_discord_links(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        from aria.core.store import Store
+        from dashboard.server.todo import load_discord_todo
+
+        repo = "BerriAI/litellm"
+        guild_id = "111222333444555666"
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "aria.sqlite3")
+            # 1. Existing open unclaimed PR posted in Discord -> defaults to "to_test"
+            store.record_pr_link_poster(
+                repo,
+                59401,
+                "200000000000000001",
+                "900000000000000001",
+                "2026-12-10T10:00:00Z",
+                channel_id="800000000000000001",
+            )
+            # 2. Existing open PR with legacy pr_claims row only -> defaults to "testing"
+            store.record_pr_link_poster(
+                repo,
+                59402,
+                "200000000000000002",
+                "900000000000000002",
+                "2026-12-11T10:00:00Z",
+            )
+            store.claim_pr(repo, 59402, "Mubashir", claimed_at="2026-12-11T11:00:00Z")
+            # Also give 59402 a review thread -> discord_url should prefer the thread
+            store.save_review_thread(
+                repository=repo,
+                number=59402,
+                channel_id="800000000000000001",
+                message_id="900000000000000002",
+                thread_id="777777777777777777",
+                created_at="2026-12-11T10:05:00Z",
+            )
+
+            # 3. PR moved to ready_for_maintainer with handoff maintainer & notes
+            store.record_pr_link_poster(
+                repo,
+                59403,
+                "200000000000000003",
+                "900000000000000003",
+                "2026-12-12T10:00:00Z",
+                channel_id="800000000000000001",
+            )
+            store.upsert_pr_todo_card(
+                repo,
+                59403,
+                stage="ready_for_maintainer",
+                claimed_by="Mubashir",
+                maintainer="Ishaan",
+                notes="Tested locally with pytest.\nWatch out for @everyone and sk-ant-secret1234567890",
+                updated_at="2026-12-12T12:00:00Z",
+            )
+
+            # 4. PR stored in "ready_for_maintainer" that is now merged on GitHub -> auto "done"
+            store.record_pr_link_poster(
+                repo,
+                59404,
+                "200000000000000004",
+                "900000000000000004",
+                "2026-12-09T10:00:00Z",
+            )
+            store.upsert_pr_todo_card(
+                repo,
+                59404,
+                stage="ready_for_maintainer",
+                maintainer="Krrish",
+                updated_at="2026-12-09T12:00:00Z",
+            )
+
+            # 5. Manually added PR (no pr_link_posters row at all)
+            store.upsert_pr_todo_card(
+                repo,
+                59495,
+                stage="to_test",
+                maintainer="Ishaan",
+                notes="Community fix for Bedrock",
+                source="manual",
+                updated_at="2026-12-13T09:00:00Z",
+            )
+
+            # 6. Open PR manually moved to "done" -> stays "done"
+            store.upsert_pr_todo_card(
+                repo,
+                59496,
+                stage="done",
+                source="manual",
+                updated_at="2026-12-13T10:00:00Z",
+            )
+
+            def lookup(_repo: str, number: int):
+                if number == 59404:
+                    return {
+                        "number": 59404,
+                        "title": "Already merged PR",
+                        "state": "closed",
+                        "merged": True,
+                        "draft": False,
+                        "created_at": "2026-12-08T10:00:00Z",
+                        "login": "contrib4",
+                        "avatar_url": "",
+                    }
+                return {
+                    "number": number,
+                    "title": f"PR {number} title",
+                    "state": "open",
+                    "merged": False,
+                    "draft": False,
+                    "created_at": "2026-12-10T00:00:00Z",
+                    "login": f"contrib{number}",
+                    "avatar_url": "",
+                }
+
+            payload = load_discord_todo(
+                store,
+                repo,
+                now=datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc),
+                github_lookup=lookup,
+                guild_id=guild_id,
+            )
+            by_num = {item["pr_number"]: item for item in payload["items"]}
+            self.assertEqual(set(by_num), {59401, 59402, 59403, 59404, 59495, 59496})
+
+            self.assertEqual(by_num[59401]["stage"], "to_test")
+            self.assertEqual(
+                by_num[59401]["discord_url"],
+                f"https://discord.com/channels/{guild_id}/800000000000000001/900000000000000001",
+            )
+            self.assertEqual(by_num[59402]["stage"], "testing")
+            self.assertEqual(by_num[59402]["claimed_by"], "Mubashir")
+            self.assertEqual(
+                by_num[59402]["discord_url"],
+                f"https://discord.com/channels/{guild_id}/777777777777777777",
+            )
+            self.assertEqual(by_num[59403]["stage"], "ready_for_maintainer")
+            self.assertEqual(by_num[59403]["claimed_by"], "Mubashir")
+            self.assertEqual(by_num[59403]["maintainer"], "Ishaan")
+            self.assertNotIn("@everyone", by_num[59403]["notes"])
+            self.assertNotIn("sk-ant-secret1234567890", by_num[59403]["notes"])
+            self.assertIn("\n", by_num[59403]["notes"])
+
+            # Merged PR auto-placed into done
+            self.assertEqual(by_num[59404]["status"], "merged")
+            self.assertEqual(by_num[59404]["stage"], "done")
+
+            # Manual PR has source="manual" and no discord_url
+            self.assertEqual(by_num[59495]["stage"], "to_test")
+            self.assertEqual(by_num[59495]["card_source"], "manual")
+            self.assertEqual(by_num[59495]["discord_url"], "")
+
+            # Open PR manually moved to done stays done
+            self.assertEqual(by_num[59496]["status"], "open")
+            self.assertEqual(by_num[59496]["stage"], "done")
+
+            self.assertEqual(
+                payload["stage_counts"],
+                {"to_test": 2, "testing": 1, "ready_for_maintainer": 1, "done": 2},
+            )
+            self.assertEqual(payload["known_people"], ["Ishaan", "Krrish", "Mubashir"])
+
+            # Partial update preserves untouched fields & clearing claimed_by removes pr_claims row
+            store.upsert_pr_todo_card(repo, 59403, stage="done")
+            card = store.get_pr_todo_card(repo, 59403)
+            assert card is not None
+            self.assertEqual(card["stage"], "done")
+            self.assertEqual(card["maintainer"], "Ishaan")
+            self.assertIn("Tested locally", card["notes"])
+
+            store.upsert_pr_todo_card(repo, 59403, claimed_by="")
+            claims_by_num = {row["number"]: row["claimed_by"] for row in store.pr_claims(repo)}
+            self.assertNotIn(59403, claims_by_num)
+
+            # Validation rejects invalid stage and ping in maintainer
+            with self.assertRaises(ValueError):
+                store.upsert_pr_todo_card(repo, 59403, stage="invalid_stage")
+            with self.assertRaises(ValueError):
+                store.upsert_pr_todo_card(repo, 59403, maintainer="@everyone")
+
+
 if __name__ == "__main__":
     unittest.main()

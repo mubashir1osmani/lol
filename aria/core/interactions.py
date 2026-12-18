@@ -18,6 +18,7 @@ from aria.integrations.oauth import authorize_url
 from aria.integrations.pr_board import format_pr_board_summary
 from aria.engagement.present import my_prs_text, review_status
 from aria.pr_review.lesson_ab_job import handle_lesson_command
+from aria.pr_review.pr_link import extract_pr_numbers_for_link, resolve_and_record_pr_links
 from aria.pr_review.review_feedback import handle_feedback_command
 from aria.pr_review.review_job import handle_review_command
 from aria.engagement.roles import DEFAULT_ROLE_NAMES, MergedPull, earned_role_keys
@@ -196,6 +197,23 @@ PR_BOARD_SLASH_COMMANDS = [
     },
 ]
 
+PR_LINK_SLASH_COMMANDS = [
+    {
+        "name": "link-pr",
+        "description": "Post a clickable GitHub PR link and add it to the Todo board",
+        "type": 1,
+        "dm_permission": False,
+        "options": [
+            {
+                "type": 3,
+                "name": "pr",
+                "description": "PR number (e.g. 59495 or #59495) or GitHub PR URL",
+                "required": True,
+            },
+        ],
+    },
+]
+
 REVIEW_SLASH_COMMANDS = [
     {
         "name": "review-pr",
@@ -332,6 +350,8 @@ def handle_interaction(config: Config, store: Store, payload: dict) -> dict:
         if not is_server_moderator(payload):
             return _ephemeral("only mods can run this")
         return _ephemeral(format_pr_board_summary(config, store))
+    if name == "link-pr":
+        return _link_pr(config, store, payload, discord_id, app_id)
     if name in {"review-pr", "recheck"}:
         if not config.pr_review_enabled:
             return _ephemeral("pr pre-review is off on this bot.")
@@ -444,6 +464,79 @@ def _unlink(store: Store, discord_id: str) -> dict:
     if store.unlink(discord_id):
         return _ephemeral("unlinked. roles you already earned stay on your discord account.")
     return _ephemeral("your github isn't linked. run /link-github first.")
+
+
+def _link_pr(
+    config: Config,
+    store: Store,
+    payload: dict,
+    discord_id: str,
+    application_id: str,
+) -> dict:
+    raw_pr = ""
+    for opt in (payload.get("data") or {}).get("options") or ():
+        if isinstance(opt, dict) and opt.get("name") == "pr" and opt.get("value") is not None:
+            raw_pr = str(opt["value"]).strip()
+            break
+    numbers = extract_pr_numbers_for_link(raw_pr, config.github_repository, allow_plain_int=True)
+    if not numbers:
+        return _ephemeral("pass a pr number like #59495 or a github pull request url.")
+    interaction_token = payload.get("token")
+    if not isinstance(interaction_token, str) or not interaction_token:
+        return _ephemeral("couldn't open that reply. try /link-pr again.")
+    channel_id = str(payload.get("channel_id") or "")
+    interaction_id = str(payload.get("id") or "")
+    app_id = application_id or (config.discord_application_id or "")
+    threading.Thread(
+        target=_finish_link_pr,
+        args=(config, store, interaction_token, app_id, numbers),
+        kwargs={
+            "discord_id": discord_id,
+            "interaction_id": interaction_id,
+            "channel_id": channel_id,
+            "raw_input": raw_pr,
+        },
+        name="link-pr",
+        daemon=True,
+    ).start()
+    return {"type": 5, "data": {}}
+
+
+def _finish_link_pr(
+    config: Config,
+    store: Store,
+    interaction_token: str,
+    application_id: str,
+    numbers: list[int],
+    *,
+    discord_id: str,
+    interaction_id: str = "",
+    channel_id: str = "",
+    raw_input: str = "",
+    pr_fetcher=None,
+) -> None:
+    try:
+        content, _results = resolve_and_record_pr_links(
+            config,
+            store,
+            numbers,
+            discord_id=discord_id,
+            message_id=interaction_id,
+            channel_id=channel_id,
+            message_text=f"/link-pr {raw_input}".strip(),
+            source="slash_link_pr",
+            pr_fetcher=pr_fetcher,
+        )
+    except Exception:
+        logging.exception("/link-pr failed")
+        content = "couldn't look up that pull request right now. try again in a bit."
+    try:
+        edit_original_interaction(application_id, interaction_token, {
+            "content": content or "couldn't look up that pull request.",
+            "allowed_mentions": {"parse": []},
+        })
+    except Exception:
+        logging.exception("Could not send the /link-pr follow-up")
 
 
 def _roles_backfill(

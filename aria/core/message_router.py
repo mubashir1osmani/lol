@@ -38,6 +38,11 @@ from dataclasses import dataclass
 
 from aria.core.config import Config, is_discord_id
 from aria.engagement.poller import extract_pr_numbers, extract_pr_numbers_ordered
+from aria.pr_review.pr_link import (
+    extract_pr_numbers_for_link,
+    handle_pr_link_request,
+    is_pr_link_request,
+)
 from aria.pr_review.review_agent import redact
 from aria.pr_review.reviews import (
     asks_for_review,
@@ -76,6 +81,7 @@ from aria.core.tracing import (
 
 ROUTE_PR_REVIEW = AGENT_PR_REVIEW
 ROUTE_SUPPORT = AGENT_SUPPORT
+ROUTE_PR_LINK = "aria-pr-link"
 ROUTE_NONE = "none"
 
 ROUTER_CONFIDENCE_THRESHOLD = 0.70
@@ -675,6 +681,34 @@ def _emit_none_route_span(
     return True
 
 
+def _pr_link_route_decision(
+    config: Config,
+    message: dict,
+    *,
+    store: Store | None = None,
+) -> RouteDecision | None:
+    if not is_pr_link_request(config, message):
+        return None
+    message_id = str(message.get("id") or "").strip()
+    if store is not None and is_discord_id(message_id):
+        try:
+            if store.has_support_reply(message_id):
+                return RouteDecision(ROUTE_NONE, "already_replied", source="prefilter")
+        except Exception:
+            logging.warning("Could not check support reply history for message %s", message_id)
+    numbers = tuple(extract_pr_numbers_for_link(message, config.github_repository))
+    return RouteDecision(
+        ROUTE_PR_LINK,
+        "explicit_pr_link",
+        pr_numbers=numbers,
+        should_reply=True,
+        intent="pr_link",
+        jev_route="pr_link",
+        tier="SIMPLE",
+        source="prefilter",
+    )
+
+
 def classify_route(
     config: Config,
     channel_id: str,
@@ -692,6 +726,10 @@ def classify_route(
     existing Haiku JSON decision only when the key is missing or Jev errors, and
     to conservative heuristics if both are unavailable).
     """
+    pr_link_decision = _pr_link_route_decision(config, message, store=store)
+    if pr_link_decision is not None:
+        return pr_link_decision
+
     prefiltered = _prefilter_message(config, str(channel_id), message, store=store)
     if prefiltered is not None:
         return prefiltered
@@ -767,6 +805,19 @@ def route_and_dispatch_message(
             store.advance_review_cursor(str(channel_id), message_id)
         except Exception:
             logging.warning("Could not advance review cursor for channel %s", channel_id)
+
+    pr_link_decision = _pr_link_route_decision(config, message, store=store)
+    if pr_link_decision is not None:
+        if pr_link_decision.target == ROUTE_PR_LINK:
+            msg_with_channel = dict(message)
+            msg_with_channel.setdefault("channel_id", str(channel_id))
+            handle_pr_link_request(
+                config,
+                store,
+                msg_with_channel,
+                message_poster=support_poster,
+            )
+        return pr_link_decision
 
     in_thread = _is_thread_message(message)
     parent_id = str(message.get("parent_id") or "") or None
@@ -846,6 +897,7 @@ def route_and_dispatch_message(
 __all__ = [
     "NONE_ROUTE_TRACE_SAMPLE_RATE",
     "ROUTE_NONE",
+    "ROUTE_PR_LINK",
     "ROUTE_PR_REVIEW",
     "ROUTE_SUPPORT",
     "ROUTER_CONFIDENCE_THRESHOLD",

@@ -34,11 +34,19 @@ from aria.core.insights import (
     parse_insights_days,
     target_guild_id,
 )
-from aria.core.store import Store, normalize_claim_name
+from aria.core.store import (
+    Store,
+    TODO_CARD_NOTES_MAX_CHARS,
+    normalize_claim_name,
+    normalize_optional_claim_name,
+    normalize_todo_notes,
+    normalize_todo_stage,
+)
 from aria.core.tracing import (
     agent_span,
     capture_trace_id,
     detached_trace_context,
+    discord_source_url,
 )
 from aria.pr_review.reviews import discord_safe, redact_secrets
 
@@ -222,6 +230,16 @@ def _clean_text(raw: object, *, limit: int) -> str:
     return text
 
 
+def _clean_notes(raw: object, *, limit: int = TODO_CARD_NOTES_MAX_CHARS) -> str:
+    text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = discord_safe(redact_secrets(text))
+    text = "".join(ch for ch in text if ch == "\n" or ord(ch) >= 32)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(text) > limit:
+        return text[: limit - 3].rstrip() + "..."
+    return text
+
+
 def _valid_login(raw: object) -> str:
     text = str(raw or "").strip()
     if not text or text.endswith("[bot]") or not _LOGIN_RE.fullmatch(text):
@@ -318,20 +336,81 @@ def _latest_ts(rows: list[dict[str, Any]]) -> str:
     return max(str(row.get("ts") or "") for row in rows)
 
 
+def _first_channel_poster(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for row in sorted(rows, key=lambda r: (str(r.get("ts") or ""), str(r.get("message_id") or ""))):
+        if is_discord_id(str(row.get("channel_id") or "")) and is_discord_id(str(row.get("message_id") or "")):
+            return row
+    return None
+
+
+def _clean_todo_card_payload(card: Mapping[str, Any], repository: str) -> dict[str, Any]:
+    claimed_by = _clean_text(card.get("claimed_by"), limit=40)
+    return {
+        "repository": str(card.get("repository") or repository.lower()),
+        "number": int(card["number"]),
+        "stage": str(card.get("stage") or ""),
+        "claimed_by": claimed_by,
+        "claimed_at": str(card.get("claimed_at") or "") if claimed_by else "",
+        "maintainer": _clean_text(card.get("maintainer"), limit=40),
+        "notes": _clean_notes(card.get("notes"), limit=TODO_CARD_NOTES_MAX_CHARS),
+        "source": str(card.get("source") or ""),
+        "added_at": str(card.get("added_at") or ""),
+        "updated_at": str(card.get("updated_at") or ""),
+    }
+
+
+def _apply_todo_card_update(
+    store: Store,
+    repo: str,
+    number: int,
+    payload: Mapping[str, Any],
+    *,
+    now_fn: Callable[[], datetime],
+    default_source: str | None = None,
+    default_stage_if_missing: str | None = None,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    if "stage" in payload and payload.get("stage") is not None:
+        kwargs["stage"] = normalize_todo_stage(payload.get("stage"), allow_empty=True)
+    elif default_stage_if_missing is not None:
+        existing = store.get_pr_todo_card(repo, number)
+        if not existing or not str(existing.get("stage") or ""):
+            kwargs["stage"] = normalize_todo_stage(default_stage_if_missing)
+    if "claimed_by" in payload:
+        kwargs["claimed_by"] = normalize_optional_claim_name(payload.get("claimed_by"), field_name="Assignee")
+    if "maintainer" in payload:
+        kwargs["maintainer"] = normalize_optional_claim_name(payload.get("maintainer"), field_name="Maintainer")
+    if "notes" in payload:
+        kwargs["notes"] = _clean_notes(normalize_todo_notes(payload.get("notes")))
+    if default_source is not None:
+        kwargs["source"] = default_source
+    elif "source" in payload and payload.get("source") is not None:
+        kwargs["source"] = str(payload.get("source") or "").strip().lower()
+    updated_at = _parse_claimed_at(payload.get("updated_at"), now_fn=now_fn)
+    card = store.upsert_pr_todo_card(repo, number, updated_at=updated_at, **kwargs)
+    return _clean_todo_card_payload(card, repo)
+
+
 def build_pr_queue_snapshot(
     store: Store,
     repository: str,
     *,
     limit: int | None = MAX_QUEUE_ITEMS,
+    guild_id: str | None = None,
 ) -> dict[str, Any]:
-    """Read the PR queue data needed by the dashboard Todo tab from ``store``."""
+    """Read the PR queue data needed by the dashboard Todo Kanban board from ``store``."""
     repo = _validate_repository(repository, default=repository)
+    eff_guild_id = str(guild_id or "").strip()
+    if not is_discord_id(eff_guild_id):
+        eff_guild_id = ""
     grouped: dict[int, list[dict[str, Any]]] = {}
     for row in store.all_pr_link_posters(repo):
         number = int(row["pr_number"])
         grouped.setdefault(number, []).append(row)
 
     claims = {int(row["number"]): row for row in store.pr_claims(repo)}
+    cards = {int(row["number"]): row for row in store.pr_todo_cards(repo)}
+    review_threads = {int(row["number"]): row for row in store.all_review_threads(repo)}
     all_links = store.all_links()
     link_by_discord = {str(row["discord_id"]): row for row in all_links}
     link_by_login = {str(row["github_login"]).lower(): row for row in all_links}
@@ -346,11 +425,20 @@ def build_pr_queue_snapshot(
         if login:
             match_by_login[login] = row
 
-    ordered_entries: list[tuple[str, int, dict[str, Any], str]] = []
+    ordered_entries: list[tuple[str, int, dict[str, Any] | None, str, list[dict[str, Any]]]] = []
+    seen_numbers: set[int] = set()
     for number, rows in grouped.items():
+        seen_numbers.add(number)
         poster = _earliest_poster(rows)
         shared_at = str(poster.get("ts") or "")
-        ordered_entries.append((shared_at, number, poster, _latest_ts(rows)))
+        ordered_entries.append((shared_at, number, poster, _latest_ts(rows), rows))
+    for number, card in cards.items():
+        if number in seen_numbers:
+            continue
+        if str(card.get("source") or "") != "manual" and not str(card.get("added_at") or ""):
+            continue
+        added_at = str(card.get("added_at") or card.get("updated_at") or "")
+        ordered_entries.append((added_at, number, None, str(card.get("updated_at") or added_at), []))
     ordered_entries.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
 
     truncated = False
@@ -359,8 +447,8 @@ def build_pr_queue_snapshot(
         truncated = True
 
     items: list[dict[str, Any]] = []
-    for shared_at, number, poster, latest_shared_at in ordered_entries:
-        poster_id = str(poster.get("discord_id") or "")
+    for shared_at, number, poster, latest_shared_at, poster_rows in ordered_entries:
+        poster_id = str(poster.get("discord_id") or "") if poster else ""
         if not is_discord_id(poster_id):
             poster_id = ""
         merged = store.get_pull(repo, number)
@@ -381,6 +469,33 @@ def build_pr_queue_snapshot(
         claimed_by = _clean_text(claim.get("claimed_by"), limit=40) if claim else ""
         claimed_at = str(claim.get("claimed_at") or "") if claim and claimed_by else ""
 
+        card = cards.get(number)
+        card_stage = str(card.get("stage") or "") if card else ""
+        maintainer = _clean_text(card.get("maintainer"), limit=40) if card else ""
+        notes = _clean_notes(card.get("notes"), limit=TODO_CARD_NOTES_MAX_CHARS) if card else ""
+        card_source = "discord" if poster is not None else "manual"
+        updated_at = str(card.get("updated_at") or "") if card else ""
+
+        rt = review_threads.get(number)
+        thread_id = str(rt.get("thread_id") or "") if rt and is_discord_id(str(rt.get("thread_id") or "")) else ""
+        channel_poster = _first_channel_poster(poster_rows)
+        discord_channel_id = ""
+        discord_message_id = ""
+        if channel_poster is not None:
+            discord_channel_id = str(channel_poster.get("channel_id") or "")
+            discord_message_id = str(channel_poster.get("message_id") or "")
+        elif rt is not None and is_discord_id(str(rt.get("channel_id") or "")):
+            discord_channel_id = str(rt.get("channel_id") or "")
+            raw_mid = str(rt.get("message_id") or "")
+            discord_message_id = raw_mid if is_discord_id(raw_mid) else ""
+
+        discord_url = ""
+        if eff_guild_id:
+            if thread_id:
+                discord_url = discord_source_url(eff_guild_id, thread_id)
+            elif discord_channel_id:
+                discord_url = discord_source_url(eff_guild_id, discord_channel_id, discord_message_id or None)
+
         items.append({
             "pr_number": number,
             "poster_discord_id": poster_id,
@@ -392,6 +507,15 @@ def build_pr_queue_snapshot(
             "linked_login": linked_login,
             "claimed_by": claimed_by,
             "claimed_at": claimed_at,
+            "stage": card_stage,
+            "maintainer": maintainer,
+            "notes": notes,
+            "card_source": card_source,
+            "updated_at": updated_at,
+            "discord_channel_id": discord_channel_id,
+            "discord_message_id": discord_message_id,
+            "discord_thread_id": thread_id,
+            "discord_url": discord_url,
         })
 
     login_discord_map: dict[str, str] = {}
@@ -413,6 +537,7 @@ def build_pr_queue_snapshot(
     return {
         "repository": repo,
         "source": "pr_link_posters",
+        "guild_id": eff_guild_id,
         "truncated": truncated,
         "items": items,
         "login_discord_map": login_discord_map,
@@ -2158,7 +2283,54 @@ def dispatch_internal_request(
                 default=MAX_QUEUE_ITEMS,
                 maximum=MAX_QUEUE_ITEMS,
             )
-            return 200, build_pr_queue_snapshot(store, repo, limit=limit)
+            return 200, build_pr_queue_snapshot(
+                store,
+                repo,
+                limit=limit,
+                guild_id=default_guild_id,
+            )
+
+        if path == "/internal/todo/cards":
+            if verb != "POST":
+                return 405, {"error": "method not allowed"}
+            payload = _parse_json_object(body)
+            number = _parse_pr_number(payload.get("number"))
+            repo = _validate_repository(payload.get("repo"), default=default_repository)
+            card = _apply_todo_card_update(
+                store,
+                repo,
+                number,
+                payload,
+                now_fn=now_fn,
+                default_source="manual",
+                default_stage_if_missing="to_test",
+            )
+            return 200, {"card": card}
+
+        if path.startswith("/internal/todo/cards/"):
+            segment = path[len("/internal/todo/cards/") :]
+            if not segment or "/" in segment:
+                return 404, {"error": "not found"}
+            if verb != "PUT":
+                return 405, {"error": "method not allowed"}
+            number = _parse_pr_number_segment(segment)
+            payload = _parse_json_object(body)
+            if "number" in payload and payload.get("number") is not None:
+                body_number = _parse_pr_number(payload.get("number"))
+                if body_number != number:
+                    raise ValueError("Pull request number in body does not match URL")
+            repo = _validate_repository(
+                payload.get("repo") or _single_query_param(query, "repo"),
+                default=default_repository,
+            )
+            card = _apply_todo_card_update(
+                store,
+                repo,
+                number,
+                payload,
+                now_fn=now_fn,
+            )
+            return 200, {"card": card}
 
         if path == "/internal/claims":
             if verb == "GET":

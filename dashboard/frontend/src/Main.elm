@@ -2,9 +2,9 @@ module Main exposing (main)
 
 import Browser
 import Dict exposing (Dict)
-import Html exposing (Html, a, button, div, form, h1, h2, h3, header, img, input, label, main_, option, p, section, select, span, table, tbody, td, text, th, thead, tr)
+import Html exposing (Html, a, button, datalist, div, form, h1, h2, h3, header, img, input, label, main_, option, p, section, select, span, table, tbody, td, text, textarea, th, thead, tr)
 import Html.Attributes exposing (attribute, class, colspan, disabled, for, href, id, placeholder, rel, selected, target, title, type_, value)
-import Html.Events exposing (onClick, onInput, onMouseEnter, onMouseLeave, onSubmit)
+import Html.Events exposing (on, onClick, onInput, onMouseEnter, onMouseLeave, onSubmit, preventDefaultOn, stopPropagationOn)
 import Http
 import Json.Decode as Decode exposing (Decoder)
 import Json.Encode as Encode
@@ -177,19 +177,33 @@ type alias DashboardData =
     }
 
 
+type alias TodoStageCounts =
+    { toTest : Int
+    , testing : Int
+    , readyForMaintainer : Int
+    , done : Int
+    }
+
+
 type alias TodoItem =
     { number : Int
     , title : String
     , url : String
     , status : String
+    , stage : String
     , age : String
     , sharedAt : String
     , githubLogin : String
     , githubUrl : String
     , avatarUrl : String
     , discordId : String
+    , discordUrl : String
     , claimedBy : String
     , claimedAt : String
+    , maintainer : String
+    , notes : String
+    , cardSource : String
+    , updatedAt : String
     }
 
 
@@ -200,7 +214,27 @@ type alias TodoPayload =
     , total : Int
     , unclaimed : Int
     , openCount : Int
+    , stageCounts : TodoStageCounts
+    , knownPeople : List String
     , items : List TodoItem
+    }
+
+
+type alias TodoCardDraft =
+    { number : Int
+    , stage : String
+    , claimedBy : String
+    , maintainer : String
+    , notes : String
+    }
+
+
+type alias AddPrDraft =
+    { prInput : String
+    , stage : String
+    , claimedBy : String
+    , maintainer : String
+    , notes : String
     }
 
 
@@ -482,9 +516,17 @@ type alias Model =
     , tab : DashboardTab
     , todo : TodoRemote
     , todoFilter : String
+    , todoAssigneeFilter : String
+    , todoHideDone : Bool
     , claimName : String
     , claimBusy : Maybe Int
     , todoError : Maybe String
+    , todoDraggingPr : Maybe Int
+    , todoDragOverStage : Maybe String
+    , todoEditingCard : Maybe TodoCardDraft
+    , todoAddOpen : Bool
+    , todoAddDraft : AddPrDraft
+    , todoAddBusy : Bool
     , insights : InsightsRemote
     , insightsDays : Int
     , insightsHover : Maybe ( InsightsChart, Int )
@@ -526,10 +568,37 @@ type Msg
     | SelectTab DashboardTab
     | GotTodo (Result ApiError TodoPayload)
     | TodoFilterChanged String
+    | TodoAssigneeFilterChanged String
+    | ToggleTodoHideDone
     | ClaimNameChanged String
     | ClaimPr Int
     | ReleasePr Int
     | GotClaim (Result ApiError TodoPayload)
+    | MoveTodoStage Int String
+    | DragStartPr Int
+    | DragEndPr
+    | DragOverStage String
+    | DragLeaveStage String
+    | DropOnStage String
+    | OpenTodoCard Int
+    | CloseTodoCard
+    | EditCardStageChanged String
+    | EditCardClaimedByChanged String
+    | EditCardMaintainerChanged String
+    | EditCardNotesChanged String
+    | SaveTodoCard
+    | HandoffTodoCard
+    | GotTodoCardUpdate (Result ApiError TodoPayload)
+    | OpenAddPrModal
+    | CloseAddPrModal
+    | AddPrInputChanged String
+    | AddPrStageChanged String
+    | AddPrClaimedByChanged String
+    | AddPrMaintainerChanged String
+    | AddPrNotesChanged String
+    | SubmitAddPr
+    | GotAddPr (Result ApiError TodoPayload)
+    | NoOp
     | GotInsights (Result ApiError InsightsPayload)
     | SelectInsightsDays Int
     | HoverInsights InsightsChart Int
@@ -728,9 +797,17 @@ init flags =
             , tab = Reviews
             , todo = TodoIdle
             , todoFilter = ""
+            , todoAssigneeFilter = ""
+            , todoHideDone = False
             , claimName = ""
             , claimBusy = Nothing
             , todoError = Nothing
+            , todoDraggingPr = Nothing
+            , todoDragOverStage = Nothing
+            , todoEditingCard = Nothing
+            , todoAddOpen = False
+            , todoAddDraft = emptyAddPrDraft ""
+            , todoAddBusy = False
             , insights = InsightsIdle
             , insightsDays = 30
             , insightsHover = Nothing
@@ -868,6 +945,10 @@ update msg model =
                 | authState = Unauthenticated
                 , dashboard = Loading
                 , todo = TodoIdle
+                , todoEditingCard = Nothing
+                , todoAddOpen = False
+                , todoDraggingPr = Nothing
+                , todoDragOverStage = Nothing
                 , insights = InsightsIdle
                 , insightsHover = Nothing
                 , contributors = ContributorsIdle
@@ -1117,6 +1198,12 @@ update msg model =
         TodoFilterChanged val ->
             ( { model | todoFilter = val }, Cmd.none )
 
+        TodoAssigneeFilterChanged val ->
+            ( { model | todoAssigneeFilter = val }, Cmd.none )
+
+        ToggleTodoHideDone ->
+            ( { model | todoHideDone = not model.todoHideDone }, Cmd.none )
+
         ClaimNameChanged val ->
             ( { model | claimName = val, todoError = Nothing }, Cmd.none )
 
@@ -1148,6 +1235,238 @@ update msg model =
 
         GotClaim (Err (NetworkProblem detail)) ->
             ( { model | claimBusy = Nothing, todoError = Just detail }, Cmd.none )
+
+        MoveTodoStage number targetStage ->
+            moveCardStage model number targetStage
+
+        DragStartPr number ->
+            ( { model | todoDraggingPr = Just number, todoError = Nothing }, Cmd.none )
+
+        DragEndPr ->
+            ( { model | todoDraggingPr = Nothing, todoDragOverStage = Nothing }, Cmd.none )
+
+        DragOverStage stageKey ->
+            if model.todoDragOverStage == Just stageKey then
+                ( model, Cmd.none )
+
+            else
+                ( { model | todoDragOverStage = Just stageKey }, Cmd.none )
+
+        DragLeaveStage stageKey ->
+            if model.todoDragOverStage == Just stageKey then
+                ( { model | todoDragOverStage = Nothing }, Cmd.none )
+
+            else
+                ( model, Cmd.none )
+
+        DropOnStage targetStage ->
+            case model.todoDraggingPr of
+                Just prNum ->
+                    moveCardStage
+                        { model | todoDraggingPr = Nothing, todoDragOverStage = Nothing }
+                        prNum
+                        targetStage
+
+                Nothing ->
+                    ( { model | todoDragOverStage = Nothing }, Cmd.none )
+
+        OpenTodoCard number ->
+            case findTodoItem model.todo number of
+                Just item ->
+                    ( { model
+                        | todoEditingCard =
+                            Just
+                                { number = item.number
+                                , stage = item.stage
+                                , claimedBy = item.claimedBy
+                                , maintainer = item.maintainer
+                                , notes = item.notes
+                                }
+                        , todoError = Nothing
+                      }
+                    , Cmd.none
+                    )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        CloseTodoCard ->
+            ( { model | todoEditingCard = Nothing }, Cmd.none )
+
+        EditCardStageChanged val ->
+            ( { model | todoEditingCard = Maybe.map (\d -> { d | stage = val }) model.todoEditingCard }, Cmd.none )
+
+        EditCardClaimedByChanged val ->
+            ( { model | todoEditingCard = Maybe.map (\d -> { d | claimedBy = val }) model.todoEditingCard }, Cmd.none )
+
+        EditCardMaintainerChanged val ->
+            ( { model | todoEditingCard = Maybe.map (\d -> { d | maintainer = val }) model.todoEditingCard }, Cmd.none )
+
+        EditCardNotesChanged val ->
+            ( { model | todoEditingCard = Maybe.map (\d -> { d | notes = val }) model.todoEditingCard }, Cmd.none )
+
+        SaveTodoCard ->
+            case model.todoEditingCard of
+                Just draft ->
+                    let
+                        remembered =
+                            let
+                                trimmed =
+                                    String.trim draft.claimedBy
+                            in
+                            if String.isEmpty trimmed then
+                                model.claimName
+
+                            else
+                                trimmed
+                    in
+                    ( { model
+                        | claimBusy = Just draft.number
+                        , claimName = remembered
+                        , todoError = Nothing
+                      }
+                    , postUpdateTodoCard draft
+                    )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        HandoffTodoCard ->
+            case model.todoEditingCard of
+                Just draft ->
+                    let
+                        updatedDraft =
+                            { draft | stage = "ready_for_maintainer" }
+                    in
+                    ( { model
+                        | todoEditingCard = Just updatedDraft
+                        , claimBusy = Just draft.number
+                        , todoError = Nothing
+                      }
+                    , postUpdateTodoCard updatedDraft
+                    )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        GotTodoCardUpdate (Ok payload) ->
+            ( { model
+                | todo = TodoLoaded payload
+                , claimBusy = Nothing
+                , todoEditingCard = Nothing
+                , todoError = Nothing
+              }
+            , Cmd.none
+            )
+
+        GotTodoCardUpdate (Err Unauthorized) ->
+            ( { model | authState = Unauthenticated, todo = TodoIdle, claimBusy = Nothing, todoEditingCard = Nothing }, Cmd.none )
+
+        GotTodoCardUpdate (Err (WorkerRestarting _)) ->
+            ( { model | claimBusy = Nothing, todoError = Just "Aria is redeploying, this usually takes about a minute. Please retry shortly." }, Cmd.none )
+
+        GotTodoCardUpdate (Err (ServerMessage _ detail)) ->
+            ( { model | claimBusy = Nothing, todoError = Just detail }, Cmd.none )
+
+        GotTodoCardUpdate (Err (NetworkProblem detail)) ->
+            ( { model | claimBusy = Nothing, todoError = Just detail }, Cmd.none )
+
+        OpenAddPrModal ->
+            ( { model
+                | todoAddOpen = True
+                , todoAddDraft = emptyAddPrDraft model.claimName
+                , todoError = Nothing
+              }
+            , Cmd.none
+            )
+
+        CloseAddPrModal ->
+            ( { model | todoAddOpen = False, todoAddBusy = False }, Cmd.none )
+
+        AddPrInputChanged val ->
+            let
+                draft =
+                    model.todoAddDraft
+            in
+            ( { model | todoAddDraft = { draft | prInput = val }, todoError = Nothing }, Cmd.none )
+
+        AddPrStageChanged val ->
+            let
+                draft =
+                    model.todoAddDraft
+            in
+            ( { model | todoAddDraft = { draft | stage = val } }, Cmd.none )
+
+        AddPrClaimedByChanged val ->
+            let
+                draft =
+                    model.todoAddDraft
+            in
+            ( { model | todoAddDraft = { draft | claimedBy = val } }, Cmd.none )
+
+        AddPrMaintainerChanged val ->
+            let
+                draft =
+                    model.todoAddDraft
+            in
+            ( { model | todoAddDraft = { draft | maintainer = val } }, Cmd.none )
+
+        AddPrNotesChanged val ->
+            let
+                draft =
+                    model.todoAddDraft
+            in
+            ( { model | todoAddDraft = { draft | notes = val } }, Cmd.none )
+
+        SubmitAddPr ->
+            let
+                trimmedPr =
+                    String.trim model.todoAddDraft.prInput
+            in
+            if String.isEmpty trimmedPr then
+                ( { model | todoError = Just "Enter a PR number (e.g. #59495) or GitHub PR URL." }, Cmd.none )
+
+            else
+                ( { model | todoAddBusy = True, todoError = Nothing }, postAddTodoPr model.todoAddDraft )
+
+        GotAddPr (Ok payload) ->
+            let
+                remembered =
+                    let
+                        trimmed =
+                            String.trim model.todoAddDraft.claimedBy
+                    in
+                    if String.isEmpty trimmed then
+                        model.claimName
+
+                    else
+                        trimmed
+            in
+            ( { model
+                | todo = TodoLoaded payload
+                , todoAddOpen = False
+                , todoAddBusy = False
+                , todoAddDraft = emptyAddPrDraft remembered
+                , claimName = remembered
+                , todoError = Nothing
+              }
+            , Cmd.none
+            )
+
+        GotAddPr (Err Unauthorized) ->
+            ( { model | authState = Unauthenticated, todo = TodoIdle, todoAddOpen = False, todoAddBusy = False }, Cmd.none )
+
+        GotAddPr (Err (WorkerRestarting _)) ->
+            ( { model | todoAddBusy = False, todoError = Just "Aria is redeploying, this usually takes about a minute. Please retry shortly." }, Cmd.none )
+
+        GotAddPr (Err (ServerMessage _ detail)) ->
+            ( { model | todoAddBusy = False, todoError = Just detail }, Cmd.none )
+
+        GotAddPr (Err (NetworkProblem detail)) ->
+            ( { model | todoAddBusy = False, todoError = Just detail }, Cmd.none )
+
+        NoOp ->
+            ( model, Cmd.none )
 
         GotInsights (Ok payload) ->
             ( { model
@@ -1779,6 +2098,76 @@ postRelease number =
         }
 
 
+postMoveTodoStage : Int -> String -> Maybe String -> Cmd Msg
+postMoveTodoStage number stage maybeClaimedBy =
+    let
+        fields =
+            [ ( "number", Encode.int number )
+            , ( "stage", Encode.string stage )
+            ]
+                ++ (case maybeClaimedBy of
+                        Just name ->
+                            [ ( "claimed_by", Encode.string name ) ]
+
+                        Nothing ->
+                            []
+                   )
+    in
+    Http.request
+        { method = "POST"
+        , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
+        , url = "/api/todo/card"
+        , body = Http.jsonBody (Encode.object fields)
+        , expect = expectApiJson GotTodoCardUpdate todoDecoder
+        , timeout = Just 20000
+        , tracker = Nothing
+        }
+
+
+postUpdateTodoCard : TodoCardDraft -> Cmd Msg
+postUpdateTodoCard draft =
+    Http.request
+        { method = "POST"
+        , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
+        , url = "/api/todo/card"
+        , body =
+            Http.jsonBody
+                (Encode.object
+                    [ ( "number", Encode.int draft.number )
+                    , ( "stage", Encode.string draft.stage )
+                    , ( "claimed_by", Encode.string (String.trim draft.claimedBy) )
+                    , ( "maintainer", Encode.string (String.trim draft.maintainer) )
+                    , ( "notes", Encode.string draft.notes )
+                    ]
+                )
+        , expect = expectApiJson GotTodoCardUpdate todoDecoder
+        , timeout = Just 20000
+        , tracker = Nothing
+        }
+
+
+postAddTodoPr : AddPrDraft -> Cmd Msg
+postAddTodoPr draft =
+    Http.request
+        { method = "POST"
+        , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
+        , url = "/api/todo/add"
+        , body =
+            Http.jsonBody
+                (Encode.object
+                    [ ( "pr", Encode.string (String.trim draft.prInput) )
+                    , ( "stage", Encode.string draft.stage )
+                    , ( "claimed_by", Encode.string (String.trim draft.claimedBy) )
+                    , ( "maintainer", Encode.string (String.trim draft.maintainer) )
+                    , ( "notes", Encode.string draft.notes )
+                    ]
+                )
+        , expect = expectApiJson GotAddPr todoDecoder
+        , timeout = Just 25000
+        , tracker = Nothing
+        }
+
+
 postLogout : Cmd Msg
 postLogout =
     Http.request
@@ -2009,6 +2398,28 @@ datasetDecoder =
         |> andMap (Decode.field "recent_cases" (Decode.list datasetCaseDecoder))
 
 
+optionalString : String -> Decoder String
+optionalString fieldName =
+    Decode.oneOf
+        [ Decode.field fieldName Decode.string
+        , Decode.succeed ""
+        ]
+
+
+todoStageCountsDecoder : Decoder TodoStageCounts
+todoStageCountsDecoder =
+    Decode.oneOf
+        [ Decode.field "stage_counts"
+            (Decode.map4 TodoStageCounts
+                (Decode.oneOf [ Decode.field "to_test" Decode.int, Decode.succeed 0 ])
+                (Decode.oneOf [ Decode.field "testing" Decode.int, Decode.succeed 0 ])
+                (Decode.oneOf [ Decode.field "ready_for_maintainer" Decode.int, Decode.succeed 0 ])
+                (Decode.oneOf [ Decode.field "done" Decode.int, Decode.succeed 0 ])
+            )
+        , Decode.succeed (TodoStageCounts 0 0 0 0)
+        ]
+
+
 todoDecoder : Decoder TodoPayload
 todoDecoder =
     Decode.succeed TodoPayload
@@ -2018,6 +2429,8 @@ todoDecoder =
         |> andMap (Decode.field "total" Decode.int)
         |> andMap (Decode.field "unclaimed" Decode.int)
         |> andMap (Decode.field "open_count" Decode.int)
+        |> andMap todoStageCountsDecoder
+        |> andMap (Decode.oneOf [ Decode.field "known_people" (Decode.list Decode.string), Decode.succeed [] ])
         |> andMap (Decode.field "items" (Decode.list todoItemDecoder))
 
 
@@ -2028,14 +2441,20 @@ todoItemDecoder =
         |> andMap (Decode.field "title" Decode.string)
         |> andMap (Decode.field "pr_url" Decode.string)
         |> andMap (Decode.field "status" Decode.string)
+        |> andMap (Decode.oneOf [ Decode.field "stage" Decode.string, Decode.succeed "to_test" ])
         |> andMap (Decode.field "age" Decode.string)
         |> andMap (Decode.field "shared_at" Decode.string)
         |> andMap (Decode.field "github_login" Decode.string)
         |> andMap (Decode.field "github_url" Decode.string)
         |> andMap (Decode.field "avatar_url" Decode.string)
         |> andMap (Decode.field "discord_id" Decode.string)
+        |> andMap (optionalString "discord_url")
         |> andMap (Decode.field "claimed_by" Decode.string)
         |> andMap (Decode.field "claimed_at" Decode.string)
+        |> andMap (optionalString "maintainer")
+        |> andMap (optionalString "notes")
+        |> andMap (optionalString "card_source")
+        |> andMap (optionalString "updated_at")
 
 
 insightsDecoder : Decoder InsightsPayload
@@ -2546,36 +2965,190 @@ viewTodo model =
             viewTodoLoaded model payload
 
 
+emptyAddPrDraft : String -> AddPrDraft
+emptyAddPrDraft defaultClaimName =
+    { prInput = ""
+    , stage = "to_test"
+    , claimedBy = defaultClaimName
+    , maintainer = ""
+    , notes = ""
+    }
+
+
+findTodoItem : TodoRemote -> Int -> Maybe TodoItem
+findTodoItem remote number =
+    case remote of
+        TodoLoaded payload ->
+            List.head (List.filter (\item -> item.number == number) payload.items)
+
+        _ ->
+            Nothing
+
+
+moveCardStage : Model -> Int -> String -> ( Model, Cmd Msg )
+moveCardStage model number targetStage =
+    case findTodoItem model.todo number of
+        Nothing ->
+            ( model, Cmd.none )
+
+        Just item ->
+            if item.stage == targetStage then
+                ( model, Cmd.none )
+
+            else if (item.status == "merged" || item.status == "closed") && targetStage /= "done" then
+                ( { model | todoError = Just "Merged or closed PRs stay in Merged / Done." }, Cmd.none )
+
+            else
+                let
+                    autoClaim =
+                        if targetStage == "testing" && String.isEmpty item.claimedBy && not (String.isEmpty (String.trim model.claimName)) then
+                            Just (String.trim model.claimName)
+
+                        else
+                            Nothing
+                in
+                ( { model | claimBusy = Just number, todoError = Nothing }
+                , postMoveTodoStage number targetStage autoClaim
+                )
+
+
+type alias KanbanColumnSpec =
+    { key : String
+    , label : String
+    , shortLabel : String
+    , accentClass : String
+    , emptyHint : String
+    }
+
+
+kanbanColumns : List KanbanColumnSpec
+kanbanColumns =
+    [ { key = "to_test"
+      , label = "To Test"
+      , shortLabel = "To Test"
+      , accentClass = "kanban-col-to-test"
+      , emptyHint = "No PRs waiting to be tested."
+      }
+    , { key = "testing"
+      , label = "Testing"
+      , shortLabel = "Testing"
+      , accentClass = "kanban-col-testing"
+      , emptyHint = "Drag a PR here or click Start testing."
+      }
+    , { key = "ready_for_maintainer"
+      , label = "Ready for Maintainer"
+      , shortLabel = "Ready"
+      , accentClass = "kanban-col-ready"
+      , emptyHint = "Tested PRs awaiting CI approval & merge."
+      }
+    , { key = "done"
+      , label = "Merged / Done"
+      , shortLabel = "Done"
+      , accentClass = "kanban-col-done"
+      , emptyHint = "Merged and closed PRs land here automatically."
+      }
+    ]
+
+
+prevStageOf : String -> Maybe String
+prevStageOf stage =
+    case stage of
+        "testing" ->
+            Just "to_test"
+
+        "ready_for_maintainer" ->
+            Just "testing"
+
+        "done" ->
+            Just "ready_for_maintainer"
+
+        _ ->
+            Nothing
+
+
+nextStageOf : String -> Maybe ( String, String )
+nextStageOf stage =
+    case stage of
+        "to_test" ->
+            Just ( "testing", "Test →" )
+
+        "testing" ->
+            Just ( "ready_for_maintainer", "Hand off →" )
+
+        "ready_for_maintainer" ->
+            Just ( "done", "Done →" )
+
+        _ ->
+            Nothing
+
+
+stageLabel : String -> String
+stageLabel stage =
+    case stage of
+        "to_test" ->
+            "To Test"
+
+        "testing" ->
+            "Testing"
+
+        "ready_for_maintainer" ->
+            "Ready for Maintainer"
+
+        "done" ->
+            "Merged / Done"
+
+        _ ->
+            stage
+
+
 viewTodoLoaded : Model -> TodoPayload -> Html Msg
 viewTodoLoaded model payload =
     let
         needle =
             String.toLower (String.trim model.todoFilter)
 
+        assigneeFilter =
+            model.todoAssigneeFilter
+
         filtered =
-            if String.isEmpty needle then
-                payload.items
+            payload.items
+                |> List.filter (todoItemMatchesSearch needle)
+                |> List.filter (todoItemMatchesAssignee assigneeFilter)
+
+        visibleColumns =
+            if model.todoHideDone then
+                List.filter (\col -> col.key /= "done") kanbanColumns
 
             else
-                List.filter (todoItemMatches needle) payload.items
+                kanbanColumns
 
-        nameMissing =
-            String.isEmpty (String.trim model.claimName)
+        boardClass =
+            if model.todoHideDone then
+                "kanban-board kanban-board-3"
+
+            else
+                "kanban-board"
+
+        doneCount =
+            payload.stageCounts.done
     in
-    div []
+    div [ class "kanban-page" ]
         [ section [ class "hero-panel hero-panel-compact" ]
             [ div [ class "hero-header" ]
-                [ h2 [ class "hero-title" ] [ text "Todo" ]
+                [ h2 [ class "hero-title" ] [ text "PR Handoff Board" ]
                 , div [ class "hero-meta" ]
                     [ span [] [ text payload.repository ]
                     , span [] [ text "·" ]
-                    , span [] [ text "Shared in Discord" ]
+                    , span [] [ text (String.fromInt payload.total ++ " tracked") ]
+                    , span [] [ text "·" ]
+                    , span [] [ text (String.fromInt payload.openCount ++ " open") ]
                     ]
                 ]
-            , div [ class "hero-cards hero-cards-3" ]
-                [ todoKpi "In Discord" (String.fromInt payload.total) "Pull requests posted in the server"
-                , todoKpi "Unclaimed" (String.fromInt payload.unclaimed) "Nobody has picked these up"
-                , todoKpi "Open" (String.fromInt payload.openCount) "Still open or draft on GitHub"
+            , div [ class "hero-cards hero-cards-4" ]
+                [ todoKpi "To Test" (String.fromInt payload.stageCounts.toTest) "Queued from Discord or added manually"
+                , todoKpi "Testing" (String.fromInt payload.stageCounts.testing) "Currently being tested"
+                , todoKpi "Ready for Maintainer" (String.fromInt payload.stageCounts.readyForMaintainer) "Handed off for CI approval & merge"
+                , todoKpi "Merged / Done" (String.fromInt payload.stageCounts.done) "Auto-closed on merge or completed"
                 ]
             ]
         , if not payload.available then
@@ -2597,57 +3170,638 @@ viewTodoLoaded model payload =
 
             Nothing ->
                 text ""
-        , section [ class "card" ]
-            [ div [ class "card-header" ]
-                [ div []
-                    [ h3 [ class "card-title" ] [ text "Discord PR queue" ]
-                    , p [ class "card-subtitle" ]
-                        [ text "Every pull request link posted in Discord, newest share first" ]
-                    ]
-                , div [ class "todo-tools" ]
+        , section [ class "card kanban-shell" ]
+            [ div [ class "kanban-toolbar" ]
+                [ div [ class "kanban-toolbar-left" ]
                     [ input
-                        [ class "text-input claim-name-input"
-                        , type_ "text"
-                        , placeholder "Your name"
-                        , Html.Attributes.maxlength 40
-                        , value model.claimName
-                        , onInput ClaimNameChanged
-                        ]
-                        []
-                    , input
-                        [ class "search-input"
+                        [ class "search-input kanban-search"
                         , type_ "search"
-                        , placeholder "Filter queue"
+                        , placeholder "Search #PR, title, author, maintainer, notes..."
                         , value model.todoFilter
                         , onInput TodoFilterChanged
                         ]
                         []
+                    , select
+                        [ class "select-input kanban-filter-select"
+                        , value model.todoAssigneeFilter
+                        , onInput TodoAssigneeFilterChanged
+                        ]
+                        ([ option [ value "" ] [ text "All assignees & maintainers" ]
+                         , option [ value "__unassigned__" ] [ text "Unassigned only" ]
+                         ]
+                            ++ List.map
+                                (\person ->
+                                    option [ value person, selected (model.todoAssigneeFilter == person) ] [ text person ]
+                                )
+                                payload.knownPeople
+                        )
+                    , button
+                        [ class
+                            (if model.todoHideDone then
+                                "btn btn-toggle-active"
+
+                             else
+                                "btn btn-ghost"
+                            )
+                        , type_ "button"
+                        , onClick ToggleTodoHideDone
+                        ]
+                        [ text
+                            (if model.todoHideDone then
+                                "Show Done (" ++ String.fromInt doneCount ++ ")"
+
+                             else
+                                "Hide Done (" ++ String.fromInt doneCount ++ ")"
+                            )
+                        ]
+                    ]
+                , div [ class "kanban-toolbar-right" ]
+                    [ button
+                        [ class "btn btn-primary"
+                        , type_ "button"
+                        , disabled (not payload.available)
+                        , onClick OpenAddPrModal
+                        ]
+                        [ text "+ Add PR" ]
                     ]
                 ]
             , if not payload.available then
-                viewTodoEmpty "The queue appears once the dashboard can read the bot database."
+                viewTodoEmpty "The board appears once the dashboard can read the bot database."
 
               else if List.isEmpty payload.items then
-                viewTodoEmpty "No pull request links have been recorded from Discord yet."
-
-              else if List.isEmpty filtered then
-                div [ class "empty-state" ] [ text "No PRs match that filter." ]
+                div [ class "kanban-empty-wrap" ]
+                    [ viewTodoEmpty "No pull requests on the board yet. Share a link in Discord, ask @Aria to link a PR, or click + Add PR." ]
 
               else
-                div [ class "table-scroll" ]
-                    [ table [ class "data-table" ]
-                        [ thead []
-                            [ tr []
-                                [ th [] [ text "PR" ]
-                                , th [] [ text "Contributor" ]
-                                , th [] [ text "Status" ]
-                                , th [ class "num" ] [ text "Age" ]
-                                , th [] [ text "Picked up by" ]
-                                ]
+                div [ class boardClass ]
+                    (List.map (viewKanbanColumn model filtered) visibleColumns)
+            ]
+        , viewKnownPeopleDatalist payload.knownPeople
+        , case model.todoEditingCard of
+            Just draft ->
+                viewTodoCardDrawer model draft (findTodoItem model.todo draft.number)
+
+            Nothing ->
+                text ""
+        , if model.todoAddOpen then
+            viewAddPrModal model
+
+          else
+            text ""
+        ]
+
+
+viewKnownPeopleDatalist : List String -> Html Msg
+viewKnownPeopleDatalist people =
+    datalist [ id "todo-known-people" ]
+        (List.map (\person -> option [ value person ] []) people)
+
+
+viewKanbanColumn : Model -> List TodoItem -> KanbanColumnSpec -> Html Msg
+viewKanbanColumn model items col =
+    let
+        colItems =
+            List.filter (\item -> item.stage == col.key) items
+
+        isDropTarget =
+            model.todoDragOverStage == Just col.key && model.todoDraggingPr /= Nothing
+
+        colClass =
+            "kanban-col "
+                ++ col.accentClass
+                ++ (if isDropTarget then
+                        " kanban-col-drop-active"
+
+                    else
+                        ""
+                   )
+    in
+    div
+        [ class colClass
+        , preventDefaultOn "dragover" (Decode.succeed ( DragOverStage col.key, True ))
+        , on "dragleave" (Decode.succeed (DragLeaveStage col.key))
+        , preventDefaultOn "drop" (Decode.succeed ( DropOnStage col.key, True ))
+        ]
+        [ div [ class "kanban-col-header" ]
+            [ span [ class "kanban-col-title" ] [ text col.label ]
+            , span [ class "kanban-col-count" ] [ text (String.fromInt (List.length colItems)) ]
+            ]
+        , div [ class "kanban-col-body" ]
+            (if List.isEmpty colItems then
+                [ div [ class "kanban-col-empty" ] [ text col.emptyHint ] ]
+
+             else
+                List.map (viewKanbanCard model) colItems
+            )
+        ]
+
+
+viewKanbanCard : Model -> TodoItem -> Html Msg
+viewKanbanCard model item =
+    let
+        isBusy =
+            model.claimBusy == Just item.number
+
+        isDragging =
+            model.todoDraggingPr == Just item.number
+
+        lockedDone =
+            item.status == "merged" || item.status == "closed"
+
+        cardClass =
+            "kanban-card"
+                ++ (if isDragging then
+                        " kanban-card-dragging"
+
+                    else
+                        ""
+                   )
+                ++ (if isBusy then
+                        " kanban-card-busy"
+
+                    else
+                        ""
+                   )
+
+        dragAttrs =
+            if lockedDone then
+                []
+
+            else
+                [ attribute "draggable" "true"
+                , attribute "data-pr-drag" (String.fromInt item.number)
+                , on "dragstart" (Decode.succeed (DragStartPr item.number))
+                , on "dragend" (Decode.succeed DragEndPr)
+                ]
+    in
+    div
+        ([ class cardClass
+         , onClick (OpenTodoCard item.number)
+         ]
+            ++ dragAttrs
+        )
+        [ div [ class "kanban-card-top" ]
+            [ a
+                [ class "kanban-pr-link"
+                , href item.url
+                , target "_blank"
+                , rel "noopener noreferrer"
+                , stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
+                ]
+                [ text ("#" ++ String.fromInt item.number) ]
+            , div [ class "kanban-card-badges" ]
+                [ statusPill item.status
+                , if String.isEmpty item.age then
+                    text ""
+
+                  else
+                    span [ class "kanban-age" ] [ text item.age ]
+                ]
+            ]
+        , p [ class "kanban-card-title", title item.title ] [ text item.title ]
+        , div [ class "kanban-card-author" ]
+            [ viewSmallAvatar item
+            , if String.isEmpty item.githubLogin then
+                span [ class "kanban-author-login muted" ] [ text "GitHub unknown" ]
+
+              else
+                a
+                    [ class "kanban-author-login"
+                    , href item.githubUrl
+                    , target "_blank"
+                    , rel "noopener noreferrer"
+                    , stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
+                    ]
+                    [ text item.githubLogin ]
+            , if not (String.isEmpty item.discordUrl) then
+                a
+                    [ class "kanban-discord-link"
+                    , href item.discordUrl
+                    , target "_blank"
+                    , rel "noopener noreferrer"
+                    , title "Open in Discord"
+                    , stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
+                    ]
+                    [ text "Discord ↗" ]
+
+              else
+                text ""
+            , if item.cardSource == "manual" then
+                span [ class "kanban-manual-tag" ] [ text "manual" ]
+
+              else
+                text ""
+            ]
+        , div [ class "kanban-card-people" ]
+            [ if String.isEmpty item.claimedBy then
+                span [ class "kanban-chip kanban-chip-unassigned" ] [ text "Unassigned" ]
+
+              else
+                span [ class "kanban-chip kanban-chip-assignee", title "Tester / Assignee" ]
+                    [ text item.claimedBy ]
+            , if String.isEmpty item.maintainer then
+                text ""
+
+              else
+                span [ class "kanban-chip kanban-chip-maintainer", title "Handoff maintainer for CI & merge" ]
+                    [ text ("→ " ++ item.maintainer) ]
+            ]
+        , if String.isEmpty item.notes then
+            text ""
+
+          else
+            p [ class "kanban-card-notes", title item.notes ] [ text item.notes ]
+        , div [ class "kanban-card-footer" ]
+            [ div [ class "kanban-stage-controls" ]
+                [ case ( lockedDone, prevStageOf item.stage ) of
+                    ( False, Just prevKey ) ->
+                        button
+                            [ class "btn btn-ghost btn-micro"
+                            , type_ "button"
+                            , disabled isBusy
+                            , title ("Move back to " ++ stageLabel prevKey)
+                            , stopPropagationOn "click" (Decode.succeed ( MoveTodoStage item.number prevKey, True ))
                             ]
-                        , tbody [] (List.map (viewTodoRow model.claimBusy nameMissing) filtered)
+                            [ text
+                                (if item.stage == "done" then
+                                    "← Reopen"
+
+                                 else
+                                    "←"
+                                )
+                            ]
+
+                    _ ->
+                        text ""
+                , case ( lockedDone, nextStageOf item.stage ) of
+                    ( False, Just ( nextKey, nextLabel ) ) ->
+                        button
+                            [ class "btn btn-ghost btn-micro kanban-btn-advance"
+                            , type_ "button"
+                            , disabled isBusy
+                            , title ("Move to " ++ stageLabel nextKey)
+                            , stopPropagationOn "click" (Decode.succeed ( MoveTodoStage item.number nextKey, True ))
+                            ]
+                            [ text
+                                (if isBusy then
+                                    "..."
+
+                                 else
+                                    nextLabel
+                                )
+                            ]
+
+                    _ ->
+                        text ""
+                ]
+            , button
+                [ class "btn btn-ghost btn-micro"
+                , type_ "button"
+                , disabled isBusy
+                , stopPropagationOn "click" (Decode.succeed ( OpenTodoCard item.number, True ))
+                ]
+                [ text "Edit" ]
+            ]
+        ]
+
+
+viewTodoCardDrawer : Model -> TodoCardDraft -> Maybe TodoItem -> Html Msg
+viewTodoCardDrawer model draft maybeItem =
+    let
+        isBusy =
+            model.claimBusy == Just draft.number
+
+        lockedDone =
+            case maybeItem of
+                Just item ->
+                    item.status == "merged" || item.status == "closed"
+
+                Nothing ->
+                    False
+
+        notesLen =
+            String.length draft.notes
+    in
+    div [ class "kanban-overlay", onClick CloseTodoCard ]
+        [ div
+            [ class "kanban-drawer"
+            , stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
+            ]
+            [ div [ class "kanban-drawer-header" ]
+                [ div [ class "kanban-drawer-title-group" ]
+                    [ span [ class "kanban-drawer-pr-num" ] [ text ("PR #" ++ String.fromInt draft.number) ]
+                    , case maybeItem of
+                        Just item ->
+                            statusPill item.status
+
+                        Nothing ->
+                            text ""
+                    ]
+                , button
+                    [ class "btn btn-ghost btn-tiny"
+                    , type_ "button"
+                    , onClick CloseTodoCard
+                    ]
+                    [ text "Close" ]
+                ]
+            , case maybeItem of
+                Just item ->
+                    div [ class "kanban-drawer-summary" ]
+                        [ h3 [ class "kanban-drawer-pr-title" ] [ text item.title ]
+                        , div [ class "kanban-drawer-links" ]
+                            [ a
+                                [ class "btn btn-ghost btn-tiny"
+                                , href item.url
+                                , target "_blank"
+                                , rel "noopener noreferrer"
+                                ]
+                                [ text "Open on GitHub ↗" ]
+                            , if String.isEmpty item.discordUrl then
+                                text ""
+
+                              else
+                                a
+                                    [ class "btn btn-ghost btn-tiny"
+                                    , href item.discordUrl
+                                    , target "_blank"
+                                    , rel "noopener noreferrer"
+                                    ]
+                                    [ text "Open in Discord ↗" ]
+                            , if String.isEmpty item.age then
+                                text ""
+
+                              else
+                                span [ class "kanban-drawer-age" ] [ text ("Age " ++ item.age) ]
+                            ]
+                        , div [ class "kanban-drawer-author" ]
+                            [ viewSmallAvatar item
+                            , span []
+                                [ text
+                                    (if String.isEmpty item.githubLogin then
+                                        "GitHub author unknown"
+
+                                     else
+                                        "Author: " ++ item.githubLogin
+                                    )
+                                ]
+                            , if String.isEmpty item.discordId then
+                                text ""
+
+                              else
+                                span [ class "contributor-discord" ] [ text ("Discord " ++ item.discordId) ]
+                            ]
+                        ]
+
+                Nothing ->
+                    text ""
+            , form [ class "kanban-drawer-form", onSubmit SaveTodoCard ]
+                [ div [ class "kanban-field" ]
+                    [ label [ class "kanban-field-label" ] [ text "Board stage" ]
+                    , div [ class "kanban-stage-picker" ]
+                        (List.map
+                            (\col ->
+                                button
+                                    [ class
+                                        (if draft.stage == col.key then
+                                            "kanban-stage-opt active"
+
+                                         else
+                                            "kanban-stage-opt"
+                                        )
+                                    , type_ "button"
+                                    , disabled (lockedDone && col.key /= "done")
+                                    , onClick (EditCardStageChanged col.key)
+                                    ]
+                                    [ text col.shortLabel ]
+                            )
+                            kanbanColumns
+                        )
+                    , if lockedDone then
+                        p [ class "kanban-field-hint" ] [ text "This PR is merged or closed on GitHub, so it stays in Merged / Done." ]
+
+                      else
+                        text ""
+                    ]
+                , div [ class "kanban-field" ]
+                    [ label [ class "kanban-field-label", for "drawer-claimed-by" ] [ text "Tested by / Assignee" ]
+                    , div [ class "kanban-input-row" ]
+                        [ input
+                            [ class "text-input"
+                            , id "drawer-claimed-by"
+                            , type_ "text"
+                            , placeholder "e.g. Mubashir"
+                            , Html.Attributes.maxlength 40
+                            , attribute "list" "todo-known-people"
+                            , value draft.claimedBy
+                            , onInput EditCardClaimedByChanged
+                            ]
+                            []
+                        , if String.isEmpty draft.claimedBy then
+                            text ""
+
+                          else
+                            button
+                                [ class "btn btn-ghost btn-tiny"
+                                , type_ "button"
+                                , onClick (EditCardClaimedByChanged "")
+                                ]
+                                [ text "Clear" ]
                         ]
                     ]
+                , div [ class "kanban-field" ]
+                    [ label [ class "kanban-field-label", for "drawer-maintainer" ] [ text "Handoff maintainer (CI approval & merge)" ]
+                    , div [ class "kanban-input-row" ]
+                        [ input
+                            [ class "text-input"
+                            , id "drawer-maintainer"
+                            , type_ "text"
+                            , placeholder "e.g. Ishaan, Krrish"
+                            , Html.Attributes.maxlength 40
+                            , attribute "list" "todo-known-people"
+                            , value draft.maintainer
+                            , onInput EditCardMaintainerChanged
+                            ]
+                            []
+                        , if String.isEmpty draft.maintainer then
+                            text ""
+
+                          else
+                            button
+                                [ class "btn btn-ghost btn-tiny"
+                                , type_ "button"
+                                , onClick (EditCardMaintainerChanged "")
+                                ]
+                                [ text "Clear" ]
+                        ]
+                    ]
+                , div [ class "kanban-field" ]
+                    [ div [ class "kanban-field-label-row" ]
+                        [ label [ class "kanban-field-label", for "drawer-notes" ] [ text "Test & handoff notes" ]
+                        , span [ class "kanban-char-count" ] [ text (String.fromInt notesLen ++ " / 1000") ]
+                        ]
+                    , textarea
+                        [ class "text-input kanban-textarea"
+                        , id "drawer-notes"
+                        , placeholder "What you tested, repro steps, CI status, caveats for the maintainer..."
+                        , Html.Attributes.maxlength 1000
+                        , attribute "rows" "5"
+                        , value draft.notes
+                        , onInput EditCardNotesChanged
+                        ]
+                        []
+                    ]
+                , div [ class "kanban-drawer-actions" ]
+                    [ button
+                        [ class "btn btn-primary"
+                        , type_ "submit"
+                        , disabled isBusy
+                        ]
+                        [ text
+                            (if isBusy then
+                                "Saving..."
+
+                             else
+                                "Save changes"
+                            )
+                        ]
+                    , if not lockedDone && draft.stage /= "ready_for_maintainer" then
+                        button
+                            [ class "btn btn-handoff"
+                            , type_ "button"
+                            , disabled isBusy
+                            , onClick HandoffTodoCard
+                            ]
+                            [ text "Mark Ready for Maintainer" ]
+
+                      else
+                        text ""
+                    , button
+                        [ class "btn btn-ghost"
+                        , type_ "button"
+                        , disabled isBusy
+                        , onClick CloseTodoCard
+                        ]
+                        [ text "Cancel" ]
+                    ]
+                ]
+            ]
+        ]
+
+
+viewAddPrModal : Model -> Html Msg
+viewAddPrModal model =
+    let
+        draft =
+            model.todoAddDraft
+    in
+    div [ class "kanban-overlay kanban-overlay-center", onClick CloseAddPrModal ]
+        [ div
+            [ class "kanban-modal"
+            , stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
+            ]
+            [ div [ class "kanban-drawer-header" ]
+                [ h3 [ class "card-title" ] [ text "Add PR to Handoff Board" ]
+                , button
+                    [ class "btn btn-ghost btn-tiny"
+                    , type_ "button"
+                    , onClick CloseAddPrModal
+                    ]
+                    [ text "Close" ]
+                ]
+            , form [ class "kanban-drawer-form", onSubmit SubmitAddPr ]
+                [ div [ class "kanban-field" ]
+                    [ label [ class "kanban-field-label", for "add-pr-input" ] [ text "PR number or GitHub URL" ]
+                    , input
+                        [ class "text-input"
+                        , id "add-pr-input"
+                        , type_ "text"
+                        , placeholder "#59495 or https://github.com/BerriAI/litellm/pull/59495"
+                        , value draft.prInput
+                        , onInput AddPrInputChanged
+                        ]
+                        []
+                    ]
+                , div [ class "kanban-field-grid" ]
+                    [ div [ class "kanban-field" ]
+                        [ label [ class "kanban-field-label", for "add-pr-stage" ] [ text "Column" ]
+                        , select
+                            [ class "select-input"
+                            , id "add-pr-stage"
+                            , value draft.stage
+                            , onInput AddPrStageChanged
+                            ]
+                            (List.map
+                                (\col ->
+                                    option [ value col.key, selected (draft.stage == col.key) ] [ text col.label ]
+                                )
+                                kanbanColumns
+                            )
+                        ]
+                    , div [ class "kanban-field" ]
+                        [ label [ class "kanban-field-label", for "add-pr-assignee" ] [ text "Tested by / Assignee" ]
+                        , input
+                            [ class "text-input"
+                            , id "add-pr-assignee"
+                            , type_ "text"
+                            , placeholder "Optional (e.g. Mubashir)"
+                            , Html.Attributes.maxlength 40
+                            , attribute "list" "todo-known-people"
+                            , value draft.claimedBy
+                            , onInput AddPrClaimedByChanged
+                            ]
+                            []
+                        ]
+                    ]
+                , div [ class "kanban-field" ]
+                    [ label [ class "kanban-field-label", for "add-pr-maintainer" ] [ text "Handoff maintainer" ]
+                    , input
+                        [ class "text-input"
+                        , id "add-pr-maintainer"
+                        , type_ "text"
+                        , placeholder "Optional (e.g. Ishaan)"
+                        , Html.Attributes.maxlength 40
+                        , attribute "list" "todo-known-people"
+                        , value draft.maintainer
+                        , onInput AddPrMaintainerChanged
+                        ]
+                        []
+                    ]
+                , div [ class "kanban-field" ]
+                    [ label [ class "kanban-field-label", for "add-pr-notes" ] [ text "Test / handoff notes" ]
+                    , textarea
+                        [ class "text-input kanban-textarea"
+                        , id "add-pr-notes"
+                        , placeholder "Optional notes on what needs testing or CI approval..."
+                        , Html.Attributes.maxlength 1000
+                        , attribute "rows" "3"
+                        , value draft.notes
+                        , onInput AddPrNotesChanged
+                        ]
+                        []
+                    ]
+                , div [ class "kanban-drawer-actions" ]
+                    [ button
+                        [ class "btn btn-primary"
+                        , type_ "submit"
+                        , disabled model.todoAddBusy
+                        ]
+                        [ text
+                            (if model.todoAddBusy then
+                                "Adding..."
+
+                             else
+                                "Add PR"
+                            )
+                        ]
+                    , button
+                        [ class "btn btn-ghost"
+                        , type_ "button"
+                        , disabled model.todoAddBusy
+                        , onClick CloseAddPrModal
+                        ]
+                        [ text "Cancel" ]
+                    ]
+                ]
             ]
         ]
 
@@ -3817,121 +4971,51 @@ viewTopChannelRow maxMsgs idx row =
         ]
 
 
-todoItemMatches : String -> TodoItem -> Bool
-todoItemMatches needle item =
-    String.contains needle (String.fromInt item.number)
-        || String.contains needle (String.toLower item.title)
-        || String.contains needle (String.toLower item.githubLogin)
-        || String.contains needle (String.toLower item.discordId)
-        || String.contains needle (String.toLower item.status)
-        || String.contains needle (String.toLower item.claimedBy)
+todoItemMatchesSearch : String -> TodoItem -> Bool
+todoItemMatchesSearch needle item =
+    if String.isEmpty needle then
+        True
+
+    else
+        String.contains needle (String.fromInt item.number)
+            || String.contains needle ("#" ++ String.fromInt item.number)
+            || String.contains needle (String.toLower item.title)
+            || String.contains needle (String.toLower item.githubLogin)
+            || String.contains needle (String.toLower item.discordId)
+            || String.contains needle (String.toLower item.status)
+            || String.contains needle (String.toLower item.claimedBy)
+            || String.contains needle (String.toLower item.maintainer)
+            || String.contains needle (String.toLower item.notes)
 
 
-viewTodoRow : Maybe Int -> Bool -> TodoItem -> Html Msg
-viewTodoRow busy nameMissing item =
-    let
-        isBusy =
-            busy == Just item.number
-    in
-    tr []
-        [ td []
-            [ a
-                [ class "pr-title-link"
-                , href item.url
-                , target "_blank"
-                , rel "noopener noreferrer"
-                ]
-                [ span [ class "pr-num" ] [ text ("#" ++ String.fromInt item.number) ]
-                , span [ class "pr-title" ] [ text item.title ]
-                ]
-            ]
-        , td [] [ viewContributor item ]
-        , td [] [ statusPill item.status ]
-        , td [ class "num" ] [ text (if String.isEmpty item.age then "—" else item.age) ]
-        , td [] [ viewClaimCell isBusy nameMissing item ]
-        ]
+todoItemMatchesAssignee : String -> TodoItem -> Bool
+todoItemMatchesAssignee filterVal item =
+    if String.isEmpty filterVal then
+        True
+
+    else if filterVal == "__unassigned__" then
+        String.isEmpty item.claimedBy && String.isEmpty item.maintainer
+
+    else
+        let
+            target =
+                String.toLower filterVal
+        in
+        String.toLower item.claimedBy == target || String.toLower item.maintainer == target
 
 
-viewContributor : TodoItem -> Html Msg
-viewContributor item =
-    div [ class "contributor" ]
-        [ viewAvatar item
-        , div [ class "contributor-meta" ]
-            [ if String.isEmpty item.githubLogin then
-                span [ class "muted" ] [ text "GitHub unknown" ]
-
-              else
-                a
-                    [ href item.githubUrl
-                    , target "_blank"
-                    , rel "noopener noreferrer"
-                    ]
-                    [ text item.githubLogin ]
-            , if String.isEmpty item.discordId then
-                text ""
-
-              else
-                span [ class "contributor-discord" ] [ text ("Discord " ++ item.discordId) ]
-            ]
-        ]
-
-
-viewAvatar : TodoItem -> Html Msg
-viewAvatar item =
+viewSmallAvatar : TodoItem -> Html Msg
+viewSmallAvatar item =
     if String.isEmpty item.avatarUrl then
-        div [ class "avatar avatar-fallback" ] [ text "?" ]
+        div [ class "avatar avatar-xs avatar-fallback" ] [ text "?" ]
 
     else
         img
-            [ class "avatar"
+            [ class "avatar avatar-xs"
             , Html.Attributes.src item.avatarUrl
             , Html.Attributes.alt ""
             ]
             []
-
-
-viewClaimCell : Bool -> Bool -> TodoItem -> Html Msg
-viewClaimCell isBusy nameMissing item =
-    div [ class "claim-cell" ]
-        [ if String.isEmpty item.claimedBy then
-            span [ class "claim-unclaimed" ] [ text "Unclaimed" ]
-
-          else
-            span [ class "claim-name" ] [ text item.claimedBy ]
-        , if String.isEmpty item.claimedBy then
-            button
-                [ class "btn btn-primary btn-tiny"
-                , type_ "button"
-                , disabled (isBusy || nameMissing)
-                , onClick (ClaimPr item.number)
-                ]
-                [ text
-                    (if isBusy then
-                        "..."
-
-                     else
-                        "Claim"
-                    )
-                ]
-
-          else
-            div [ class "claim-actions" ]
-                [ button
-                    [ class "btn btn-ghost btn-tiny"
-                    , type_ "button"
-                    , disabled (isBusy || nameMissing)
-                    , onClick (ClaimPr item.number)
-                    ]
-                    [ text "Take over" ]
-                , button
-                    [ class "btn btn-ghost btn-tiny"
-                    , type_ "button"
-                    , disabled isBusy
-                    , onClick (ReleasePr item.number)
-                    ]
-                    [ text "Release" ]
-                ]
-        ]
 
 
 statusPill : String -> Html Msg

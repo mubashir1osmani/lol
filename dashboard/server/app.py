@@ -53,6 +53,8 @@ from dashboard.server.todo import (
     github_token_from_env,
     load_discord_todo,
     load_discord_todo_from_worker,
+    parse_pr_input,
+    public_notes,
     repository_from_env,
     resolve_db_path,
     unavailable_todo,
@@ -173,7 +175,9 @@ def create_app(
         )
 
     def _load_todo() -> dict[str, Any]:
-        repo = repository_from_env(_current_env())
+        env_map = _current_env()
+        repo = repository_from_env(env_map)
+        gid = guild_id_from_env(env_map)
         worker, worker_config_error = _resolve_worker_client()
         if worker_config_error is not None:
             return unavailable_todo(repo, worker_config_error)
@@ -184,6 +188,7 @@ def create_app(
                     repo,
                     now=_todo_now(),
                     github_lookup=_github_lookup(),
+                    guild_id=gid,
                 )
             except WorkerRestartingError:
                 raise
@@ -201,6 +206,7 @@ def create_app(
             repo,
             now=_todo_now(),
             github_lookup=_github_lookup(),
+            guild_id=gid,
         )
 
     def _load_insights(days: int) -> dict[str, Any]:
@@ -876,6 +882,220 @@ def create_app(
             )
         await asyncio.to_thread(store.release_pr_claim, repo, number)
         payload = await asyncio.to_thread(_load_todo)
+        return _add_security_headers(JSONResponse(payload), is_api=True)
+
+    @app.post("/api/todo/card")
+    async def update_todo_card_endpoint(request: Request) -> Any:
+        unauthorized = _require_auth(request)
+        if unauthorized is not None:
+            return unauthorized
+        body = await _read_claim_body(request)
+        if not isinstance(body, dict):
+            return body
+        number = _claim_number(body)
+        if number is None:
+            return _add_security_headers(
+                JSONResponse({"detail": "Pull request number is required."}, status_code=400),
+                is_api=True,
+            )
+        repo = repository_from_env(_current_env())
+        from aria.core.store import (
+            normalize_optional_claim_name,
+            normalize_todo_notes,
+            normalize_todo_stage,
+        )
+
+        card_kwargs: dict[str, Any] = {}
+        try:
+            if "stage" in body and body.get("stage") is not None:
+                card_kwargs["stage"] = normalize_todo_stage(body.get("stage"), allow_empty=True)
+            if "claimed_by" in body:
+                card_kwargs["claimed_by"] = normalize_optional_claim_name(
+                    body.get("claimed_by"),
+                    field_name="Assignee",
+                )
+            if "maintainer" in body:
+                card_kwargs["maintainer"] = normalize_optional_claim_name(
+                    body.get("maintainer"),
+                    field_name="Maintainer",
+                )
+            if "notes" in body:
+                card_kwargs["notes"] = public_notes(normalize_todo_notes(body.get("notes")))
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        if not card_kwargs:
+            return _add_security_headers(
+                JSONResponse({"detail": "At least one card field is required."}, status_code=400),
+                is_api=True,
+            )
+        when = _todo_now()
+        updated_at = when.isoformat() if hasattr(when, "isoformat") else str(when)
+        worker, worker_config_error = _resolve_worker_client()
+        if worker_config_error is not None:
+            return _add_security_headers(
+                JSONResponse({"detail": worker_config_error}, status_code=503),
+                is_api=True,
+            )
+        if worker is not None:
+            try:
+                await asyncio.to_thread(
+                    worker.update_todo_card,
+                    repo,
+                    number,
+                    updated_at=updated_at,
+                    **card_kwargs,
+                )
+                payload = await asyncio.to_thread(_load_todo)
+            except ValueError as err:
+                return _add_security_headers(
+                    JSONResponse({"detail": str(err)}, status_code=400),
+                    is_api=True,
+                )
+            except WorkerRestartingError as err:
+                log.info("Dashboard Todo card update worker API restarting (%s)", err.reason_code)
+                return _worker_restarting_response(err)
+            except WorkerApiError as err:
+                log.warning("Dashboard Todo card update worker API request failed: %s", err)
+                return _add_security_headers(
+                    JSONResponse({"detail": f"Worker API unavailable: {err}"}, status_code=503),
+                    is_api=True,
+                )
+            return _add_security_headers(JSONResponse(payload), is_api=True)
+
+        store = _open_store()
+        if store is None:
+            return _add_security_headers(
+                JSONResponse(
+                    {
+                        "detail": (
+                            "No contributor database found. Set WORKER_API_URL + INTERNAL_API_TOKEN "
+                            "or DASHBOARD_DB_PATH to update cards."
+                        )
+                    },
+                    status_code=503,
+                ),
+                is_api=True,
+            )
+        try:
+            await asyncio.to_thread(
+                store.upsert_pr_todo_card,
+                repo,
+                number,
+                updated_at=updated_at,
+                **card_kwargs,
+            )
+            payload = await asyncio.to_thread(_load_todo)
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        return _add_security_headers(JSONResponse(payload), is_api=True)
+
+    @app.post("/api/todo/add")
+    async def add_todo_card_endpoint(request: Request) -> Any:
+        unauthorized = _require_auth(request)
+        if unauthorized is not None:
+            return unauthorized
+        body = await _read_claim_body(request)
+        if not isinstance(body, dict):
+            return body
+        repo = repository_from_env(_current_env())
+        raw_pr = body.get("pr") if "pr" in body else body.get("number")
+        from aria.core.store import (
+            normalize_optional_claim_name,
+            normalize_todo_notes,
+            normalize_todo_stage,
+        )
+
+        try:
+            number = parse_pr_input(raw_pr, repo)
+            raw_stage = body.get("stage")
+            stage = normalize_todo_stage(raw_stage) if str(raw_stage or "").strip() else "to_test"
+            card_kwargs: dict[str, Any] = {"stage": stage}
+            if "claimed_by" in body and str(body.get("claimed_by") or "").strip():
+                card_kwargs["claimed_by"] = normalize_optional_claim_name(
+                    body.get("claimed_by"),
+                    field_name="Assignee",
+                )
+            if "maintainer" in body and str(body.get("maintainer") or "").strip():
+                card_kwargs["maintainer"] = normalize_optional_claim_name(
+                    body.get("maintainer"),
+                    field_name="Maintainer",
+                )
+            if "notes" in body and str(body.get("notes") or "").strip():
+                card_kwargs["notes"] = public_notes(normalize_todo_notes(body.get("notes")))
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        when = _todo_now()
+        updated_at = when.isoformat() if hasattr(when, "isoformat") else str(when)
+        worker, worker_config_error = _resolve_worker_client()
+        if worker_config_error is not None:
+            return _add_security_headers(
+                JSONResponse({"detail": worker_config_error}, status_code=503),
+                is_api=True,
+            )
+        if worker is not None:
+            try:
+                await asyncio.to_thread(
+                    worker.add_todo_card,
+                    repo,
+                    number,
+                    updated_at=updated_at,
+                    **card_kwargs,
+                )
+                payload = await asyncio.to_thread(_load_todo)
+            except ValueError as err:
+                return _add_security_headers(
+                    JSONResponse({"detail": str(err)}, status_code=400),
+                    is_api=True,
+                )
+            except WorkerRestartingError as err:
+                log.info("Dashboard Todo add worker API restarting (%s)", err.reason_code)
+                return _worker_restarting_response(err)
+            except WorkerApiError as err:
+                log.warning("Dashboard Todo add worker API request failed: %s", err)
+                return _add_security_headers(
+                    JSONResponse({"detail": f"Worker API unavailable: {err}"}, status_code=503),
+                    is_api=True,
+                )
+            return _add_security_headers(JSONResponse(payload), is_api=True)
+
+        store = _open_store()
+        if store is None:
+            return _add_security_headers(
+                JSONResponse(
+                    {
+                        "detail": (
+                            "No contributor database found. Set WORKER_API_URL + INTERNAL_API_TOKEN "
+                            "or DASHBOARD_DB_PATH to add PRs."
+                        )
+                    },
+                    status_code=503,
+                ),
+                is_api=True,
+            )
+        try:
+            await asyncio.to_thread(
+                store.upsert_pr_todo_card,
+                repo,
+                number,
+                source="manual",
+                updated_at=updated_at,
+                **card_kwargs,
+            )
+            payload = await asyncio.to_thread(_load_todo)
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
         return _add_security_headers(JSONResponse(payload), is_api=True)
 
     def _static_file(request: Request, filename: str, media_type: str) -> Any:

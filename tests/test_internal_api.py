@@ -1064,5 +1064,101 @@ class InternalEvalEndpointTests(unittest.TestCase):
             self.assertEqual(http_calls, 1)
 
 
+class InternalTodoCardsTests(unittest.TestCase):
+    def test_todo_card_add_update_and_auth_over_live_server(self) -> None:
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "aria.sqlite3")
+            store.record_pr_link_poster(
+                _REPO,
+                59501,
+                "200000000000000001",
+                "900000000000000001",
+                "2026-12-10T09:00:00Z",
+                channel_id="800000000000000001",
+            )
+            cfg = Config(
+                "tok",
+                "111",
+                "222",
+                github_repository=_REPO,
+                discord_guild_id="111222333444555666",
+                internal_api_token=_TOKEN,
+                internal_api_port=0,
+            )
+            server = start_internal_api_server(
+                cfg,
+                store=store,
+                host="127.0.0.1",
+                port=0,
+                prefer_aiohttp=False,
+            )
+            self.addCleanup(stop_internal_api_server, server)
+
+            # Unauthenticated write -> 401
+            conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+            conn.request("POST", "/internal/todo/cards", body=b'{"number": 59502}')
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 401)
+            conn.close()
+
+            client = WorkerApiClient(WorkerApiSettings(f"http://127.0.0.1:{server.port}", _TOKEN))
+
+            # Add manual PR card
+            added = client.add_todo_card(
+                _REPO,
+                59502,
+                stage="testing",
+                claimed_by="Mubashir",
+                maintainer="Ishaan",
+                notes="Running proxy smoke tests",
+            )
+            self.assertEqual(added["number"], 59502)
+            self.assertEqual(added["stage"], "testing")
+            self.assertEqual(added["claimed_by"], "Mubashir")
+            self.assertEqual(added["maintainer"], "Ishaan")
+
+            # Partial update on Discord-sourced PR card
+            updated = client.update_todo_card(
+                _REPO,
+                59501,
+                stage="ready_for_maintainer",
+                maintainer="Krrish",
+                notes="Ready for CI approval",
+            )
+            self.assertEqual(updated["stage"], "ready_for_maintainer")
+            self.assertEqual(updated["maintainer"], "Krrish")
+            self.assertEqual(updated["notes"], "Ready for CI approval")
+
+            # Both cards appear in /internal/pr-queue with guild_id and discord_url
+            queue = client.fetch_pr_queue(_REPO)
+            self.assertEqual(queue["guild_id"], "111222333444555666")
+            by_num = {item["pr_number"]: item for item in queue["items"]}
+            self.assertEqual(set(by_num), {59501, 59502})
+            self.assertEqual(by_num[59501]["stage"], "ready_for_maintainer")
+            self.assertEqual(
+                by_num[59501]["discord_url"],
+                "https://discord.com/channels/111222333444555666/800000000000000001/900000000000000001",
+            )
+            self.assertEqual(by_num[59502]["stage"], "testing")
+            self.assertEqual(by_num[59502]["claimed_by"], "Mubashir")
+            self.assertEqual(by_num[59502]["card_source"], "manual")
+
+            # Bad stage returns 400
+            conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+            conn.request(
+                "PUT",
+                "/internal/todo/cards/59501",
+                body=json.dumps({"stage": "bogus"}).encode("utf-8"),
+                headers={"Authorization": f"Bearer {_TOKEN}", "Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 400)
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

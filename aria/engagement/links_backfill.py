@@ -73,6 +73,7 @@ def record_pr_links_from_message(
     content: str,
     ts: object = None,
     embeds: list[dict] | None = None,
+    channel_id: str = "",
 ) -> int:
     """Extract PR links from one non-bot guild message and persist to ``pr_link_posters``."""
     if store is None or not is_discord_id(str(discord_id or "")) or not is_discord_id(str(message_id or "")):
@@ -95,6 +96,7 @@ def record_pr_links_from_message(
             str(message_id),
             ts_iso,
             message_text=(content or "")[:500],
+            channel_id=str(channel_id or ""),
         ):
             recorded += 1
     return recorded
@@ -150,6 +152,7 @@ def backfill_pr_link_posters_from_review_threads(
             ts_iso,
             message_text=content[:500],
             source="review_thread",
+            channel_id=channel_id,
         ):
             recorded += 1
     return scanned, recorded, rate_limited
@@ -255,6 +258,7 @@ def run_links_backfill(
                         content=str(msg.get("content") or ""),
                         ts=msg.get("timestamp"),
                         embeds=msg.get("embeds") if isinstance(msg.get("embeds"), list) else None,
+                        channel_id=str(msg.get("channel_id") or ""),
                     )
 
             offset += GUILD_SEARCH_PAGE_SIZE
