@@ -2916,6 +2916,37 @@ def _has_substantive_draft_content(text: str) -> bool:
     return len(words) >= 5 and alnum_chars >= 25
 
 
+_DIFF_WALKTHROUGH_LEADIN_RE = re.compile(
+    r"(?im)(?:"
+    r"^\s*(?:[-*•]\s*)?(?:"
+    r"(?:here(?:'s|\u2019s|\s+is)\s+)?how\s+(?:it|this)\s+works"
+    r"|what\s+i\s+(?:looked\s+at|checked|reviewed|verified|inspected)"
+    r"|(?:here(?:'s|\u2019s|\s+is)\s+)?what\s+(?:this\s+(?:pr|change|patch)\s+(?:does|changes)|changed)"
+    r"|(?:summary|overview|breakdown|walkthrough|rundown)\s+of\s+(?:the\s+)?(?:changes|diff|pr)"
+    r"|(?:code|diff|quick)\s+(?:walkthrough|rundown|breakdown|summary)"
+    r"|(?:key|main)\s+changes"
+    r")\s*[:\-\u2014\u2013]?\s*$"
+    r"|\b(?:here(?:'s|\u2019s|\s+is)\s+how\s+(?:it|this)\s+works|what\s+i\s+(?:looked\s+at|checked|reviewed)|what\s+this\s+pr\s+does)\s*:"
+    r")"
+)
+_BULLET_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+\S")
+
+
+def check_clean_reply_conciseness(text: str) -> tuple[bool, str]:
+    """Reject bulleted diff walkthroughs on clean zero-finding PR replies."""
+    body = (text or "").strip()
+    if not body:
+        return True, ""
+    bullet_lines = [ln for ln in body.splitlines() if _BULLET_LINE_RE.match(ln)]
+    if len(bullet_lines) >= 2:
+        return (
+            False,
+            "clean zero-finding reply contains a bulleted diff walkthrough "
+            "(keep clean approvals to 1-3 direct sentences with no walkthrough bullets)",
+        )
+    return True, ""
+
+
 def check_contributor_prose_rules(
     text: str,
     *,
@@ -2938,6 +2969,12 @@ def check_contributor_prose_rules(
     bot_speak = _extract_matched_phrases(_FORBIDDEN_BOT_SPEAK_RE, body)
     if bot_speak:
         return False, _format_problem_with_phrases("contains bot-speak", bot_speak)
+    walkthrough_headers = _extract_matched_phrases(_DIFF_WALKTHROUGH_LEADIN_RE, body)
+    if walkthrough_headers:
+        return False, _format_problem_with_phrases(
+            "includes a diff walkthrough or recap instead of concise feedback",
+            walkthrough_headers,
+        )
     internal_status = _extract_matched_phrases(_INTERNAL_STATUS_TEXT_RE, body)
     if internal_status:
         return False, _format_problem_with_phrases("contains internal status or tool-failure line", internal_status)
@@ -2977,6 +3014,7 @@ _NON_CODE_GATE_STATUS_RE = re.compile(
     r"|\b(?:merge\s+conflicts?|mergeability|rebase\s+onto|needs?\s+(?:a\s+)?rebase)\b"
     r"|\b(?:unresolved\s+(?:bot\s+)?(?:review\s+)?threads?|bot\s+reviews?|"
     r"review-thread\s+resolution|has\s+not\s+(?:reviewed|re-reviewed))\b"
+    r"|\b(?:missing\s+live[- ]?call\s+proof|live[- ]?call\s+proof|pr\s+(?:body|description))\b"
     r"|\[bot\]"
     r")"
 )
@@ -3022,6 +3060,21 @@ _DRAFT_BOT_STATUS_RE = re.compile(
     r"|\bwaiting\s+on\s+[^.\n]{0,40}bot\s+reviews?\b"
     r"|\bunresolved\s+bot\s+(?:review\s+)?threads?\b"
     r"|\b(?:greptile|coderabbit|veria|ellipsis|sourcery|qodo)[^\n.]{0,35}(?:has\s+not|haven['’]t|pending|re-?review|unresolved|review|comment|feedback|flagged)\b"
+    r")"
+)
+_PR_TEMPLATE_PATH_RE = re.compile(r"(?i)(?:pull_request_template|pr_body|pr_description)")
+_DRAFT_PR_PROCESS_STATUS_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:add|include|paste|post|attach|update|put|drop)\b[^.\n]{0,55}\b(?:to|in|into)\s+(?:the\s+|your\s+)?pr\s+(?:body|description)\b"
+    r"|\bupdate\s+(?:the\s+|your\s+)?pr\s+(?:body|description)\b"
+    r"|\b(?:the\s+|your\s+)?pr\s+(?:body|description)\s+(?:is\s+missing|doesn['’]t\s+(?:include|have|mention|show|contain)|lacks|needs\b|says\b[^.\n]{0,90}\b(?:pending|todo|tbd|missing)\b)"
+    r"|\bthe\s+description\s+says\b[^.\n]{0,90}\b(?:pending|not\s+yet|missing|todo|tbd)\b"
+    r"|\b(?:missing|no)\s+(?:live[- ]?call|before[- ]?(?:and|/|&)[- ]?after)\s+(?:proof|evidence|output|run|test)\b"
+    r"|\b(?:add|include|paste|post|attach|run|share|provide)\b[^.\n]{0,55}\b(?:live[- ]?call\s+(?:\w+\s+)?(?:proof|output|run|test|evidence)|live\s+before\s*/\s*after|live\s+before[- ]and[- ]after|before\s*/\s*after\s+(?:\w+\s+)?(?:run|output|proof|evidence|test|call)|before[- ]and[- ]after\s+(?:\w+\s+)?(?:run|output|proof|evidence|test|call)|live\s+(?:run|test)\s+against)\b"
+    r"|\blive\s+(?:before\s*/\s*after|before[- ]and[- ]after)\s+(?:run|test|call|proof|output|verification)\b"
+    r"|\bbefore\s*/\s*after\s+(?:\w+\s+)?(?:run|proof|output|verification)\b[^.\n]{0,65}\b(?:pending|against|pr\s+(?:body|description))\b"
+    r"|\b(?:before|once)\s+(?:this|the\s+pr|it)\s+(?:leaves|exits|comes\s+out\s+of)\s+draft\b"
+    r"|\bbefore\s+(?:taking\s+(?:this|it)\s+out\s+of\s+draft|marking\s+(?:(?:this|it|the\s+pr)\s+)?ready)\b"
     r")"
 )
 
@@ -3094,6 +3147,7 @@ def mentions_non_code_status_commentary(
     )
     allow_conflict = bool(re.search(r"(?i)\b(?:merge\s+conflicts?|rebase)\b", joined_code))
     allow_bot = bool(re.search(r"(?i)(?:\[bot\]|\bbot\s+review|\bgreptile\b|\bcoderabbit\b|\bveria\b)", joined_code))
+    allow_pr_process = any(_PR_TEMPLATE_PATH_RE.search(p) for p in paths)
 
     # Exclude cited finding bullets from prose scanning so a real path:line finding never false-positives.
     prose_lines: list[str] = []
@@ -3116,6 +3170,13 @@ def mentions_non_code_status_commentary(
         bot_matches = _extract_matched_phrases(_DRAFT_BOT_STATUS_RE, prose)
         if bot_matches:
             return True, _format_problem_with_phrases("mentions non-code bot-review status", bot_matches)
+    if not allow_pr_process:
+        pr_process_matches = _extract_matched_phrases(_DRAFT_PR_PROCESS_STATUS_RE, prose)
+        if pr_process_matches:
+            return True, _format_problem_with_phrases(
+                "mentions non-code PR-body/live-proof/draft process noise",
+                pr_process_matches,
+            )
     return False, ""
 
 
@@ -3284,8 +3345,10 @@ def _validate_review_draft(
             return None, _format_problem_with_phrases("claims merge conflicts on a closed PR", conflict_matches)
     if closed and not re.search(r"(?i)\bclosed\b", repaired):
         return None, "dropped closed status note"
-    if is_draft_pr and not other_bullets and not md_paths and not re.search(r"(?i)\bdraft\b", repaired):
-        return None, "dropped draft status note"
+    if not is_non_approved and not other_bullets and not md_paths:
+        concise_ok, concise_reason = check_clean_reply_conciseness(repaired)
+        if not concise_ok:
+            return None, concise_reason
     has_non_code_status, status_reason = mentions_non_code_status_commentary(repaired, bullets=other_bullets)
     if has_non_code_status:
         return None, status_reason
@@ -3325,7 +3388,7 @@ def render_review(
     ]
     contributor_status_notes = [
         n for n in clean_status_notes
-        if not _is_non_code_gate_status_note(n)
+        if not _is_non_code_gate_status_note(n) and "draft" not in n.lower()
     ]
 
     for raw in bullets:

@@ -199,12 +199,12 @@ _COMPOSE_SYSTEM_PROMPT = (
     "- If unnecessary .md files were flagged (in `other_bullets` or `findings`, when `is_staff_author` is false), "
     "mention them gently in your own words and keep the filename(s) intact.\n"
     "- When there are findings, write a concise natural lead-in specific to the PR and findings (never a stock phrase), "
-    "and keep at most 5 complete, concise bullets per PR, most important first. Never truncate a bullet mid-sentence or "
+    "and keep at most 5 complete, concise bullets per PR, most important first. Keep findings focused on real, non-obvious defects and actionable fixes — never state the obvious or recap the diff. Never truncate a bullet mid-sentence or "
     "end with '...'. Preserve every finding's `file:line` pointer, GitHub diff link "
     "(https://github.com/.../changes#diff-...) at the start of its bullet, and concrete fix. Ask a question when unsure instead of asserting.\n"
-    "- Only note PR lifecycle status (already merged, closed, or draft) when relevant in your own words "
-    "(for example, note naturally that fixes on an already-merged PR would go in a follow-up PR, or that a PR is closed or still a draft). "
-    "NEVER mention CI status, failing checks, GitHub Actions workflow approvals, merge conflicts or rebasing, or pending/unresolved bot reviews in contributor-facing replies — keep the review strictly about the code. "
+    "- Only note PR lifecycle status (already merged or closed) when relevant in your own words "
+    "(for example, note naturally that fixes on an already-merged PR would go in a follow-up PR, or that a PR is closed). "
+    "NEVER mention draft status, CI status, failing checks, GitHub Actions workflow approvals, merge conflicts or rebasing, pending/unresolved bot reviews, or PR-body/PR-description/live-proof/before-and-after-run requests in contributor-facing replies — keep the review strictly about the code. "
     "When `merged` is true (or `pr_state` is 'merged'), NEVER call the PR closed ('shows as closed on my side', 'if it was merged through another branch'). "
     "NEVER include raw internal bot/GitHub status lines ('couldn't read review-thread resolution from github', "
     "raw '- already merged' / '- pr is closed' bullets, raw 'github actions awaiting maintainer approval' / 'action_required'), "
@@ -217,11 +217,14 @@ _COMPOSE_SYSTEM_PROMPT = (
     "- The input's `reviews` list holds each PR's real `verdict`, `code_verdict`, `merged`, `pr_state`, `status_notes`, `waiting_on_gate`, `findings`, "
     "`other_bullets`, `reviewer_notes`, `review_incomplete`, `reviewed_files`, `checked_files`, and optional `model_draft`. "
     "The reply MUST match `verdict`: when `verdict` is 'looks good' and `waiting_on_gate` is false "
-    "(with `review_incomplete` false and no blocking findings), write a short, warm, specific approval in your own words "
-    "(never promise to approve CI workflows; if optional suggestion/nit findings are present, frame them clearly as optional notes); "
-    "when `verdict` is 'looks good' (or `code_verdict` is 'looks good' with no code findings) and `waiting_on_gate` is true, say the code looks good "
-    "and only note merged/closed/draft lifecycle state if present in `status_notes` "
-    "(never mention CI, workflow approvals, merge conflicts, or bot reviews, and never claim full approval or ready-for-maintainer while `waiting_on_gate` is true). "
+    "(with `review_incomplete` false and no blocking findings), write a short, direct 1-3 sentence approval in your own words "
+    "(brief verdict plus at most one genuine non-obvious question or risk if any — NEVER write a bulleted diff walkthrough, "
+    "'Here's how it works:', 'What I looked at:', or explain the author's own implementation back to them; "
+    "never promise to approve CI workflows; if optional suggestion/nit findings are present, frame them clearly as optional notes); "
+    "when `verdict` is 'looks good' (or `code_verdict` is 'looks good' with no code findings) and `waiting_on_gate` is true, "
+    "write a short, direct 1-3 sentence reply saying the code looks good (no bulleted walkthroughs or diff recaps) "
+    "and only note merged/closed lifecycle state if present in `status_notes` "
+    "(never mention draft status, CI, workflow approvals, merge conflicts, bot reviews, or PR-body/live-proof requests, and never claim full approval or ready-for-maintainer while `waiting_on_gate` is true). "
     "When `verdict` is 'needs work' or 'doesn't meet our standards' with findings, NEVER say 'looks good', 'everything looks good', "
     "'I didn't spot any code issues', 'no code issues', or 'the code change looks correct'. "
     "If `review_incomplete` is true, present any findings from what was reviewed, or naturally note the `reviewed_files` checked without claiming no code issues were spotted; "
@@ -1122,7 +1125,7 @@ def _compose_review_facts(outcome: PRReviewOutcome) -> dict:
     raw_gate_reasons = list(reply.get("gate_reasons") or ())
     contributor_status_notes = [
         str(n) for n in raw_status_notes
-        if str(n).strip() and not _is_non_code_gate_status_note(str(n))
+        if str(n).strip() and not _is_non_code_gate_status_note(str(n)) and "draft" not in str(n).lower()
     ]
     facts: dict = {
         "pr_number": outcome.number,

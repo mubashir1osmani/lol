@@ -772,7 +772,7 @@ def reply_matches_verdict(
     has_blocking_findings = _has_verdict_driving_findings(reply)
     combined_notes = [str(n) for n in (list(reply.get("status_notes") or ()) + list(reply.get("gate_reasons") or ())) if str(n).strip()]
     has_status_notes = bool(combined_notes)
-    merged, closed, is_draft = _reply_pr_lifecycle(reply, combined_notes)
+    merged, closed, _is_draft = _reply_pr_lifecycle(reply, combined_notes)
     approved = verdict == VERDICT_LOOKS_GOOD and not incomplete and not has_blocking_findings and not has_status_notes
     looks_good_with_status = (
         verdict == VERDICT_LOOKS_GOOD
@@ -842,10 +842,18 @@ def reply_matches_verdict(
             )
     if closed and not re.search(r"(?i)\bclosed\b", body):
         return False, "dropped closed status note"
-    if is_draft and not merged and not closed and not reply.get("findings") and not reply.get("other_bullets") and not re.search(r"(?i)\bdraft\b", body):
-        return False, "dropped draft status note"
 
-    from aria.pr_review.reviews import mentions_non_code_status_commentary
+    from aria.pr_review.reviews import check_clean_reply_conciseness, mentions_non_code_status_commentary
+
+    if (
+        (verdict == VERDICT_LOOKS_GOOD or code_verdict == VERDICT_LOOKS_GOOD)
+        and not incomplete
+        and not reply.get("findings")
+        and not reply.get("other_bullets")
+    ):
+        concise_ok, concise_reason = check_clean_reply_conciseness(body)
+        if not concise_ok:
+            return False, concise_reason
 
     has_non_code_status, status_reason = mentions_non_code_status_commentary(body, reply=reply)
     if has_non_code_status:
