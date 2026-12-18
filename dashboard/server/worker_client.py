@@ -25,6 +25,7 @@ DEFAULT_WORKER_RESTARTING_RETRY_AFTER = 10
 MAX_RESPONSE_BYTES = 2_000_000
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _USER_AGENT = "aria-dashboard-worker-client"
+_UNSET = object()
 
 _DNS_REASON_MARKERS = (
     "name or service not known",
@@ -356,6 +357,84 @@ class WorkerApiClient:
             f"/internal/claims/{number}?repo={quote(repo, safe='')}",
         )
         return bool(payload.get("released"))
+
+    def update_todo_card(
+        self,
+        repository: str,
+        number: int,
+        *,
+        stage: object = _UNSET,
+        claimed_by: object = _UNSET,
+        maintainer: object = _UNSET,
+        notes: object = _UNSET,
+        updated_at: str = "",
+    ) -> dict[str, Any]:
+        repo = (repository or "").strip()
+        if not _REPO_RE.fullmatch(repo):
+            raise ValueError("Invalid repository")
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            raise ValueError("Pull request number is required.")
+        body: dict[str, Any] = {"repo": repo}
+        if stage is not _UNSET:
+            body["stage"] = stage
+        if claimed_by is not _UNSET:
+            body["claimed_by"] = claimed_by
+        if maintainer is not _UNSET:
+            body["maintainer"] = maintainer
+        if notes is not _UNSET:
+            body["notes"] = notes
+        if updated_at:
+            body["updated_at"] = updated_at
+        payload = self._request_json(
+            "PUT",
+            f"/internal/todo/cards/{number}",
+            payload=body,
+        )
+        card = payload.get("card")
+        if not isinstance(card, Mapping):
+            raise WorkerApiError("Worker API returned a malformed card response.")
+        return dict(card)
+
+    def add_todo_card(
+        self,
+        repository: str,
+        number: int,
+        *,
+        stage: str = "to_test",
+        claimed_by: object = _UNSET,
+        maintainer: object = _UNSET,
+        notes: object = _UNSET,
+        updated_at: str = "",
+    ) -> dict[str, Any]:
+        repo = (repository or "").strip()
+        if not _REPO_RE.fullmatch(repo):
+            raise ValueError("Invalid repository")
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            raise ValueError("Pull request number is required.")
+        body: dict[str, Any] = {
+            "repo": repo,
+            "number": number,
+            "source": "manual",
+        }
+        if stage:
+            body["stage"] = stage
+        if claimed_by is not _UNSET:
+            body["claimed_by"] = claimed_by
+        if maintainer is not _UNSET:
+            body["maintainer"] = maintainer
+        if notes is not _UNSET:
+            body["notes"] = notes
+        if updated_at:
+            body["updated_at"] = updated_at
+        payload = self._request_json(
+            "POST",
+            "/internal/todo/cards",
+            payload=body,
+        )
+        card = payload.get("card")
+        if not isinstance(card, Mapping):
+            raise WorkerApiError("Worker API returned a malformed card response.")
+        return dict(card)
 
     def fetch_insights(self, *, days: int = 30) -> dict[str, Any]:
         if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 90:

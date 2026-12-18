@@ -18,11 +18,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from aria.core.config import is_discord_id
 from aria.core.internal_api import build_pr_queue_snapshot
-from aria.core.store import Store
+from aria.core.store import (
+    Store,
+    TODO_CARD_NOTES_MAX_CHARS,
+    VALID_TODO_STAGES,
+)
+from aria.core.tracing import discord_source_url
 from aria.pr_review.reviews import discord_safe, redact_secrets
 from dashboard.server.worker_client import WorkerApiClient
 
@@ -36,6 +42,15 @@ _GITHUB_API = "https://api.github.com"
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _LOGIN_RE = re.compile(r"^[A-Za-z0-9-]+$")
 _AVATAR_PREFIX = "https://avatars.githubusercontent.com/"
+_MAX_PR_NUMBER = 10_000_000
+_BARE_PR_INPUT_RE = re.compile(
+    r"^(?:#|(?:pr|pull(?:\s+request)?)\s*#?\s*|pull/)?([1-9][0-9]{0,7})$",
+    re.IGNORECASE,
+)
+_REPO_PR_SHORTHAND_RE = re.compile(
+    r"^(?:(?:https?://)?(?:www\.)?github\.com/)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/pull/|#)([1-9][0-9]{0,7})(?:/.*)?$",
+    re.IGNORECASE,
+)
 
 
 class _NoRedirects(HTTPRedirectHandler):
@@ -84,6 +99,68 @@ def public_text(raw: object, *, limit: int = 180) -> str:
     if len(text) > limit:
         return text[: limit - 3].rstrip() + "..."
     return text
+
+
+def public_notes(raw: object, *, limit: int = TODO_CARD_NOTES_MAX_CHARS) -> str:
+    """Sanitize multi-line handoff/test notes while preserving line breaks."""
+    text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = discord_safe(redact_secrets(text))
+    text = "".join(ch for ch in text if ch == "\n" or ord(ch) >= 32)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(text) > limit:
+        return text[: limit - 3].rstrip() + "..."
+    return text
+
+
+def parse_pr_input(raw: object, expected_repo: str) -> int:
+    """Parse a PR number (``#59495``, ``PR 59495``, ``59495``) or GitHub PR URL for ``expected_repo``."""
+    if isinstance(raw, bool):
+        raise ValueError("Enter a pull request number (e.g. #59495) or GitHub PR URL.")
+    if isinstance(raw, int):
+        if 1 <= raw <= _MAX_PR_NUMBER:
+            return raw
+        raise ValueError("Pull request number is out of range.")
+    text = str(raw or "").strip()
+    if not text or len(text) > 300:
+        raise ValueError("Enter a pull request number (e.g. #59495) or GitHub PR URL.")
+
+    bare = _BARE_PR_INPUT_RE.fullmatch(text)
+    if bare:
+        num = int(bare.group(1))
+        if 1 <= num <= _MAX_PR_NUMBER:
+            return num
+        raise ValueError("Pull request number is out of range.")
+
+    if "://" in text:
+        try:
+            parts = urlsplit(text)
+        except ValueError as err:
+            raise ValueError("Invalid pull request URL.") from err
+        host = (parts.hostname or "").lower()
+        if parts.scheme not in {"http", "https"} or host not in {"github.com", "www.github.com"} or parts.username or parts.password:
+            raise ValueError(f"Pull request URL must be a GitHub PR link for {expected_repo}.")
+        path_match = re.fullmatch(r"/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,7})(?:/.*)?", parts.path)
+        if not path_match:
+            raise ValueError(f"Pull request URL must be a GitHub PR link for {expected_repo}.")
+        found_repo, num_str = path_match.group(1), path_match.group(2)
+        if found_repo.lower() != expected_repo.lower():
+            raise ValueError(f"Pull request URL must belong to {expected_repo}.")
+        num = int(num_str)
+        if 1 <= num <= _MAX_PR_NUMBER:
+            return num
+        raise ValueError("Pull request number is out of range.")
+
+    shorthand = _REPO_PR_SHORTHAND_RE.fullmatch(text)
+    if shorthand:
+        found_repo, num_str = shorthand.group(1), shorthand.group(2)
+        if found_repo.lower() != expected_repo.lower():
+            raise ValueError(f"Pull request must belong to {expected_repo}.")
+        num = int(num_str)
+        if 1 <= num <= _MAX_PR_NUMBER:
+            return num
+        raise ValueError("Pull request number is out of range.")
+
+    raise ValueError("Enter a pull request number (e.g. #59495) or GitHub PR URL.")
 
 
 def format_age(start: datetime, now: datetime) -> str:
@@ -183,6 +260,21 @@ def _status(github: Mapping[str, Any] | None, merged_locally: bool) -> str:
     return "unknown"
 
 
+def _effective_stage(stored_stage: str, status: str, claimed_by: str) -> str:
+    if status in {"merged", "closed"}:
+        return "done"
+    clean = str(stored_stage or "").strip().lower()
+    if clean in VALID_TODO_STAGES:
+        return clean
+    if claimed_by:
+        return "testing"
+    return "to_test"
+
+
+def _empty_stage_counts() -> dict[str, int]:
+    return {stage: 0 for stage in VALID_TODO_STAGES}
+
+
 def unavailable_todo(repository: str, detail: str) -> dict[str, Any]:
     return {
         "available": False,
@@ -192,6 +284,8 @@ def unavailable_todo(repository: str, detail: str) -> dict[str, Any]:
         "total": 0,
         "unclaimed": 0,
         "open_count": 0,
+        "stage_counts": _empty_stage_counts(),
+        "known_people": [],
         "items": [],
     }
 
@@ -202,14 +296,19 @@ def build_discord_todo(
     now: datetime | None = None,
     github_lookup: Callable[[str, int], Mapping[str, Any] | None] | None = None,
     lookup_limit: int = GITHUB_LOOKUP_LIMIT,
+    guild_id: str | None = None,
 ) -> dict[str, Any]:
-    """Build the Todo payload from a PR queue snapshot and optional GitHub metadata."""
+    """Build the Todo Kanban payload from a PR queue snapshot and optional GitHub metadata."""
     repo = str(snapshot.get("repository") or "").strip()
     if not _REPO_RE.fullmatch(repo):
         raise ValueError("Invalid repository")
     moment = now or datetime.now(timezone.utc)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
+
+    eff_guild_id = str(snapshot.get("guild_id") or guild_id or "").strip()
+    if not is_discord_id(eff_guild_id):
+        eff_guild_id = ""
 
     raw_items = [row for row in (snapshot.get("items") or []) if isinstance(row, Mapping)]
     raw_map = snapshot.get("login_discord_map")
@@ -240,6 +339,9 @@ def build_discord_todo(
                 github_by_number[number] = normalized
 
     items: list[dict[str, Any]] = []
+    stage_counts = _empty_stage_counts()
+    people_by_lower: dict[str, str] = {}
+
     for row in raw_items:
         number = int(row["pr_number"])
         poster_id = str(row.get("poster_discord_id") or "")
@@ -273,11 +375,42 @@ def build_discord_todo(
         age_source = parse_timestamp(created_raw) or parse_timestamp(shared_at)
         claimed_by = public_text(row.get("claimed_by") or "", limit=40)
         claimed_at = str(row.get("claimed_at") or "") if claimed_by else ""
+        maintainer = public_text(row.get("maintainer") or "", limit=40)
+        notes = public_notes(row.get("notes") or "")
+        status = _status(github, merged_locally)
+        stage = _effective_stage(str(row.get("stage") or ""), status, claimed_by)
+        card_source = str(row.get("card_source") or "").strip().lower()
+        if card_source not in {"discord", "manual"}:
+            card_source = "discord" if poster_id else "manual"
+        updated_at = str(row.get("updated_at") or "")
+
+        discord_url = str(row.get("discord_url") or "").strip()
+        if not discord_url.startswith("https://discord.com/channels/"):
+            discord_url = ""
+        if not discord_url and eff_guild_id:
+            thread_id = str(row.get("discord_thread_id") or "")
+            channel_id = str(row.get("discord_channel_id") or "")
+            message_id = str(row.get("discord_message_id") or "")
+            if is_discord_id(thread_id):
+                discord_url = discord_source_url(eff_guild_id, thread_id)
+            elif is_discord_id(channel_id):
+                discord_url = discord_source_url(
+                    eff_guild_id,
+                    channel_id,
+                    message_id if is_discord_id(message_id) else None,
+                )
+
+        stage_counts[stage] = stage_counts.get(stage, 0) + 1
+        for person in (claimed_by, maintainer):
+            if person:
+                people_by_lower.setdefault(person.casefold(), person)
+
         items.append({
             "pr_number": number,
             "title": title,
             "pr_url": f"https://github.com/{repo}/pull/{number}",
-            "status": _status(github, merged_locally),
+            "status": status,
+            "stage": stage,
             "age": format_age(age_source, moment) if age_source is not None else "",
             "created_at": created_raw,
             "shared_at": shared_at,
@@ -285,11 +418,17 @@ def build_discord_todo(
             "github_url": f"https://github.com/{login}" if login else "",
             "avatar_url": _avatar_url(login, github.get("avatar_url") if github else ""),
             "discord_id": discord_id,
+            "discord_url": discord_url,
             "claimed_by": claimed_by,
             "claimed_at": claimed_at,
+            "maintainer": maintainer,
+            "notes": notes,
+            "card_source": card_source,
+            "updated_at": updated_at,
         })
 
     items.sort(key=lambda item: (str(item["shared_at"]), int(item["pr_number"])), reverse=True)
+    known_people = sorted(people_by_lower.values(), key=str.casefold)
     return {
         "available": True,
         "repository": repo,
@@ -298,6 +437,8 @@ def build_discord_todo(
         "total": len(items),
         "unclaimed": sum(1 for item in items if not item["claimed_by"]),
         "open_count": sum(1 for item in items if item["status"] in {"open", "draft"}),
+        "stage_counts": stage_counts,
+        "known_people": known_people,
         "items": items,
     }
 
@@ -309,14 +450,16 @@ def load_discord_todo(
     now: datetime | None = None,
     github_lookup: Callable[[str, int], Mapping[str, Any] | None] | None = None,
     lookup_limit: int = GITHUB_LOOKUP_LIMIT,
+    guild_id: str | None = None,
 ) -> dict[str, Any]:
-    """Build the Todo payload from local SQLite ``pr_link_posters``, links, and GitHub."""
-    snapshot = build_pr_queue_snapshot(store, repository, limit=None)
+    """Build the Todo payload from local SQLite ``pr_link_posters``, cards, links, and GitHub."""
+    snapshot = build_pr_queue_snapshot(store, repository, limit=None, guild_id=guild_id)
     return build_discord_todo(
         snapshot,
         now=now,
         github_lookup=github_lookup,
         lookup_limit=lookup_limit,
+        guild_id=guild_id,
     )
 
 
@@ -327,6 +470,7 @@ def load_discord_todo_from_worker(
     now: datetime | None = None,
     github_lookup: Callable[[str, int], Mapping[str, Any] | None] | None = None,
     lookup_limit: int = GITHUB_LOOKUP_LIMIT,
+    guild_id: str | None = None,
 ) -> dict[str, Any]:
     """Build the Todo payload by reading the PR queue from the worker internal API."""
     snapshot = worker_client.fetch_pr_queue(repository)
@@ -335,6 +479,7 @@ def load_discord_todo_from_worker(
         now=now,
         github_lookup=github_lookup,
         lookup_limit=lookup_limit,
+        guild_id=guild_id,
     )
 
 
