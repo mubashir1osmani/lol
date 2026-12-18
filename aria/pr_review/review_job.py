@@ -53,6 +53,7 @@ from aria.pr_review.reviews import (
     normalize_verdict,
     parse_raised_issues,
     recheck_number,
+    replies_to_bot,
     should_review_message,
     thread_message_skip_reason,
     wants_recheck,
@@ -1309,6 +1310,69 @@ def _is_pure_tag_message(content: str) -> bool:
     return not stripped
 
 
+_LEADING_MENTION_PREFIX_RE = re.compile(r"^(?:<@[!&]?[0-9]+>\s*)+")
+_PR_HEADER_ONLY_RE = re.compile(r"(?i)^\s*\*{0,2}\s*(?:PR\s*)?#\d+\s*\*{0,2}\s*:?\s*$")
+_PR_LINE_PREFIX_RE = re.compile(r"(?i)^\s*(?:[-*•]\s*)?\*{0,2}\s*(?:PR\s*)?#\d+\s*\*{0,2}\s*[:\-–—]\s*")
+_NON_REVIEW_BOT_RE = re.compile(
+    r"(?i)(?:"
+    r"\bwhich\s+pr\s+should\s+i\s+(?:review|look\s+at)\b"
+    r"|\breply\s+with\s+the\s+number\s+or\s+the\s+pull\s+url\b"
+    r"|\bdrop\s+the\s+\S+\s+pull\s+url\b"
+    r"|\bflagging\s+a\s+maintainer\s+to\b"
+    r"|\b(?:is|are)\s+already\s+merged,\s*so\s+(?:it\s+doesn['’]t|they\s+don['’]t)\s+need\s+maintainer\s+action\b"
+    r"|\bis\s+currently\s+closed,\s*so\s+please\s+reopen\s+it\b"
+    r")"
+)
+_NON_REVIEW_STATUS_LINE_RE = re.compile(
+    r"(?i)(?:"
+    r"^(?:checked\s+recently|ran\s+out\s+of\s+budget|already\s+checking|already\s+reviewed\s+in\s+this\s+thread|"
+    r"couldn['’]t\s+|i\s+couldn['’]t\s+finish\s+this\s+review|the\s+reviewer\s+hit\s+an\s+error|"
+    r"not\s+commenting\s+again\s+yet|daily\s+review\s+budget\s+exhausted|run\s+/recheck\s+inside)"
+    r"|\b(?:was|were)\s+(?:all\s+)?checked\s+recently\b"
+    r"|\bchecked\s+recently\b[^.\n]{0,40}\btry\s+again\b"
+    r"|\bcouldn['’]t\s+(?:complete|finish)\s+(?:the|this)\s+review\b"
+    r")"
+)
+_PURE_ACK_BOT_RE = re.compile(
+    r"(?i)^(?:got\s+it|on\s+it|i['’]?m\s+on\s+it|working\s+on\s+it|looking\s+(?:at|into)\s+(?:it|this|these)|"
+    r"checking\s+now|one\s+sec|sure|okay|ok|thanks|thank\s+you)[.!?\s]*$"
+)
+
+
+def _is_non_review_status_line(line: str) -> bool:
+    """True when a single line is a cooldown/skip/error/budget notice rather than a PR review."""
+    stripped = _LEADING_MENTION_PREFIX_RE.sub("", (line or "").strip()).strip()
+    if not stripped:
+        return True
+    without_pr = _PR_LINE_PREFIX_RE.sub("", stripped).strip()
+    return bool(_NON_REVIEW_STATUS_LINE_RE.search(without_pr))
+
+
+def _is_non_review_bot_message(content: str) -> bool:
+    """True when a bot message is a prompt, skip/cooldown notice, error, or ack rather than a PR review."""
+    raw = (content or "").strip()
+    if not raw or _is_pure_tag_message(raw):
+        return True
+    stripped = _LEADING_MENTION_PREFIX_RE.sub("", raw).strip()
+    if not stripped:
+        return True
+    lowered = stripped.lower()
+    if any(lowered.startswith(prefix) for prefix in _NON_REVIEW_BOT_PREFIXES):
+        return True
+    if _NON_REVIEW_BOT_RE.search(stripped):
+        return True
+    if _PURE_ACK_BOT_RE.fullmatch(stripped):
+        return True
+    content_lines = [
+        ln.strip()
+        for ln in stripped.splitlines()
+        if ln.strip() and not _is_pure_tag_message(ln) and not _PR_HEADER_ONLY_RE.match(ln)
+    ]
+    if content_lines and all(_is_non_review_status_line(ln) for ln in content_lines):
+        return True
+    return False
+
+
 def _bot_review_messages(messages: list[dict]) -> list[dict]:
     """Return non-status, non-tag bot messages in a thread that represent actual PR reviews."""
     found: list[dict] = []
@@ -1317,10 +1381,7 @@ def _bot_review_messages(messages: list[dict]) -> list[dict]:
         if not author.get("bot"):
             continue
         content = (msg.get("content") or "").strip()
-        if not content or _is_pure_tag_message(content):
-            continue
-        lowered = content.lower()
-        if any(lowered.startswith(prefix) for prefix in _NON_REVIEW_BOT_PREFIXES):
+        if _is_non_review_bot_message(content):
             continue
         found.append(msg)
     return found
@@ -1501,7 +1562,12 @@ _ASK_FOR_PR_LINK_TEXT = "Which PR should I look at? Drop the BerriAI/litellm pul
 
 def _is_thread_review_ask(config: Config, message: dict) -> bool:
     text = str(message.get("content") or "")
-    return asks_for_review(text) or wants_recheck(text) or mentions_bot_in_text(config, message)
+    return (
+        asks_for_review(text)
+        or wants_recheck(text)
+        or mentions_bot_in_text(config, message)
+        or replies_to_bot(config, message)
+    )
 
 
 def adopt_thread_for_review(
@@ -3577,12 +3643,57 @@ def _message_created_at(message: dict) -> datetime | None:
 
 
 _NON_REVIEW_BOT_PREFIXES = (
-    "checked recently.",
+    "checked recently",
     "ran out of budget",
     "already checking",
     "couldn't ",
+    "i couldn't finish this review",
     "the reviewer hit an error",
+    "which pr should i review",
+    "which pr should i look at",
+    "not commenting again yet",
+    "run /recheck inside",
+    "flagging a maintainer to ",
 )
+
+
+def _pr_section_in_bot_message(content: str, number: int) -> str | None:
+    """Return the slice of a bot message talking about ``number``, or None if not referenced."""
+    text = (content or "").strip()
+    if not text:
+        return None
+    header_or_entry_re = re.compile(
+        rf"(?im)^\s*(?:[-*•]\s*)?\*{{0,2}}\s*(?:PR\s*)?#{number}\s*\*{{0,2}}\s*(?:[:\-–—]|$)"
+    )
+    match = header_or_entry_re.search(text)
+    if match is None:
+        pr_ref_re = re.compile(rf"(?i)(?:/pull/{number}(?=\b|/|$)|\bpr\s+#?{number}\b|#{number}\b)")
+        match = pr_ref_re.search(text)
+    if match is None:
+        return None
+    other_pr_re = re.compile(r"(?im)^\s*(?:\*{0,2}\s*PR\s*#\d+\s*\*{0,2}\s*(?::|$)|PR\s*#\d+\s*:)")
+    line_start = text.rfind("\n", 0, match.start()) + 1
+    line_end = text.find("\n", match.end())
+    if line_end == -1:
+        line_end = len(text)
+    first_line = text[line_start:line_end]
+    # Single-line consolidated status entry like `PR #59493: Checked recently; try again in 10m.`
+    if re.match(rf"(?i)^\s*(?:[-*•]\s*)?\*{{0,2}}\s*(?:PR\s*)?#{number}\s*\*{{0,2}}\s*[:\-–—]\s*\S", first_line):
+        return first_line.strip()
+    # Multi-line section starting at `**PR #59493**` up to the next PR section header.
+    if _PR_HEADER_ONLY_RE.match(first_line):
+        next_header = other_pr_re.search(text, line_end)
+        end = next_header.start() if next_header else len(text)
+        return text[line_start:end].strip()
+    return text
+
+
+def _message_reviews_pr(content: str, number: int) -> bool:
+    """True when ``content`` contains an actual review (not a skip/cooldown/error notice) for ``number``."""
+    section = _pr_section_in_bot_message(content, number)
+    if section is None:
+        return False
+    return not _is_non_review_bot_message(section)
 
 
 def _match_bot_review_message(
@@ -3596,17 +3707,21 @@ def _match_bot_review_message(
     bot_msgs = _bot_review_messages(messages)
     if not bot_msgs:
         return None
-    pr_tag = f"#{number}"
-    pr_path = f"/pull/{number}"
-    pr_word = re.compile(rf"(?i)\bpr\s+#?{number}\b")
+    fallback_msgs: list[dict] = []
     for msg in bot_msgs:
         content = (msg.get("content") or "").strip()
-        if pr_tag in content or pr_path in content.lower() or pr_word.search(content):
-            return msg
+        section = _pr_section_in_bot_message(content, number)
+        if section is not None:
+            if not _is_non_review_bot_message(section):
+                return msg
+            continue
+        fallback_msgs.append(msg)
+    if not fallback_msgs:
+        return None
     if not multi_pr:
-        return bot_msgs[0]
-    if len(bot_msgs) >= max(2, int(expected_pr_count)):
-        return bot_msgs[0]
+        return fallback_msgs[0]
+    if len(fallback_msgs) >= max(2, int(expected_pr_count)):
+        return fallback_msgs[0]
     return None
 
 
@@ -3676,12 +3791,9 @@ def _bot_review_message_in_channel(
     """Fallback scan of parent-channel messages for a bot review referencing ``number`` or replying to ``message_id``."""
     if not channel_messages:
         return None
-    pr_tag = f"#{number}"
-    pr_path = f"/pull/{number}"
-    pr_word = re.compile(rf"(?i)\bpr\s+#?{number}\b")
     for msg in _bot_review_messages(channel_messages):
         content = (msg.get("content") or "").strip()
-        if pr_tag in content or pr_path in content.lower() or pr_word.search(content):
+        if _message_reviews_pr(content, number):
             return msg
         ref = msg.get("message_reference") or {}
         if not multi_pr and is_discord_id(message_id) and str(ref.get("message_id") or "") == message_id:
