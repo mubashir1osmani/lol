@@ -320,21 +320,31 @@ class WorkerApiClient:
             raise WorkerApiError("Worker API returned a malformed claims payload.")
         return [dict(item) for item in claims if isinstance(item, Mapping)]
 
-    def claim_pr(
+    @staticmethod
+    def _extract_optional_queue(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+        queue = payload.get("queue")
+        if isinstance(queue, Mapping) and isinstance(queue.get("items"), list):
+            return dict(queue)
+        return None
+
+    def _claim_pr_request(
         self,
         repository: str,
         number: int,
         claimed_by: str,
         claimed_at: str,
-    ) -> dict[str, Any]:
+        *,
+        include_queue: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         repo = (repository or "").strip()
         if not _REPO_RE.fullmatch(repo):
             raise ValueError("Invalid repository")
         if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
             raise ValueError("Pull request number is required.")
+        suffix = "?include_queue=1" if include_queue else ""
         payload = self._request_json(
             "PUT",
-            f"/internal/claims/{number}",
+            f"/internal/claims/{number}{suffix}",
             payload={
                 "repo": repo,
                 "claimed_by": claimed_by,
@@ -344,21 +354,60 @@ class WorkerApiClient:
         claim = payload.get("claim")
         if not isinstance(claim, Mapping):
             raise WorkerApiError("Worker API returned a malformed claim response.")
-        return dict(claim)
+        return dict(claim), self._extract_optional_queue(payload)
 
-    def release_pr_claim(self, repository: str, number: int) -> bool:
+    def claim_pr(
+        self,
+        repository: str,
+        number: int,
+        claimed_by: str,
+        claimed_at: str,
+    ) -> dict[str, Any]:
+        claim, _queue = self._claim_pr_request(
+            repository, number, claimed_by, claimed_at, include_queue=False
+        )
+        return claim
+
+    def claim_pr_and_queue(
+        self,
+        repository: str,
+        number: int,
+        claimed_by: str,
+        claimed_at: str,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        return self._claim_pr_request(
+            repository, number, claimed_by, claimed_at, include_queue=True
+        )
+
+    def _release_pr_claim_request(
+        self,
+        repository: str,
+        number: int,
+        *,
+        include_queue: bool = False,
+    ) -> tuple[bool, dict[str, Any] | None]:
         repo = (repository or "").strip()
         if not _REPO_RE.fullmatch(repo):
             raise ValueError("Invalid repository")
         if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
             raise ValueError("Pull request number is required.")
+        suffix = "&include_queue=1" if include_queue else ""
         payload = self._request_json(
             "DELETE",
-            f"/internal/claims/{number}?repo={quote(repo, safe='')}",
+            f"/internal/claims/{number}?repo={quote(repo, safe='')}{suffix}",
         )
-        return bool(payload.get("released"))
+        return bool(payload.get("released")), self._extract_optional_queue(payload)
 
-    def update_todo_card(
+    def release_pr_claim(self, repository: str, number: int) -> bool:
+        released, _queue = self._release_pr_claim_request(repository, number, include_queue=False)
+        return released
+
+    def release_pr_claim_and_queue(
+        self, repository: str, number: int
+    ) -> tuple[bool, dict[str, Any] | None]:
+        return self._release_pr_claim_request(repository, number, include_queue=True)
+
+    def _update_todo_card_request(
         self,
         repository: str,
         number: int,
@@ -368,7 +417,8 @@ class WorkerApiClient:
         maintainer: object = _UNSET,
         notes: object = _UNSET,
         updated_at: str = "",
-    ) -> dict[str, Any]:
+        include_queue: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         repo = (repository or "").strip()
         if not _REPO_RE.fullmatch(repo):
             raise ValueError("Invalid repository")
@@ -385,17 +435,63 @@ class WorkerApiClient:
             body["notes"] = notes
         if updated_at:
             body["updated_at"] = updated_at
+        suffix = "?include_queue=1" if include_queue else ""
         payload = self._request_json(
             "PUT",
-            f"/internal/todo/cards/{number}",
+            f"/internal/todo/cards/{number}{suffix}",
             payload=body,
         )
         card = payload.get("card")
         if not isinstance(card, Mapping):
             raise WorkerApiError("Worker API returned a malformed card response.")
-        return dict(card)
+        return dict(card), self._extract_optional_queue(payload)
 
-    def add_todo_card(
+    def update_todo_card(
+        self,
+        repository: str,
+        number: int,
+        *,
+        stage: object = _UNSET,
+        claimed_by: object = _UNSET,
+        maintainer: object = _UNSET,
+        notes: object = _UNSET,
+        updated_at: str = "",
+    ) -> dict[str, Any]:
+        card, _queue = self._update_todo_card_request(
+            repository,
+            number,
+            stage=stage,
+            claimed_by=claimed_by,
+            maintainer=maintainer,
+            notes=notes,
+            updated_at=updated_at,
+            include_queue=False,
+        )
+        return card
+
+    def update_todo_card_and_queue(
+        self,
+        repository: str,
+        number: int,
+        *,
+        stage: object = _UNSET,
+        claimed_by: object = _UNSET,
+        maintainer: object = _UNSET,
+        notes: object = _UNSET,
+        updated_at: str = "",
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        return self._update_todo_card_request(
+            repository,
+            number,
+            stage=stage,
+            claimed_by=claimed_by,
+            maintainer=maintainer,
+            notes=notes,
+            updated_at=updated_at,
+            include_queue=True,
+        )
+
+    def _add_todo_card_request(
         self,
         repository: str,
         number: int,
@@ -405,7 +501,8 @@ class WorkerApiClient:
         maintainer: object = _UNSET,
         notes: object = _UNSET,
         updated_at: str = "",
-    ) -> dict[str, Any]:
+        include_queue: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         repo = (repository or "").strip()
         if not _REPO_RE.fullmatch(repo):
             raise ValueError("Invalid repository")
@@ -426,15 +523,61 @@ class WorkerApiClient:
             body["notes"] = notes
         if updated_at:
             body["updated_at"] = updated_at
+        suffix = "?include_queue=1" if include_queue else ""
         payload = self._request_json(
             "POST",
-            "/internal/todo/cards",
+            f"/internal/todo/cards{suffix}",
             payload=body,
         )
         card = payload.get("card")
         if not isinstance(card, Mapping):
             raise WorkerApiError("Worker API returned a malformed card response.")
-        return dict(card)
+        return dict(card), self._extract_optional_queue(payload)
+
+    def add_todo_card(
+        self,
+        repository: str,
+        number: int,
+        *,
+        stage: str = "to_test",
+        claimed_by: object = _UNSET,
+        maintainer: object = _UNSET,
+        notes: object = _UNSET,
+        updated_at: str = "",
+    ) -> dict[str, Any]:
+        card, _queue = self._add_todo_card_request(
+            repository,
+            number,
+            stage=stage,
+            claimed_by=claimed_by,
+            maintainer=maintainer,
+            notes=notes,
+            updated_at=updated_at,
+            include_queue=False,
+        )
+        return card
+
+    def add_todo_card_and_queue(
+        self,
+        repository: str,
+        number: int,
+        *,
+        stage: str = "to_test",
+        claimed_by: object = _UNSET,
+        maintainer: object = _UNSET,
+        notes: object = _UNSET,
+        updated_at: str = "",
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        return self._add_todo_card_request(
+            repository,
+            number,
+            stage=stage,
+            claimed_by=claimed_by,
+            maintainer=maintainer,
+            notes=notes,
+            updated_at=updated_at,
+            include_queue=True,
+        )
 
     def fetch_insights(self, *, days: int = 30) -> dict[str, Any]:
         if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 90:

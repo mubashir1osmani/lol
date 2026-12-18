@@ -14,6 +14,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,8 @@ log = logging.getLogger(__name__)
 
 DEFAULT_GITHUB_REPO = "BerriAI/litellm"
 GITHUB_LOOKUP_LIMIT = 40
+GITHUB_LOOKUP_WORKERS = 8
+GITHUB_FETCH_TIMEOUT_SECONDS = 4.0
 GITHUB_CACHE_SECONDS = 600.0
 GITHUB_MISS_CACHE_SECONDS = 60.0
 _GITHUB_API = "https://api.github.com"
@@ -290,6 +293,54 @@ def unavailable_todo(repository: str, detail: str) -> dict[str, Any]:
     }
 
 
+def _lookup_github_pulls(
+    repo: str,
+    numbers: list[int],
+    github_lookup: Callable[[str, int], Mapping[str, Any] | None],
+    *,
+    max_workers: int = GITHUB_LOOKUP_WORKERS,
+    cache_only: bool = False,
+) -> dict[int, dict[str, Any]]:
+    """Resolve GitHub PR metadata, running live lookups concurrently and preserving order."""
+    if not numbers:
+        return {}
+
+    unique_numbers = list(dict.fromkeys(numbers))
+    is_caching = isinstance(github_lookup, CachingGitHubLookup)
+    is_cache_only_view = bool(getattr(github_lookup, "is_cache_only", False))
+
+    if cache_only and not is_caching and not is_cache_only_view:
+        return {}
+
+    def _fetch_one(number: int) -> tuple[int, dict[str, Any] | None]:
+        try:
+            if cache_only and is_caching:
+                raw = github_lookup(repo, number, cache_only=True)
+            else:
+                raw = github_lookup(repo, number)
+        except Exception:
+            log.warning("GitHub lookup failed for %s#%s", repo, number)
+            return number, None
+        return number, normalize_github_pull(raw)
+
+    github_by_number: dict[int, dict[str, Any]] = {}
+    worker_count = min(max(1, int(max_workers)), len(unique_numbers))
+    if cache_only or is_cache_only_view or worker_count <= 1:
+        for number in unique_numbers:
+            num, normalized = _fetch_one(number)
+            if normalized is not None:
+                github_by_number[num] = normalized
+        return github_by_number
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = [executor.submit(_fetch_one, number) for number in unique_numbers]
+        for future in futures:
+            num, normalized = future.result()
+            if normalized is not None:
+                github_by_number[num] = normalized
+    return github_by_number
+
+
 def build_discord_todo(
     snapshot: Mapping[str, Any],
     *,
@@ -297,6 +348,8 @@ def build_discord_todo(
     github_lookup: Callable[[str, int], Mapping[str, Any] | None] | None = None,
     lookup_limit: int = GITHUB_LOOKUP_LIMIT,
     guild_id: str | None = None,
+    cache_only: bool = False,
+    max_workers: int = GITHUB_LOOKUP_WORKERS,
 ) -> dict[str, Any]:
     """Build the Todo Kanban payload from a PR queue snapshot and optional GitHub metadata."""
     repo = str(snapshot.get("repository") or "").strip()
@@ -321,22 +374,25 @@ def build_discord_todo(
                 login_discord_map[key] = val
 
     github_by_number: dict[int, dict[str, Any]] = {}
-    if github_lookup is not None and raw_items:
+    eff_limit = max(0, int(lookup_limit))
+    if github_lookup is not None and raw_items and eff_limit > 0:
         ordered = sorted(
             raw_items,
             key=lambda row: str(row.get("latest_shared_at") or row.get("shared_at") or ""),
             reverse=True,
         )
-        for row in ordered[: max(0, int(lookup_limit))]:
-            number = int(row["pr_number"])
-            try:
-                raw = github_lookup(repo, number)
-            except Exception:
-                log.warning("GitHub lookup failed for %s#%s", repo, number)
-                raw = None
-            normalized = normalize_github_pull(raw)
-            if normalized is not None:
-                github_by_number[number] = normalized
+        is_cache_read = cache_only or bool(getattr(github_lookup, "is_cache_only", False))
+        # Cache-only reads are pure in-memory lookups, so checking all rows keeps
+        # cached metadata for PRs beyond lookup_limit without any network cost.
+        rows_to_lookup = ordered if is_cache_read else ordered[:eff_limit]
+        lookup_numbers = [int(row["pr_number"]) for row in rows_to_lookup]
+        github_by_number = _lookup_github_pulls(
+            repo,
+            lookup_numbers,
+            github_lookup,
+            max_workers=max_workers,
+            cache_only=cache_only,
+        )
 
     items: list[dict[str, Any]] = []
     stage_counts = _empty_stage_counts()
@@ -451,6 +507,8 @@ def load_discord_todo(
     github_lookup: Callable[[str, int], Mapping[str, Any] | None] | None = None,
     lookup_limit: int = GITHUB_LOOKUP_LIMIT,
     guild_id: str | None = None,
+    cache_only: bool = False,
+    max_workers: int = GITHUB_LOOKUP_WORKERS,
 ) -> dict[str, Any]:
     """Build the Todo payload from local SQLite ``pr_link_posters``, cards, links, and GitHub."""
     snapshot = build_pr_queue_snapshot(store, repository, limit=None, guild_id=guild_id)
@@ -460,6 +518,8 @@ def load_discord_todo(
         github_lookup=github_lookup,
         lookup_limit=lookup_limit,
         guild_id=guild_id,
+        cache_only=cache_only,
+        max_workers=max_workers,
     )
 
 
@@ -471,6 +531,8 @@ def load_discord_todo_from_worker(
     github_lookup: Callable[[str, int], Mapping[str, Any] | None] | None = None,
     lookup_limit: int = GITHUB_LOOKUP_LIMIT,
     guild_id: str | None = None,
+    cache_only: bool = False,
+    max_workers: int = GITHUB_LOOKUP_WORKERS,
 ) -> dict[str, Any]:
     """Build the Todo payload by reading the PR queue from the worker internal API."""
     snapshot = worker_client.fetch_pr_queue(repository)
@@ -480,6 +542,8 @@ def load_discord_todo_from_worker(
         github_lookup=github_lookup,
         lookup_limit=lookup_limit,
         guild_id=guild_id,
+        cache_only=cache_only,
+        max_workers=max_workers,
     )
 
 
@@ -489,7 +553,7 @@ def fetch_github_pull(
     token: str | None,
     *,
     opener: Callable[..., Any] | None = None,
-    timeout: float = 8.0,
+    timeout: float = GITHUB_FETCH_TIMEOUT_SECONDS,
 ) -> dict[str, Any] | None:
     """Read one public pull request. Returns None on any failure. Never follows redirects."""
     if not _REPO_RE.fullmatch(repository) or not isinstance(number, int) or number <= 0:
@@ -520,32 +584,100 @@ def fetch_github_pull(
     return normalize_github_pull(payload)
 
 
+class _CacheOnlyGitHubLookup:
+    """Two-argument cache-only view over a ``CachingGitHubLookup``."""
+
+    is_cache_only: bool = True
+
+    def __init__(self, parent: CachingGitHubLookup) -> None:
+        self._parent = parent
+
+    def __call__(self, repository: str, number: int) -> dict[str, Any] | None:
+        return self._parent(repository, number, cache_only=True)
+
+
+class CachingGitHubLookup:
+    """Thread-safe caching GitHub PR lookup supporting live and cache-only reads."""
+
+    def __init__(
+        self,
+        token: str | None = None,
+        *,
+        opener: Callable[..., Any] | None = None,
+        fetcher: Callable[[str, int], Mapping[str, Any] | None] | None = None,
+        ttl_seconds: float = GITHUB_CACHE_SECONDS,
+        miss_ttl_seconds: float = GITHUB_MISS_CACHE_SECONDS,
+        timeout: float = GITHUB_FETCH_TIMEOUT_SECONDS,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._token = token
+        self._opener = opener
+        self._fetcher = fetcher
+        self._ttl_seconds = ttl_seconds
+        self._miss_ttl_seconds = miss_ttl_seconds
+        self._timeout = timeout
+        self._clock = clock or time.monotonic
+        self._cache: dict[tuple[str, int], tuple[float, dict[str, Any] | None]] = {}
+        self._lock = threading.Lock()
+
+    def __call__(
+        self,
+        repository: str,
+        number: int,
+        *,
+        cache_only: bool = False,
+    ) -> dict[str, Any] | None:
+        key = (repository.lower(), int(number))
+        current = self._clock()
+        with self._lock:
+            hit = self._cache.get(key)
+            if hit is not None:
+                if cache_only:
+                    return hit[1]
+                age = current - hit[0]
+                limit = self._ttl_seconds if hit[1] is not None else self._miss_ttl_seconds
+                if age < limit:
+                    return hit[1]
+        if cache_only:
+            return None
+        if self._fetcher is not None:
+            value = normalize_github_pull(self._fetcher(repository, number))
+        else:
+            value = fetch_github_pull(
+                repository,
+                number,
+                self._token,
+                opener=self._opener,
+                timeout=self._timeout,
+            )
+        with self._lock:
+            self._cache[key] = (self._clock(), value)
+        return value
+
+    def get_cached(self, repository: str, number: int) -> dict[str, Any] | None:
+        return self(repository, number, cache_only=True)
+
+    def cache_only_view(self) -> Callable[[str, int], dict[str, Any] | None]:
+        return _CacheOnlyGitHubLookup(self)
+
+
 def caching_github_lookup(
     token: str | None,
     *,
     opener: Callable[..., Any] | None = None,
+    fetcher: Callable[[str, int], Mapping[str, Any] | None] | None = None,
     ttl_seconds: float = GITHUB_CACHE_SECONDS,
     miss_ttl_seconds: float = GITHUB_MISS_CACHE_SECONDS,
+    timeout: float = GITHUB_FETCH_TIMEOUT_SECONDS,
     clock: Callable[[], float] | None = None,
-) -> Callable[[str, int], dict[str, Any] | None]:
+) -> CachingGitHubLookup:
     """Lookup that remembers GitHub responses so a dashboard refresh does not refetch every PR."""
-    cache: dict[tuple[str, int], tuple[float, dict[str, Any] | None]] = {}
-    lock = threading.Lock()
-    now_fn = clock or time.monotonic
-
-    def lookup(repository: str, number: int) -> dict[str, Any] | None:
-        key = (repository.lower(), int(number))
-        current = now_fn()
-        with lock:
-            hit = cache.get(key)
-            if hit is not None:
-                age = current - hit[0]
-                limit = ttl_seconds if hit[1] is not None else miss_ttl_seconds
-                if age < limit:
-                    return hit[1]
-        value = fetch_github_pull(repository, number, token, opener=opener)
-        with lock:
-            cache[key] = (now_fn(), value)
-        return value
-
-    return lookup
+    return CachingGitHubLookup(
+        token,
+        opener=opener,
+        fetcher=fetcher,
+        ttl_seconds=ttl_seconds,
+        miss_ttl_seconds=miss_ttl_seconds,
+        timeout=timeout,
+        clock=clock,
+    )
