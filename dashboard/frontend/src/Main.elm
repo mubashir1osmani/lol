@@ -229,6 +229,21 @@ type alias TodoCardDraft =
     }
 
 
+type alias TodoOptimisticPatch =
+    { stage : Maybe String
+    , claimedBy : Maybe String
+    , maintainer : Maybe String
+    , notes : Maybe String
+    }
+
+
+type alias PendingTodoMutation =
+    { seq : Int
+    , number : Int
+    , patch : TodoOptimisticPatch
+    }
+
+
 type alias AddPrDraft =
     { prInput : String
     , stage : String
@@ -519,7 +534,11 @@ type alias Model =
     , todoAssigneeFilter : String
     , todoHideDone : Bool
     , claimName : String
-    , claimBusy : Maybe Int
+    , todoServerPayload : Maybe TodoPayload
+    , todoPendingMutations : List PendingTodoMutation
+    , todoRequestSeq : Int
+    , todoBaseSeq : Int
+    , todoCardBaseSeq : Dict Int Int
     , todoError : Maybe String
     , todoDraggingPr : Maybe Int
     , todoDragOverStage : Maybe String
@@ -573,7 +592,7 @@ type Msg
     | ClaimNameChanged String
     | ClaimPr Int
     | ReleasePr Int
-    | GotClaim (Result ApiError TodoPayload)
+    | GotClaim Int (Result ApiError TodoPayload)
     | MoveTodoStage Int String
     | DragStartPr Int
     | DragEndPr
@@ -588,7 +607,7 @@ type Msg
     | EditCardNotesChanged String
     | SaveTodoCard
     | HandoffTodoCard
-    | GotTodoCardUpdate (Result ApiError TodoPayload)
+    | GotTodoCardUpdate Int (Result ApiError TodoPayload)
     | OpenAddPrModal
     | CloseAddPrModal
     | AddPrInputChanged String
@@ -800,7 +819,11 @@ init flags =
             , todoAssigneeFilter = ""
             , todoHideDone = False
             , claimName = ""
-            , claimBusy = Nothing
+            , todoServerPayload = Nothing
+            , todoPendingMutations = []
+            , todoRequestSeq = 0
+            , todoBaseSeq = 0
+            , todoCardBaseSeq = Dict.empty
             , todoError = Nothing
             , todoDraggingPr = Nothing
             , todoDragOverStage = Nothing
@@ -945,6 +968,10 @@ update msg model =
                 | authState = Unauthenticated
                 , dashboard = Loading
                 , todo = TodoIdle
+                , todoServerPayload = Nothing
+                , todoPendingMutations = []
+                , todoBaseSeq = 0
+                , todoCardBaseSeq = Dict.empty
                 , todoEditingCard = Nothing
                 , todoAddOpen = False
                 , todoDraggingPr = Nothing
@@ -1166,10 +1193,30 @@ update msg model =
                             ( { model | tab = Contributors }, Cmd.none )
 
         GotTodo (Ok payload) ->
-            ( { model | authState = Authenticated, todo = TodoLoaded payload, claimBusy = Nothing }, Cmd.none )
+            let
+                displayed =
+                    applyPendingTodoMutations model.todoCardBaseSeq model.todoPendingMutations payload
+            in
+            ( { model
+                | authState = Authenticated
+                , todo = TodoLoaded displayed
+                , todoServerPayload = Just payload
+              }
+            , Cmd.none
+            )
 
         GotTodo (Err Unauthorized) ->
-            ( { model | authState = Unauthenticated, todo = TodoIdle, claimBusy = Nothing, loginSubmitting = False }, Cmd.none )
+            ( { model
+                | authState = Unauthenticated
+                , todo = TodoIdle
+                , todoServerPayload = Nothing
+                , todoPendingMutations = []
+                , todoBaseSeq = 0
+                , todoCardBaseSeq = Dict.empty
+                , loginSubmitting = False
+              }
+            , Cmd.none
+            )
 
         GotTodo (Err (WorkerRestarting retryAfter)) ->
             let
@@ -1184,16 +1231,15 @@ update msg model =
             ( { model
                 | authState = Authenticated
                 , todo = nextRestartingAfterResponse existing retryAfter TodoRestarting TodoFailed
-                , claimBusy = Nothing
               }
             , Cmd.none
             )
 
         GotTodo (Err (ServerMessage _ detail)) ->
-            ( { model | authState = Authenticated, todo = TodoFailed detail, claimBusy = Nothing }, Cmd.none )
+            ( { model | authState = Authenticated, todo = TodoFailed detail }, Cmd.none )
 
         GotTodo (Err (NetworkProblem detail)) ->
-            ( { model | authState = Authenticated, todo = TodoFailed detail, claimBusy = Nothing }, Cmd.none )
+            ( { model | authState = Authenticated, todo = TodoFailed detail }, Cmd.none )
 
         TodoFilterChanged val ->
             ( { model | todoFilter = val }, Cmd.none )
@@ -1216,25 +1262,41 @@ update msg model =
                 ( { model | todoError = Just "Enter your name before claiming a PR." }, Cmd.none )
 
             else
-                ( { model | claimBusy = Just number, todoError = Nothing }, postClaim number name )
+                let
+                    nextStage =
+                        case findTodoItem model.todo number of
+                            Just item ->
+                                if item.stage == "to_test" && item.status /= "merged" && item.status /= "closed" then
+                                    Just "testing"
+
+                                else
+                                    Nothing
+
+                            Nothing ->
+                                Nothing
+
+                    patch =
+                        { stage = nextStage
+                        , claimedBy = Just name
+                        , maintainer = Nothing
+                        , notes = Nothing
+                        }
+                in
+                startOptimisticTodoMutation model number patch (\reqSeq -> postClaim reqSeq number name)
 
         ReleasePr number ->
-            ( { model | claimBusy = Just number, todoError = Nothing }, postRelease number )
+            let
+                patch =
+                    { stage = Nothing
+                    , claimedBy = Just ""
+                    , maintainer = Nothing
+                    , notes = Nothing
+                    }
+            in
+            startOptimisticTodoMutation model number patch (\reqSeq -> postRelease reqSeq number)
 
-        GotClaim (Ok payload) ->
-            ( { model | todo = TodoLoaded payload, claimBusy = Nothing, todoError = Nothing }, Cmd.none )
-
-        GotClaim (Err Unauthorized) ->
-            ( { model | authState = Unauthenticated, todo = TodoIdle, claimBusy = Nothing }, Cmd.none )
-
-        GotClaim (Err (WorkerRestarting _)) ->
-            ( { model | claimBusy = Nothing, todoError = Just "Aria is redeploying, this usually takes about a minute. Please retry shortly." }, Cmd.none )
-
-        GotClaim (Err (ServerMessage _ detail)) ->
-            ( { model | claimBusy = Nothing, todoError = Just detail }, Cmd.none )
-
-        GotClaim (Err (NetworkProblem detail)) ->
-            ( { model | claimBusy = Nothing, todoError = Just detail }, Cmd.none )
+        GotClaim reqSeq result ->
+            handleTodoMutationResult reqSeq result model
 
         MoveTodoStage number targetStage ->
             moveCardStage model number targetStage
@@ -1309,24 +1371,31 @@ update msg model =
             case model.todoEditingCard of
                 Just draft ->
                     let
+                        trimmedClaimed =
+                            String.trim draft.claimedBy
+
                         remembered =
-                            let
-                                trimmed =
-                                    String.trim draft.claimedBy
-                            in
-                            if String.isEmpty trimmed then
+                            if String.isEmpty trimmedClaimed then
                                 model.claimName
 
                             else
-                                trimmed
+                                trimmedClaimed
+
+                        patch =
+                            { stage = Just draft.stage
+                            , claimedBy = Just trimmedClaimed
+                            , maintainer = Just (String.trim draft.maintainer)
+                            , notes = Just (String.trim draft.notes)
+                            }
                     in
-                    ( { model
-                        | claimBusy = Just draft.number
-                        , claimName = remembered
-                        , todoError = Nothing
-                      }
-                    , postUpdateTodoCard draft
-                    )
+                    startOptimisticTodoMutation
+                        { model
+                            | claimName = remembered
+                            , todoEditingCard = Nothing
+                        }
+                        draft.number
+                        patch
+                        (\reqSeq -> postUpdateTodoCard reqSeq draft)
 
                 Nothing ->
                     ( model, Cmd.none )
@@ -1337,39 +1406,38 @@ update msg model =
                     let
                         updatedDraft =
                             { draft | stage = "ready_for_maintainer" }
+
+                        trimmedClaimed =
+                            String.trim updatedDraft.claimedBy
+
+                        remembered =
+                            if String.isEmpty trimmedClaimed then
+                                model.claimName
+
+                            else
+                                trimmedClaimed
+
+                        patch =
+                            { stage = Just "ready_for_maintainer"
+                            , claimedBy = Just trimmedClaimed
+                            , maintainer = Just (String.trim updatedDraft.maintainer)
+                            , notes = Just (String.trim updatedDraft.notes)
+                            }
                     in
-                    ( { model
-                        | todoEditingCard = Just updatedDraft
-                        , claimBusy = Just draft.number
-                        , todoError = Nothing
-                      }
-                    , postUpdateTodoCard updatedDraft
-                    )
+                    startOptimisticTodoMutation
+                        { model
+                            | claimName = remembered
+                            , todoEditingCard = Nothing
+                        }
+                        updatedDraft.number
+                        patch
+                        (\reqSeq -> postUpdateTodoCard reqSeq updatedDraft)
 
                 Nothing ->
                     ( model, Cmd.none )
 
-        GotTodoCardUpdate (Ok payload) ->
-            ( { model
-                | todo = TodoLoaded payload
-                , claimBusy = Nothing
-                , todoEditingCard = Nothing
-                , todoError = Nothing
-              }
-            , Cmd.none
-            )
-
-        GotTodoCardUpdate (Err Unauthorized) ->
-            ( { model | authState = Unauthenticated, todo = TodoIdle, claimBusy = Nothing, todoEditingCard = Nothing }, Cmd.none )
-
-        GotTodoCardUpdate (Err (WorkerRestarting _)) ->
-            ( { model | claimBusy = Nothing, todoError = Just "Aria is redeploying, this usually takes about a minute. Please retry shortly." }, Cmd.none )
-
-        GotTodoCardUpdate (Err (ServerMessage _ detail)) ->
-            ( { model | claimBusy = Nothing, todoError = Just detail }, Cmd.none )
-
-        GotTodoCardUpdate (Err (NetworkProblem detail)) ->
-            ( { model | claimBusy = Nothing, todoError = Just detail }, Cmd.none )
+        GotTodoCardUpdate reqSeq result ->
+            handleTodoMutationResult reqSeq result model
 
         OpenAddPrModal ->
             ( { model
@@ -1441,9 +1509,13 @@ update msg model =
 
                     else
                         trimmed
+
+                displayed =
+                    applyPendingTodoMutations model.todoCardBaseSeq model.todoPendingMutations payload
             in
             ( { model
-                | todo = TodoLoaded payload
+                | todo = TodoLoaded displayed
+                , todoServerPayload = Just payload
                 , todoAddOpen = False
                 , todoAddBusy = False
                 , todoAddDraft = emptyAddPrDraft remembered
@@ -1454,7 +1526,18 @@ update msg model =
             )
 
         GotAddPr (Err Unauthorized) ->
-            ( { model | authState = Unauthenticated, todo = TodoIdle, todoAddOpen = False, todoAddBusy = False }, Cmd.none )
+            ( { model
+                | authState = Unauthenticated
+                , todo = TodoIdle
+                , todoServerPayload = Nothing
+                , todoPendingMutations = []
+                , todoBaseSeq = 0
+                , todoCardBaseSeq = Dict.empty
+                , todoAddOpen = False
+                , todoAddBusy = False
+              }
+            , Cmd.none
+            )
 
         GotAddPr (Err (WorkerRestarting _)) ->
             ( { model | todoAddBusy = False, todoError = Just "Aria is redeploying, this usually takes about a minute. Please retry shortly." }, Cmd.none )
@@ -2066,8 +2149,8 @@ fetchContributorPrs contributorKey offset append =
         }
 
 
-postClaim : Int -> String -> Cmd Msg
-postClaim number claimedBy =
+postClaim : Int -> Int -> String -> Cmd Msg
+postClaim reqSeq number claimedBy =
     Http.request
         { method = "POST"
         , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
@@ -2079,27 +2162,27 @@ postClaim number claimedBy =
                     , ( "claimed_by", Encode.string claimedBy )
                     ]
                 )
-        , expect = expectApiJson GotClaim todoDecoder
+        , expect = expectApiJson (GotClaim reqSeq) todoDecoder
         , timeout = Just 20000
         , tracker = Nothing
         }
 
 
-postRelease : Int -> Cmd Msg
-postRelease number =
+postRelease : Int -> Int -> Cmd Msg
+postRelease reqSeq number =
     Http.request
         { method = "POST"
         , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
         , url = "/api/todo/release"
         , body = Http.jsonBody (Encode.object [ ( "number", Encode.int number ) ])
-        , expect = expectApiJson GotClaim todoDecoder
+        , expect = expectApiJson (GotClaim reqSeq) todoDecoder
         , timeout = Just 20000
         , tracker = Nothing
         }
 
 
-postMoveTodoStage : Int -> String -> Maybe String -> Cmd Msg
-postMoveTodoStage number stage maybeClaimedBy =
+postMoveTodoStage : Int -> Int -> String -> Maybe String -> Cmd Msg
+postMoveTodoStage reqSeq number stage maybeClaimedBy =
     let
         fields =
             [ ( "number", Encode.int number )
@@ -2118,14 +2201,14 @@ postMoveTodoStage number stage maybeClaimedBy =
         , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
         , url = "/api/todo/card"
         , body = Http.jsonBody (Encode.object fields)
-        , expect = expectApiJson GotTodoCardUpdate todoDecoder
+        , expect = expectApiJson (GotTodoCardUpdate reqSeq) todoDecoder
         , timeout = Just 20000
         , tracker = Nothing
         }
 
 
-postUpdateTodoCard : TodoCardDraft -> Cmd Msg
-postUpdateTodoCard draft =
+postUpdateTodoCard : Int -> TodoCardDraft -> Cmd Msg
+postUpdateTodoCard reqSeq draft =
     Http.request
         { method = "POST"
         , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
@@ -2140,7 +2223,7 @@ postUpdateTodoCard draft =
                     , ( "notes", Encode.string draft.notes )
                     ]
                 )
-        , expect = expectApiJson GotTodoCardUpdate todoDecoder
+        , expect = expectApiJson (GotTodoCardUpdate reqSeq) todoDecoder
         , timeout = Just 20000
         , tracker = Nothing
         }
@@ -2985,6 +3068,313 @@ findTodoItem remote number =
             Nothing
 
 
+recomputeTodoPayload : TodoPayload -> List TodoItem -> TodoPayload
+recomputeTodoPayload payload items =
+    let
+        countStage key =
+            List.length (List.filter (\item -> item.stage == key) items)
+
+        stageCounts =
+            { toTest = countStage "to_test"
+            , testing = countStage "testing"
+            , readyForMaintainer = countStage "ready_for_maintainer"
+            , done = countStage "done"
+            }
+
+        unclaimedCount =
+            List.length (List.filter (\item -> String.isEmpty item.claimedBy) items)
+
+        addPerson person acc =
+            let
+                trimmed =
+                    String.trim person
+
+                lower =
+                    String.toLower trimmed
+            in
+            if String.isEmpty trimmed || Dict.member lower acc then
+                acc
+
+            else
+                Dict.insert lower trimmed acc
+
+        peopleDict =
+            List.foldl
+                (\item acc ->
+                    acc
+                        |> addPerson item.claimedBy
+                        |> addPerson item.maintainer
+                )
+                Dict.empty
+                items
+
+        knownPeople =
+            peopleDict
+                |> Dict.values
+                |> List.sortBy String.toLower
+    in
+    { payload
+        | items = items
+        , total = List.length items
+        , unclaimed = unclaimedCount
+        , stageCounts = stageCounts
+        , knownPeople = knownPeople
+    }
+
+
+applyTodoOptimisticPatch : Int -> TodoOptimisticPatch -> TodoPayload -> TodoPayload
+applyTodoOptimisticPatch number patch payload =
+    let
+        updateItem item =
+            if item.number /= number then
+                item
+
+            else
+                let
+                    nextClaimedBy =
+                        Maybe.withDefault item.claimedBy patch.claimedBy
+
+                    nextMaintainer =
+                        Maybe.withDefault item.maintainer patch.maintainer
+
+                    nextNotes =
+                        Maybe.withDefault item.notes patch.notes
+
+                    nextStage =
+                        if item.status == "merged" || item.status == "closed" then
+                            "done"
+
+                        else
+                            case patch.stage of
+                                Just st ->
+                                    if String.isEmpty st then
+                                        if String.isEmpty nextClaimedBy then
+                                            "to_test"
+
+                                        else
+                                            "testing"
+
+                                    else
+                                        st
+
+                                Nothing ->
+                                    item.stage
+                in
+                { item
+                    | stage = nextStage
+                    , claimedBy = nextClaimedBy
+                    , claimedAt =
+                        if String.isEmpty nextClaimedBy then
+                            ""
+
+                        else
+                            item.claimedAt
+                    , maintainer = nextMaintainer
+                    , notes = nextNotes
+                }
+    in
+    recomputeTodoPayload payload (List.map updateItem payload.items)
+
+
+applyPendingTodoMutations : Dict Int Int -> List PendingTodoMutation -> TodoPayload -> TodoPayload
+applyPendingTodoMutations cardBaseSeq pending basePayload =
+    List.foldl
+        (\mut acc ->
+            let
+                acceptedSeq =
+                    Dict.get mut.number cardBaseSeq |> Maybe.withDefault 0
+            in
+            if mut.seq > acceptedSeq then
+                applyTodoOptimisticPatch mut.number mut.patch acc
+
+            else
+                acc
+        )
+        basePayload
+        pending
+
+
+startOptimisticTodoMutation :
+    Model
+    -> Int
+    -> TodoOptimisticPatch
+    -> (Int -> Cmd Msg)
+    -> ( Model, Cmd Msg )
+startOptimisticTodoMutation model number patch makeCmd =
+    let
+        reqSeq =
+            model.todoRequestSeq + 1
+
+        mutation =
+            { seq = reqSeq
+            , number = number
+            , patch = patch
+            }
+
+        nextPending =
+            model.todoPendingMutations ++ [ mutation ]
+
+        basePayload =
+            case model.todoServerPayload of
+                Just serverPayload ->
+                    Just serverPayload
+
+                Nothing ->
+                    case model.todo of
+                        TodoLoaded loaded ->
+                            Just loaded
+
+                        _ ->
+                            Nothing
+
+        nextTodo =
+            case basePayload of
+                Just base ->
+                    TodoLoaded (applyPendingTodoMutations model.todoCardBaseSeq nextPending base)
+
+                Nothing ->
+                    model.todo
+    in
+    ( { model
+        | todoRequestSeq = reqSeq
+        , todoServerPayload = basePayload
+        , todoPendingMutations = nextPending
+        , todo = nextTodo
+        , todoError = Nothing
+      }
+    , makeCmd reqSeq
+    )
+
+
+handleTodoMutationResult : Int -> Result ApiError TodoPayload -> Model -> ( Model, Cmd Msg )
+handleTodoMutationResult reqSeq result model =
+    let
+        matchedMutation =
+            List.head (List.filter (\m -> m.seq == reqSeq) model.todoPendingMutations)
+
+        remainingPending =
+            List.filter (\m -> m.seq /= reqSeq) model.todoPendingMutations
+    in
+    case result of
+        Ok serverPayload ->
+            let
+                ( nextBase, nextBaseSeq, nextCardBaseSeq ) =
+                    if reqSeq >= model.todoBaseSeq then
+                        let
+                            updatedCardSeqs =
+                                case matchedMutation of
+                                    Just mut ->
+                                        Dict.insert mut.number reqSeq model.todoCardBaseSeq
+
+                                    Nothing ->
+                                        model.todoCardBaseSeq
+                        in
+                        ( serverPayload, reqSeq, updatedCardSeqs )
+
+                    else
+                        -- Older response arrived after a newer response was already accepted.
+                        -- Keep the newer board snapshot and only apply this card's confirmed
+                        -- patch if no newer mutation for the same card was already accepted.
+                        case ( model.todoServerPayload, matchedMutation ) of
+                            ( Just existingBase, Just mut ) ->
+                                let
+                                    cardAcceptedSeq =
+                                        Dict.get mut.number model.todoCardBaseSeq
+                                            |> Maybe.withDefault 0
+                                in
+                                if reqSeq > cardAcceptedSeq then
+                                    ( applyTodoOptimisticPatch mut.number mut.patch existingBase
+                                    , model.todoBaseSeq
+                                    , Dict.insert mut.number reqSeq model.todoCardBaseSeq
+                                    )
+
+                                else
+                                    ( existingBase, model.todoBaseSeq, model.todoCardBaseSeq )
+
+                            ( Just existingBase, Nothing ) ->
+                                ( existingBase, model.todoBaseSeq, model.todoCardBaseSeq )
+
+                            ( Nothing, _ ) ->
+                                ( serverPayload, reqSeq, model.todoCardBaseSeq )
+
+                displayedPayload =
+                    applyPendingTodoMutations nextCardBaseSeq remainingPending nextBase
+            in
+            ( { model
+                | todo = TodoLoaded displayedPayload
+                , todoServerPayload = Just nextBase
+                , todoBaseSeq = nextBaseSeq
+                , todoCardBaseSeq = nextCardBaseSeq
+                , todoPendingMutations = remainingPending
+                , todoError = Nothing
+              }
+            , Cmd.none
+            )
+
+        Err Unauthorized ->
+            ( { model
+                | authState = Unauthenticated
+                , todo = TodoIdle
+                , todoServerPayload = Nothing
+                , todoPendingMutations = []
+                , todoBaseSeq = 0
+                , todoCardBaseSeq = Dict.empty
+                , todoEditingCard = Nothing
+              }
+            , Cmd.none
+            )
+
+        Err err ->
+            let
+                isSuperseded =
+                    case matchedMutation of
+                        Just mut ->
+                            let
+                                cardAcceptedSeq =
+                                    Dict.get mut.number model.todoCardBaseSeq
+                                        |> Maybe.withDefault 0
+                            in
+                            reqSeq < cardAcceptedSeq
+
+                        Nothing ->
+                            False
+
+                errMsg =
+                    case err of
+                        WorkerRestarting _ ->
+                            "Aria is redeploying, this usually takes about a minute. Please retry shortly."
+
+                        ServerMessage _ detail ->
+                            detail
+
+                        NetworkProblem detail ->
+                            detail
+
+                        Unauthorized ->
+                            "Authentication required."
+
+                revertedTodo =
+                    case model.todoServerPayload of
+                        Just base ->
+                            TodoLoaded (applyPendingTodoMutations model.todoCardBaseSeq remainingPending base)
+
+                        Nothing ->
+                            model.todo
+            in
+            ( { model
+                | todo = revertedTodo
+                , todoPendingMutations = remainingPending
+                , todoError =
+                    if isSuperseded then
+                        model.todoError
+
+                    else
+                        Just errMsg
+              }
+            , Cmd.none
+            )
+
+
 moveCardStage : Model -> Int -> String -> ( Model, Cmd Msg )
 moveCardStage model number targetStage =
     case findTodoItem model.todo number of
@@ -3006,10 +3396,19 @@ moveCardStage model number targetStage =
 
                         else
                             Nothing
+
+                    patch =
+                        { stage = Just targetStage
+                        , claimedBy = autoClaim
+                        , maintainer = Nothing
+                        , notes = Nothing
+                        }
                 in
-                ( { model | claimBusy = Just number, todoError = Nothing }
-                , postMoveTodoStage number targetStage autoClaim
-                )
+                startOptimisticTodoMutation
+                    model
+                    number
+                    patch
+                    (\reqSeq -> postMoveTodoStage reqSeq number targetStage autoClaim)
 
 
 type alias KanbanColumnSpec =
@@ -3299,9 +3698,6 @@ viewKanbanColumn model items col =
 viewKanbanCard : Model -> TodoItem -> Html Msg
 viewKanbanCard model item =
     let
-        isBusy =
-            model.claimBusy == Just item.number
-
         isDragging =
             model.todoDraggingPr == Just item.number
 
@@ -3312,12 +3708,6 @@ viewKanbanCard model item =
             "kanban-card"
                 ++ (if isDragging then
                         " kanban-card-dragging"
-
-                    else
-                        ""
-                   )
-                ++ (if isBusy then
-                        " kanban-card-busy"
 
                     else
                         ""
@@ -3418,7 +3808,6 @@ viewKanbanCard model item =
                         button
                             [ class "btn btn-ghost btn-micro"
                             , type_ "button"
-                            , disabled isBusy
                             , title ("Move back to " ++ stageLabel prevKey)
                             , stopPropagationOn "click" (Decode.succeed ( MoveTodoStage item.number prevKey, True ))
                             ]
@@ -3438,18 +3827,10 @@ viewKanbanCard model item =
                         button
                             [ class "btn btn-ghost btn-micro kanban-btn-advance"
                             , type_ "button"
-                            , disabled isBusy
                             , title ("Move to " ++ stageLabel nextKey)
                             , stopPropagationOn "click" (Decode.succeed ( MoveTodoStage item.number nextKey, True ))
                             ]
-                            [ text
-                                (if isBusy then
-                                    "..."
-
-                                 else
-                                    nextLabel
-                                )
-                            ]
+                            [ text nextLabel ]
 
                     _ ->
                         text ""
@@ -3457,7 +3838,6 @@ viewKanbanCard model item =
             , button
                 [ class "btn btn-ghost btn-micro"
                 , type_ "button"
-                , disabled isBusy
                 , stopPropagationOn "click" (Decode.succeed ( OpenTodoCard item.number, True ))
                 ]
                 [ text "Edit" ]
@@ -3466,11 +3846,8 @@ viewKanbanCard model item =
 
 
 viewTodoCardDrawer : Model -> TodoCardDraft -> Maybe TodoItem -> Html Msg
-viewTodoCardDrawer model draft maybeItem =
+viewTodoCardDrawer _ draft maybeItem =
     let
-        isBusy =
-            model.claimBusy == Just draft.number
-
         lockedDone =
             case maybeItem of
                 Just item ->
@@ -3654,21 +4031,12 @@ viewTodoCardDrawer model draft maybeItem =
                     [ button
                         [ class "btn btn-primary"
                         , type_ "submit"
-                        , disabled isBusy
                         ]
-                        [ text
-                            (if isBusy then
-                                "Saving..."
-
-                             else
-                                "Save changes"
-                            )
-                        ]
+                        [ text "Save changes" ]
                     , if not lockedDone && draft.stage /= "ready_for_maintainer" then
                         button
                             [ class "btn btn-handoff"
                             , type_ "button"
-                            , disabled isBusy
                             , onClick HandoffTodoCard
                             ]
                             [ text "Mark Ready for Maintainer" ]
@@ -3678,7 +4046,6 @@ viewTodoCardDrawer model draft maybeItem =
                     , button
                         [ class "btn btn-ghost"
                         , type_ "button"
-                        , disabled isBusy
                         , onClick CloseTodoCard
                         ]
                         [ text "Cancel" ]
