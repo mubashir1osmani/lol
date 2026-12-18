@@ -49,6 +49,8 @@ from dashboard.server.insights import (
     unavailable_insights,
 )
 from dashboard.server.todo import (
+    CachingGitHubLookup,
+    build_discord_todo,
     caching_github_lookup,
     github_token_from_env,
     load_discord_todo,
@@ -137,10 +139,32 @@ def create_app(
         store_cache[path] = opened
         return opened
 
-    def _github_lookup() -> Callable[[str, int], Mapping[str, Any] | None] | None:
-        if github_pr_lookup is not None:
-            return github_pr_lookup
-        return caching_github_lookup(github_token_from_env(_current_env()))
+    github_lookups: dict[str | None, CachingGitHubLookup] = {}
+    custom_github_lookup = (
+        CachingGitHubLookup(fetcher=github_pr_lookup)
+        if github_pr_lookup is not None
+        else None
+    )
+
+    def _base_github_lookup() -> CachingGitHubLookup:
+        if custom_github_lookup is not None:
+            return custom_github_lookup
+        token = github_token_from_env(_current_env())
+        cached = github_lookups.get(token)
+        if cached is None:
+            cached = caching_github_lookup(token)
+            github_lookups[token] = cached
+        return cached
+
+    def _github_lookup(*, cache_only: bool = False) -> Callable[[str, int], Mapping[str, Any] | None]:
+        base = _base_github_lookup()
+        return base.cache_only_view() if cache_only else base
+
+    def _warm_github_pr(repo: str, number: int) -> None:
+        try:
+            _base_github_lookup()(repo, number, cache_only=False)
+        except Exception:
+            log.warning("GitHub lookup failed for %s#%s", repo, number)
 
     def _todo_now() -> Any:
         if clock is not None:
@@ -174,7 +198,22 @@ def create_app(
             is_api=True,
         )
 
-    def _load_todo() -> dict[str, Any]:
+    def _build_todo_from_snapshot(
+        snapshot: Mapping[str, Any],
+        *,
+        cache_only: bool = True,
+    ) -> dict[str, Any]:
+        env_map = _current_env()
+        gid = guild_id_from_env(env_map)
+        return build_discord_todo(
+            snapshot,
+            now=_todo_now(),
+            github_lookup=_github_lookup(cache_only=cache_only),
+            guild_id=gid,
+            cache_only=cache_only,
+        )
+
+    def _load_todo(*, cache_only: bool = False) -> dict[str, Any]:
         env_map = _current_env()
         repo = repository_from_env(env_map)
         gid = guild_id_from_env(env_map)
@@ -187,8 +226,9 @@ def create_app(
                     worker,
                     repo,
                     now=_todo_now(),
-                    github_lookup=_github_lookup(),
+                    github_lookup=_github_lookup(cache_only=cache_only),
                     guild_id=gid,
+                    cache_only=cache_only,
                 )
             except WorkerRestartingError:
                 raise
@@ -205,8 +245,9 @@ def create_app(
             store,
             repo,
             now=_todo_now(),
-            github_lookup=_github_lookup(),
+            github_lookup=_github_lookup(cache_only=cache_only),
             guild_id=gid,
+            cache_only=cache_only,
         )
 
     def _load_insights(days: int) -> dict[str, Any]:
@@ -793,8 +834,17 @@ def create_app(
             )
         if worker is not None:
             try:
-                await asyncio.to_thread(worker.claim_pr, repo, number, claimed_by, claimed_at)
-                payload = await asyncio.to_thread(_load_todo)
+                if hasattr(worker, "claim_pr_and_queue"):
+                    _claim, snapshot = await asyncio.to_thread(
+                        worker.claim_pr_and_queue, repo, number, claimed_by, claimed_at
+                    )
+                else:
+                    await asyncio.to_thread(worker.claim_pr, repo, number, claimed_by, claimed_at)
+                    snapshot = None
+                if snapshot is not None:
+                    payload = await asyncio.to_thread(_build_todo_from_snapshot, snapshot, cache_only=True)
+                else:
+                    payload = await asyncio.to_thread(_load_todo, cache_only=True)
             except ValueError as err:
                 return _add_security_headers(
                     JSONResponse({"detail": str(err)}, status_code=400),
@@ -822,7 +872,7 @@ def create_app(
             )
         try:
             await asyncio.to_thread(store.claim_pr, repo, number, claimed_by, claimed_at)
-            payload = await asyncio.to_thread(_load_todo)
+            payload = await asyncio.to_thread(_load_todo, cache_only=True)
         except ValueError as err:
             return _add_security_headers(
                 JSONResponse({"detail": str(err)}, status_code=400),
@@ -853,8 +903,17 @@ def create_app(
             )
         if worker is not None:
             try:
-                await asyncio.to_thread(worker.release_pr_claim, repo, number)
-                payload = await asyncio.to_thread(_load_todo)
+                if hasattr(worker, "release_pr_claim_and_queue"):
+                    _released, snapshot = await asyncio.to_thread(
+                        worker.release_pr_claim_and_queue, repo, number
+                    )
+                else:
+                    await asyncio.to_thread(worker.release_pr_claim, repo, number)
+                    snapshot = None
+                if snapshot is not None:
+                    payload = await asyncio.to_thread(_build_todo_from_snapshot, snapshot, cache_only=True)
+                else:
+                    payload = await asyncio.to_thread(_load_todo, cache_only=True)
             except ValueError as err:
                 return _add_security_headers(
                     JSONResponse({"detail": str(err)}, status_code=400),
@@ -881,7 +940,7 @@ def create_app(
                 is_api=True,
             )
         await asyncio.to_thread(store.release_pr_claim, repo, number)
-        payload = await asyncio.to_thread(_load_todo)
+        payload = await asyncio.to_thread(_load_todo, cache_only=True)
         return _add_security_headers(JSONResponse(payload), is_api=True)
 
     @app.post("/api/todo/card")
@@ -941,14 +1000,27 @@ def create_app(
             )
         if worker is not None:
             try:
-                await asyncio.to_thread(
-                    worker.update_todo_card,
-                    repo,
-                    number,
-                    updated_at=updated_at,
-                    **card_kwargs,
-                )
-                payload = await asyncio.to_thread(_load_todo)
+                if hasattr(worker, "update_todo_card_and_queue"):
+                    _card, snapshot = await asyncio.to_thread(
+                        worker.update_todo_card_and_queue,
+                        repo,
+                        number,
+                        updated_at=updated_at,
+                        **card_kwargs,
+                    )
+                else:
+                    await asyncio.to_thread(
+                        worker.update_todo_card,
+                        repo,
+                        number,
+                        updated_at=updated_at,
+                        **card_kwargs,
+                    )
+                    snapshot = None
+                if snapshot is not None:
+                    payload = await asyncio.to_thread(_build_todo_from_snapshot, snapshot, cache_only=True)
+                else:
+                    payload = await asyncio.to_thread(_load_todo, cache_only=True)
             except ValueError as err:
                 return _add_security_headers(
                     JSONResponse({"detail": str(err)}, status_code=400),
@@ -987,7 +1059,7 @@ def create_app(
                 updated_at=updated_at,
                 **card_kwargs,
             )
-            payload = await asyncio.to_thread(_load_todo)
+            payload = await asyncio.to_thread(_load_todo, cache_only=True)
         except ValueError as err:
             return _add_security_headers(
                 JSONResponse({"detail": str(err)}, status_code=400),
@@ -1043,14 +1115,28 @@ def create_app(
             )
         if worker is not None:
             try:
-                await asyncio.to_thread(
-                    worker.add_todo_card,
-                    repo,
-                    number,
-                    updated_at=updated_at,
-                    **card_kwargs,
-                )
-                payload = await asyncio.to_thread(_load_todo)
+                if hasattr(worker, "add_todo_card_and_queue"):
+                    _card, snapshot = await asyncio.to_thread(
+                        worker.add_todo_card_and_queue,
+                        repo,
+                        number,
+                        updated_at=updated_at,
+                        **card_kwargs,
+                    )
+                else:
+                    await asyncio.to_thread(
+                        worker.add_todo_card,
+                        repo,
+                        number,
+                        updated_at=updated_at,
+                        **card_kwargs,
+                    )
+                    snapshot = None
+                await asyncio.to_thread(_warm_github_pr, repo, number)
+                if snapshot is not None:
+                    payload = await asyncio.to_thread(_build_todo_from_snapshot, snapshot, cache_only=True)
+                else:
+                    payload = await asyncio.to_thread(_load_todo, cache_only=True)
             except ValueError as err:
                 return _add_security_headers(
                     JSONResponse({"detail": str(err)}, status_code=400),
@@ -1090,7 +1176,8 @@ def create_app(
                 updated_at=updated_at,
                 **card_kwargs,
             )
-            payload = await asyncio.to_thread(_load_todo)
+            await asyncio.to_thread(_warm_github_pr, repo, number)
+            payload = await asyncio.to_thread(_load_todo, cache_only=True)
         except ValueError as err:
             return _add_security_headers(
                 JSONResponse({"detail": str(err)}, status_code=400),

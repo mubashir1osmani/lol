@@ -1620,6 +1620,254 @@ class TodoKanbanBoardTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.upsert_pr_todo_card(repo, 59403, maintainer="@everyone")
 
+    def test_build_discord_todo_parallelizes_github_lookups_and_matches_serial_output(self) -> None:
+        import threading
+        import time
+
+        from dashboard.server.todo import build_discord_todo
+
+        repo = "BerriAI/litellm"
+        snapshot = {
+            "repository": repo,
+            "items": [
+                {
+                    "pr_number": 60000 + i,
+                    "poster_discord_id": f"2000000000000000{i:02d}",
+                    "shared_at": f"2026-12-{(i % 20) + 1:02d}T10:00:00Z",
+                    "latest_shared_at": f"2026-12-{(i % 20) + 1:02d}T10:00:00Z",
+                    "claimed_by": "Mubashir" if i % 3 == 0 else "",
+                    "maintainer": "Ishaan" if i % 4 == 0 else "",
+                    "stage": "testing" if i % 3 == 0 else "to_test",
+                }
+                for i in range(12)
+            ],
+            "login_discord_map": {},
+        }
+        now = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
+
+        lock = threading.Lock()
+        active = 0
+        peak_concurrency = 0
+        barrier = threading.Barrier(4, timeout=2.0)
+
+        def concurrent_lookup(_repo: str, number: int) -> dict[str, object] | None:
+            nonlocal active, peak_concurrency
+            with lock:
+                active += 1
+                peak_concurrency = max(peak_concurrency, active)
+            try:
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError:
+                    time.sleep(0.01)
+                if number == 60005:
+                    raise RuntimeError("transient github failure")
+                return {
+                    "title": f"PR #{number} title",
+                    "state": "open",
+                    "merged": False,
+                    "draft": False,
+                    "created_at": "2026-12-01T00:00:00Z",
+                    "login": f"dev{number}",
+                    "avatar_url": "",
+                }
+            finally:
+                with lock:
+                    active -= 1
+
+        def serial_lookup(_repo: str, number: int) -> dict[str, object] | None:
+            if number == 60005:
+                raise RuntimeError("transient github failure")
+            return {
+                "title": f"PR #{number} title",
+                "state": "open",
+                "merged": False,
+                "draft": False,
+                "created_at": "2026-12-01T00:00:00Z",
+                "login": f"dev{number}",
+                "avatar_url": "",
+            }
+
+        parallel_payload = build_discord_todo(
+            snapshot,
+            now=now,
+            github_lookup=concurrent_lookup,
+            max_workers=8,
+        )
+        serial_payload = build_discord_todo(
+            snapshot,
+            now=now,
+            github_lookup=serial_lookup,
+            max_workers=1,
+        )
+
+        self.assertGreaterEqual(peak_concurrency, 4)
+        self.assertEqual(parallel_payload, serial_payload)
+
+    def test_caching_github_lookup_cache_only_never_fetches_and_uses_tight_timeout(self) -> None:
+        from dashboard.server.todo import (
+            GITHUB_FETCH_TIMEOUT_SECONDS,
+            build_discord_todo,
+            caching_github_lookup,
+        )
+
+        now = [100.0]
+        calls: list[tuple[str, float]] = []
+
+        class _GHResponse:
+            status = 200
+
+            def __init__(self, payload: object) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> _GHResponse:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        def fake_opener(req, timeout=8.0):
+            calls.append((req.full_url, timeout))
+            pr_num = int(req.full_url.rsplit("/", 1)[-1])
+            return _GHResponse({
+                "title": f"Cached PR #{pr_num}",
+                "state": "open",
+                "merged": False,
+                "draft": False,
+                "created_at": "2026-12-10T00:00:00Z",
+                "user": {"login": f"author{pr_num}", "avatar_url": ""},
+            })
+
+        lookup = caching_github_lookup(
+            "gh-token",
+            opener=fake_opener,
+            ttl_seconds=60.0,
+            clock=lambda: now[0],
+        )
+
+        # Cache-only miss must NOT make any HTTP call or poison the miss cache.
+        self.assertIsNone(lookup("BerriAI/litellm", 61001, cache_only=True))
+        self.assertEqual(calls, [])
+
+        # Live lookup fetches once with the tighter 4s timeout.
+        fetched = lookup("BerriAI/litellm", 61001)
+        assert fetched is not None
+        self.assertEqual(fetched["title"], "Cached PR #61001")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], GITHUB_FETCH_TIMEOUT_SECONDS)
+        self.assertEqual(GITHUB_FETCH_TIMEOUT_SECONDS, 4.0)
+
+        # Even after TTL expiry, cache_only=True returns stale cached metadata without network calls.
+        now[0] += 120.0
+        stale = lookup("BerriAI/litellm", 61001, cache_only=True)
+        assert stale is not None
+        self.assertEqual(stale["title"], "Cached PR #61001")
+        self.assertEqual(len(calls), 1)
+
+        # build_discord_todo with cache_only=True reads cached #61001 and skips uncached #61002.
+        snapshot = {
+            "repository": "BerriAI/litellm",
+            "items": [
+                {"pr_number": 61001, "shared_at": "2026-12-11T00:00:00Z"},
+                {"pr_number": 61002, "shared_at": "2026-12-12T00:00:00Z"},
+            ],
+            "login_discord_map": {},
+        }
+        payload = build_discord_todo(
+            snapshot,
+            now=datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc),
+            github_lookup=lookup.cache_only_view(),
+            cache_only=True,
+        )
+        self.assertEqual(len(calls), 1)
+        by_num = {item["pr_number"]: item for item in payload["items"]}
+        self.assertEqual(by_num[61001]["title"], "Cached PR #61001")
+        self.assertEqual(by_num[61002]["title"], "PR #61002")
+
+    def test_internal_api_and_worker_client_include_queue_backwards_compatibility(self) -> None:
+        from urllib.parse import urlsplit
+
+        from aria.core.internal_api import dispatch_internal_request
+
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        repo = "BerriAI/litellm"
+        token = "worker-compat-token-123"
+        store.record_pr_link_poster(
+            repo, 62001, "200000000000000001", "900000000000000001", "2026-12-10T10:00:00Z"
+        )
+
+        # Without include_queue=1, worker omits "queue" (legacy response shape).
+        status, body_without = dispatch_internal_request(
+            store,
+            repo,
+            token,
+            method="PUT",
+            target="/internal/todo/cards/62001",
+            authorization=f"Bearer {token}",
+            body=json.dumps({"repo": repo, "stage": "testing"}).encode("utf-8"),
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("card", body_without)
+        self.assertNotIn("queue", body_without)
+
+        # With include_queue=1, worker returns updated queue in the same response.
+        status2, body_with = dispatch_internal_request(
+            store,
+            repo,
+            token,
+            method="PUT",
+            target="/internal/todo/cards/62001?include_queue=1",
+            authorization=f"Bearer {token}",
+            body=json.dumps({"repo": repo, "stage": "ready_for_maintainer"}).encode("utf-8"),
+        )
+        self.assertEqual(status2, 200)
+        self.assertEqual(body_with["card"]["stage"], "ready_for_maintainer")
+        self.assertIn("queue", body_with)
+        self.assertEqual(body_with["queue"]["items"][0]["stage"], "ready_for_maintainer")
+
+        # WorkerApiClient handles an older worker that omits "queue" cleanly.
+        class _LegacyResp:
+            status = 200
+
+            def __init__(self, payload: object) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self, _limit: int = -1) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> _LegacyResp:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        def legacy_opener(req, timeout=8.0):
+            parts = urlsplit(req.full_url)
+            # Strip include_queue to simulate an older worker deployment.
+            status_code, payload = dispatch_internal_request(
+                store,
+                repo,
+                token,
+                method=req.get_method(),
+                target=parts.path + (f"?repo={repo}" if req.get_method() == "DELETE" else ""),
+                authorization=req.get_header("Authorization"),
+                body=req.data or b"",
+            )
+            self.assertEqual(status_code, 200)
+            return _LegacyResp(payload)
+
+        legacy_client = WorkerApiClient(
+            WorkerApiSettings("http://lol-worker:10000", token),
+            opener=legacy_opener,
+        )
+        card, queue = legacy_client.update_todo_card_and_queue(repo, 62001, stage="done")
+        self.assertEqual(card["stage"], "done")
+        self.assertIsNone(queue)
+
 
 if __name__ == "__main__":
     unittest.main()

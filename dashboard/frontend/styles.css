@@ -1917,10 +1917,6 @@ a:focus-visible {
   border-color: var(--accent-primary);
 }
 
-.kanban-card-busy {
-  opacity: 0.65;
-}
-
 .kanban-card-top {
   display: flex;
   align-items: center;

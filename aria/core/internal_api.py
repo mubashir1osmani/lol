@@ -314,6 +314,13 @@ def _single_query_param(query: Mapping[str, list[str]], name: str) -> str | None
     return values[0]
 
 
+def _truthy_query_flag(query: Mapping[str, list[str]], name: str) -> bool:
+    raw = _single_query_param(query, name)
+    if raw is None:
+        return False
+    return raw.strip().lower() in {"1", "true", "yes"}
+
+
 def _better_match(current: Mapping[str, Any] | None, candidate: Mapping[str, Any]) -> Mapping[str, Any]:
     if current is None:
         return candidate
@@ -2305,7 +2312,15 @@ def dispatch_internal_request(
                 default_source="manual",
                 default_stage_if_missing="to_test",
             )
-            return 200, {"card": card}
+            result: dict[str, Any] = {"card": card}
+            if _truthy_query_flag(query, "include_queue"):
+                result["queue"] = build_pr_queue_snapshot(
+                    store,
+                    repo,
+                    limit=MAX_QUEUE_ITEMS,
+                    guild_id=default_guild_id,
+                )
+            return 200, result
 
         if path.startswith("/internal/todo/cards/"):
             segment = path[len("/internal/todo/cards/") :]
@@ -2330,7 +2345,15 @@ def dispatch_internal_request(
                 payload,
                 now_fn=now_fn,
             )
-            return 200, {"card": card}
+            result = {"card": card}
+            if _truthy_query_flag(query, "include_queue"):
+                result["queue"] = build_pr_queue_snapshot(
+                    store,
+                    repo,
+                    limit=MAX_QUEUE_ITEMS,
+                    guild_id=default_guild_id,
+                )
+            return 200, result
 
         if path == "/internal/claims":
             if verb == "GET":
@@ -2381,7 +2404,7 @@ def dispatch_internal_request(
                 claimed_by = normalize_claim_name(payload.get("claimed_by"))
                 claimed_at = _parse_claimed_at(payload.get("claimed_at"), now_fn=now_fn)
                 store.claim_pr(repo, number, claimed_by, claimed_at)
-                return 200, {
+                result = {
                     "claim": {
                         "repository": repo.lower(),
                         "number": number,
@@ -2389,16 +2412,32 @@ def dispatch_internal_request(
                         "claimed_at": claimed_at,
                     }
                 }
+                if _truthy_query_flag(query, "include_queue"):
+                    result["queue"] = build_pr_queue_snapshot(
+                        store,
+                        repo,
+                        limit=MAX_QUEUE_ITEMS,
+                        guild_id=default_guild_id,
+                    )
+                return 200, result
             repo = _validate_repository(
                 _single_query_param(query, "repo"),
                 default=default_repository,
             )
             released = store.release_pr_claim(repo, number)
-            return 200, {
+            result = {
                 "repository": repo.lower(),
                 "number": number,
                 "released": bool(released),
             }
+            if _truthy_query_flag(query, "include_queue"):
+                result["queue"] = build_pr_queue_snapshot(
+                    store,
+                    repo,
+                    limit=MAX_QUEUE_ITEMS,
+                    guild_id=default_guild_id,
+                )
+            return 200, result
     except ValueError as err:
         return 400, {"error": str(err)}
 
