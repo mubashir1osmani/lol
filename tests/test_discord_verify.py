@@ -1,0 +1,709 @@
+"""Offline stdlib-only unit tests for Discord OAuth2 member verification."""
+
+from __future__ import annotations
+
+import io
+import json
+import unittest
+from datetime import datetime, timezone
+from unittest import mock
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
+
+from aria.core.api import TransientAPIError
+from aria.core.config import get_config
+from aria.core.gateway import commands_for_guild
+from aria.core.interactions import handle_interaction
+from aria.core.internal_api import dispatch_internal_request
+from aria.core.store import Store
+from aria.integrations.discord_verify import (
+    assign_verified_role,
+    build_verify_panel_message,
+    format_grandfather_summary,
+    grandfather_verified_role,
+    is_server_admin,
+    verify_slash_commands,
+)
+from dashboard.server.discord_oauth import (
+    STATE_TTL_SECONDS,
+    DiscordOAuthClient,
+    DiscordOAuthError,
+    build_discord_authorize_url,
+    create_oauth_state,
+    load_discord_verify_settings,
+    validate_discord_user_for_verification,
+    verify_oauth_state,
+)
+from dashboard.server.verified_members import (
+    csv_safe_cell,
+    load_verified_members_from_store,
+    load_verified_members_from_worker,
+    parse_verified_members_query,
+    render_verified_members_csv,
+)
+from dashboard.server.worker_client import WorkerApiClient, WorkerApiSettings
+
+_INTERNAL_TOKEN = "internal-secret-token-98765"
+_REPO = "BerriAI/litellm"
+
+
+def _base_bot_env(**extra: str) -> dict[str, str]:
+    env = {
+        "DISCORD_BOT_TOKEN": "bot-secret-token-value",
+        "OSS_CONTRIBUTIONS_CHANNEL_ID": "111111111111111111",
+        "ANNOUNCEMENTS_CHANNEL_ID": "222222222222222222",
+    }
+    env.update(extra)
+    return env
+
+
+def _base_verify_env(**extra: str) -> dict[str, str]:
+    env = {
+        "DISCORD_CLIENT_ID": "123456789012345678",
+        "DISCORD_CLIENT_SECRET": "discord-client-secret-xyz",
+        "DISCORD_OAUTH_REDIRECT_URI": "https://aria-dashboard.onrender.com/auth/discord/callback",
+        "DISCORD_GUILD_ID": "999888777666555444",
+        "DISCORD_VERIFIED_ROLE_ID": "444555666777888999",
+        "DISCORD_BOT_TOKEN": "discord-bot-token-secret",
+        "DISCORD_VERIFY_STATE_SECRET": "verify-hmac-state-secret-123",
+    }
+    env.update(extra)
+    return env
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload: object = b"", *, status: int = 200) -> None:
+        self.status = status
+        if isinstance(payload, bytes):
+            self._raw = payload
+        else:
+            self._raw = json.dumps(payload).encode("utf-8")
+
+    def read(self, limit: int = -1) -> bytes:
+        return self._raw if limit < 0 else self._raw[:limit]
+
+    def __enter__(self) -> _FakeHTTPResponse:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+
+class VerifiedMembersStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.close)
+
+    def test_schema_has_no_oauth_token_columns(self) -> None:
+        cols = {
+            row[1]
+            for row in self.store._conn.execute("PRAGMA table_info(verified_members)").fetchall()
+        }
+        self.assertEqual(
+            cols,
+            {
+                "discord_user_id",
+                "discord_username",
+                "discord_global_name",
+                "email",
+                "email_verified",
+                "guild_id",
+                "role_assigned_at",
+                "verified_at",
+                "updated_at",
+            },
+        )
+        self.assertNotIn("access_token", cols)
+        self.assertNotIn("refresh_token", cols)
+
+    def test_upsert_dedupe_and_role_assigned_preservation(self) -> None:
+        first = self.store.upsert_verified_member(
+            "100000000000000001",
+            discord_username="alice",
+            discord_global_name="Alice A",
+            email="alice@gmail.com",
+            email_verified=True,
+            guild_id="999888777666555444",
+            verified_at="2026-12-01T10:00:00+00:00",
+            updated_at="2026-12-01T10:00:00+00:00",
+        )
+        self.assertEqual(first["discord_user_id"], "100000000000000001")
+        self.assertTrue(first["email_verified"])
+        self.assertIsNone(first["role_assigned_at"])
+
+        assigned = self.store.mark_verified_member_role_assigned(
+            "100000000000000001",
+            "2026-12-01T10:00:05+00:00",
+        )
+        assert assigned is not None
+        self.assertEqual(assigned["role_assigned_at"], "2026-12-01T10:00:05+00:00")
+
+        # Re-verifying updates profile/email but keeps original verified_at and existing role_assigned_at
+        updated = self.store.upsert_verified_member(
+            "100000000000000001",
+            discord_username="alice_new",
+            discord_global_name="Alice Updated",
+            email="alice.new@gmail.com",
+            email_verified=True,
+            guild_id="999888777666555444",
+            verified_at="2026-12-10T12:00:00+00:00",
+            updated_at="2026-12-10T12:00:00+00:00",
+        )
+        self.assertEqual(self.store.count_verified_members(), 1)
+        self.assertEqual(updated["discord_username"], "alice_new")
+        self.assertEqual(updated["email"], "alice.new@gmail.com")
+        self.assertEqual(updated["verified_at"], "2026-12-01T10:00:00+00:00")
+        self.assertEqual(updated["role_assigned_at"], "2026-12-01T10:00:05+00:00")
+        self.assertEqual(updated["updated_at"], "2026-12-10T12:00:00+00:00")
+
+    def test_search_and_github_identity_joins_without_duplicates(self) -> None:
+        # User 1: linked via github_links
+        self.store.link_account("100000000000000001", "alice-gh", 42, "2026-11-01T00:00:00+00:00")
+        self.store.upsert_verified_member(
+            "100000000000000001",
+            discord_username="alice",
+            discord_global_name="Alice",
+            email="alice@gmail.com",
+            email_verified=True,
+            guild_id="999888777666555444",
+            role_assigned_at="2026-12-01T01:00:00+00:00",
+            verified_at="2026-12-01T01:00:00+00:00",
+        )
+
+        # User 2: matched via multiple github_discord_matches rows -> must NOT duplicate
+        self.store.save_confirmed_match(
+            "bob-low",
+            "100000000000000002",
+            method="heuristic",
+            confidence=0.65,
+            matched_at="2026-11-02T00:00:00+00:00",
+        )
+        self.store.save_confirmed_match(
+            "bob-best",
+            "100000000000000002",
+            method="heuristic",
+            confidence=0.92,
+            matched_at="2026-11-03T00:00:00+00:00",
+        )
+        self.store.upsert_verified_member(
+            "100000000000000002",
+            discord_username="bobby",
+            discord_global_name="Bob Builder",
+            email="bob@example.org",
+            email_verified=False,
+            guild_id="999888777666555444",
+            verified_at="2026-12-02T01:00:00+00:00",
+        )
+
+        # User 3: matched via contributors table
+        self.store.upsert_contributor_identity(
+            discord_user_id="100000000000000003",
+            discord_username="carol",
+            github_login="carol-dev",
+            mapping_source="manual",
+            confidence=1.0,
+            seen_at="2026-11-04T00:00:00+00:00",
+        )
+        self.store.upsert_verified_member(
+            "100000000000000003",
+            discord_username="carol",
+            discord_global_name="Carol C",
+            email="carol@proton.me",
+            email_verified=True,
+            guild_id="999888777666555444",
+            role_assigned_at="2026-12-03T01:00:00+00:00",
+            verified_at="2026-12-03T01:00:00+00:00",
+        )
+
+        all_rows = self.store.list_verified_members()
+        self.assertEqual(len(all_rows), 3)
+        by_id = {row["discord_user_id"]: row for row in all_rows}
+        self.assertEqual(by_id["100000000000000001"]["github_login"], "alice-gh")
+        self.assertEqual(by_id["100000000000000002"]["github_login"], "bob-best")
+        self.assertEqual(by_id["100000000000000003"]["github_login"], "carol-dev")
+
+        # Search by GitHub handle, email, and username
+        self.assertEqual(len(self.store.list_verified_members(query="alice-gh")), 1)
+        self.assertEqual(len(self.store.list_verified_members(query="proton.me")), 1)
+        self.assertEqual(len(self.store.list_verified_members(query="Bob Builder")), 1)
+        self.assertEqual(self.store.count_verified_members(query="bob-best"), 1)
+
+        summary = self.store.verified_members_summary()
+        self.assertEqual(
+            summary,
+            {"total": 3, "email_verified": 2, "role_assigned": 2, "github_linked": 3},
+        )
+
+    def test_validation_rejects_bad_ids_and_emails(self) -> None:
+        with self.assertRaises(ValueError):
+            self.store.upsert_verified_member("not-a-snowflake", email="a@b.com")
+        with self.assertRaises(ValueError):
+            self.store.upsert_verified_member("100000000000000001", email="not-an-email")
+
+
+class DiscordOAuthHelpersTests(unittest.TestCase):
+    def test_settings_fail_closed_when_incomplete(self) -> None:
+        self.assertIsNone(load_discord_verify_settings({}))
+        for missing_key in (
+            "DISCORD_CLIENT_ID",
+            "DISCORD_CLIENT_SECRET",
+            "DISCORD_OAUTH_REDIRECT_URI",
+            "DISCORD_GUILD_ID",
+            "DISCORD_VERIFIED_ROLE_ID",
+            "DISCORD_BOT_TOKEN",
+            "DISCORD_VERIFY_STATE_SECRET",
+        ):
+            env = _base_verify_env()
+            env.pop(missing_key)
+            with self.subTest(missing=missing_key):
+                self.assertIsNone(load_discord_verify_settings(env))
+
+    def test_settings_fallbacks_and_worker_mode(self) -> None:
+        env = _base_verify_env()
+        env.pop("DISCORD_VERIFY_STATE_SECRET")
+        env["DASHBOARD_SESSION_SECRET"] = "fallback-session-secret"
+        settings = load_discord_verify_settings(env)
+        assert settings is not None
+        self.assertEqual(settings.state_secret, "fallback-session-secret")
+        self.assertTrue(settings.require_verified_email)
+        self.assertNotIn("discord-client-secret-xyz", repr(settings))
+        self.assertNotIn("discord-bot-token-secret", repr(settings))
+
+        # Fallback to DASHBOARD_PASSWORD and worker-delegated bot token
+        env2 = _base_verify_env(REQUIRE_VERIFIED_EMAIL="false")
+        env2.pop("DISCORD_VERIFY_STATE_SECRET")
+        env2.pop("DISCORD_BOT_TOKEN")
+        env2["DASHBOARD_PASSWORD"] = "dash-pass-fallback"
+        self.assertIsNone(load_discord_verify_settings(env2, has_worker=False))
+        settings2 = load_discord_verify_settings(env2, has_worker=True)
+        assert settings2 is not None
+        self.assertEqual(settings2.state_secret, "dash-pass-fallback")
+        self.assertFalse(settings2.require_verified_email)
+
+    def test_oauth_state_roundtrip_and_rejections(self) -> None:
+        secret = "state-secret-key"
+        now = 1_760_000_000.0
+        state = create_oauth_state(secret, now=now, ttl_seconds=STATE_TTL_SECONDS)
+        self.assertTrue(verify_oauth_state(state, state, secret, now=now + 30))
+        self.assertFalse(verify_oauth_state(state, "different-cookie", secret, now=now + 30))
+        self.assertFalse(verify_oauth_state(state, state, "wrong-secret", now=now + 30))
+        self.assertFalse(verify_oauth_state(state, state, secret, now=now + STATE_TTL_SECONDS + 1))
+        self.assertFalse(verify_oauth_state(state[:-1] + ("0" if state[-1] != "0" else "1"), state, secret, now=now + 10))
+        self.assertFalse(verify_oauth_state("", state, secret, now=now + 10))
+        self.assertFalse(verify_oauth_state(state, None, secret, now=now + 10))
+
+    def test_authorize_url_uses_identify_email_and_consent(self) -> None:
+        settings = load_discord_verify_settings(_base_verify_env())
+        assert settings is not None
+        url = build_discord_authorize_url(settings, "v1.123.abc.sig")
+        parts = urlsplit(url)
+        self.assertEqual(parts.scheme, "https")
+        self.assertEqual(parts.netloc, "discord.com")
+        self.assertEqual(parts.path, "/oauth2/authorize")
+        qs = parse_qs(parts.query)
+        self.assertEqual(qs["client_id"], [settings.client_id])
+        self.assertEqual(qs["redirect_uri"], [settings.redirect_uri])
+        self.assertEqual(qs["response_type"], ["code"])
+        self.assertEqual(qs["scope"], ["identify email"])
+        self.assertEqual(qs["state"], ["v1.123.abc.sig"])
+        self.assertEqual(qs["prompt"], ["consent"])
+
+    def test_discord_oauth_client_exchange_fetch_and_role_assignment(self) -> None:
+        settings = load_discord_verify_settings(_base_verify_env())
+        assert settings is not None
+        calls: list[tuple[str, str]] = []
+
+        def opener(req, timeout=10.0):
+            calls.append((req.get_method(), req.full_url))
+            if req.full_url.endswith("/oauth2/token"):
+                return _FakeHTTPResponse({
+                    "access_token": "ephemeral-access-tok",
+                    "refresh_token": "should-be-discarded",
+                    "token_type": "Bearer",
+                })
+            if req.full_url.endswith("/users/@me"):
+                self.assertEqual(req.get_header("Authorization"), "Bearer ephemeral-access-tok")
+                return _FakeHTTPResponse({
+                    "id": "100000000000000099",
+                    "username": "newmember",
+                    "global_name": "New Member",
+                    "email": "personal@gmail.com",
+                    "verified": True,
+                })
+            if "/roles/" in req.full_url:
+                self.assertEqual(req.get_header("Authorization"), f"Bot {settings.bot_token}")
+                return _FakeHTTPResponse(b"", status=204)
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        client = DiscordOAuthClient(opener=opener)
+        tok = client.exchange_code(settings, "oauth-code-12345")
+        self.assertEqual(tok, "ephemeral-access-tok")
+        user = client.fetch_user(tok)
+        self.assertEqual(user["email"], "personal@gmail.com")
+        self.assertTrue(user["verified"])
+        role_res = client.assign_role(
+            settings.guild_id, user["id"], settings.verified_role_id, settings.bot_token
+        )
+        self.assertEqual(role_res["status"], "assigned")
+        self.assertEqual(len(calls), 3)
+
+    def test_discord_oauth_client_role_404_and_403_and_network_errors(self) -> None:
+        settings = load_discord_verify_settings(_base_verify_env())
+        assert settings is not None
+
+        def opener_404(req, timeout=10.0):
+            raise HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b'{"code":10007}'))
+
+        res_404 = DiscordOAuthClient(opener=opener_404).assign_role(
+            settings.guild_id, "100000000000000099", settings.verified_role_id, settings.bot_token
+        )
+        self.assertEqual(res_404["status"], "not_in_guild")
+        self.assertEqual(res_404["http_status"], 404)
+
+        def opener_403(req, timeout=10.0):
+            raise HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b'{"code":50013}'))
+
+        res_403 = DiscordOAuthClient(opener=opener_403).assign_role(
+            settings.guild_id, "100000000000000099", settings.verified_role_id, settings.bot_token
+        )
+        self.assertEqual(res_403["status"], "error")
+        self.assertEqual(res_403["http_status"], 403)
+
+        def opener_net(req, timeout=10.0):
+            raise URLError("connection refused")
+
+        with self.assertRaises(DiscordOAuthError):
+            DiscordOAuthClient(opener=opener_net).exchange_code(settings, "oauth-code-12345")
+
+    def test_user_validation_email_rules(self) -> None:
+        ok, err = validate_discord_user_for_verification(
+            {"id": "100000000000000001", "username": "u", "global_name": "U", "email": "u@gmail.com", "verified": True}
+        )
+        self.assertIsNone(err)
+        assert ok is not None
+        self.assertEqual(ok["email"], "u@gmail.com")
+
+        _, err_missing = validate_discord_user_for_verification(
+            {"id": "100000000000000001", "username": "u", "email": "", "verified": False}
+        )
+        self.assertEqual(err_missing, "missing_email")
+
+        _, err_unverified = validate_discord_user_for_verification(
+            {"id": "100000000000000001", "username": "u", "email": "u@gmail.com", "verified": False},
+            require_verified_email=True,
+        )
+        self.assertEqual(err_unverified, "unverified_email")
+
+        ok_unverified, err_allowed = validate_discord_user_for_verification(
+            {"id": "100000000000000001", "username": "u", "email": "u@gmail.com", "verified": False},
+            require_verified_email=False,
+        )
+        self.assertIsNone(err_allowed)
+        assert ok_unverified is not None
+
+
+class InternalApiAndCsvTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.close)
+        self.now = lambda: datetime(2026, 12, 21, 15, 0, tzinfo=timezone.utc)
+        self.config = get_config(_base_bot_env(
+            DISCORD_GUILD_ID="999888777666555444",
+            DISCORD_VERIFIED_ROLE_ID="444555666777888999",
+            DISCORD_OAUTH_REDIRECT_URI="https://aria-dashboard.onrender.com/auth/discord/callback",
+        ))
+
+    def _call(
+        self,
+        method: str,
+        target: str,
+        *,
+        body: bytes = b"",
+        auth: str | None = f"Bearer {_INTERNAL_TOKEN}",
+    ) -> tuple[int, dict]:
+        return dispatch_internal_request(
+            self.store,
+            _REPO,
+            _INTERNAL_TOKEN,
+            method=method,
+            target=target,
+            authorization=auth,
+            body=body,
+            now=self.now,
+            config=self.config,
+            default_guild_id=self.config.discord_guild_id or "",
+        )
+
+    def test_internal_api_auth_upsert_list_and_token_rejection(self) -> None:
+        status, _ = self._call("GET", "/internal/verified-members", auth=None)
+        self.assertEqual(status, 401)
+
+        # Reject OAuth tokens in body
+        bad_body = json.dumps({
+            "discord_user_id": "100000000000000001",
+            "email": "a@gmail.com",
+            "access_token": "leak",
+        }).encode("utf-8")
+        status, payload = self._call("PUT", "/internal/verified-members", body=bad_body)
+        self.assertEqual(status, 400)
+        self.assertIn("OAuth tokens", payload["error"])
+
+        # Upsert with worker-side role assignment
+        good_body = json.dumps({
+            "discord_user_id": "100000000000000001",
+            "discord_username": "alice",
+            "discord_global_name": "Alice",
+            "email": "alice@gmail.com",
+            "email_verified": True,
+            "assign_role": True,
+        }).encode("utf-8")
+        with mock.patch(
+            "aria.integrations.discord_verify.assign_verified_role",
+            return_value={"status": "assigned", "http_status": 204, "detail": ""},
+        ) as assign_mock:
+            status, payload = self._call("PUT", "/internal/verified-members", body=good_body)
+        self.assertEqual(status, 200)
+        assign_mock.assert_called_once()
+        self.assertEqual(payload["role_assignment"]["status"], "assigned")
+        self.assertEqual(payload["member"]["role_assigned_at"], "2026-12-21T15:00:00+00:00")
+
+        # List and get single
+        status, listed = self._call("GET", "/internal/verified-members?q=alice")
+        self.assertEqual(status, 200)
+        self.assertEqual(listed["total"], 1)
+        self.assertEqual(listed["members"][0]["email"], "alice@gmail.com")
+
+        status, single = self._call("GET", "/internal/verified-members/100000000000000001")
+        self.assertEqual(status, 200)
+        self.assertEqual(single["member"]["discord_username"], "alice")
+
+    def test_worker_client_roundtrip_and_csv_formula_escaping(self) -> None:
+        self.store.upsert_verified_member(
+            "100000000000000010",
+            discord_username="=CMD('calc')",
+            discord_global_name="+Evil\nName",
+            email="user@example.com",
+            email_verified=True,
+            guild_id="999888777666555444",
+            verified_at="2026-12-21T10:00:00+00:00",
+        )
+        self.store.upsert_verified_member(
+            "100000000000000011",
+            discord_username="-dash",
+            discord_global_name="@mention_formula",
+            email="safe@gmail.com",
+            email_verified=True,
+            guild_id="999888777666555444",
+            verified_at="2026-12-21T11:00:00+00:00",
+        )
+
+        def fake_opener(req, timeout=8.0):
+            target = req.full_url.removeprefix("http://worker:10000")
+            status, payload = self._call(
+                req.get_method(),
+                target,
+                body=req.data or b"",
+                auth=req.get_header("Authorization"),
+            )
+            return _FakeHTTPResponse(payload, status=status)
+
+        client = WorkerApiClient(
+            WorkerApiSettings(base_url="http://worker:10000", token=_INTERNAL_TOKEN),
+            opener=fake_opener,
+        )
+        loaded = load_verified_members_from_worker(client, q="", limit=100, offset=0)
+        self.assertTrue(loaded["available"])
+        self.assertEqual(loaded["total"], 2)
+
+        csv_text = render_verified_members_csv(loaded["members"])
+        self.assertIn("'=CMD('calc')", csv_text)
+        self.assertIn("'+EvilName", csv_text)
+        self.assertIn("'-dash", csv_text)
+        self.assertIn("'@mention_formula", csv_text)
+        self.assertEqual(csv_safe_cell("+Evil\nName"), "'+Evil Name")
+        self.assertEqual(csv_safe_cell("=1+1"), "'=1+1")
+        self.assertEqual(csv_safe_cell("+SUM(A1:A2)"), "'+SUM(A1:A2)")
+        self.assertEqual(csv_safe_cell("-10"), "'-10")
+        self.assertEqual(csv_safe_cell("@cmd"), "'@cmd")
+        self.assertEqual(csv_safe_cell("normal@gmail.com"), "normal@gmail.com")
+
+        # Local store loader & query parser
+        parsed = parse_verified_members_query(q="safe", limit="50", offset="0")
+        local_loaded = load_verified_members_from_store(self.store, **parsed)
+        self.assertEqual(local_loaded["filtered_total"], 1)
+
+
+class DiscordBotVerifyCommandsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.close)
+
+    def test_config_derives_verify_url_and_hides_commands_when_unset(self) -> None:
+        unconfigured = get_config(_base_bot_env(DISCORD_GUILD_ID="999888777666555444"))
+        self.assertIsNone(unconfigured.discord_verified_role_id)
+        self.assertIsNone(unconfigured.discord_verify_url)
+        self.assertEqual(verify_slash_commands(unconfigured), [])
+        self.assertNotIn("post-verify-panel", [c["name"] for c in commands_for_guild(unconfigured)])
+        self.assertNotIn("grandfather-verified-role", [c["name"] for c in commands_for_guild(unconfigured)])
+
+        derived = get_config(_base_bot_env(
+            DISCORD_GUILD_ID="999888777666555444",
+            DISCORD_VERIFIED_ROLE_ID="444555666777888999",
+            DISCORD_OAUTH_REDIRECT_URI="https://aria-dashboard.onrender.com/auth/discord/callback",
+        ))
+        self.assertEqual(derived.discord_verify_url, "https://aria-dashboard.onrender.com/auth/discord/verify")
+        names = [c["name"] for c in commands_for_guild(derived)]
+        self.assertIn("post-verify-panel", names)
+        self.assertIn("grandfather-verified-role", names)
+
+    def test_verify_panel_message_and_admin_slash_command(self) -> None:
+        panel = build_verify_panel_message("https://aria-dashboard.onrender.com/auth/discord/verify")
+        self.assertEqual(panel["allowed_mentions"], {"parse": []})
+        self.assertIn("email", panel["embeds"][0]["description"].lower())
+        button = panel["components"][0]["components"][0]
+        self.assertEqual(button["type"], 2)
+        self.assertEqual(button["style"], 5)
+        self.assertEqual(button["label"], "Verify to join")
+        self.assertEqual(button["url"], "https://aria-dashboard.onrender.com/auth/discord/verify")
+
+        cfg = get_config(_base_bot_env(
+            DISCORD_GUILD_ID="999888777666555444",
+            DISCORD_VERIFIED_ROLE_ID="444555666777888999",
+            DISCORD_VERIFY_URL="https://aria-dashboard.onrender.com/auth/discord/verify",
+        ))
+
+        # Non-admin (including message-only mod 1<<13) is rejected
+        for perms in ("0", str(1 << 13)):
+            self.assertFalse(is_server_admin({"member": {"permissions": perms}}))
+            denied = handle_interaction(
+                cfg,
+                self.store,
+                {
+                    "type": 2,
+                    "guild_id": "999888777666555444",
+                    "channel_id": "555666777888999000",
+                    "member": {"user": {"id": "100000000000000001"}, "permissions": perms},
+                    "data": {"name": "post-verify-panel"},
+                },
+            )
+            self.assertIn("only server admins", denied["data"]["content"])
+
+        # Admin succeeds and posts panel to current channel
+        with mock.patch(
+            "aria.integrations.discord_verify.post_message",
+            return_value={"id": "777", "channel_id": "555666777888999000"},
+        ) as post_mock:
+            ok = handle_interaction(
+                cfg,
+                self.store,
+                {
+                    "type": 2,
+                    "guild_id": "999888777666555444",
+                    "channel_id": "555666777888999000",
+                    "member": {"user": {"id": "100000000000000001"}, "permissions": str(1 << 3)},
+                    "data": {"name": "post-verify-panel"},
+                },
+            )
+        post_mock.assert_called_once()
+        self.assertEqual(post_mock.call_args.args[0], "555666777888999000")
+        self.assertIn("posted the verification panel", ok["data"]["content"])
+
+    def test_grandfather_dry_run_and_apply_with_pacing_and_retries(self) -> None:
+        cfg = get_config(_base_bot_env(
+            DISCORD_GUILD_ID="999888777666555444",
+            DISCORD_VERIFIED_ROLE_ID="444555666777888999",
+        ))
+        members = [
+            {"user": {"id": "100000000000000001", "bot": True}, "roles": []},
+            {"user": {"id": "100000000000000002", "bot": False}, "roles": ["444555666777888999"]},
+            {"user": {"id": "100000000000000003", "bot": False}, "roles": []},
+            {"user": {"id": "100000000000000004", "bot": False}, "roles": []},
+            {"user": {"id": "100000000000000005", "bot": False}, "roles": []},
+        ]
+        add_calls: list[str] = []
+        sleeps: list[float] = []
+
+        # Dry run touches zero roles
+        dry_res = grandfather_verified_role(
+            cfg,
+            dry_run=True,
+            fetch_members_fn=lambda g, t: members,
+            add_role_fn=lambda g, u, r, t: add_calls.append(u),
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(add_calls, [])
+        self.assertEqual(dry_res["scanned"], 5)
+        self.assertEqual(dry_res["bots_skipped"], 1)
+        self.assertEqual(dry_res["already_verified"], 1)
+        self.assertEqual(dry_res["eligible"], 3)
+        self.assertEqual(dry_res["granted"], 0)
+        summary_dry = format_grandfather_summary(dry_res)
+        self.assertIn("dry run", summary_dry.lower())
+        self.assertIn("No roles were modified", summary_dry)
+
+        # Apply mode with transient retry on user 4 and 404 on user 5
+        attempts_for_4 = {"n": 0}
+
+        def fake_add(g: str, u: str, r: str, t: str) -> None:
+            add_calls.append(u)
+            if u == "100000000000000004" and attempts_for_4["n"] == 0:
+                attempts_for_4["n"] += 1
+                raise TransientAPIError("rate limited", retry_after=0.5)
+            if u == "100000000000000005":
+                err = RuntimeError("discord.com returned HTTP 404")
+                raise err
+
+        live_res = grandfather_verified_role(
+            cfg,
+            dry_run=False,
+            fetch_members_fn=lambda g, t: members,
+            add_role_fn=fake_add,
+            sleep_fn=sleeps.append,
+            pace_seconds=0.25,
+        )
+        self.assertEqual(live_res["granted"], 2)
+        self.assertEqual(live_res["not_found"], 1)
+        self.assertEqual(live_res["failed"], 0)
+        self.assertIn(0.25, sleeps)
+        self.assertIn(0.5, sleeps)
+        summary_live = format_grandfather_summary(live_res)
+        self.assertIn("Granted Verified role: 2/3", summary_live)
+
+    def test_assign_verified_role_classifies_404_and_403(self) -> None:
+        res_ok = assign_verified_role(
+            "999888777666555444",
+            "100000000000000001",
+            "444555666777888999",
+            "bot-token",
+            add_role_fn=lambda g, u, r, t: None,
+        )
+        self.assertEqual(res_ok["status"], "assigned")
+
+        def raise_404(g, u, r, t):
+            raise RuntimeError("discord.com returned HTTP 404")
+
+        res_404 = assign_verified_role(
+            "999888777666555444",
+            "100000000000000001",
+            "444555666777888999",
+            "bot-token",
+            add_role_fn=raise_404,
+        )
+        self.assertEqual(res_404["status"], "not_in_guild")
+
+        def raise_403(g, u, r, t):
+            raise RuntimeError("discord.com returned HTTP 403")
+
+        res_403 = assign_verified_role(
+            "999888777666555444",
+            "100000000000000001",
+            "444555666777888999",
+            "bot-token",
+            add_role_fn=raise_403,
+        )
+        self.assertEqual(res_403["status"], "error")
+        self.assertEqual(res_403["http_status"], 403)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2278,6 +2278,115 @@ def dispatch_internal_request(
                 "csv": csv_text,
             }
 
+        if path == "/internal/verified-members":
+            if verb == "GET":
+                q_val = (_single_query_param(query, "q") or "").strip()[:120]
+                limit = _parse_limit(
+                    _single_query_param(query, "limit"),
+                    default=500,
+                    maximum=10000,
+                )
+                raw_offset = (_single_query_param(query, "offset") or "0").strip()
+                try:
+                    offset = max(0, int(raw_offset))
+                except ValueError as err:
+                    raise ValueError("offset must be a non-negative integer") from err
+                summary = store.verified_members_summary()
+                filtered_total = (
+                    store.count_verified_members(query=q_val) if q_val else summary["total"]
+                )
+                members = store.list_verified_members(
+                    query=q_val,
+                    limit=limit,
+                    offset=offset,
+                )
+                return 200, {
+                    "total": summary["total"],
+                    "filtered_total": filtered_total,
+                    "summary": summary,
+                    "limit": limit,
+                    "offset": offset,
+                    "has_more": (offset + len(members)) < filtered_total,
+                    "members": members,
+                }
+            if verb in {"PUT", "POST"}:
+                payload = _parse_json_object(body)
+                if "access_token" in payload or "refresh_token" in payload:
+                    raise ValueError("OAuth tokens must never be sent or persisted")
+                now_moment = now_fn()
+                if now_moment.tzinfo is None:
+                    now_moment = now_moment.replace(tzinfo=timezone.utc)
+                now_iso = now_moment.astimezone(timezone.utc).isoformat()
+                guild_id = str(
+                    payload.get("guild_id")
+                    or (config.discord_guild_id if config is not None else "")
+                    or default_guild_id
+                    or ""
+                ).strip()
+                raw_role_assigned_at = payload.get("role_assigned_at")
+                role_assigned_at = (
+                    str(raw_role_assigned_at).strip()
+                    if isinstance(raw_role_assigned_at, str) and raw_role_assigned_at.strip()
+                    else None
+                )
+                member = store.upsert_verified_member(
+                    str(payload.get("discord_user_id") or "").strip(),
+                    discord_username=str(payload.get("discord_username") or ""),
+                    discord_global_name=str(payload.get("discord_global_name") or ""),
+                    email=str(payload.get("email") or ""),
+                    email_verified=bool(payload.get("email_verified")),
+                    guild_id=guild_id,
+                    role_assigned_at=role_assigned_at,
+                    verified_at=str(payload.get("verified_at") or "").strip() or now_iso,
+                    updated_at=str(payload.get("updated_at") or "").strip() or now_iso,
+                )
+                result_payload: dict[str, Any] = {"member": member}
+                if payload.get("assign_role") is True:
+                    from aria.integrations.discord_verify import assign_verified_role
+
+                    role_id = str(
+                        payload.get("role_id")
+                        or (config.discord_verified_role_id if config is not None else "")
+                        or ""
+                    ).strip()
+                    bot_token = config.discord_token if config is not None else ""
+                    if not bot_token or not is_discord_id(guild_id) or not is_discord_id(role_id):
+                        result_payload["role_assignment"] = {
+                            "status": "error",
+                            "http_status": 503,
+                            "detail": "Worker Discord role assignment is not configured.",
+                        }
+                    else:
+                        role_res = assign_verified_role(
+                            guild_id,
+                            member["discord_user_id"],
+                            role_id,
+                            bot_token,
+                        )
+                        if role_res.get("status") == "assigned":
+                            updated = store.mark_verified_member_role_assigned(
+                                member["discord_user_id"],
+                                now_iso,
+                            )
+                            if updated is not None:
+                                result_payload["member"] = updated
+                        result_payload["role_assignment"] = role_res
+                return 200, result_payload
+            return 405, {"error": "method not allowed"}
+
+        if path.startswith("/internal/verified-members/"):
+            segment = path[len("/internal/verified-members/") :]
+            if not segment or "/" in segment:
+                return 404, {"error": "not found"}
+            if verb != "GET":
+                return 405, {"error": "method not allowed"}
+            if not is_discord_id(segment):
+                raise ValueError("Invalid Discord user ID")
+            member = store.get_verified_member(segment)
+            if member is None:
+                return 404, {"error": "verified member not found"}
+            return 200, {"member": member}
+
         if path == "/internal/pr-queue":
             if verb != "GET":
                 return 405, {"error": "method not allowed"}

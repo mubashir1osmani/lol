@@ -36,6 +36,11 @@ from aria.core.interactions import (
     handle_interaction,
     role_slash_commands,
 )
+from aria.integrations.discord_verify import (
+    GRANDFATHER_SLASH_COMMANDS,
+    VERIFY_PANEL_SLASH_COMMANDS,
+    verify_slash_commands,
+)
 from aria.engagement.contributors import process_discord_message_for_identity
 from aria.engagement.links_backfill import record_pr_links_from_message
 from aria.engagement.matcher import record_recent_poster
@@ -808,6 +813,7 @@ def commands_for_guild(config: Config) -> list[dict]:
         commands.extend(PR_LINK_SLASH_COMMANDS)
     if config.pr_board_enabled and config.discord_guild_id:
         commands.extend(PR_BOARD_SLASH_COMMANDS)
+    commands.extend(verify_slash_commands(config))
     return commands
 
 
@@ -1141,6 +1147,7 @@ _DEFERRED_COMMAND_EPHEMERAL = {
     "link-pr": False,
     "aria-feedback": True,
     "lesson": True,
+    "grandfather-verified-role": True,
 }
 
 
@@ -1352,6 +1359,29 @@ def _bind_command_tree(discord, client, config: Config, store: Store | None):
 
         restricted_board = app.default_permissions(manage_messages=True)(pr_board)
         add(spec, restricted_board)
+    if config.discord_verify_panel_enabled:
+        spec = VERIFY_PANEL_SLASH_COMMANDS[0]
+
+        async def post_verify_panel_cmd(interaction):
+            await _dispatch_command(discord, interaction, config, store, client=client)
+
+        restricted_panel = app.default_permissions(administrator=True)(post_verify_panel_cmd)
+        add(spec, restricted_panel)
+    if config.discord_grandfather_enabled:
+        spec = GRANDFATHER_SLASH_COMMANDS[0]
+
+        async def grandfather_verified_role_cmd(interaction, dry_run: bool = True):
+            await _dispatch_command(discord, interaction, config, store, client=client)
+
+        describe = getattr(app, "describe", None)
+        if callable(describe):
+            described_gf = describe(
+                dry_run="Preview counts without assigning roles (defaults to true)",
+            )(grandfather_verified_role_cmd)
+        else:
+            described_gf = grandfather_verified_role_cmd
+        restricted_gf = app.default_permissions(administrator=True)(described_gf)
+        add(spec, restricted_gf)
     return tree
 
 
