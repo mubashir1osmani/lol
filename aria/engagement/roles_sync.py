@@ -88,14 +88,18 @@ from aria.core.tracing import (
     make_run_session_id,
 )
 from aria.engagement.coauthors import (
+    DEFAULT_BASE_BRANCH,
+    MAX_COAUTHORS_PER_PR,
     _graphql_errors_rate_limited,
     _is_rate_limit_error,
+    _parse_graphql_pr_node,
     _rate_limit_backoff_delay,
     _valid_login as _valid_coauthor_login,
+    extract_base_ref,
     fetch_pr_coauthors,
     is_automation_email,
+    is_excluded_base_branch,
     login_from_noreply_email,
-    parse_co_authored_by,
 )
 from aria.engagement.weekly import (
     EXCLUDED_AUTHOR_ASSOCIATIONS,
@@ -393,6 +397,7 @@ def _ingest_community_pull(
     org_members: frozenset[str],
     pull_fetcher=None,
     files_fetcher=None,
+    default_branch: str | None = DEFAULT_BASE_BRANCH,
 ) -> tuple[dict[str, Any] | None, bool]:
     """Fetch and store one merged PR if authored or co-authored by an external human contributor.
 
@@ -406,6 +411,8 @@ def _ingest_community_pull(
     pull = get_pr(config.github_repository, number, token)
     user = pull.get("user") if isinstance(pull.get("user"), dict) else {}
     if not pull.get("merged"):
+        return None, True
+    if is_excluded_base_branch(extract_base_ref(pull), default_branch=default_branch):
         return None, True
     raw_login = user.get("login")
     raw_user_id = user.get("id")
@@ -435,6 +442,7 @@ def _ingest_community_pull(
                 token,
                 pull=pull,
                 list_pr_commits=False,
+                default_branch=default_branch,
             )
         except Exception as error:
             logging.info("Could not load co-authors for PR #%s: %s", number, error)
@@ -1974,7 +1982,7 @@ _BACKFILL_SEARCH_QUERY = (
     "issueCount "
     "pageInfo { hasNextPage endCursor } "
     "nodes { ... on PullRequest { "
-    "number title mergedAt authorAssociation "
+    "number title mergedAt authorAssociation baseRefName "
     "author { __typename login ... on User { databaseId } } "
     "labels(first: 20) { nodes { name } } "
     "body "
@@ -1995,53 +2003,21 @@ def _extract_graphql_pr_coauthors(
     config: Config,
     org: str,
     org_members: frozenset[str],
+    default_branch: str | None = DEFAULT_BASE_BRANCH,
+    max_coauthors: int | None = MAX_COAUTHORS_PER_PR,
 ) -> list[dict[str, Any]]:
     """Extract unique, eligible human co-authors from a GraphQL PR search node without extra API calls."""
-    trailers: list[tuple[str, str]] = []
-    seen_emails: set[str] = set()
-    email_users: dict[str, dict[str, Any]] = {}
-
-    def _collect_text(text: object) -> None:
-        if not isinstance(text, str) or not text or "co-authored-by:" not in text.lower():
-            return
-        for name, email in parse_co_authored_by(text):
-            key = email.casefold()
-            if key in seen_emails:
-                continue
-            seen_emails.add(key)
-            trailers.append((name, email))
-
-    def _collect_actor(actor: object) -> None:
-        if not isinstance(actor, dict):
-            return
-        email = actor.get("email") if isinstance(actor.get("email"), str) else ""
-        user = actor.get("user") if isinstance(actor.get("user"), dict) else {}
-        login = _valid_coauthor_login(user.get("login") if isinstance(user.get("login"), str) else "")
-        if not email or not login:
-            return
-        raw_id = user.get("databaseId")
-        uid = raw_id if isinstance(raw_id, int) and raw_id > 0 else 0
-        email_users[email.casefold()] = {"login": login, "user_id": uid, "type": "User"}
-
-    _collect_text(node.get("body"))
-    merge_commit = node.get("mergeCommit")
-    if isinstance(merge_commit, dict):
-        _collect_text(merge_commit.get("message"))
-        authors_conn = merge_commit.get("authors")
-        if isinstance(authors_conn, dict) and isinstance(authors_conn.get("nodes"), list):
-            for actor in authors_conn["nodes"]:
-                _collect_actor(actor)
-    commits_conn = node.get("commits")
-    if isinstance(commits_conn, dict) and isinstance(commits_conn.get("nodes"), list):
-        for entry in commits_conn["nodes"]:
-            commit = entry.get("commit") if isinstance(entry, dict) else None
-            if not isinstance(commit, dict):
-                continue
-            _collect_text(commit.get("message"))
-            _collect_actor(commit.get("author"))
-
+    parsed = _parse_graphql_pr_node(
+        node,
+        default_branch=default_branch,
+        max_coauthors=max_coauthors,
+    )
+    if parsed.get("skip_coauthors"):
+        return []
+    trailers = list(parsed.get("trailers") or ())
     if not trailers:
         return []
+    email_users = dict(parsed.get("email_users") or {})
 
     primary_key = (primary_login or "").strip().lower()
     seen_logins: set[str] = set()
@@ -2076,6 +2052,8 @@ def _extract_graphql_pr_coauthors(
             "user_id": int(uid) if isinstance(uid, int) and uid > 0 else 0,
             "type": "User",
         })
+        if max_coauthors is not None and len(eligible) > max_coauthors:
+            return []
     return eligible
 
 
@@ -2343,7 +2321,10 @@ def _scan_backfill_window_graphql(
 
         sub_start = parse_time(state["current_sub"][0])
         sub_end = parse_time(state["current_sub"][1])
-        query_str = f"repo:{repo} is:pr is:merged merged:{_gh_utc(sub_start)}..{_gh_utc(sub_end)}"
+        query_str = (
+            f"repo:{repo} is:pr is:merged base:{DEFAULT_BASE_BRANCH} "
+            f"merged:{_gh_utc(sub_start)}..{_gh_utc(sub_end)}"
+        )
         payload, gql_rl = _call_graphql_with_retry(
             graphql_caller,
             token,
@@ -2409,6 +2390,10 @@ def _scan_backfill_window_graphql(
                 continue
             scanned_this_call += 1
             state["prs_scanned"] += 1
+
+            if is_excluded_base_branch(extract_base_ref(node), default_branch=DEFAULT_BASE_BRANCH):
+                state["excluded_skipped"] += 1
+                continue
 
             author_obj = node.get("author") if isinstance(node.get("author"), dict) else {}
             author_login = str(author_obj.get("login") or "").strip()

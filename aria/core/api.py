@@ -1278,7 +1278,15 @@ def _pace_github_search(token: str | None) -> None:
     _last_search_request = time.monotonic()
 
 
-def fetch_merged_numbers(repository: str, start, end, token: str | None, author: str | None = None) -> set[int]:
+def fetch_merged_numbers(
+    repository: str,
+    start,
+    end,
+    token: str | None,
+    author: str | None = None,
+    *,
+    base_branch: str | None = "main",
+) -> set[int]:
     """Search is discovery only; each selected PR is verified through /pulls/N.
 
     Split large windows to avoid GitHub search's 1,000-result truncation.
@@ -1287,12 +1295,16 @@ def fetch_merged_numbers(repository: str, start, end, token: str | None, author:
     """
     if author is not None and not re.fullmatch(r"[A-Za-z0-9-]+", author):
         raise ValueError("Unexpected GitHub login")
+    clean_base = (base_branch or "").strip()
+    if clean_base and not re.fullmatch(r"[A-Za-z0-9_./-]{1,120}", clean_base):
+        raise ValueError("Unexpected base branch")
+    base_query = f" base:{clean_base}" if clean_base else ""
     author_query = f" author:{author}" if author else ""
     found = set()
     page, total = 1, None
     while True:
         params = urlencode({
-            "q": f"repo:{repository} is:pr is:merged{author_query} merged:{iso(start)}..{iso(end)}",
+            "q": f"repo:{repository} is:pr is:merged{base_query}{author_query} merged:{iso(start)}..{iso(end)}",
             "per_page": 100,
             "page": page,
         })
@@ -1322,8 +1334,10 @@ def fetch_merged_numbers(repository: str, start, end, token: str | None, author:
             if (end - start).total_seconds() < 4:
                 raise RuntimeError("Too many merged PRs in a one-second search window")
             midpoint = parse_time(iso(start + (end - start) / 2))
-            return (fetch_merged_numbers(repository, start, midpoint, token, author)
-                    | fetch_merged_numbers(repository, midpoint, end, token, author))
+            return (
+                fetch_merged_numbers(repository, start, midpoint, token, author, base_branch=base_branch)
+                | fetch_merged_numbers(repository, midpoint, end, token, author, base_branch=base_branch)
+            )
         items = payload["items"]
         for item in items:
             number = item.get("number")
@@ -1347,12 +1361,17 @@ def fetch_author_merged_count(
     token: str | None,
     *,
     timeout: float = 15.0,
+    base_branch: str | None = "main",
 ) -> int:
     """Return an author's lifetime merged PR total_count via a single GitHub search call."""
     if not author or not re.fullmatch(r"[A-Za-z0-9-]+", author):
         raise ValueError("Unexpected GitHub login")
+    clean_base = (base_branch or "").strip()
+    if clean_base and not re.fullmatch(r"[A-Za-z0-9_./-]{1,120}", clean_base):
+        raise ValueError("Unexpected base branch")
+    base_query = f" base:{clean_base}" if clean_base else ""
     params = urlencode({
-        "q": f"repo:{repository} is:pr is:merged author:{author}",
+        "q": f"repo:{repository} is:pr is:merged{base_query} author:{author}",
         "per_page": 1,
     })
     _pace_github_search(token)

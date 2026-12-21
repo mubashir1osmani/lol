@@ -6,15 +6,42 @@ import logging
 import math
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import urlencode
 
 from aria.core.api import GITHUB_API, TransientAPIError, github_get_json, github_graphql
 
+DEFAULT_BASE_BRANCH = "main"
+MAX_COAUTHORS_PER_PR = 8
+MAX_RAW_COAUTHOR_TRAILERS_PER_PR = MAX_COAUTHORS_PER_PR * 2
+
+_BACKPORT_BASE_PREFIXES: tuple[str, ...] = (
+    "stable/",
+    "rc/",
+    "release/",
+    "releases/",
+    "backport/",
+    "hotfix/",
+)
+_BACKPORT_BASE_EXACT: frozenset[str] = frozenset({"stable", "rc", "release"})
+
 _CO_AUTHORED_BY = re.compile(
     r"^Co-authored-by:\s*(.+?)\s*<([^>\s]+)>\s*$",
     re.IGNORECASE | re.MULTILINE,
+)
+_CHERRY_PICKED_FROM = re.compile(
+    r"\(cherry[- ]picked\s+from\s+commit\s+[0-9a-f]{6,40}[^)]*\)",
+    re.IGNORECASE,
+)
+_RETROACTIVE_CREDIT_PHRASE = re.compile(
+    r"\b(?:"
+    r"retroactive(?:ly)?\s+(?:co-?author(?:ed|ing|ship|s)?|credit(?:ed|ing|s)?|attribut(?:e|ed|ing|ion))"
+    r"|(?:co-?author(?:ed|ship|s)?|credit(?:s)?)\s+retroactive(?:ly)?"
+    r"|(?:bulk|backfill(?:ing)?)\s+(?:co-?author(?:ed|ship|s)?|credit(?:s)?|attribut(?:e|ion))"
+    r"|co-?author\s+backfill"
+    r")\b",
+    re.IGNORECASE,
 )
 _NOREPLY_EMAIL = re.compile(
     r"^(?:(?P<id>\d+)\+)?(?P<login>[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38})"
@@ -70,6 +97,98 @@ AI_AND_AUTOMATION_EMAILS: frozenset[str] = frozenset({
     "noreply@anthropic.com",
     "noreply@github.com",
 })
+
+
+def extract_base_ref(pr_or_item: object) -> str | None:
+    """Return a PR's target branch name when present on a GraphQL node, REST PR, or row dict."""
+    if not isinstance(pr_or_item, dict):
+        return None
+    for key in ("baseRefName", "base_ref"):
+        val = pr_or_item.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    base = pr_or_item.get("base")
+    if isinstance(base, dict):
+        ref = base.get("ref")
+        if isinstance(ref, str) and ref.strip():
+            return ref.strip()
+    pr_meta = pr_or_item.get("pull_request")
+    if isinstance(pr_meta, dict):
+        nested_base = pr_meta.get("base")
+        if isinstance(nested_base, dict):
+            ref = nested_base.get("ref")
+            if isinstance(ref, str) and ref.strip():
+                return ref.strip()
+    return None
+
+
+def is_backport_base_branch(base_ref: str | None) -> bool:
+    """True when ``base_ref`` targets a release/backport branch such as ``stable/*`` or ``rc/*``."""
+    ref = (base_ref or "").strip().lower()
+    if not ref:
+        return False
+    return ref in _BACKPORT_BASE_EXACT or ref.startswith(_BACKPORT_BASE_PREFIXES)
+
+
+def is_excluded_base_branch(
+    base_ref: str | None,
+    *,
+    default_branch: str | None = DEFAULT_BASE_BRANCH,
+) -> bool:
+    """True when ``base_ref`` is explicitly present and is a backport branch or not ``default_branch``.
+
+    Absent/empty ``base_ref`` returns False so GitHub REST ``/search/issues`` items
+    (which omit ``base`` after server-side ``base:<default_branch>`` filtering) are not dropped.
+    """
+    ref = (base_ref or "").strip()
+    if not ref:
+        return False
+    if is_backport_base_branch(ref):
+        return True
+    expected = (default_branch or "").strip()
+    if expected and ref.lower() != expected.lower():
+        return True
+    return False
+
+
+def is_cherry_pick_message(text: str | None) -> bool:
+    """True when ``text`` contains a git cherry-pick provenance note."""
+    if not isinstance(text, str) or not text:
+        return False
+    return _CHERRY_PICKED_FROM.search(text) is not None
+
+
+def is_retroactive_credit_message(text: str | None) -> bool:
+    """True when ``text`` explicitly declares bulk/retroactive co-author crediting."""
+    if not isinstance(text, str) or not text:
+        return False
+    return _RETROACTIVE_CREDIT_PHRASE.search(text) is not None
+
+
+def is_bulk_coauthor_trailers(
+    trailers: Sequence[tuple[str, str]],
+    *,
+    max_coauthors: int = MAX_COAUTHORS_PER_PR,
+) -> bool:
+    """True when non-automation ``Co-authored-by`` trailers exceed the single-PR collaboration cap."""
+    if max_coauthors <= 0 or not trailers:
+        return False
+    non_auto: list[tuple[str, str]] = [
+        (name, email)
+        for name, email in trailers
+        if email and not is_automation_email(email)
+    ]
+    if len(non_auto) > max_coauthors * 2:
+        return True
+    distinct_identities: set[str] = set()
+    for name, email in non_auto:
+        login, _uid = login_from_noreply_email(email)
+        if login:
+            distinct_identities.add(login.casefold())
+            continue
+        norm_name = " ".join((name or "").strip().split()).casefold()
+        distinct_identities.add(norm_name or email.strip().casefold())
+    return len(distinct_identities) > max_coauthors
 
 
 def is_bot_or_automation_login(login: str, user_type: str = "") -> bool:
@@ -159,7 +278,7 @@ def _build_coauthor_graphql_query(pr_numbers: list[int]) -> str:
         f"query BatchPrCoauthors($owner: String!, $name: String!) {{ "
         f"repository(owner: $owner, name: $name) {{ {selections} }} }} "
         "fragment P on PullRequest { "
-        "number body "
+        "number title body baseRefName "
         "mergeCommit { ...C } "
         "commits(first: 50) { pageInfo { hasNextPage } nodes { commit { ...C } } } "
         "} "
@@ -179,6 +298,9 @@ def _graphql_commit_email_users(commit: dict) -> dict[str, dict[str, Any]]:
     authors = commit.get("authors")
     if isinstance(authors, dict) and isinstance(authors.get("nodes"), list):
         actors.extend(node for node in authors["nodes"] if isinstance(node, dict))
+    single_author = commit.get("author")
+    if isinstance(single_author, dict):
+        actors.append(single_author)
     committer = commit.get("committer")
     if isinstance(committer, dict):
         actors.append(committer)
@@ -204,32 +326,103 @@ def _collect_trailers_from_text(
     text: object,
     trailers: list[tuple[str, str]],
     seen_emails: set[str],
-) -> None:
+    *,
+    cherry_picked_emails: set[str] | None = None,
+    fresh_emails: set[str] | None = None,
+) -> bool:
+    """Append non-cherry-pick, non-retroactive trailers from ``text``.
+
+    Returns True when ``text`` declares bulk/retroactive co-author crediting.
+    """
     if not isinstance(text, str) or not text:
-        return
+        return False
+    if is_retroactive_credit_message(text):
+        return True
     if "co-authored-by:" not in text.lower():
-        return
-    for name, email in parse_co_authored_by(text):
+        return False
+    if is_cherry_pick_message(text):
+        if cherry_picked_emails is not None:
+            for _name, email in _parse_raw_co_authored_by(text):
+                cherry_picked_emails.add(email.casefold())
+        return False
+    for name, email in _parse_raw_co_authored_by(text):
         key = email.casefold()
+        if fresh_emails is not None:
+            fresh_emails.add(key)
         if key in seen_emails:
             continue
         seen_emails.add(key)
         trailers.append((name, email))
+    return False
 
 
-def _parse_graphql_pr_node(node: dict) -> dict[str, Any]:
+def _filter_cherry_pick_only_trailers(
+    trailers: list[tuple[str, str]],
+    cherry_picked_emails: set[str] | frozenset[str],
+    fresh_commit_emails: set[str] | frozenset[str],
+) -> list[tuple[str, str]]:
+    drop = set(cherry_picked_emails) - set(fresh_commit_emails)
+    if not drop:
+        return trailers
+    return [(name, email) for name, email in trailers if email.casefold() not in drop]
+
+
+def _parse_graphql_pr_node(
+    node: dict,
+    *,
+    default_branch: str | None = DEFAULT_BASE_BRANCH,
+    max_coauthors: int | None = MAX_COAUTHORS_PER_PR,
+) -> dict[str, Any]:
     """Extract only Co-authored-by trailers and needed email->user mappings, discarding raw bodies/messages."""
+    base_ref = extract_base_ref(node)
+    if is_excluded_base_branch(base_ref, default_branch=default_branch):
+        return {
+            "trailers": (),
+            "email_users": {},
+            "has_more_commits": False,
+            "excluded_base": True,
+            "skip_coauthors": True,
+            "cherry_picked_emails": frozenset(),
+            "fresh_commit_emails": frozenset(),
+        }
+
+    if is_retroactive_credit_message(node.get("title")):
+        return {
+            "trailers": (),
+            "email_users": {},
+            "has_more_commits": False,
+            "excluded_base": False,
+            "skip_coauthors": True,
+            "cherry_picked_emails": frozenset(),
+            "fresh_commit_emails": frozenset(),
+        }
+
     trailers: list[tuple[str, str]] = []
     seen_emails: set[str] = set()
     email_users: dict[str, dict[str, Any]] = {}
-    _collect_trailers_from_text(node.get("body"), trailers, seen_emails)
+    cherry_picked_emails: set[str] = set()
+    fresh_commit_emails: set[str] = set()
+
+    retroactive = _collect_trailers_from_text(
+        node.get("body"),
+        trailers,
+        seen_emails,
+        cherry_picked_emails=cherry_picked_emails,
+    )
     merge_commit = node.get("mergeCommit")
-    if isinstance(merge_commit, dict):
-        _collect_trailers_from_text(merge_commit.get("message"), trailers, seen_emails)
-        email_users.update(_graphql_commit_email_users(merge_commit))
+    if not retroactive and isinstance(merge_commit, dict):
+        if _collect_trailers_from_text(
+            merge_commit.get("message"),
+            trailers,
+            seen_emails,
+            cherry_picked_emails=cherry_picked_emails,
+        ):
+            retroactive = True
+        else:
+            email_users.update(_graphql_commit_email_users(merge_commit))
     commits_conn = node.get("commits")
     has_more_commits = False
-    if isinstance(commits_conn, dict):
+    if not retroactive and isinstance(commits_conn, dict):
         page_info = commits_conn.get("pageInfo")
         if isinstance(page_info, dict):
             has_more_commits = bool(page_info.get("hasNextPage"))
@@ -239,8 +432,47 @@ def _parse_graphql_pr_node(node: dict) -> dict[str, Any]:
                 commit = entry.get("commit") if isinstance(entry, dict) else None
                 if not isinstance(commit, dict):
                     continue
-                _collect_trailers_from_text(commit.get("message"), trailers, seen_emails)
+                if _collect_trailers_from_text(
+                    commit.get("message"),
+                    trailers,
+                    seen_emails,
+                    cherry_picked_emails=cherry_picked_emails,
+                    fresh_emails=fresh_commit_emails,
+                ):
+                    retroactive = True
+                    break
                 email_users.update(_graphql_commit_email_users(commit))
+
+    if retroactive:
+        return {
+            "trailers": (),
+            "email_users": {},
+            "has_more_commits": False,
+            "excluded_base": False,
+            "skip_coauthors": True,
+            "cherry_picked_emails": frozenset(),
+            "fresh_commit_emails": frozenset(),
+        }
+
+    trailers = _filter_cherry_pick_only_trailers(trailers, cherry_picked_emails, fresh_commit_emails)
+
+    if max_coauthors is not None and is_bulk_coauthor_trailers(trailers, max_coauthors=max_coauthors):
+        logging.info(
+            "Skipping bulk co-author list on PR #%s (%d trailers exceeds cap %d)",
+            node.get("number"),
+            len(trailers),
+            max_coauthors,
+        )
+        return {
+            "trailers": (),
+            "email_users": {},
+            "has_more_commits": False,
+            "excluded_base": False,
+            "skip_coauthors": True,
+            "cherry_picked_emails": frozenset(),
+            "fresh_commit_emails": frozenset(),
+        }
+
     # Prune commit author/committer email maps to only emails that actually appear in
     # unresolved trailers unless additional REST commit pages still need scanning.
     if not has_more_commits:
@@ -257,6 +489,10 @@ def _parse_graphql_pr_node(node: dict) -> dict[str, Any]:
         "trailers": tuple(trailers),
         "email_users": email_users,
         "has_more_commits": has_more_commits,
+        "excluded_base": False,
+        "skip_coauthors": False,
+        "cherry_picked_emails": frozenset(cherry_picked_emails),
+        "fresh_commit_emails": frozenset(fresh_commit_emails),
     }
 
 
@@ -269,6 +505,8 @@ def _fetch_prs_coauthor_data_graphql(
     batch_size: int = COAUTHOR_GRAPHQL_BATCH_SIZE,
     timeout: float = 20.0,
     deadline: float | None = None,
+    default_branch: str | None = DEFAULT_BASE_BRANCH,
+    max_coauthors: int | None = MAX_COAUTHORS_PER_PR,
     sleep_fn=time.sleep,
 ) -> tuple[dict[int, dict[str, Any]], list[int], bool]:
     """Batch-fetch PR bodies, merge commits, and PR commits via GitHub GraphQL.
@@ -373,7 +611,11 @@ def _fetch_prs_coauthor_data_graphql(
         for idx, num in enumerate(batch):
             node = repo_data.get(f"p{idx}")
             if isinstance(node, dict):
-                parsed[num] = _parse_graphql_pr_node(node)
+                parsed[num] = _parse_graphql_pr_node(
+                    node,
+                    default_branch=default_branch,
+                    max_coauthors=max_coauthors,
+                )
             else:
                 fallback_numbers.append(num)
         payload = None
@@ -382,8 +624,8 @@ def _fetch_prs_coauthor_data_graphql(
     return parsed, fallback_numbers, rate_limited
 
 
-def parse_co_authored_by(text: str | None) -> list[tuple[str, str]]:
-    """Return unique ``(name, email)`` pairs from ``Co-authored-by`` trailers."""
+def _parse_raw_co_authored_by(text: str | None) -> list[tuple[str, str]]:
+    """Return unique ``(name, email)`` pairs from ``Co-authored-by`` trailers without message filtering."""
     if not text:
         return []
     found: list[tuple[str, str]] = []
@@ -399,6 +641,18 @@ def parse_co_authored_by(text: str | None) -> list[tuple[str, str]]:
         seen.add(key)
         found.append((name, email))
     return found
+
+
+def parse_co_authored_by(text: str | None) -> list[tuple[str, str]]:
+    """Return unique ``(name, email)`` pairs from ``Co-authored-by`` trailers.
+
+    Cherry-picked commits (``(cherry picked from commit ...)``) and messages
+    declaring retroactive bulk crediting return an empty list so prior
+    contributors are not re-credited on backports or bulk attribution commits.
+    """
+    if not text or is_cherry_pick_message(text) or is_retroactive_credit_message(text):
+        return []
+    return _parse_raw_co_authored_by(text)
 
 
 def login_from_noreply_email(email: str) -> tuple[str | None, int | None]:
@@ -500,12 +754,17 @@ def _scan_pr_commits_rest(
     trailers: list[tuple[str, str]],
     seen_emails: set[str],
     email_users: dict[str, dict[str, Any]],
+    cherry_picked_emails: set[str] | None = None,
+    fresh_commit_emails: set[str] | None = None,
     deadline: float | None = None,
     max_pages: int = 3,
     raise_on_rate_limit: bool = False,
     sleep_fn=time.sleep,
-) -> None:
-    """Stream REST PR commit pages one page at a time without retaining raw commit payloads."""
+) -> bool:
+    """Stream REST PR commit pages one page at a time without retaining raw commit payloads.
+
+    Returns True when a commit message declares bulk/retroactive co-author crediting.
+    """
     for page in range(1, max(1, max_pages) + 1):
         if deadline is not None and time.monotonic() >= deadline:
             break
@@ -525,11 +784,19 @@ def _scan_pr_commits_rest(
                 continue
             commit_obj = commit.get("commit")
             if isinstance(commit_obj, dict):
-                _collect_trailers_from_text(commit_obj.get("message"), trailers, seen_emails)
+                if _collect_trailers_from_text(
+                    commit_obj.get("message"),
+                    trailers,
+                    seen_emails,
+                    cherry_picked_emails=cherry_picked_emails,
+                    fresh_emails=fresh_commit_emails,
+                ):
+                    return True
             email_users.update(_commit_email_users(commit))
         payload = None
         if page_len < 100:
             break
+    return False
 
 
 def _iter_pr_commits(
@@ -670,8 +937,16 @@ def _resolve_trailers(
     email_search_cache: dict[str, dict[str, Any] | None] | None = None,
     user_cache: dict[str, dict[str, Any] | None] | None = None,
     raise_on_rate_limit: bool = False,
+    max_coauthors: int | None = MAX_COAUTHORS_PER_PR,
     sleep_fn=time.sleep,
 ) -> list[dict[str, Any]]:
+    if max_coauthors is not None and is_bulk_coauthor_trailers(trailers, max_coauthors=max_coauthors):
+        logging.info(
+            "Skipping bulk co-author trailer list (%d trailers exceeds cap %d)",
+            len(trailers),
+            max_coauthors,
+        )
+        return []
     resolved: list[dict[str, Any]] = []
     seen_logins: set[str] = set()
     for _name, email in trailers:
@@ -724,6 +999,12 @@ def _resolve_trailers(
             "user_id": person.get("user_id") if isinstance(person.get("user_id"), int) and person["user_id"] > 0 else None,
             "type": person.get("type") if isinstance(person.get("type"), str) and person["type"] else "User",
         })
+        if max_coauthors is not None and len(resolved) > max_coauthors:
+            logging.info(
+                "Skipping bulk co-author list (>%d distinct human co-authors resolved)",
+                max_coauthors,
+            )
+            return []
     return resolved
 
 
@@ -739,6 +1020,8 @@ def fetch_pr_coauthors(
     email_search_cache: dict[str, dict[str, Any] | None] | None = None,
     user_cache: dict[str, dict[str, Any] | None] | None = None,
     raise_on_rate_limit: bool = False,
+    default_branch: str | None = DEFAULT_BASE_BRANCH,
+    max_coauthors: int | None = MAX_COAUTHORS_PER_PR,
     sleep_fn=time.sleep,
 ) -> list[dict[str, Any]]:
     """Return unique human co-authors ``{login, user_id, type}`` for one pull request.
@@ -746,7 +1029,8 @@ def fetch_pr_coauthors(
     Trailers are read from the PR body, the squash-merge commit message, and
     commit messages on the PR. Logins come from GitHub noreply addresses, the
     linked commit author/committer, or ``/search/users`` by email. Unresolved
-    and bot identities are skipped.
+    and bot identities, non-default/backport PRs, cherry-picked commits, and
+    bulk retroactive-credit lists are skipped.
     """
     if not repository or "/" not in repository or not isinstance(number, int) or number <= 0:
         return []
@@ -756,6 +1040,8 @@ def fetch_pr_coauthors(
     trailers: list[tuple[str, str]] = []
     seen_emails: set[str] = set()
     email_users: dict[str, dict[str, Any]] = {}
+    cherry_picked_emails: set[str] = set()
+    fresh_commit_emails: set[str] = set()
 
     loaded_pull = pull if isinstance(pull, dict) else None
     if loaded_pull is None:
@@ -770,7 +1056,17 @@ def fetch_pr_coauthors(
         loaded_pull = loaded_pull if isinstance(loaded_pull, dict) else None
     merge_sha = None
     if loaded_pull:
-        _collect_trailers_from_text(loaded_pull.get("body"), trailers, seen_emails)
+        if is_excluded_base_branch(extract_base_ref(loaded_pull), default_branch=default_branch):
+            return []
+        if is_retroactive_credit_message(loaded_pull.get("title")):
+            return []
+        if _collect_trailers_from_text(
+            loaded_pull.get("body"),
+            trailers,
+            seen_emails,
+            cherry_picked_emails=cherry_picked_emails,
+        ):
+            return []
         merge_sha = loaded_pull.get("merge_commit_sha")
         loaded_pull = None
 
@@ -787,7 +1083,13 @@ def fetch_pr_coauthors(
             if isinstance(commit, dict):
                 commit_obj = commit.get("commit")
                 if isinstance(commit_obj, dict):
-                    _collect_trailers_from_text(commit_obj.get("message"), trailers, seen_emails)
+                    if _collect_trailers_from_text(
+                        commit_obj.get("message"),
+                        trailers,
+                        seen_emails,
+                        cherry_picked_emails=cherry_picked_emails,
+                    ):
+                        return []
                 email_users.update(_commit_email_users(commit))
             commit = None
 
@@ -795,7 +1097,7 @@ def fetch_pr_coauthors(
         bool(trailers) and any(login_from_noreply_email(email)[0] is None and email.casefold() not in email_users for _, email in trailers)
     )
     if need_pr_commits and (deadline is None or time.monotonic() < deadline):
-        _scan_pr_commits_rest(
+        if _scan_pr_commits_rest(
             repository,
             number,
             token,
@@ -803,11 +1105,15 @@ def fetch_pr_coauthors(
             trailers=trailers,
             seen_emails=seen_emails,
             email_users=email_users,
+            cherry_picked_emails=cherry_picked_emails,
+            fresh_commit_emails=fresh_commit_emails,
             deadline=deadline,
             raise_on_rate_limit=raise_on_rate_limit,
             sleep_fn=sleep_fn,
-        )
+        ):
+            return []
 
+    trailers = _filter_cherry_pick_only_trailers(trailers, cherry_picked_emails, fresh_commit_emails)
     if not trailers:
         return []
 
@@ -820,6 +1126,7 @@ def fetch_pr_coauthors(
         email_search_cache=email_search_cache,
         user_cache=user_cache,
         raise_on_rate_limit=raise_on_rate_limit,
+        max_coauthors=max_coauthors,
         sleep_fn=sleep_fn,
     )
 
@@ -867,6 +1174,8 @@ def expand_rows_with_coauthors_with_status(
     deadline: float | None = None,
     staff_login=None,
     community_associations: frozenset[str] | None = None,
+    default_branch: str | None = DEFAULT_BASE_BRANCH,
+    max_coauthors: int | None = MAX_COAUTHORS_PER_PR,
     sleep_fn=time.sleep,
 ) -> tuple[list[dict], bool]:
     """Append one row per resolvable co-author and return ``(rows, rate_limited)``.
@@ -891,7 +1200,12 @@ def expand_rows_with_coauthors_with_status(
     maintainers_lower = frozenset(m.lower() for m in maintainers if m)
     org_members_lower = frozenset(m.lower() for m in org_members if m)
 
-    indexed = list(rows)
+    indexed = [
+        item for item in rows
+        if not is_excluded_base_branch(extract_base_ref(item), default_branch=default_branch)
+    ]
+    if not indexed:
+        return [], False
     # Look at staff/maintainer PRs first: that is how community co-authors are otherwise dropped.
     def _priority(item: dict) -> tuple[int, int]:
         login = item.get("login") or ""
@@ -933,6 +1247,7 @@ def expand_rows_with_coauthors_with_status(
     email_search_cache: dict[str, dict[str, Any] | None] = {}
     user_cache: dict[str, dict[str, Any] | None] = {}
     extra: list[dict] = []
+    excluded_base_numbers: set[int] = set()
     skipped = 0
 
     def _record_coauthors(pr_items: list[dict], number: int, people: list[dict[str, Any]]) -> None:
@@ -963,11 +1278,15 @@ def expand_rows_with_coauthors_with_status(
                 })
 
     def _resolve_gql_entry(number: int, gql_entry: dict[str, Any]) -> list[dict[str, Any]]:
+        if gql_entry.get("skip_coauthors"):
+            return []
         trailers = list(gql_entry.get("trailers") or ())
         seen_emails = {email.casefold() for _name, email in trailers}
         email_users = dict(gql_entry.get("email_users") or {})
+        cherry_picked_emails = set(gql_entry.get("cherry_picked_emails") or ())
+        fresh_commit_emails = set(gql_entry.get("fresh_commit_emails") or ())
         if gql_entry.get("has_more_commits") and (deadline is None or time.monotonic() < deadline):
-            _scan_pr_commits_rest(
+            if _scan_pr_commits_rest(
                 repository,
                 number,
                 token,
@@ -975,10 +1294,14 @@ def expand_rows_with_coauthors_with_status(
                 trailers=trailers,
                 seen_emails=seen_emails,
                 email_users=email_users,
+                cherry_picked_emails=cherry_picked_emails,
+                fresh_commit_emails=fresh_commit_emails,
                 deadline=deadline,
                 raise_on_rate_limit=True,
                 sleep_fn=sleep_fn,
-            )
+            ):
+                return []
+        trailers = _filter_cherry_pick_only_trailers(trailers, cherry_picked_emails, fresh_commit_emails)
         if not trailers:
             return []
         return _resolve_trailers(
@@ -990,6 +1313,7 @@ def expand_rows_with_coauthors_with_status(
             email_search_cache=email_search_cache,
             user_cache=user_cache,
             raise_on_rate_limit=True,
+            max_coauthors=max_coauthors,
             sleep_fn=sleep_fn,
         )
 
@@ -1011,6 +1335,8 @@ def expand_rows_with_coauthors_with_status(
                 graphql_caller=graphql_caller,
                 batch_size=batch_step,
                 deadline=deadline,
+                default_branch=default_branch,
+                max_coauthors=max_coauthors,
                 sleep_fn=sleep_fn,
             )
             if gql_rate_limited:
@@ -1021,9 +1347,15 @@ def expand_rows_with_coauthors_with_status(
             if deadline is not None and time.monotonic() >= deadline:
                 skipped += len(pr_items)
                 continue
+            if any(is_retroactive_credit_message(item.get("title")) for item in pr_items):
+                batch_gql_data.pop(number, None)
+                continue
             try:
                 gql_entry = batch_gql_data.pop(number, None)
                 if gql_entry is not None:
+                    if gql_entry.get("excluded_base"):
+                        excluded_base_numbers.add(number)
+                        continue
                     people = _resolve_gql_entry(number, gql_entry)
                 elif rate_limited:
                     skipped += len(pr_items)
@@ -1040,6 +1372,8 @@ def expand_rows_with_coauthors_with_status(
                         email_search_cache=email_search_cache,
                         user_cache=user_cache,
                         raise_on_rate_limit=True,
+                        default_branch=default_branch,
+                        max_coauthors=max_coauthors,
                         sleep_fn=sleep_fn,
                     )
             except _CoAuthorRateLimitError as error:
@@ -1058,6 +1392,8 @@ def expand_rows_with_coauthors_with_status(
             _record_coauthors(pr_items, number, people)
         batch_gql_data.clear()
 
+    if excluded_base_numbers:
+        indexed = [item for item in indexed if item.get("number") not in excluded_base_numbers]
     if skipped:
         logging.warning(
             "Co-author enrichment stopped early; skipped %d remaining PRs (rate_limited=%s)",
@@ -1082,6 +1418,8 @@ def expand_rows_with_coauthors(
     deadline: float | None = None,
     staff_login=None,
     community_associations: frozenset[str] | None = None,
+    default_branch: str | None = DEFAULT_BASE_BRANCH,
+    max_coauthors: int | None = MAX_COAUTHORS_PER_PR,
     sleep_fn=time.sleep,
 ) -> list[dict]:
     """Append one row per resolvable co-author, even when the PR author is excluded."""
@@ -1097,6 +1435,8 @@ def expand_rows_with_coauthors(
         deadline=deadline,
         staff_login=staff_login,
         community_associations=community_associations,
+        default_branch=default_branch,
+        max_coauthors=max_coauthors,
         sleep_fn=sleep_fn,
     )
     return expanded
