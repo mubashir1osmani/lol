@@ -509,11 +509,56 @@ type ContributorSortField
     | SortGithubLogin
 
 
+type alias VerifiedMemberRow =
+    { discordUserId : String
+    , discordUsername : String
+    , discordGlobalName : String
+    , email : String
+    , emailVerified : Bool
+    , githubLogin : String
+    , githubUrl : String
+    , guildId : String
+    , roleAssignedAt : String
+    , verifiedAt : String
+    , updatedAt : String
+    }
+
+
+type alias VerifiedMembersSummary =
+    { total : Int
+    , emailVerified : Int
+    , roleAssigned : Int
+    , githubLinked : Int
+    }
+
+
+type alias VerifiedMembersPayload =
+    { available : Bool
+    , detail : String
+    , total : Int
+    , filteredTotal : Int
+    , summary : VerifiedMembersSummary
+    , limit : Int
+    , offset : Int
+    , hasMore : Bool
+    , members : List VerifiedMemberRow
+    }
+
+
+type VerifiedMembersRemote
+    = VerifiedMembersIdle
+    | VerifiedMembersLoading
+    | VerifiedMembersRestarting RestartingState
+    | VerifiedMembersLoaded VerifiedMembersPayload
+    | VerifiedMembersFailed String
+
+
 type DashboardTab
     = Reviews
     | Todo
     | Insights
     | Contributors
+    | VerifiedMembers
 
 
 type alias Model =
@@ -566,6 +611,11 @@ type alias Model =
     , expandedContributorKey : Maybe String
     , contributorPrs : Dict String ContributorPrsState
     , contributorsCardMonth : String
+    , verifiedMembers : VerifiedMembersRemote
+    , verifiedMembersFilter : String
+    , verifiedMembersRefreshing : Bool
+    , verifiedMembersRequestSeq : Int
+    , verifiedMembersSearchSeq : Int
     }
 
 
@@ -636,6 +686,9 @@ type Msg
     | LoadMoreContributorPrs String
     | GotContributorPrs String Bool (Result ApiError ContributorPrsPage)
     | ContributorsCardMonthChanged String
+    | GotVerifiedMembers Int (Result ApiError VerifiedMembersPayload)
+    | VerifiedMembersFilterChanged String
+    | VerifiedMembersSearchDebounced Int
     | RestartingTick
 
 
@@ -774,6 +827,14 @@ subscriptions model =
                             _ ->
                                 False
 
+                    VerifiedMembers ->
+                        case model.verifiedMembers of
+                            VerifiedMembersRestarting _ ->
+                                True
+
+                            _ ->
+                                False
+
                     Reviews ->
                         False
         in
@@ -851,6 +912,11 @@ init flags =
             , expandedContributorKey = Nothing
             , contributorPrs = Dict.empty
             , contributorsCardMonth = String.left 7 today
+            , verifiedMembers = VerifiedMembersIdle
+            , verifiedMembersFilter = ""
+            , verifiedMembersRefreshing = False
+            , verifiedMembersRequestSeq = 0
+            , verifiedMembersSearchSeq = 0
             }
     in
     ( initialModel, fetchDashboard mtdStart today )
@@ -984,6 +1050,10 @@ update msg model =
                 , contributorsRefreshing = False
                 , contributorsRequestSeq = model.contributorsRequestSeq + 1
                 , expandedContributorKey = Nothing
+                , verifiedMembers = VerifiedMembersIdle
+                , verifiedMembersFilter = ""
+                , verifiedMembersRefreshing = False
+                , verifiedMembersRequestSeq = model.verifiedMembersRequestSeq + 1
                 , passwordInput = ""
                 , loginError = Nothing
               }
@@ -1097,6 +1167,30 @@ update msg model =
                         _ ->
                             requestContributors False model
 
+                VerifiedMembers ->
+                    case model.verifiedMembers of
+                        VerifiedMembersRestarting state ->
+                            if state.requestInFlight then
+                                ( model, Cmd.none )
+
+                            else
+                                let
+                                    nextSeq =
+                                        model.verifiedMembersRequestSeq + 1
+
+                                    nextModel =
+                                        { model
+                                            | verifiedMembers = VerifiedMembersRestarting { state | requestInFlight = True, countdownSeconds = 0 }
+                                            , verifiedMembersRequestSeq = nextSeq
+                                        }
+                                in
+                                ( nextModel
+                                , fetchVerifiedMembers nextModel.verifiedMembersFilter nextSeq
+                                )
+
+                        _ ->
+                            requestVerifiedMembers False model
+
         HoverDay idx ->
             ( { model | hoveredDayIndex = Just idx }, Cmd.none )
 
@@ -1191,6 +1285,37 @@ update msg model =
 
                         _ ->
                             ( { model | tab = Contributors }, Cmd.none )
+
+                VerifiedMembers ->
+                    case model.verifiedMembers of
+                        VerifiedMembersIdle ->
+                            requestVerifiedMembers True { model | tab = VerifiedMembers }
+
+                        VerifiedMembersFailed _ ->
+                            requestVerifiedMembers True { model | tab = VerifiedMembers }
+
+                        VerifiedMembersRestarting state ->
+                            if state.requestInFlight then
+                                ( { model | tab = VerifiedMembers }, Cmd.none )
+
+                            else
+                                let
+                                    nextSeq =
+                                        model.verifiedMembersRequestSeq + 1
+
+                                    nextModel =
+                                        { model
+                                            | tab = VerifiedMembers
+                                            , verifiedMembers = VerifiedMembersRestarting { state | requestInFlight = True, countdownSeconds = 0 }
+                                            , verifiedMembersRequestSeq = nextSeq
+                                        }
+                                in
+                                ( nextModel
+                                , fetchVerifiedMembers nextModel.verifiedMembersFilter nextSeq
+                                )
+
+                        _ ->
+                            ( { model | tab = VerifiedMembers }, Cmd.none )
 
         GotTodo (Ok payload) ->
             let
@@ -1935,10 +2060,137 @@ update msg model =
 
                         _ ->
                             ( model.contributors, Cmd.none )
+
+                ( nextVerified, verifiedCmd ) =
+                    case ( model.tab, model.verifiedMembers ) of
+                        ( VerifiedMembers, VerifiedMembersRestarting state ) ->
+                            stepRestarting state (fetchVerifiedMembers model.verifiedMembersFilter model.verifiedMembersRequestSeq) VerifiedMembersRestarting VerifiedMembersFailed
+
+                        _ ->
+                            ( model.verifiedMembers, Cmd.none )
             in
-            ( { model | todo = nextTodo, insights = nextInsights, contributors = nextContributors }
-            , Cmd.batch [ todoCmd, insightsCmd, contributorsCmd ]
+            ( { model | todo = nextTodo, insights = nextInsights, contributors = nextContributors, verifiedMembers = nextVerified }
+            , Cmd.batch [ todoCmd, insightsCmd, contributorsCmd, verifiedCmd ]
             )
+
+        GotVerifiedMembers reqSeq (Ok payload) ->
+            if reqSeq /= model.verifiedMembersRequestSeq then
+                ( model, Cmd.none )
+
+            else
+                ( { model
+                    | authState = Authenticated
+                    , verifiedMembers = VerifiedMembersLoaded payload
+                    , verifiedMembersRefreshing = False
+                  }
+                , Cmd.none
+                )
+
+        GotVerifiedMembers reqSeq (Err Unauthorized) ->
+            if reqSeq /= model.verifiedMembersRequestSeq then
+                ( model, Cmd.none )
+
+            else
+                ( { model
+                    | authState = Unauthenticated
+                    , verifiedMembers = VerifiedMembersIdle
+                    , verifiedMembersRefreshing = False
+                  }
+                , Cmd.none
+                )
+
+        GotVerifiedMembers reqSeq (Err (WorkerRestarting retryAfter)) ->
+            if reqSeq /= model.verifiedMembersRequestSeq then
+                ( model, Cmd.none )
+
+            else
+                let
+                    existing =
+                        case model.verifiedMembers of
+                            VerifiedMembersRestarting state ->
+                                Just state
+
+                            _ ->
+                                Nothing
+                in
+                ( { model
+                    | authState = Authenticated
+                    , verifiedMembers = nextRestartingAfterResponse existing retryAfter VerifiedMembersRestarting VerifiedMembersFailed
+                    , verifiedMembersRefreshing = False
+                  }
+                , Cmd.none
+                )
+
+        GotVerifiedMembers reqSeq (Err (ServerMessage _ detail)) ->
+            if reqSeq /= model.verifiedMembersRequestSeq then
+                ( model, Cmd.none )
+
+            else
+                ( { model
+                    | authState = Authenticated
+                    , verifiedMembers = VerifiedMembersFailed detail
+                    , verifiedMembersRefreshing = False
+                  }
+                , Cmd.none
+                )
+
+        GotVerifiedMembers reqSeq (Err (NetworkProblem detail)) ->
+            if reqSeq /= model.verifiedMembersRequestSeq then
+                ( model, Cmd.none )
+
+            else
+                ( { model
+                    | authState = Authenticated
+                    , verifiedMembers = VerifiedMembersFailed detail
+                    , verifiedMembersRefreshing = False
+                  }
+                , Cmd.none
+                )
+
+        VerifiedMembersFilterChanged val ->
+            let
+                nextSearchSeq =
+                    model.verifiedMembersSearchSeq + 1
+            in
+            ( { model | verifiedMembersFilter = val, verifiedMembersSearchSeq = nextSearchSeq }
+            , Process.sleep 250
+                |> Task.perform (\_ -> VerifiedMembersSearchDebounced nextSearchSeq)
+            )
+
+        VerifiedMembersSearchDebounced seq ->
+            if seq /= model.verifiedMembersSearchSeq then
+                ( model, Cmd.none )
+
+            else
+                requestVerifiedMembers False model
+
+
+requestVerifiedMembers : Bool -> Model -> ( Model, Cmd Msg )
+requestVerifiedMembers showFullLoader model =
+    let
+        nextSeq =
+            model.verifiedMembersRequestSeq + 1
+
+        nextRemote =
+            if showFullLoader then
+                VerifiedMembersLoading
+
+            else
+                case model.verifiedMembers of
+                    VerifiedMembersLoaded _ ->
+                        model.verifiedMembers
+
+                    _ ->
+                        VerifiedMembersLoading
+
+        nextModel =
+            { model
+                | verifiedMembers = nextRemote
+                , verifiedMembersRefreshing = True
+                , verifiedMembersRequestSeq = nextSeq
+            }
+    in
+    ( nextModel, fetchVerifiedMembers nextModel.verifiedMembersFilter nextSeq )
 
 
 requestContributors : Bool -> Model -> ( Model, Cmd Msg )
@@ -2069,6 +2321,30 @@ contributorLinkQueryValue linkFilter =
 
         LinkGithubOnly ->
             "github_only"
+
+
+fetchVerifiedMembers : String -> Int -> Cmd Msg
+fetchVerifiedMembers filterQuery reqSeq =
+    let
+        trimmed =
+            String.trim filterQuery
+
+        url =
+            if String.isEmpty trimmed then
+                "/api/verified-members?limit=500"
+
+            else
+                "/api/verified-members?limit=500&q=" ++ encodeQueryKey trimmed
+    in
+    Http.request
+        { method = "GET"
+        , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
+        , url = url
+        , body = Http.emptyBody
+        , expect = expectApiJson (GotVerifiedMembers reqSeq) verifiedMembersDecoder
+        , timeout = Just 25000
+        , tracker = Nothing
+        }
 
 
 fetchContributors : Model -> Int -> Cmd Msg
@@ -2586,6 +2862,45 @@ contributorsRoleCountsDecoder =
         (Decode.oneOf [ Decode.field "provider_wizard" Decode.int, Decode.succeed 0 ])
 
 
+verifiedMembersDecoder : Decoder VerifiedMembersPayload
+verifiedMembersDecoder =
+    Decode.succeed VerifiedMembersPayload
+        |> andMap (Decode.field "available" Decode.bool)
+        |> andMap (optionalString "detail")
+        |> andMap (Decode.oneOf [ Decode.field "total" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "filtered_total" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.field "summary" verifiedMembersSummaryDecoder)
+        |> andMap (Decode.oneOf [ Decode.field "limit" Decode.int, Decode.succeed 500 ])
+        |> andMap (Decode.oneOf [ Decode.field "offset" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "has_more" Decode.bool, Decode.succeed False ])
+        |> andMap (Decode.field "members" (Decode.list verifiedMemberRowDecoder))
+
+
+verifiedMembersSummaryDecoder : Decoder VerifiedMembersSummary
+verifiedMembersSummaryDecoder =
+    Decode.map4 VerifiedMembersSummary
+        (Decode.oneOf [ Decode.field "total" Decode.int, Decode.succeed 0 ])
+        (Decode.oneOf [ Decode.field "email_verified" Decode.int, Decode.succeed 0 ])
+        (Decode.oneOf [ Decode.field "role_assigned" Decode.int, Decode.succeed 0 ])
+        (Decode.oneOf [ Decode.field "github_linked" Decode.int, Decode.succeed 0 ])
+
+
+verifiedMemberRowDecoder : Decoder VerifiedMemberRow
+verifiedMemberRowDecoder =
+    Decode.succeed VerifiedMemberRow
+        |> andMap (optionalString "discord_user_id")
+        |> andMap (optionalString "discord_username")
+        |> andMap (optionalString "discord_global_name")
+        |> andMap (optionalString "email")
+        |> andMap (Decode.oneOf [ Decode.field "email_verified" Decode.bool, Decode.succeed False ])
+        |> andMap (optionalString "github_login")
+        |> andMap (optionalString "github_url")
+        |> andMap (optionalString "guild_id")
+        |> andMap (optionalString "role_assigned_at")
+        |> andMap (optionalString "verified_at")
+        |> andMap (optionalString "updated_at")
+
+
 contributorsDecoder : Decoder ContributorsPayload
 contributorsDecoder =
     Decode.succeed ContributorsPayload
@@ -2875,6 +3190,9 @@ viewDashboardShell model =
 
                 Contributors ->
                     viewContributors model
+
+                VerifiedMembers ->
+                    viewVerifiedMembers model
             ]
         ]
 
@@ -2912,6 +3230,9 @@ viewTopbar model =
 
                 Contributors ->
                     text ""
+
+                VerifiedMembers ->
+                    text ""
             , case model.tab of
                 Reviews ->
                     dateRangeForm model
@@ -2923,6 +3244,9 @@ viewTopbar model =
                     text ""
 
                 Contributors ->
+                    text ""
+
+                VerifiedMembers ->
                     text ""
             , button [ class "btn btn-ghost", type_ "button", onClick RefreshNow ] [ text "Refresh" ]
             , button [ class "btn btn-ghost", type_ "button", onClick ClickLogout ] [ text "Sign out" ]
@@ -2975,6 +3299,7 @@ viewTabs active =
         , tabButton active Todo "Todo"
         , tabButton active Insights "Insights"
         , tabButton active Contributors "Contributors"
+        , tabButton active VerifiedMembers "Verified Members"
         ]
 
 
@@ -7747,6 +8072,218 @@ sortCandidates desc cands =
                 compare a.score b.score
     in
     List.sortWith cmp cands
+
+
+viewVerifiedMembers : Model -> Html Msg
+viewVerifiedMembers model =
+    case model.verifiedMembers of
+        VerifiedMembersIdle ->
+            div [ class "hero-panel hero-panel-compact" ]
+                [ div [ class "hero-header" ]
+                    [ h2 [ class "hero-title" ] [ text "Verified Members" ] ]
+                , div [ class "loading-state" ] [ text "Loading verified members..." ]
+                ]
+
+        VerifiedMembersLoading ->
+            div [ class "hero-panel hero-panel-compact" ]
+                [ div [ class "hero-header" ]
+                    [ h2 [ class "hero-title" ] [ text "Verified Members" ] ]
+                , div [ class "loading-state" ] [ text "Loading verified members..." ]
+                ]
+
+        VerifiedMembersRestarting state ->
+            viewWorkerRestarting "Verified Members" "Discord OAuth2 Verification" state
+
+        VerifiedMembersFailed errMsg ->
+            div []
+                [ div [ class "banner banner-error" ]
+                    [ span [] [ text errMsg ]
+                    , button [ class "btn btn-ghost", type_ "button", onClick RefreshNow ] [ text "Retry" ]
+                    ]
+                ]
+
+        VerifiedMembersLoaded payload ->
+            viewLoadedVerifiedMembers model payload
+
+
+viewLoadedVerifiedMembers : Model -> VerifiedMembersPayload -> Html Msg
+viewLoadedVerifiedMembers model payload =
+    let
+        trimmedFilter =
+            String.trim model.verifiedMembersFilter
+
+        csvUrl =
+            if String.isEmpty trimmedFilter then
+                "/api/verified-members.csv"
+
+            else
+                "/api/verified-members.csv?q=" ++ encodeQueryKey trimmedFilter
+
+        countMeta =
+            if String.isEmpty trimmedFilter then
+                String.fromInt payload.total ++ " total"
+
+            else
+                String.fromInt payload.filteredTotal ++ " matching · " ++ String.fromInt payload.total ++ " total"
+    in
+    div []
+        [ section [ class "hero-panel hero-panel-compact" ]
+            [ div [ class "hero-header" ]
+                [ h2 [ class "hero-title" ] [ text "Verified Members" ]
+                , div [ class "contributors-card-actions" ]
+                    [ div [ class "hero-meta" ]
+                        [ span [] [ text "Discord OAuth2 Verification" ]
+                        , span [] [ text "·" ]
+                        , span [] [ text countMeta ]
+                        ]
+                    , a
+                        [ class "btn btn-primary"
+                        , href csvUrl
+                        , attribute "download" "verified-members.csv"
+                        , title "Download verified members as CSV"
+                        ]
+                        [ text "Download CSV" ]
+                    ]
+                ]
+            , div [ class "hero-cards hero-cards-4" ]
+                [ todoKpi "Verified Members" (String.fromInt payload.summary.total) "Completed Discord OAuth2"
+                , todoKpi "Email Verified" (String.fromInt payload.summary.emailVerified) "Confirmed email on Discord"
+                , todoKpi "Role Assigned" (String.fromInt payload.summary.roleAssigned) "Granted Verified Discord role"
+                , todoKpi "Linked GitHub" (String.fromInt payload.summary.githubLinked) "Matched to a GitHub handle"
+                ]
+            ]
+        , if not payload.available then
+            div [ class "banner banner-error" ]
+                [ text
+                    (if String.isEmpty payload.detail then
+                        "Verified members database is not configured."
+
+                     else
+                        payload.detail
+                    )
+                ]
+
+          else
+            text ""
+        , section [ class "card" ]
+            [ div [ class "contributors-toolbar" ]
+                [ div [ class "contributors-filters" ]
+                    [ input
+                        [ class "filter-input"
+                        , type_ "search"
+                        , placeholder "Search by Discord user, ID, email, or GitHub login..."
+                        , value model.verifiedMembersFilter
+                        , onInput VerifiedMembersFilterChanged
+                        ]
+                        []
+                    ]
+                , if model.verifiedMembersRefreshing then
+                    span [ class "contributors-updating mono" ] [ text "Updating..." ]
+
+                  else
+                    span [ class "contributor-sub mono" ] [ text countMeta ]
+                ]
+            , viewVerifiedMembersTable payload.members payload.available
+            ]
+        ]
+
+
+viewVerifiedMembersTable : List VerifiedMemberRow -> Bool -> Html Msg
+viewVerifiedMembersTable rows available =
+    if List.isEmpty rows then
+        div [ class "empty-state" ]
+            [ text
+                (if available then
+                    "No verified members match this search yet."
+
+                 else
+                    "Database unavailable."
+                )
+            ]
+
+    else
+        div [ class "table-wrap" ]
+            [ table [ class "data-table" ]
+                [ thead []
+                    [ tr []
+                        [ th [] [ text "Discord User" ]
+                        , th [] [ text "Email" ]
+                        , th [] [ text "Email Status" ]
+                        , th [] [ text "Linked GitHub" ]
+                        , th [] [ text "Verified" ]
+                        , th [] [ text "Role Status" ]
+                        ]
+                    ]
+                , tbody [] (List.map viewVerifiedMemberRow rows)
+                ]
+            ]
+
+
+viewVerifiedMemberRow : VerifiedMemberRow -> Html Msg
+viewVerifiedMemberRow row =
+    let
+        primaryName =
+            if not (String.isEmpty row.discordGlobalName) then
+                row.discordGlobalName
+
+            else if not (String.isEmpty row.discordUsername) then
+                "@" ++ row.discordUsername
+
+            else
+                row.discordUserId
+
+        secondaryHandle =
+            if not (String.isEmpty row.discordGlobalName) && not (String.isEmpty row.discordUsername) then
+                "@" ++ row.discordUsername ++ " · " ++ row.discordUserId
+
+            else
+                row.discordUserId
+
+        verifiedDateDisplay =
+            if String.length row.verifiedAt >= 16 then
+                String.replace "T" " " (String.left 16 row.verifiedAt) ++ " UTC"
+
+            else if not (String.isEmpty row.verifiedAt) then
+                row.verifiedAt
+
+            else
+                "—"
+    in
+    tr []
+        [ td []
+            [ div [ class "contributor-name" ] [ text primaryName ]
+            , div [ class "contributor-sub mono" ] [ text secondaryHandle ]
+            ]
+        , td [ class "mono" ] [ text row.email ]
+        , td []
+            [ if row.emailVerified then
+                span [ class "pill pill-ok" ] [ text "Verified" ]
+
+              else
+                span [ class "pill pill-warn" ] [ text "Unverified" ]
+            ]
+        , td []
+            [ if not (String.isEmpty row.githubLogin) then
+                a
+                    [ class "pr-link mono"
+                    , href row.githubUrl
+                    , target "_blank"
+                    , rel "noopener noreferrer"
+                    ]
+                    [ text ("@" ++ row.githubLogin) ]
+
+              else
+                span [ class "contributor-sub" ] [ text "—" ]
+            ]
+        , td [ class "mono", title row.verifiedAt ] [ text verifiedDateDisplay ]
+        , td []
+            [ if not (String.isEmpty row.roleAssignedAt) then
+                span [ class "pill pill-ok", title ("Assigned at " ++ row.roleAssignedAt) ] [ text "Assigned" ]
+
+              else
+                span [ class "pill pill-neutral" ] [ text "Pending" ]
+            ]
+        ]
 
 
 monthStart : String -> String

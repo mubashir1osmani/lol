@@ -684,3 +684,52 @@ class WorkerApiClient:
         if not isinstance(payload.get("contributors"), list) or not isinstance(payload.get("month"), str):
             raise WorkerApiError("Worker API returned a malformed monthly top contributors payload.")
         return payload
+
+    def fetch_verified_members(
+        self,
+        *,
+        q: str = "",
+        limit: int = 500,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        params = [
+            f"limit={max(1, min(int(limit), 10000))}",
+            f"offset={max(0, int(offset))}",
+        ]
+        cleaned_q = (q or "").strip()
+        if cleaned_q:
+            params.append(f"q={quote(cleaned_q[:120], safe='')}")
+        payload = self._request_json("GET", f"/internal/verified-members?{'&'.join(params)}")
+        if not isinstance(payload.get("members"), list) or not isinstance(payload.get("summary"), Mapping):
+            raise WorkerApiError("Worker API returned a malformed verified members payload.")
+        return payload
+
+    def upsert_verified_member(
+        self,
+        member: Mapping[str, Any],
+        *,
+        assign_role: bool = False,
+        role_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "discord_user_id": str(member.get("discord_user_id") or "").strip(),
+            "discord_username": str(member.get("discord_username") or ""),
+            "discord_global_name": str(member.get("discord_global_name") or ""),
+            "email": str(member.get("email") or ""),
+            "email_verified": bool(member.get("email_verified")),
+            "guild_id": str(member.get("guild_id") or ""),
+        }
+        if member.get("role_assigned_at"):
+            body["role_assigned_at"] = str(member["role_assigned_at"])
+        if member.get("verified_at"):
+            body["verified_at"] = str(member["verified_at"])
+        if member.get("updated_at"):
+            body["updated_at"] = str(member["updated_at"])
+        if assign_role:
+            body["assign_role"] = True
+            if role_id:
+                body["role_id"] = str(role_id).strip()
+        payload = self._request_json("PUT", "/internal/verified-members", payload=body)
+        if not isinstance(payload.get("member"), Mapping):
+            raise WorkerApiError("Worker API returned a malformed verified member response.")
+        return payload

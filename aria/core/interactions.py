@@ -14,6 +14,12 @@ from aria.core.api import (
     post_interaction_followup,
 )
 from aria.core.config import Config, is_discord_id
+from aria.integrations.discord_verify import (
+    format_grandfather_summary,
+    grandfather_verified_role,
+    is_server_admin,
+    post_verify_panel,
+)
 from aria.integrations.oauth import authorize_url
 from aria.integrations.pr_board import format_pr_board_summary
 from aria.engagement.present import my_prs_text, review_status
@@ -352,6 +358,14 @@ def handle_interaction(config: Config, store: Store, payload: dict) -> dict:
         return _ephemeral(format_pr_board_summary(config, store))
     if name == "link-pr":
         return _link_pr(config, store, payload, discord_id, app_id)
+    if name == "post-verify-panel":
+        if not is_server_admin(payload):
+            return _ephemeral("only server admins can run this.")
+        return _post_verify_panel_command(config, payload)
+    if name == "grandfather-verified-role":
+        if not is_server_admin(payload):
+            return _ephemeral("only server admins can run this.")
+        return _grandfather_verified_role_command(config, payload, app_id)
     if name in {"review-pr", "recheck"}:
         if not config.pr_review_enabled:
             return _ephemeral("pr pre-review is off on this bot.")
@@ -365,6 +379,71 @@ def handle_interaction(config: Config, store: Store, payload: dict) -> dict:
             return _ephemeral("pr pre-review is off on this bot.")
         return handle_lesson_command(config, store, payload)
     return _ephemeral("unknown command.")
+
+
+def _post_verify_panel_command(config: Config, payload: dict) -> dict:
+    if not config.discord_verify_url:
+        return _ephemeral(
+            "member verification isn't configured yet. Set DISCORD_VERIFY_URL or DISCORD_OAUTH_REDIRECT_URI first."
+        )
+    channel_id = str(payload.get("channel_id") or "").strip()
+    if not is_discord_id(channel_id):
+        return _ephemeral("couldn't tell which channel to post in.")
+    try:
+        post_verify_panel(config, channel_id)
+    except Exception:
+        logging.exception("Could not post verification panel in channel %s", channel_id)
+        return _ephemeral(
+            "couldn't post the verification panel in this channel. Check that Aria has Send Messages and Embed Links permissions here."
+        )
+    return _ephemeral("posted the verification panel in this channel.")
+
+
+def _grandfather_verified_role_command(config: Config, payload: dict, application_id: str) -> dict:
+    if not config.discord_verified_role_id:
+        return _ephemeral(
+            "verified role grandfathering isn't configured yet. Set DISCORD_VERIFIED_ROLE_ID first."
+        )
+    dry_run = True
+    for opt in (payload.get("data") or {}).get("options") or ():
+        if isinstance(opt, dict) and opt.get("name") == "dry_run" and isinstance(opt.get("value"), bool):
+            dry_run = opt["value"]
+    interaction_token = payload.get("token")
+    if not isinstance(interaction_token, str) or not interaction_token:
+        return _ephemeral("couldn't open that reply. try /grandfather-verified-role again.")
+    app_id = application_id or (config.discord_application_id or "")
+    threading.Thread(
+        target=_finish_grandfather_verified_role,
+        args=(config, interaction_token, app_id, dry_run),
+        name="grandfather-verified-role",
+        daemon=True,
+    ).start()
+    return {"type": 5, "data": {"flags": _EPHEMERAL}}
+
+
+def _finish_grandfather_verified_role(
+    config: Config,
+    interaction_token: str,
+    application_id: str,
+    dry_run: bool,
+) -> None:
+    try:
+        result = grandfather_verified_role(config, dry_run=dry_run)
+        content = format_grandfather_summary(result)
+    except Exception:
+        logging.exception("Could not run /grandfather-verified-role")
+        content = (
+            "couldn't finish grandfathering the Verified role. "
+            "Check that Server Members Intent is enabled and Aria has Manage Roles above the Verified role."
+        )
+    try:
+        edit_original_interaction(
+            application_id,
+            interaction_token,
+            {"content": content, "allowed_mentions": {"parse": []}},
+        )
+    except Exception:
+        logging.exception("Could not send /grandfather-verified-role reply")
 
 
 def _merged_preview(

@@ -212,10 +212,20 @@ class Config:
     contributor_github_sync_seconds: int = 86400
     contributor_card_image_model: str = ""
     contributor_card_cache_dir: str = ".data/contributor_cards"
+    discord_verified_role_id: str | None = None
+    discord_verify_url: str | None = None
 
     @property
     def kg_active(self) -> bool:
         return bool(self.kg_enabled) and Path(self.kg_db_path).is_file()
+
+    @property
+    def discord_verify_panel_enabled(self) -> bool:
+        return bool(self.discord_guild_id and self.discord_verify_url)
+
+    @property
+    def discord_grandfather_enabled(self) -> bool:
+        return bool(self.discord_guild_id and self.discord_verified_role_id)
 
     @property
     def e2e_sandbox_active(self) -> bool:
@@ -420,6 +430,8 @@ def get_config(env: dict[str, str] | None = None) -> Config:
     contributor_card_cache_dir = values.get("CONTRIBUTOR_CARD_CACHE_DIR", "").strip() or ".data/contributor_cards"
     if "\x00" in contributor_card_cache_dir:
         raise ValueError("CONTRIBUTOR_CARD_CACHE_DIR must be a valid directory path")
+    discord_verified_role_id = _optional_discord_id(values, "DISCORD_VERIFIED_ROLE_ID")
+    discord_verify_url = _optional_discord_verify_url(values)
 
     return Config(
         discord_token=token,
@@ -548,7 +560,22 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         contributor_github_sync_seconds=contributor_github_sync_seconds,
         contributor_card_image_model=contributor_card_image_model,
         contributor_card_cache_dir=contributor_card_cache_dir,
+        discord_verified_role_id=discord_verified_role_id,
+        discord_verify_url=discord_verify_url,
     )
+
+
+def _optional_discord_verify_url(values: dict[str, str]) -> str | None:
+    """Resolve the public `/auth/discord/verify` URL from `DISCORD_VERIFY_URL` or `DISCORD_OAUTH_REDIRECT_URI`."""
+    explicit = values.get("DISCORD_VERIFY_URL", "").strip()
+    if explicit:
+        return _https_url("DISCORD_VERIFY_URL", explicit, localhost_http=True)
+    redirect_uri = values.get("DISCORD_OAUTH_REDIRECT_URI", "").strip()
+    if not redirect_uri:
+        return None
+    validated = _https_url("DISCORD_OAUTH_REDIRECT_URI", redirect_uri, localhost_http=True)
+    parts = urlsplit(validated)
+    return f"{parts.scheme}://{parts.netloc}/auth/discord/verify"
 
 
 def _pr_board_target(values: dict[str, str]) -> tuple[str | None, str | None, int | None]:

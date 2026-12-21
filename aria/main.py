@@ -23,6 +23,7 @@ from aria.core.interactions import (
     REVIEW_SLASH_COMMANDS,
     role_slash_commands,
 )
+from aria.integrations.discord_verify import verify_slash_commands
 from aria.engagement.poller import poll_once, preview_roundup
 from aria.integrations.pr_board import sync_pr_board
 from aria.pr_review.lesson_ab_job import (
@@ -307,6 +308,7 @@ def start_contributor_roles(config):
         commands.extend(CONTRIBUTOR_SLASH_COMMANDS)
     if config.pr_board_enabled and config.discord_guild_id:
         commands.extend(PR_BOARD_SLASH_COMMANDS)
+    commands.extend(verify_slash_commands(config))
     # When discord.py is installed, gateway.py syncs guild commands via CommandTree on
     # connect. Skip the duplicate REST PUT here so startup does not trigger a Discord 429.
     if features and commands and config.discord_application_id and config.discord_guild_id and not _gateway_available():

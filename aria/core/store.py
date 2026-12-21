@@ -639,6 +639,22 @@ CREATE TABLE IF NOT EXISTS release_tag_prs (
     computed_at TEXT NOT NULL,
     PRIMARY KEY (repository, tag_name)
 );
+
+CREATE TABLE IF NOT EXISTS verified_members (
+    discord_user_id TEXT PRIMARY KEY,
+    discord_username TEXT NOT NULL DEFAULT '',
+    discord_global_name TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL,
+    email_verified INTEGER NOT NULL DEFAULT 0,
+    guild_id TEXT NOT NULL DEFAULT '',
+    role_assigned_at TEXT,
+    verified_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_verified_members_verified_at
+    ON verified_members (verified_at DESC);
+CREATE INDEX IF NOT EXISTS idx_verified_members_email
+    ON verified_members (lower(email));
 """
 
 
@@ -8198,6 +8214,241 @@ class Store:
             )
             self._conn.commit()
         return self.get_crawl_state(key) or {}
+
+    @staticmethod
+    def _clean_verified_field(raw: object, *, limit: int = 120) -> str:
+        text = "".join(ch for ch in str(raw or "") if ord(ch) >= 32).strip()
+        return text[:limit]
+
+    @staticmethod
+    def _normalize_verified_email(raw: object) -> str:
+        email = "".join(ch for ch in str(raw or "") if ord(ch) >= 32).strip()
+        if not email or len(email) > 320 or any(ch.isspace() for ch in email):
+            raise ValueError("Invalid verified member email")
+        local, sep, domain = email.partition("@")
+        if not sep or not local or not domain or "." not in domain:
+            raise ValueError("Invalid verified member email")
+        return email
+
+    @staticmethod
+    def _verified_member_row(row: sqlite3.Row) -> dict:
+        keys = row.keys()
+        github_login = str(row["github_login"] or "") if "github_login" in keys else ""
+        return {
+            "discord_user_id": str(row["discord_user_id"]),
+            "discord_username": str(row["discord_username"] or ""),
+            "discord_global_name": str(row["discord_global_name"] or ""),
+            "email": str(row["email"] or ""),
+            "email_verified": bool(row["email_verified"]),
+            "guild_id": str(row["guild_id"] or ""),
+            "role_assigned_at": row["role_assigned_at"] or None,
+            "verified_at": str(row["verified_at"] or ""),
+            "updated_at": str(row["updated_at"] or ""),
+            "github_login": github_login,
+        }
+
+    _VERIFIED_MEMBER_SELECT = """
+        SELECT
+            vm.discord_user_id,
+            vm.discord_username,
+            vm.discord_global_name,
+            vm.email,
+            vm.email_verified,
+            vm.guild_id,
+            vm.role_assigned_at,
+            vm.verified_at,
+            vm.updated_at,
+            COALESCE(
+                NULLIF(gl.github_login, ''),
+                NULLIF(c.github_login, ''),
+                (
+                    SELECT gdm.github_login
+                    FROM github_discord_matches gdm
+                    WHERE gdm.discord_id = vm.discord_user_id
+                    ORDER BY gdm.confidence DESC, gdm.matched_at DESC
+                    LIMIT 1
+                ),
+                ''
+            ) AS github_login
+        FROM verified_members vm
+        LEFT JOIN github_links gl ON gl.discord_id = vm.discord_user_id
+        LEFT JOIN contributors c ON c.discord_user_id = vm.discord_user_id
+    """
+
+    def upsert_verified_member(
+        self,
+        discord_user_id: str,
+        *,
+        discord_username: str = "",
+        discord_global_name: str = "",
+        email: str,
+        email_verified: bool = False,
+        guild_id: str = "",
+        role_assigned_at: str | None = None,
+        verified_at: str | None = None,
+        updated_at: str | None = None,
+    ) -> dict:
+        """Upsert a Discord OAuth verified member record (never stores OAuth tokens)."""
+        uid = str(discord_user_id or "").strip()
+        if not is_discord_id(uid):
+            raise ValueError("Invalid Discord user ID")
+        clean_email = self._normalize_verified_email(email)
+        clean_guild = str(guild_id or "").strip()
+        if clean_guild and not is_discord_id(clean_guild):
+            raise ValueError("Invalid Discord guild ID")
+        clean_username = self._clean_verified_field(discord_username, limit=120)
+        clean_global_name = self._clean_verified_field(discord_global_name, limit=120)
+        now_ts = iso(datetime.now(UTC))
+        v_at = self._clean_verified_field(verified_at, limit=64) or now_ts
+        u_at = self._clean_verified_field(updated_at, limit=64) or now_ts
+        r_at = self._clean_verified_field(role_assigned_at, limit=64) if role_assigned_at else None
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO verified_members (
+                    discord_user_id,
+                    discord_username,
+                    discord_global_name,
+                    email,
+                    email_verified,
+                    guild_id,
+                    role_assigned_at,
+                    verified_at,
+                    updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(discord_user_id) DO UPDATE SET
+                    discord_username = excluded.discord_username,
+                    discord_global_name = excluded.discord_global_name,
+                    email = excluded.email,
+                    email_verified = excluded.email_verified,
+                    guild_id = CASE WHEN excluded.guild_id != '' THEN excluded.guild_id ELSE verified_members.guild_id END,
+                    role_assigned_at = COALESCE(excluded.role_assigned_at, verified_members.role_assigned_at),
+                    verified_at = COALESCE(NULLIF(verified_members.verified_at, ''), excluded.verified_at),
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    uid,
+                    clean_username,
+                    clean_global_name,
+                    clean_email,
+                    1 if email_verified else 0,
+                    clean_guild,
+                    r_at,
+                    v_at,
+                    u_at,
+                ),
+            )
+            self._conn.commit()
+        return self.get_verified_member(uid) or {}
+
+    def mark_verified_member_role_assigned(
+        self,
+        discord_user_id: str,
+        role_assigned_at: str | None = None,
+    ) -> dict | None:
+        """Record when the Verified Discord role was assigned for a verified member."""
+        uid = str(discord_user_id or "").strip()
+        if not is_discord_id(uid):
+            raise ValueError("Invalid Discord user ID")
+        ts = self._clean_verified_field(role_assigned_at, limit=64) or iso(datetime.now(UTC))
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE verified_members
+                SET role_assigned_at = ?, updated_at = ?
+                WHERE discord_user_id = ?
+                """,
+                (ts, ts, uid),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+        return self.get_verified_member(uid)
+
+    def get_verified_member(self, discord_user_id: str) -> dict | None:
+        """Fetch one verified member by Discord user ID with any linked GitHub login."""
+        uid = str(discord_user_id or "").strip()
+        if not is_discord_id(uid):
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                f"{self._VERIFIED_MEMBER_SELECT} WHERE vm.discord_user_id = ?",
+                (uid,),
+            ).fetchone()
+        return None if row is None else self._verified_member_row(row)
+
+    @staticmethod
+    def _verified_search_clause(query: str) -> tuple[str, tuple[object, ...]]:
+        q = (query or "").strip()
+        if not q:
+            return "", ()
+        escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{escaped}%"
+        clause = """
+            WHERE (
+                lower(base.discord_user_id) LIKE lower(?) ESCAPE '\\'
+                OR lower(base.discord_username) LIKE lower(?) ESCAPE '\\'
+                OR lower(base.discord_global_name) LIKE lower(?) ESCAPE '\\'
+                OR lower(base.email) LIKE lower(?) ESCAPE '\\'
+                OR lower(base.github_login) LIKE lower(?) ESCAPE '\\'
+            )
+        """
+        return clause, (like, like, like, like, like)
+
+    def list_verified_members(
+        self,
+        *,
+        query: str = "",
+        limit: int = 500,
+        offset: int = 0,
+    ) -> list[dict]:
+        """List verified members joined with linked GitHub logins, newest first."""
+        bounded_limit = max(1, min(int(limit), 10000))
+        bounded_offset = max(0, int(offset))
+        where_clause, params = self._verified_search_clause(query)
+        sql = f"""
+            SELECT * FROM ({self._VERIFIED_MEMBER_SELECT}) AS base
+            {where_clause}
+            ORDER BY base.verified_at DESC, base.discord_user_id ASC
+            LIMIT ? OFFSET ?
+        """
+        with self._lock:
+            rows = self._conn.execute(sql, (*params, bounded_limit, bounded_offset)).fetchall()
+        return [self._verified_member_row(row) for row in rows]
+
+    def count_verified_members(self, *, query: str = "") -> int:
+        """Count verified members, optionally filtered by search query."""
+        where_clause, params = self._verified_search_clause(query)
+        if not where_clause:
+            with self._lock:
+                row = self._conn.execute("SELECT COUNT(*) FROM verified_members").fetchone()
+            return int(row[0]) if row else 0
+        sql = f"SELECT COUNT(*) FROM ({self._VERIFIED_MEMBER_SELECT}) AS base {where_clause}"
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+        return int(row[0]) if row else 0
+
+    def verified_members_summary(self) -> dict[str, int]:
+        """Aggregate counts across all verified members."""
+        sql = f"""
+            SELECT
+                COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN base.email_verified != 0 THEN 1 ELSE 0 END), 0) AS email_verified,
+                COALESCE(SUM(CASE WHEN base.role_assigned_at IS NOT NULL AND base.role_assigned_at != '' THEN 1 ELSE 0 END), 0) AS role_assigned,
+                COALESCE(SUM(CASE WHEN base.github_login != '' THEN 1 ELSE 0 END), 0) AS github_linked
+            FROM ({self._VERIFIED_MEMBER_SELECT}) AS base
+        """
+        with self._lock:
+            row = self._conn.execute(sql).fetchone()
+        if row is None:
+            return {"total": 0, "email_verified": 0, "role_assigned": 0, "github_linked": 0}
+        return {
+            "total": int(row["total"] or 0),
+            "email_verified": int(row["email_verified"] or 0),
+            "role_assigned": int(row["role_assigned"] or 0),
+            "github_linked": int(row["github_linked"] or 0),
+        }
 
     @staticmethod
     def _review_key(repository: str, number: int) -> None:
