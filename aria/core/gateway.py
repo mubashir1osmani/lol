@@ -46,6 +46,7 @@ from aria.core.message_router import (
 )
 from aria.pr_review.pr_link import handle_pr_link_request, is_pr_link_request
 from aria.pr_review.pr_review_agent import handle_thread_followup
+from aria.pr_review.release_watch import handle_release_watch_request, is_release_watch_request
 from aria.pr_review.review_job import is_thread_review_request
 from aria.pr_review.lesson_ab_job import LESSON_SLASH_COMMANDS
 from aria.pr_review.lesson_distiller import lessons_enabled
@@ -954,6 +955,11 @@ def _dispatch_gateway_message(
                 return None
             starter(handle_thread_followup, (config, store, payload), "review-followup")
             return "review-followup"
+        if is_release_watch_request(config, payload, in_review_thread=False):
+            if store is None:
+                return None
+            starter(handle_release_watch_request, (config, store, payload), "release-watch")
+            return "release-watch"
         # Non-review threads go to the router when support covers them, or when PR review covers them
         # (e.g. REVIEW_WATCH_ALL_CHANNELS) and the message is a review ask, so it is handled in-thread
         # instead of dropped.

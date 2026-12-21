@@ -20,11 +20,18 @@ from datetime import datetime, timedelta
 from aria.core.api import (
     fetch_pull_request,
     fetch_recent_releases,
+    fetch_release_compare,
     fetch_release_entries,
     post_message,
 )
 from aria.core.config import Config, is_discord_id
 from aria.integrations.releases import release_url
+from aria.pr_review.release_watch import (
+    filter_stable_releases,
+    find_pr_in_stable_releases,
+    is_stable_release,
+    is_stable_release_tag,
+)
 from aria.pr_review.review_agent import (
     AgentResult,
     TOOLS,
@@ -259,10 +266,10 @@ def _find_pr_in_github_releases(
     number: int,
     merged_at: datetime | None,
 ) -> tuple[str, str] | None:
-    """Return ``(tag_name, html_url)`` if any GitHub release after merge references ``#number``."""
+    """Return ``(tag_name, html_url)`` if any stable GitHub release after merge references ``#number``."""
     cutoff = merged_at - timedelta(days=1) if merged_at is not None else None
     for rel in releases:
-        if rel.get("draft"):
+        if not is_stable_release(rel):
             continue
         published_raw = str(rel.get("published_at") or rel.get("created_at") or "")
         if cutoff is not None and published_raw:
@@ -293,7 +300,7 @@ def _find_pr_in_docs_releases(
     release_prs_fetcher,
     page_cache: dict[str, list[int]],
 ) -> tuple[str, str] | None:
-    """Check official docs.litellm.ai release notes pages for ``number``."""
+    """Check official docs.litellm.ai release notes pages for ``number`` (stable releases only)."""
     if not isinstance(entries, dict):
         return None
     cutoff_date = (merged_at - timedelta(days=1)).date() if merged_at is not None else None
@@ -301,6 +308,9 @@ def _find_pr_in_docs_releases(
     sorted_items = sorted(entries.items(), reverse=True)[:10]
     for date_key, url in sorted_items:
         if not isinstance(url, str) or release_url(url) != url:
+            continue
+        tag_slug = url.rstrip("/").rsplit("/", 1)[-1] or str(date_key)
+        if not is_stable_release_tag(tag_slug):
             continue
         if cutoff_date is not None and isinstance(date_key, str):
             try:
@@ -315,8 +325,7 @@ def _find_pr_in_docs_releases(
                 logging.debug("Could not read docs release page %s: %s", url, error)
                 page_cache[url] = []
         if number in page_cache[url]:
-            tag = url.rstrip("/").rsplit("/", 1)[-1] or str(date_key)
-            return tag, url
+            return tag_slug, url
     return None
 
 
@@ -341,13 +350,19 @@ def poll_review_thread_lifecycle(
     release_entries_fetcher=None,
     release_prs_fetcher=None,
     github_releases_fetcher=None,
+    release_compare_fetcher=None,
     message_poster=None,
 ) -> dict:
-    """Watch reviewed PR threads until each PR is merged AND ships in a LiteLLM release.
+    """Watch reviewed PR threads and on-demand release watches until PRs ship in a stable LiteLLM release.
 
-    Only posts about PRs Aria actually reviewed in that thread, skips PRs that were
-    already merged when first tracked, collapses simultaneous merge + release into one
-    natural message, and stops tracking PRs closed without merging.
+    For reviewed PR threads: only posts about PRs Aria actually reviewed in that thread,
+    skips PRs that were already merged when first tracked, collapses simultaneous merge +
+    release into one natural message, and stops tracking PRs closed without merging.
+
+    For on-demand ``release_watches``: tracks any requested PR (open or merged), fetches
+    ``/releases?per_page=30`` once per poll via ETag-cached ``conditional_get``, filters
+    to stable releases only, runs one cached ``compare(prev_stable_tag...new_stable_tag)``
+    per new stable tag, and falls back to commit-ancestry checks for backports.
     """
     summary = {
         "checked": 0,
@@ -356,12 +371,15 @@ def poll_review_thread_lifecycle(
         "combined_updates": 0,
         "closed_unmerged": 0,
         "skipped_pre_merged": 0,
+        "watch_checked": 0,
+        "watch_release_updates": 0,
     }
     if not config.pr_review_enabled:
         return summary
 
     threads = store.active_lifecycle_review_threads(config.github_repository)
-    if not threads:
+    watches = store.list_pending_release_watches(config.github_repository)
+    if not threads and not watches:
         return summary
 
     moment = now or datetime.now(UTC)
@@ -370,7 +388,10 @@ def poll_review_thread_lifecycle(
     fetch_pr = pull_fetcher or (lambda repo, num: fetch_pull_request(repo, num, token))
     fetch_entries = release_entries_fetcher or fetch_release_entries
     fetch_rel_prs = release_prs_fetcher or _default_release_prs_fetcher
-    fetch_gh_rels = github_releases_fetcher or (lambda repo: fetch_recent_releases(repo, token, limit=10))
+    fetch_gh_rels = github_releases_fetcher or (lambda repo: fetch_recent_releases(repo, token, limit=30))
+    fetch_cmp = release_compare_fetcher or (
+        lambda repo, base, head: fetch_release_compare(repo, base, head, token)
+    )
     post = message_poster or (
         lambda tid, content: post_message(
             tid,
@@ -380,10 +401,28 @@ def poll_review_thread_lifecycle(
     )
 
     gh_releases_loaded = False
-    gh_releases: list[dict] = []
+    stable_releases: list[dict] = []
     docs_entries_loaded = False
     docs_entries: dict = {}
     docs_page_cache: dict[str, list[int]] = {}
+    notified_in_tick: set[tuple[int, str]] = set()
+    pending_watch_keys = {
+        (int(w["pr_number"]), str(w["thread_id"]))
+        for w in watches
+        if is_discord_id(str(w.get("thread_id") or ""))
+    }
+
+    def _load_stable_releases() -> list[dict]:
+        nonlocal gh_releases_loaded, stable_releases
+        if not gh_releases_loaded:
+            gh_releases_loaded = True
+            try:
+                raw_rels = list(fetch_gh_rels(config.github_repository) or [])
+            except Exception as error:
+                logging.debug("Could not fetch GitHub releases for lifecycle check: %s", error)
+                raw_rels = []
+            stable_releases = filter_stable_releases(raw_rels)
+        return stable_releases
 
     for rec in threads:
         number = int(rec["number"])
@@ -440,7 +479,7 @@ def poll_review_thread_lifecycle(
             else:
                 continue
 
-        # PR is merged: check whether it has already landed in a LiteLLM release before posting
+        # PR is merged: check whether it has already landed in a stable LiteLLM release before posting
         # so merged + released collapse into a single natural message when both are true at once.
         try:
             merged_dt = parse_time(merged_at_str) if merged_at_str else None
@@ -458,15 +497,16 @@ def poll_review_thread_lifecycle(
             summary["skipped_pre_merged"] += 1
             continue
 
-        found_release: tuple[str, str] | None = None
-        if not gh_releases_loaded:
-            gh_releases_loaded = True
-            try:
-                gh_releases = list(fetch_gh_rels(config.github_repository) or [])
-            except Exception as error:
-                logging.debug("Could not fetch GitHub releases for lifecycle check: %s", error)
-                gh_releases = []
-        found_release = _find_pr_in_github_releases(gh_releases, config.github_repository, number, merged_dt)
+        found_release = find_pr_in_stable_releases(
+            _load_stable_releases(),
+            config.github_repository,
+            number,
+            merged_dt,
+            merge_commit_sha=merge_sha,
+            store=store,
+            compare_fetcher=fetch_cmp,
+            now_iso=now_iso,
+        )
 
         if found_release is None:
             if not docs_entries_loaded:
@@ -508,6 +548,15 @@ def poll_review_thread_lifecycle(
                     release_url=rel_url,
                     notified_at=now_iso,
                 )
+                notified_in_tick.add((number, thread_id))
+                if (number, thread_id) in pending_watch_keys:
+                    store.mark_release_watch_notified(
+                        config.github_repository,
+                        number,
+                        thread_id,
+                        notified_tag=tag,
+                        notified_at=now_iso,
+                    )
                 summary["release_updates"] += 1
                 if not merge_notified_at:
                     summary["combined_updates"] += 1
@@ -536,6 +585,75 @@ def poll_review_thread_lifecycle(
                 merge_commit_sha=merge_sha,
                 notified_at=notified,
             )
+
+    # Check on-demand release_watches in one pass against the same cached stable releases.
+    pr_cache_for_watches: dict[int, dict | None] = {}
+    for watch in watches:
+        pr_number = int(watch["pr_number"])
+        thread_id = str(watch["thread_id"])
+        if not is_discord_id(thread_id):
+            continue
+        if (pr_number, thread_id) in notified_in_tick:
+            continue
+        summary["watch_checked"] += 1
+
+        merged_at_str = str(watch.get("merged_at") or "").strip()
+        merge_sha = str(watch.get("merge_commit_sha") or "").strip()
+
+        if not merged_at_str:
+            if pr_number not in pr_cache_for_watches:
+                try:
+                    pr_cache_for_watches[pr_number] = fetch_pr(config.github_repository, pr_number)
+                except Exception as error:
+                    logging.warning("Release watch poll could not fetch PR #%s: %s", pr_number, error)
+                    pr_cache_for_watches[pr_number] = None
+            pull = pr_cache_for_watches[pr_number]
+            if not isinstance(pull, dict) or not pull.get("merged"):
+                continue
+            merged_at_str = str(pull.get("merged_at") or "").strip() or now_iso
+            merge_sha = str(pull.get("merge_commit_sha") or "").strip()
+            store.update_release_watch_merge_info(
+                config.github_repository,
+                pr_number,
+                thread_id,
+                merge_commit_sha=merge_sha,
+                merged_at=merged_at_str,
+            )
+
+        try:
+            merged_dt = parse_time(merged_at_str) if merged_at_str else None
+        except ValueError:
+            merged_dt = None
+
+        found_watch_release = find_pr_in_stable_releases(
+            _load_stable_releases(),
+            config.github_repository,
+            pr_number,
+            merged_dt,
+            merge_commit_sha=merge_sha,
+            store=store,
+            compare_fetcher=fetch_cmp,
+            now_iso=now_iso,
+        )
+        if found_watch_release is None:
+            continue
+
+        tag, rel_url = found_watch_release
+        note = f"#{pr_number} shipped in {tag} ({rel_url})."
+        try:
+            post(thread_id, note)
+            store.mark_release_watch_notified(
+                config.github_repository,
+                pr_number,
+                thread_id,
+                notified_tag=tag,
+                notified_at=now_iso,
+            )
+            notified_in_tick.add((pr_number, thread_id))
+            summary["watch_release_updates"] += 1
+            summary["release_updates"] += 1
+        except Exception as error:
+            logging.warning("Could not post release watch update for #%s to %s: %s", pr_number, thread_id, error)
 
     return summary
 

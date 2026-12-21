@@ -29,6 +29,12 @@ from aria.core.api import (
 )
 from aria.core.config import Config, is_discord_id
 from aria.engagement.poller import extract_pr_numbers_ordered
+from aria.pr_review.release_watch import (
+    extract_watch_pr_numbers,
+    handle_release_watch_request,
+    is_release_watch_request,
+    is_release_watch_text,
+)
 from aria.pr_review.review_agent import history_text, redact, run_review_session
 from aria.pr_review.review_llm import complete_litellm
 from aria.pr_review.review_planner import (
@@ -1701,6 +1707,8 @@ def is_thread_review_request(config: Config, message: dict) -> bool:
     from aria.pr_review.pr_lookup import find_pr_references, message_text
 
     text = str(message.get("content") or "")
+    if is_release_watch_text(text) and not asks_for_review(text) and not wants_recheck(text):
+        return False
     if any(strong for _n, strong in find_pr_references(message_text(message), config.github_repository, allow_bare=False)):
         return True
     if wants_recheck(text):
@@ -1726,14 +1734,18 @@ def handle_thread_review_request(config: Config, store: Store, message: dict) ->
 def handle_untracked_thread_message(config: Config, store: Store, message: dict) -> str:
     """Never drop a thread message silently when no PR is known for the thread.
 
-    A review ask gets a reply asking for the PR link; anything else goes to the message router
-    (support agent / review router) like a normal channel message. Returns the action taken.
+    Release-watch requests register deterministically; review asks get a reply asking
+    for the PR link; anything else goes to the message router like a normal message.
     """
     from aria.core.tracing import log_decision
 
     channel_id = str(message.get("channel_id") or "")
     message_id = str(message.get("id") or "")
     text = str(message.get("content") or "")
+    if is_release_watch_request(config, message, in_review_thread=False):
+        _ack(config, channel_id, message_id or None, message)
+        handle_release_watch_request(config, store, message)
+        return "release_watch"
     if asks_for_review(text) or wants_recheck(text):
         _ask_for_pr_link(config, message)
         return "asked_for_pr_link"
@@ -2993,7 +3005,7 @@ _THREAD_QUESTION_RE = re.compile(
 
 @dataclass(frozen=True)
 class ThreadDecision:
-    action: str  # "silent" | "recheck" | "followup" | "maintainer_request"
+    action: str  # "silent" | "recheck" | "followup" | "maintainer_request" | "release_watch"
     reason: str
     target_nums: tuple[int, ...] = ()
     trigger_reason: str = ""
@@ -3018,6 +3030,23 @@ def decide_thread_action(
     )
     recheck_by_phrase = wants_recheck(text)
     explicit_bot_mention = mentions_bot_in_text(config, message)
+    is_watch_ask = (
+        plan.intent == "release_watch"
+        or (is_release_watch_text(text) and not asks_for_review(text) and not recheck_by_phrase)
+    )
+    if is_watch_ask:
+        watch_targets = extract_watch_pr_numbers(
+            message,
+            config.github_repository,
+            thread_pr_numbers=known,
+        )
+        if not watch_targets and plan.pr_numbers:
+            watch_targets = list(plan.pr_numbers)
+        return ThreadDecision(
+            action="release_watch",
+            reason=plan.reason or "release_watch",
+            target_nums=tuple(watch_targets),
+        )
     is_maintainer_ask = (
         plan.intent == "maintainer_request"
         and not recheck_by_phrase
@@ -3095,6 +3124,23 @@ def _handle_thread_message_body(
 
     text = message.get("content") or ""
     message_id = str(message.get("id") or "")
+
+    # Deterministic watch registration before any planner or follow-up LLM runs.
+    if is_release_watch_request(config, message, in_review_thread=True):
+        _ack(config, channel_id, message_id or None, message)
+        outcome = handle_release_watch_request(
+            config,
+            store,
+            message,
+            thread_pr_numbers=known_nums,
+        )
+        current_span().set_attributes({
+            "discord.thread_id": channel_id,
+            "review.plan_intent": "release_watch",
+            "review.watch_pr_numbers": list(outcome.get("numbers") or ()),
+        })
+        return
+
     thread_history = ""
     if config.review_classify and config.discord_token and is_discord_id(channel_id):
         try:
@@ -3110,6 +3156,20 @@ def _handle_thread_message_body(
     )
 
     decision = decide_thread_action(config, message, known_nums, plan, records=records)
+    if decision.action == "release_watch":
+        _ack(config, channel_id, message_id or None, message)
+        outcome = handle_release_watch_request(
+            config,
+            store,
+            message,
+            thread_pr_numbers=list(decision.target_nums) or known_nums,
+        )
+        current_span().set_attributes({
+            "discord.thread_id": channel_id,
+            "review.plan_intent": "release_watch",
+            "review.watch_pr_numbers": list(outcome.get("numbers") or ()),
+        })
+        return
     if decision.action == "silent":
         log_decision(
             "review_thread_skipped",
@@ -3298,7 +3358,7 @@ def _handle_thread_message_body(
         logging.warning("Could not read follow-up history for #%s", number)
         history = text
     try:
-        followup_kwargs: dict = {"mode": "followup", "history": history}
+        followup_kwargs: dict = {"mode": "followup", "history": history, "latest_message": text}
         if plan.specific_asks:
             followup_kwargs["specific_asks"] = plan.specific_asks
         run_review_session(config, store, number, channel_id, **followup_kwargs)
