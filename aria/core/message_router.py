@@ -43,6 +43,11 @@ from aria.pr_review.pr_link import (
     handle_pr_link_request,
     is_pr_link_request,
 )
+from aria.pr_review.release_watch import (
+    extract_watch_pr_numbers,
+    handle_release_watch_request,
+    is_release_watch_request,
+)
 from aria.pr_review.review_agent import redact
 from aria.pr_review.reviews import (
     asks_for_review,
@@ -82,6 +87,7 @@ from aria.core.tracing import (
 ROUTE_PR_REVIEW = AGENT_PR_REVIEW
 ROUTE_SUPPORT = AGENT_SUPPORT
 ROUTE_PR_LINK = "aria-pr-link"
+ROUTE_RELEASE_WATCH = "aria-release-watch"
 ROUTE_NONE = "none"
 
 ROUTER_CONFIDENCE_THRESHOLD = 0.70
@@ -709,6 +715,36 @@ def _pr_link_route_decision(
     )
 
 
+def _release_watch_route_decision(
+    config: Config,
+    message: dict,
+    *,
+    store: Store | None = None,
+) -> RouteDecision | None:
+    if not _is_thread_message(message):
+        return None
+    if not is_release_watch_request(config, message, in_review_thread=False):
+        return None
+    message_id = str(message.get("id") or "").strip()
+    if store is not None and is_discord_id(message_id):
+        try:
+            if store.has_support_reply(message_id):
+                return RouteDecision(ROUTE_NONE, "already_replied", source="prefilter")
+        except Exception:
+            logging.warning("Could not check support reply history for message %s", message_id)
+    numbers = tuple(extract_watch_pr_numbers(message, config.github_repository))
+    return RouteDecision(
+        ROUTE_RELEASE_WATCH,
+        "explicit_release_watch",
+        pr_numbers=numbers,
+        should_reply=True,
+        intent="release_watch",
+        jev_route="release_watch",
+        tier="SIMPLE",
+        source="prefilter",
+    )
+
+
 def classify_route(
     config: Config,
     channel_id: str,
@@ -729,6 +765,10 @@ def classify_route(
     pr_link_decision = _pr_link_route_decision(config, message, store=store)
     if pr_link_decision is not None:
         return pr_link_decision
+
+    watch_decision = _release_watch_route_decision(config, message, store=store)
+    if watch_decision is not None:
+        return watch_decision
 
     prefiltered = _prefilter_message(config, str(channel_id), message, store=store)
     if prefiltered is not None:
@@ -819,6 +859,19 @@ def route_and_dispatch_message(
             )
         return pr_link_decision
 
+    watch_decision = _release_watch_route_decision(config, message, store=store)
+    if watch_decision is not None:
+        if watch_decision.target == ROUTE_RELEASE_WATCH:
+            msg_with_channel = dict(message)
+            msg_with_channel.setdefault("channel_id", str(channel_id))
+            handle_release_watch_request(
+                config,
+                store,
+                msg_with_channel,
+                message_poster=support_poster,
+            )
+        return watch_decision
+
     in_thread = _is_thread_message(message)
     parent_id = str(message.get("parent_id") or "") or None
     thread_review_allowed = in_thread and (
@@ -899,6 +952,7 @@ __all__ = [
     "ROUTE_NONE",
     "ROUTE_PR_LINK",
     "ROUTE_PR_REVIEW",
+    "ROUTE_RELEASE_WATCH",
     "ROUTE_SUPPORT",
     "ROUTER_CONFIDENCE_THRESHOLD",
     "RouteDecision",

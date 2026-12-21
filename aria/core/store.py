@@ -615,6 +615,30 @@ CREATE TABLE IF NOT EXISTS crawl_state (
     last_error TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS release_watches (
+    repository TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    thread_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL DEFAULT '',
+    merge_commit_sha TEXT NOT NULL DEFAULT '',
+    merged_at TEXT,
+    created_at TEXT NOT NULL,
+    notified_tag TEXT,
+    notified_at TEXT,
+    PRIMARY KEY (repository, pr_number, thread_id)
+);
+CREATE INDEX IF NOT EXISTS release_watches_pending
+    ON release_watches (repository, notified_at, created_at);
+
+CREATE TABLE IF NOT EXISTS release_tag_prs (
+    repository TEXT NOT NULL,
+    tag_name TEXT NOT NULL,
+    prev_tag_name TEXT NOT NULL DEFAULT '',
+    pr_numbers_json TEXT NOT NULL DEFAULT '[]',
+    computed_at TEXT NOT NULL,
+    PRIMARY KEY (repository, tag_name)
+);
 """
 
 
@@ -3812,6 +3836,221 @@ class Store:
                 WHERE repository = ? AND number = ?
                 """,
                 (closed_at, repository, number),
+            )
+            self._conn.commit()
+
+    # --- On-demand PR release watches & per-tag PR cache ---
+
+    def get_release_watch(
+        self,
+        repository: str,
+        pr_number: int,
+        thread_id: str,
+    ) -> dict | None:
+        self._review_key(repository, pr_number)
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM release_watches
+                WHERE repository = ? AND pr_number = ? AND thread_id = ?
+                """,
+                (repository, pr_number, tid),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def upsert_release_watch(
+        self,
+        repository: str,
+        pr_number: int,
+        thread_id: str,
+        *,
+        requester_id: str = "",
+        merge_commit_sha: str = "",
+        merged_at: str | None = None,
+        created_at: str | None = None,
+        notified_tag: str | None = None,
+        notified_at: str | None = None,
+    ) -> dict:
+        self._review_key(repository, pr_number)
+        tid = str(thread_id or "").strip()
+        if not tid:
+            raise ValueError("Invalid thread_id for release watch")
+        req = str(requester_id or "").strip()
+        sha = str(merge_commit_sha or "").strip()
+        merged_val = str(merged_at).strip() if merged_at else None
+        created_val = str(created_at or "").strip() or iso(datetime.now(UTC))
+        tag_val = str(notified_tag).strip() if notified_tag else None
+        notified_val = str(notified_at).strip() if notified_at else None
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO release_watches (
+                    repository,
+                    pr_number,
+                    thread_id,
+                    requester_id,
+                    merge_commit_sha,
+                    merged_at,
+                    created_at,
+                    notified_tag,
+                    notified_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(repository, pr_number, thread_id) DO UPDATE SET
+                    requester_id = CASE
+                        WHEN excluded.requester_id != '' THEN excluded.requester_id
+                        ELSE release_watches.requester_id
+                    END,
+                    merge_commit_sha = CASE
+                        WHEN excluded.merge_commit_sha != '' THEN excluded.merge_commit_sha
+                        ELSE release_watches.merge_commit_sha
+                    END,
+                    merged_at = COALESCE(excluded.merged_at, release_watches.merged_at),
+                    notified_tag = COALESCE(excluded.notified_tag, release_watches.notified_tag),
+                    notified_at = COALESCE(excluded.notified_at, release_watches.notified_at)
+                """,
+                (
+                    repository,
+                    pr_number,
+                    tid,
+                    req,
+                    sha,
+                    merged_val,
+                    created_val,
+                    tag_val,
+                    notified_val,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                """
+                SELECT * FROM release_watches
+                WHERE repository = ? AND pr_number = ? AND thread_id = ?
+                """,
+                (repository, pr_number, tid),
+            ).fetchone()
+        return dict(row) if row is not None else {}
+
+    def list_pending_release_watches(self, repository: str) -> list[dict]:
+        """Return release watches for ``repository`` that have not yet been notified."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM release_watches
+                WHERE repository = ?
+                  AND notified_at IS NULL
+                ORDER BY created_at ASC, pr_number ASC
+                """,
+                (repository,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_release_watch_merge_info(
+        self,
+        repository: str,
+        pr_number: int,
+        thread_id: str,
+        *,
+        merge_commit_sha: str = "",
+        merged_at: str | None = None,
+    ) -> None:
+        self._review_key(repository, pr_number)
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return
+        sha = str(merge_commit_sha or "").strip()
+        merged_val = str(merged_at).strip() if merged_at else None
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE release_watches
+                SET merge_commit_sha = CASE WHEN ? != '' THEN ? ELSE merge_commit_sha END,
+                    merged_at = COALESCE(?, merged_at)
+                WHERE repository = ? AND pr_number = ? AND thread_id = ?
+                """,
+                (sha, sha, merged_val, repository, pr_number, tid),
+            )
+            self._conn.commit()
+
+    def mark_release_watch_notified(
+        self,
+        repository: str,
+        pr_number: int,
+        thread_id: str,
+        *,
+        notified_tag: str,
+        notified_at: str,
+    ) -> None:
+        self._review_key(repository, pr_number)
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE release_watches
+                SET notified_tag = ?,
+                    notified_at = ?
+                WHERE repository = ? AND pr_number = ? AND thread_id = ?
+                """,
+                (str(notified_tag or "").strip(), str(notified_at or "").strip(), repository, pr_number, tid),
+            )
+            self._conn.commit()
+
+    def get_release_tag_prs(self, repository: str, tag_name: str) -> set[int] | None:
+        tag = str(tag_name or "").strip()
+        if not repository or not tag:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT pr_numbers_json FROM release_tag_prs
+                WHERE repository = ? AND tag_name = ?
+                """,
+                (repository, tag),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            raw = json.loads(row["pr_numbers_json"] or "[]")
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(raw, list):
+            return None
+        return {int(n) for n in raw if isinstance(n, int) and n > 0}
+
+    def save_release_tag_prs(
+        self,
+        repository: str,
+        tag_name: str,
+        pr_numbers: set[int] | list[int],
+        *,
+        prev_tag_name: str = "",
+        computed_at: str = "",
+    ) -> None:
+        tag = str(tag_name or "").strip()
+        if not repository or not tag:
+            return
+        cleaned = sorted({int(n) for n in pr_numbers if isinstance(n, int) and n > 0})
+        ts = str(computed_at or "").strip() or iso(datetime.now(UTC))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO release_tag_prs (
+                    repository,
+                    tag_name,
+                    prev_tag_name,
+                    pr_numbers_json,
+                    computed_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(repository, tag_name) DO UPDATE SET
+                    prev_tag_name = excluded.prev_tag_name,
+                    pr_numbers_json = excluded.pr_numbers_json,
+                    computed_at = excluded.computed_at
+                """,
+                (repository, tag, str(prev_tag_name or "").strip(), json.dumps(cleaned), ts),
             )
             self._conn.commit()
 

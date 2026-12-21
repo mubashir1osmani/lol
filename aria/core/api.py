@@ -37,6 +37,9 @@ _open_request = build_opener(ProxyHandler({}), _NoRedirects()).open
 _OWNER_REPO = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
 _SNOWFLAKE = r"[1-9][0-9]{0,19}"
 _PR_NUMBER = r"[1-9][0-9]*"
+_RELEASE_TAG_REF = r"v?[0-9]+\.[0-9]+\.[0-9]+(?:[._-][A-Za-z0-9]+)*"
+_COMPARE_REF = rf"(?:[0-9a-fA-F]{{40}}|{_RELEASE_TAG_REF})"
+_COMPARE_REF_RE = re.compile(rf"^{_COMPARE_REF}$")
 # Interaction tokens are untrusted path segments. Keep them to one segment.
 _INTERACTION_TOKEN = r"[A-Za-z0-9._~=-]{10,256}"
 
@@ -166,7 +169,7 @@ def _github_request_allowed(method: str, path: str) -> bool:
     issue = rf"/repos/{_OWNER_REPO}/issues/{_PR_NUMBER}"
     commit = rf"/repos/{_OWNER_REPO}/commits/[0-9a-fA-F]{{40}}"
     short_commit = rf"/repos/{_OWNER_REPO}/commits/[0-9a-fA-F]{{7,40}}"
-    compare = rf"/repos/{_OWNER_REPO}/compare/[0-9a-fA-F]{{40}}\.\.\.[0-9a-fA-F]{{40}}"
+    compare = rf"/repos/{_OWNER_REPO}/compare/{_COMPARE_REF}\.\.\.{_COMPARE_REF}"
     check_run = rf"/repos/{_OWNER_REPO}/check-runs/{_PR_NUMBER}"
     if method == "GET" and (
         re.fullmatch(pull, path)
@@ -949,6 +952,27 @@ def fetch_commit_compare(
         token,
         pace=True,
     )
+    if not isinstance(payload, dict):
+        raise RuntimeError("GitHub returned an unexpected compare response")
+    return payload
+
+
+def fetch_release_compare(
+    repository: str,
+    base_ref: str,
+    head_ref: str,
+    token: str | None,
+) -> dict[str, Any]:
+    """Compare two semver release tags or 40-char commit SHAs on GitHub (read-only GET, ETag-cached)."""
+    base = (base_ref or "").strip()
+    head = (head_ref or "").strip()
+    if not _COMPARE_REF_RE.fullmatch(base) or not _COMPARE_REF_RE.fullmatch(head):
+        raise ValueError("Release compare requires semver release tags or 40-character commit SHAs")
+    raw = conditional_get(
+        f"{GITHUB_API}/repos/{repository}/compare/{base}...{head}",
+        github_headers(token),
+    )
+    payload = json.loads(raw) if raw else None
     if not isinstance(payload, dict):
         raise RuntimeError("GitHub returned an unexpected compare response")
     return payload
