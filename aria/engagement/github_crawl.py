@@ -39,8 +39,12 @@ from aria.core.insights import hash_member_id
 from aria.core.schedule import UTC, iso, parse_time
 from aria.core.store import Store
 from aria.engagement.coauthors import (
+    extract_base_ref,
     is_automation_email,
     is_bot_or_automation_login,
+    is_bulk_coauthor_trailers,
+    is_excluded_base_branch,
+    is_retroactive_credit_message,
     login_from_noreply_email,
     parse_co_authored_by,
 )
@@ -689,12 +693,18 @@ def ingest_pull_request_node(
         touched.add(ckey)
 
     # 2. Co-authors from Co-authored-by trailers on merged PR commits (re-lands count).
-    if state == "merged":
+    if (
+        state == "merged"
+        and not is_excluded_base_branch(extract_base_ref(pr_node))
+        and not is_retroactive_credit_message(title)
+        and not is_retroactive_credit_message(pr_node.get("body"))
+    ):
         commits_conn = pr_node.get("commits")
         commit_nodes = commits_conn.get("nodes") if isinstance(commits_conn, dict) and isinstance(commits_conn.get("nodes"), list) else []
         commit_email_map: dict[str, tuple[str, int | None]] = {}
         raw_trailers: list[tuple[str, str]] = []
         seen_trailer_emails: set[str] = set()
+        retroactive_commit = False
         for c_wrap in commit_nodes:
             commit = c_wrap.get("commit") if isinstance(c_wrap, dict) and isinstance(c_wrap.get("commit"), dict) else None
             if not commit:
@@ -707,12 +717,18 @@ def ingest_pull_request_node(
                 if actor is not None:
                     commit_email_map[c_email] = (actor[0], actor[1])
             msg = str(commit.get("message") or "")
+            if is_retroactive_credit_message(msg):
+                retroactive_commit = True
+                break
             if "co-authored-by:" in msg.lower():
                 for t_name, t_email in parse_co_authored_by(msg):
                     em_key = t_email.casefold()
                     if em_key not in seen_trailer_emails:
                         seen_trailer_emails.add(em_key)
                         raw_trailers.append((t_name, t_email))
+
+        if retroactive_commit or is_bulk_coauthor_trailers(raw_trailers):
+            raw_trailers = []
 
         seen_coauthors: set[str] = set()
         for t_name, t_email in raw_trailers:

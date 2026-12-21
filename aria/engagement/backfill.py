@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 
 from aria.core.api import TransientAPIError, fetch_merged_numbers, fetch_pull_files, fetch_pull_request
 from aria.core.config import Config
+from aria.engagement.coauthors import extract_base_ref, is_excluded_base_branch
 from aria.engagement.rewards import _is_bot, _label_names, apply_roles
 from aria.core.schedule import UTC, iso, parse_time
 from aria.core.store import Store
@@ -27,6 +28,8 @@ def ingest_number(config: Config, store: Store, number: int) -> bool:
     pull = fetch_pull_request(config.github_repository, number, config.effective_github_token)
     user = pull.get("user") if isinstance(pull.get("user"), dict) else {}
     if not pull.get("merged") or _is_bot(user):
+        return False
+    if is_excluded_base_branch(extract_base_ref(pull)):
         return False
     login = user.get("login")
     user_id = user.get("id")

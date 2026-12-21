@@ -31,8 +31,11 @@ from aria.core.config import is_discord_id
 from aria.engagement import contributors as _contributors_mod
 from aria.engagement import links_backfill as _links_backfill_mod
 from aria.engagement.coauthors import (
+    DEFAULT_BASE_BRANCH,
     expand_rows_with_coauthors_with_status,
+    extract_base_ref,
     is_bot_or_automation_login,
+    is_excluded_base_branch,
 )
 from aria.engagement.matcher import MatchDetail, MatchDiagnostics, match_community_contributors_with_diagnostics
 from aria.engagement.roles import DEFAULT_ROLE_NAMES, ROLE_KEYS, MergedPull, earned_role_keys
@@ -643,20 +646,23 @@ def community_groups(
     org_members: frozenset[str] | set[str] = frozenset(),
     org: str | None = "BerriAI",
     require_discord: bool = False,
+    default_branch: str | None = DEFAULT_BASE_BRANCH,
 ) -> list[dict]:
     """Group merged PRs by external community contributors only.
 
     Excludes bots, MAINTAINER_GITHUB_LOGINS, GitHub org public members,
-    BerriAI staff handles, and PRs whose author_association is not
-    CONTRIBUTOR or FIRST_TIME_CONTRIBUTOR (such as MEMBER/OWNER/COLLABORATOR).
-    Rows marked ``is_coauthor`` skip the author_association check so a
-    community co-author can be credited when the PR author is excluded.
-    Co-authors who are themselves maintainers, org members, staff, or bots
-    are still dropped.
+    BerriAI staff handles, backport/non-default base branches, and PRs whose
+    author_association is not CONTRIBUTOR or FIRST_TIME_CONTRIBUTOR (such as
+    MEMBER/OWNER/COLLABORATOR). Rows marked ``is_coauthor`` skip the
+    author_association check so a community co-author can be credited when the
+    PR author is excluded. Co-authors who are themselves maintainers, org
+    members, staff, or bots are still dropped.
     """
     skip = {login.lower() for login in maintainers} | {login.lower() for login in org_members}
     grouped: dict[str, dict] = {}
     for item in items:
+        if is_excluded_base_branch(extract_base_ref(item), default_branch=default_branch):
+            continue
         login = item.get("login") or ""
         if (
             not login
@@ -980,10 +986,13 @@ def _search_merged_pages(
     pace: bool = False,
     max_pages: int = 10,
     deadline: float | None = None,
+    base_branch: str | None = DEFAULT_BASE_BRANCH,
 ) -> tuple[list[dict], bool]:
-    """Fetch merged PRs across per-day ``merged:D..D`` windows, paged up to ``max_pages`` (cap 10)."""
+    """Fetch merged PRs targeting ``base_branch`` across per-day ``merged:D..D`` windows, paged up to ``max_pages`` (cap 10)."""
     end_moment = until if until is not None else datetime.now(UTC)
     page_cap = max(1, min(int(max_pages), 10))
+    clean_base = (base_branch or "").strip()
+    base_clause = f" base:{clean_base}" if clean_base else ""
     found: list[dict] = []
     seen_numbers: set[int] = set()
     rate_limited = False
@@ -1006,7 +1015,7 @@ def _search_merged_pages(
                 stop_all = True
                 break
             params = urlencode({
-                "q": f"repo:{repository} is:pr is:merged merged:{day_str}..{day_str}",
+                "q": f"repo:{repository} is:pr is:merged{base_clause} merged:{day_str}..{day_str}",
                 "sort": "updated",
                 "order": "desc",
                 "per_page": 100,
@@ -1057,6 +1066,9 @@ def _search_merged_pages(
                     continue
                 if _item_outside_window(item, since, end_moment):
                     continue
+                base_ref = extract_base_ref(item)
+                if is_excluded_base_branch(base_ref, default_branch=clean_base or DEFAULT_BASE_BRANCH):
+                    continue
                 user = item.get("user") if isinstance(item.get("user"), dict) else {}
                 number = item.get("number")
                 if not isinstance(number, int) or number in seen_numbers:
@@ -1070,7 +1082,7 @@ def _search_merged_pages(
                         label_names.append(lbl["name"].strip())
                     elif isinstance(lbl, str) and lbl.strip():
                         label_names.append(lbl.strip())
-                found.append({
+                row = {
                     "number": number,
                     "title": item.get("title") if isinstance(item.get("title"), str) else "",
                     "url": item.get("html_url") if isinstance(item.get("html_url"), str)
@@ -1083,7 +1095,10 @@ def _search_merged_pages(
                     "closed_at": item.get("closed_at") if isinstance(item.get("closed_at"), str) else "",
                     "merged_at": pr_meta.get("merged_at") if isinstance(pr_meta.get("merged_at"), str) else "",
                     "labels": tuple(label_names),
-                })
+                }
+                if base_ref:
+                    row["base_ref"] = base_ref
+                found.append(row)
             items = None
             if page_item_count < 100:
                 break
@@ -1108,10 +1123,11 @@ def fetch_merged_community(
     until: datetime | None = None,
     pace: bool = False,
     max_pages: int = 10,
+    base_branch: str | None = DEFAULT_BASE_BRANCH,
 ) -> list[dict]:
-    """Merged pull requests in ``[since, until]`` across per-day search windows."""
+    """Merged pull requests targeting ``base_branch`` in ``[since, until]`` across per-day search windows."""
     rows, _rate_limited = _search_merged_pages(
-        repository, since, token, until=until, pace=pace, max_pages=max_pages,
+        repository, since, token, until=until, pace=pace, max_pages=max_pages, base_branch=base_branch,
     )
     return rows
 
@@ -1122,6 +1138,7 @@ def _mark_first_time_contributors(
     token: str | None,
     *,
     deadline: float | None = None,
+    base_branch: str | None = DEFAULT_BASE_BRANCH,
 ) -> list[dict]:
     """Detect first-time contributors whose author_association flipped to CONTRIBUTOR after merge.
 
@@ -1131,6 +1148,8 @@ def _mark_first_time_contributors(
     """
     if not matched or not repository:
         return matched
+    clean_base = (base_branch or "").strip()
+    base_clause = f" base:{clean_base}" if clean_base else ""
     updated: list[dict] = []
     rate_limited = False
     for group in matched:
@@ -1154,7 +1173,7 @@ def _mark_first_time_contributors(
         lifetime_total: int | None = None
         try:
             params = urlencode({
-                "q": f"repo:{repository} is:pr is:merged author:{login}",
+                "q": f"repo:{repository} is:pr is:merged{base_clause} author:{login}",
                 "per_page": 1,
             })
             req_timeout = min(8.0, max(2.0, deadline - time.monotonic())) if deadline is not None else 10.0
