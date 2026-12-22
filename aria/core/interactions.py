@@ -390,7 +390,12 @@ def _post_verify_panel_command(config: Config, payload: dict) -> dict:
     if not is_discord_id(channel_id):
         return _ephemeral("couldn't tell which channel to post in.")
     try:
-        post_verify_panel(config, channel_id)
+        post_verify_panel(
+            config,
+            channel_id,
+            guild=payload.get("_guild"),
+            loop=payload.get("_loop"),
+        )
     except Exception:
         logging.exception("Could not post verification panel in channel %s", channel_id)
         return _ephemeral(

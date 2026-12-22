@@ -7,9 +7,13 @@ via admin-only slash commands or explicit authenticated internal API calls.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
+import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import Any
 from urllib.error import HTTPError
 
@@ -29,7 +33,7 @@ _ADMIN_PERMISSION_MASK = _PERM_ADMINISTRATOR | _PERM_MANAGE_GUILD
 VERIFY_PANEL_SLASH_COMMANDS: list[dict[str, Any]] = [
     {
         "name": "post-verify-panel",
-        "description": "Post the member verification embed and Verify to join button in this channel",
+        "description": "Post the member verification embed and Verify button in this channel",
         "type": 1,
         "dm_permission": False,
         "default_member_permissions": str(_PERM_ADMINISTRATOR),
@@ -82,37 +86,166 @@ def verify_slash_commands(config: Config) -> list[dict[str, Any]]:
     return commands
 
 
-def build_verify_panel_message(verify_url: str) -> dict[str, Any]:
+_EMOJI_NAME_RE = re.compile(r"^[\w]{1,32}$")
+_VERIFY_PANEL_EMOJI_KEYWORDS: tuple[tuple[str, ...], ...] = (
+    ("litellm",),
+    ("berri",),
+    ("train",),
+    ("aria",),
+    ("verify", "verified"),
+)
+_FALLBACK_VERIFY_UNICODE_EMOJI = "\U0001f685"
+
+
+@dataclass(frozen=True)
+class GuildEmoji:
+    """Normalized custom guild emoji suitable for embeds and button components."""
+
+    name: str
+    id: str
+    animated: bool = False
+
+    def __str__(self) -> str:
+        prefix = "a" if self.animated else ""
+        return f"<{prefix}:{self.name}:{self.id}>"
+
+    def to_component_emoji(self) -> dict[str, Any]:
+        return {"id": self.id, "name": self.name, "animated": self.animated}
+
+
+def _emoji_priority(name: str) -> int:
+    lower = name.casefold()
+    for rank, keywords in enumerate(_VERIFY_PANEL_EMOJI_KEYWORDS):
+        if any(keyword in lower for keyword in keywords):
+            return rank
+    return len(_VERIFY_PANEL_EMOJI_KEYWORDS)
+
+
+def _extract_guild_emojis(raw_emojis: Iterable[Any] | None) -> list[GuildEmoji]:
+    found: list[GuildEmoji] = []
+    seen_ids: set[str] = set()
+    for item in raw_emojis or ():
+        if isinstance(item, GuildEmoji):
+            name, emoji_id, animated, available = item.name, item.id, item.animated, True
+        elif isinstance(item, dict):
+            available = item.get("available", True) is not False
+            name = item.get("name")
+            emoji_id = item.get("id")
+            animated = bool(item.get("animated", False))
+        else:
+            available = getattr(item, "available", True) is not False
+            name = getattr(item, "name", None)
+            emoji_id = getattr(item, "id", None)
+            animated = bool(getattr(item, "animated", False))
+        if not available:
+            continue
+        if not isinstance(name, str) or not _EMOJI_NAME_RE.fullmatch(name):
+            continue
+        if emoji_id is None:
+            continue
+        eid = str(emoji_id)
+        if not is_discord_id(eid) or eid in seen_ids:
+            continue
+        seen_ids.add(eid)
+        found.append(GuildEmoji(name=name, id=eid, animated=animated))
+    return found
+
+
+def select_verify_panel_emojis(
+    guild: Any = None,
+    *,
+    emojis: Iterable[Any] | None = None,
+    limit: int = 3,
+) -> list[GuildEmoji]:
+    """Select up to ``limit`` custom emojis, prioritizing LiteLLM server emojis."""
+    if limit <= 0:
+        return []
+    source = emojis if emojis is not None else (getattr(guild, "emojis", ()) if guild is not None else ())
+    normalized = _extract_guild_emojis(source)
+    ranked = sorted(
+        enumerate(normalized),
+        key=lambda pair: (_emoji_priority(pair[1].name), pair[0]),
+    )
+    return [emoji for _idx, emoji in ranked[:limit]]
+
+
+def _resolve_guild_emojis(guild: Any, *, loop: Any = None) -> list[Any]:
+    """Return custom emojis from ``guild.emojis``, lazily fetching when the cache is empty."""
+    if guild is None:
+        return []
+    direct = list(getattr(guild, "emojis", ()) or ())
+    if direct:
+        return direct
+    fetch_fn = getattr(guild, "fetch_emojis", None)
+    if not callable(fetch_fn):
+        return []
+    try:
+        if loop is not None and loop.is_running():
+            async def _run() -> Any:
+                result = fetch_fn()
+                if inspect.isawaitable(result):
+                    return await result
+                return result
+
+            return list(asyncio.run_coroutine_threadsafe(_run(), loop).result(timeout=10) or ())
+        result = fetch_fn()
+        if inspect.isawaitable(result):
+            return list(asyncio.run(result) or ())
+        return list(result or ())
+    except Exception as err:
+        logging.warning("Could not fetch emojis for verify panel: %s", redact_secrets(str(err)))
+        return []
+
+
+def build_verify_panel_message(
+    verify_url: str,
+    *,
+    guild: Any = None,
+    emojis: Iterable[Any] | None = None,
+) -> dict[str, Any]:
     """Build the `#verify` embed + Link Button payload (zero mentions)."""
     url = (verify_url or "").strip()
     if not url or not url.startswith(("https://", "http://localhost", "http://127.0.0.1")):
         raise ValueError("verify_url must be an https URL")
+
+    selected = select_verify_panel_emojis(guild, emojis=emojis, limit=3)
+    base_description = (
+        "Welcome to the LiteLLM community! Click **Verify** below to complete a quick "
+        "one-step verification and unlock the rest of the server."
+    )
+    if selected:
+        title = f"{selected[0]} Verify to join the LiteLLM Discord"
+        if len(selected) >= 3:
+            description = f"{selected[1]} {base_description} {selected[2]}"
+        elif len(selected) == 2:
+            description = f"{base_description} {selected[1]}"
+        else:
+            description = base_description
+    else:
+        title = f"{_FALLBACK_VERIFY_UNICODE_EMOJI} Verify to join the LiteLLM Discord"
+        description = base_description
+
+    button: dict[str, Any] = {
+        "type": 2,
+        "style": 5,
+        "label": "Verify",
+        "url": url,
+    }
+    if selected and _emoji_priority(selected[0].name) < len(_VERIFY_PANEL_EMOJI_KEYWORDS):
+        button["emoji"] = selected[0].to_component_emoji()
+
     return {
         "embeds": [
             {
-                "title": "Verify to join the LiteLLM Discord",
-                "description": (
-                    "Welcome! Click **Verify to join** below to complete a quick one-step "
-                    "Discord verification and unlock the rest of the server.\n\n"
-                    "**What this shares:** Authorizing via Discord shares your Discord username "
-                    "and email address (personal emails are completely fine) with the LiteLLM team "
-                    "to help keep the community safe and spam-free. Once complete, Aria will "
-                    "automatically grant you the **Verified** role."
-                ),
+                "title": title,
+                "description": description,
                 "color": 0x2563EB,
             }
         ],
         "components": [
             {
                 "type": 1,
-                "components": [
-                    {
-                        "type": 2,
-                        "style": 5,
-                        "label": "Verify to join",
-                        "url": url,
-                    }
-                ],
+                "components": [button],
             }
         ],
         "allowed_mentions": {"parse": []},
@@ -123,6 +256,8 @@ def post_verify_panel(
     config: Config,
     channel_id: str,
     *,
+    guild: Any = None,
+    loop: Any = None,
     post_message_fn: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Post the verification panel embed + link button into ``channel_id``."""
@@ -130,7 +265,12 @@ def post_verify_panel(
         raise ValueError("Invalid Discord channel ID")
     if not config.discord_verify_url:
         raise ValueError("Verification URL is not configured")
-    payload = build_verify_panel_message(config.discord_verify_url)
+    resolved_emojis = _resolve_guild_emojis(guild, loop=loop) if guild is not None else None
+    payload = build_verify_panel_message(
+        config.discord_verify_url,
+        guild=guild,
+        emojis=resolved_emojis,
+    )
     sender = post_message_fn or post_message
     return sender(channel_id, config.discord_token, payload)
 
