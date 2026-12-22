@@ -282,6 +282,17 @@ class DiscordOAuthHelpersTests(unittest.TestCase):
         self.assertEqual(settings2.state_secret, "dash-pass-fallback")
         self.assertFalse(settings2.require_verified_email)
 
+        # Fallback to INTERNAL_API_TOKEN on standalone aria-verify (no DASHBOARD_PASSWORD / DISCORD_BOT_TOKEN)
+        env3 = _base_verify_env()
+        env3.pop("DISCORD_VERIFY_STATE_SECRET")
+        env3.pop("DISCORD_BOT_TOKEN")
+        env3["INTERNAL_API_TOKEN"] = "internal-worker-token-xyz"
+        self.assertIsNone(load_discord_verify_settings(env3, has_worker=False))
+        settings3 = load_discord_verify_settings(env3, has_worker=True)
+        assert settings3 is not None
+        self.assertEqual(settings3.state_secret, "internal-worker-token-xyz")
+        self.assertTrue(settings3.require_verified_email)
+
     def test_oauth_state_roundtrip_and_rejections(self) -> None:
         secret = "state-secret-key"
         now = 1_760_000_000.0

@@ -130,6 +130,7 @@ def load_discord_verify_settings(
         (source.get("DISCORD_VERIFY_STATE_SECRET") or "").strip()
         or (source.get("DASHBOARD_SESSION_SECRET") or "").strip()
         or (source.get("DASHBOARD_PASSWORD") or "").strip()
+        or (source.get("INTERNAL_API_TOKEN") or "").strip()
     )
 
     if (
