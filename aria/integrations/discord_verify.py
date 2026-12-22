@@ -94,12 +94,11 @@ _VERIFY_PANEL_EMOJI_KEYWORDS: tuple[tuple[str, ...], ...] = (
     ("aria",),
     ("verify", "verified"),
 )
-_FALLBACK_VERIFY_UNICODE_EMOJI = "\U0001f685"
 
 
 @dataclass(frozen=True)
 class GuildEmoji:
-    """Normalized custom guild emoji suitable for embeds and button components."""
+    """Normalized custom guild emoji suitable for button components."""
 
     name: str
     id: str
@@ -208,22 +207,12 @@ def build_verify_panel_message(
     if not url or not url.startswith(("https://", "http://localhost", "http://127.0.0.1")):
         raise ValueError("verify_url must be an https URL")
 
-    selected = select_verify_panel_emojis(guild, emojis=emojis, limit=3)
-    base_description = (
+    selected = select_verify_panel_emojis(guild, emojis=emojis, limit=1)
+    title = "Verify to join the LiteLLM Discord"
+    description = (
         "Welcome to the LiteLLM community! Click **Verify** below to complete a quick "
         "one-step verification and unlock the rest of the server."
     )
-    if selected:
-        title = f"{selected[0]} Verify to join the LiteLLM Discord"
-        if len(selected) >= 3:
-            description = f"{selected[1]} {base_description} {selected[2]}"
-        elif len(selected) == 2:
-            description = f"{base_description} {selected[1]}"
-        else:
-            description = base_description
-    else:
-        title = f"{_FALLBACK_VERIFY_UNICODE_EMOJI} Verify to join the LiteLLM Discord"
-        description = base_description
 
     button: dict[str, Any] = {
         "type": 2,
