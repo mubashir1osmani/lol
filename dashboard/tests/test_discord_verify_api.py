@@ -1,4 +1,4 @@
-"""FastAPI integration tests for Discord OAuth2 verification and Verified Members admin API."""
+"""FastAPI integration tests for standalone Discord OAuth2 verification and admin Verified Members API."""
 
 from __future__ import annotations
 
@@ -9,14 +9,20 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
 
 from aria.core.config import Config
-from aria.core.internal_api import dispatch_internal_request
+from aria.core.internal_api import (
+    dispatch_internal_request,
+    start_internal_api_server,
+    stop_internal_api_server,
+)
 from aria.core.store import Store
+from dashboard.server import verify_app as verify_app_module
 from dashboard.server.app import create_app
 from dashboard.server.discord_oauth import (
     STATE_COOKIE_NAME,
@@ -24,6 +30,7 @@ from dashboard.server.discord_oauth import (
     DiscordOAuthClient,
     create_oauth_state,
 )
+from dashboard.server.verify_app import create_verify_app
 from dashboard.server.worker_client import WorkerApiClient, WorkerApiSettings
 
 _ADMIN_PASS = "super-secret-dashboard-pass"
@@ -56,10 +63,9 @@ def _basic_auth_header(password: str = _ADMIN_PASS) -> dict[str, str]:
 
 def _verify_env(**extra: str) -> dict[str, str]:
     env = {
-        "DASHBOARD_PASSWORD": _ADMIN_PASS,
         "DISCORD_CLIENT_ID": "123456789012345678",
         "DISCORD_CLIENT_SECRET": "discord-oauth-client-secret",
-        "DISCORD_OAUTH_REDIRECT_URI": "https://aria-dashboard.onrender.com/auth/discord/callback",
+        "DISCORD_OAUTH_REDIRECT_URI": "https://aria-verify.onrender.com/auth/discord/callback",
         "DISCORD_GUILD_ID": "999888777666555444",
         "DISCORD_VERIFIED_ROLE_ID": "444555666777888999",
         "DISCORD_BOT_TOKEN": "discord-bot-token-secret-xyz",
@@ -121,11 +127,26 @@ class DiscordVerifyApiTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _build_app(
+    def _build_verify_app(
         self,
         *,
         env: dict[str, str],
         discord_client: DiscordOAuthClient | None = None,
+        worker_client: WorkerApiClient | None = None,
+        use_store: bool = True,
+    ):
+        return create_verify_app(
+            env=env,
+            store_factory=(lambda: self.store) if (worker_client is None and use_store) else None,
+            worker_client_factory=(lambda: worker_client) if worker_client is not None else None,
+            discord_oauth_client_factory=(lambda: discord_client) if discord_client is not None else None,
+            clock=lambda: self.now_dt,
+        )
+
+    def _build_dashboard_app(
+        self,
+        *,
+        env: dict[str, str],
         worker_client: WorkerApiClient | None = None,
     ):
         return create_app(
@@ -133,27 +154,74 @@ class DiscordVerifyApiTests(unittest.TestCase):
             frontend_dir=self.frontend_dir,
             store_factory=(lambda: self.store) if worker_client is None else None,
             worker_client_factory=(lambda: worker_client) if worker_client is not None else None,
-            discord_oauth_client_factory=(lambda: discord_client) if discord_client is not None else None,
             clock=lambda: self.now_dt,
         )
 
-    def test_unconfigured_verification_fails_closed_with_friendly_page(self) -> None:
-        app = self._build_app(env={"DASHBOARD_PASSWORD": _ADMIN_PASS})
-        client = TestClient(app)
+    def test_verify_app_starts_without_dashboard_lens_or_bot_env_and_serves_healthz(self) -> None:
+        self.assertIsNotNone(verify_app_module.app)
+        module_client = TestClient(verify_app_module.app)
+        module_health = module_client.get("/healthz")
+        self.assertEqual(module_health.status_code, 200)
+        self.assertEqual(module_health.json(), {"status": "ok"})
+
+        empty_app = self._build_verify_app(env={}, use_store=False)
+        client = TestClient(empty_app)
+
+        health = client.get("/healthz")
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.json(), {"status": "ok"})
+        self.assertEqual(health.headers.get("cache-control"), "no-store")
+        self.assertEqual(health.headers.get("x-frame-options"), "DENY")
 
         r1 = client.get("/auth/discord/verify", follow_redirects=False)
         self.assertEqual(r1.status_code, 503)
         self.assertIn("Verification is not enabled yet", r1.text)
 
-        r2 = client.get("/verify", follow_redirects=False)
+        r2 = client.get("/auth/discord/callback?code=abc&state=xyz", follow_redirects=False)
         self.assertEqual(r2.status_code, 503)
+        self.assertIn("Verification is not enabled yet", r2.text)
 
-        r3 = client.get("/auth/discord/callback?code=abc&state=xyz", follow_redirects=False)
-        self.assertEqual(r3.status_code, 503)
-        self.assertIn("Verification is not enabled yet", r3.text)
+    def test_verify_app_mounts_only_verify_routes_and_returns_404_for_dashboard_routes(self) -> None:
+        app = self._build_verify_app(env=_verify_env())
+        registered_paths = {getattr(route, "path", "") for route in app.routes}
+        self.assertEqual(
+            registered_paths,
+            {"/healthz", "/auth/discord/verify", "/auth/discord/callback"},
+        )
+
+        client = TestClient(app)
+        for path in (
+            "/",
+            "/verify",
+            "/main.js",
+            "/styles.css",
+            "/logo.png",
+            "/docs",
+            "/redoc",
+            "/openapi.json",
+            "/api/auth/status",
+            "/api/auth/login",
+            "/api/dashboard",
+            "/api/dataset",
+            "/api/todo",
+            "/api/insights",
+            "/api/contributors",
+            "/api/verified-members",
+            "/api/verified-members.csv",
+        ):
+            with self.subTest(method="GET", path=path):
+                self.assertEqual(client.get(path).status_code, 404)
+
+        for path, body in (
+            ("/api/auth/login", {"password": _ADMIN_PASS}),
+            ("/api/auth/logout", {}),
+            ("/api/todo/claim", {"number": 1, "claimed_by": "Aria"}),
+        ):
+            with self.subTest(method="POST", path=path):
+                self.assertEqual(client.post(path, json=body).status_code, 404)
 
     def test_verify_start_redirects_with_signed_state_and_cookie(self) -> None:
-        app = self._build_app(env=_verify_env())
+        app = self._build_verify_app(env=_verify_env())
         client = TestClient(app)
 
         resp = client.get(
@@ -181,7 +249,7 @@ class DiscordVerifyApiTests(unittest.TestCase):
 
     def test_callback_happy_path_persists_user_assigns_role_and_stores_no_tokens(self) -> None:
         discord_client, calls = _mock_discord_oauth_client()
-        app = self._build_app(env=_verify_env(), discord_client=discord_client)
+        app = self._build_verify_app(env=_verify_env(), discord_client=discord_client)
         client = TestClient(app)
 
         start = client.get("/auth/discord/verify", follow_redirects=False)
@@ -216,7 +284,7 @@ class DiscordVerifyApiTests(unittest.TestCase):
 
     def test_callback_rejects_invalid_missing_and_expired_state(self) -> None:
         discord_client, calls = _mock_discord_oauth_client()
-        app = self._build_app(env=_verify_env(), discord_client=discord_client)
+        app = self._build_verify_app(env=_verify_env(), discord_client=discord_client)
         client = TestClient(app)
 
         # Missing state & cookie
@@ -242,7 +310,7 @@ class DiscordVerifyApiTests(unittest.TestCase):
 
     def test_callback_handles_access_denied(self) -> None:
         discord_client, calls = _mock_discord_oauth_client()
-        app = self._build_app(env=_verify_env(), discord_client=discord_client)
+        app = self._build_verify_app(env=_verify_env(), discord_client=discord_client)
         client = TestClient(app)
 
         resp = client.get("/auth/discord/callback?error=access_denied")
@@ -266,7 +334,7 @@ class DiscordVerifyApiTests(unittest.TestCase):
         ):
             with self.subTest(case=case):
                 discord_client, _calls = _mock_discord_oauth_client(user_payload=user_payload)
-                app = self._build_app(env=_verify_env(), discord_client=discord_client)
+                app = self._build_verify_app(env=_verify_env(), discord_client=discord_client)
                 client = TestClient(app)
                 start = client.get("/auth/discord/verify", follow_redirects=False)
                 state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
@@ -278,7 +346,7 @@ class DiscordVerifyApiTests(unittest.TestCase):
     def test_callback_handles_role_assignment_404_and_403(self) -> None:
         # 404: user not in guild yet -> record saved, role_assigned_at None, friendly join prompt
         discord_404, _ = _mock_discord_oauth_client(role_status=404)
-        app_404 = self._build_app(env=_verify_env(), discord_client=discord_404)
+        app_404 = self._build_verify_app(env=_verify_env(), discord_client=discord_404)
         client_404 = TestClient(app_404)
         start = client_404.get("/auth/discord/verify", follow_redirects=False)
         state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
@@ -301,7 +369,7 @@ class DiscordVerifyApiTests(unittest.TestCase):
             },
             role_status=403,
         )
-        app_403 = self._build_app(env=_verify_env(), discord_client=discord_403)
+        app_403 = self._build_verify_app(env=_verify_env(), discord_client=discord_403)
         client_403 = TestClient(app_403)
         start2 = client_403.get("/auth/discord/verify", follow_redirects=False)
         state2 = parse_qs(urlsplit(start2.headers["location"]).query)["state"][0]
@@ -312,7 +380,7 @@ class DiscordVerifyApiTests(unittest.TestCase):
         assert saved_403 is not None
         self.assertIsNone(saved_403["role_assigned_at"])
 
-    def test_worker_api_delegation_when_bot_token_only_on_worker(self) -> None:
+    def test_worker_api_delegation_without_dashboard_lens_or_bot_token(self) -> None:
         bot_config = Config(
             discord_token="worker-bot-token",
             contributions_channel_id="111111111111111111",
@@ -323,9 +391,7 @@ class DiscordVerifyApiTests(unittest.TestCase):
 
         def worker_opener(req, timeout=8.0):
             target = req.full_url.removeprefix("http://worker:10000")
-            from unittest import mock as _mock
-
-            with _mock.patch(
+            with mock.patch(
                 "aria.integrations.discord_verify.assign_verified_role",
                 return_value={"status": "assigned", "http_status": 204, "detail": ""},
             ):
@@ -349,22 +415,85 @@ class DiscordVerifyApiTests(unittest.TestCase):
         )
         env = _verify_env()
         env.pop("DISCORD_BOT_TOKEN")
+        # Confirm none of the dashboard/Lens/bot secrets are set
+        for forbidden in ("DASHBOARD_PASSWORD", "LENS_ADMIN_TOKEN", "LENS_URL", "DISCORD_BOT_TOKEN"):
+            self.assertNotIn(forbidden, env)
+
         discord_client, calls = _mock_discord_oauth_client()
-        app = self._build_app(env=env, discord_client=discord_client, worker_client=worker)
+        app = self._build_verify_app(env=env, discord_client=discord_client, worker_client=worker)
         client = TestClient(app)
+
+        health = client.get("/healthz")
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.json(), {"status": "ok"})
 
         start = client.get("/auth/discord/verify", follow_redirects=False)
         self.assertEqual(start.status_code, 302)
         state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
         cb = client.get(f"/auth/discord/callback?code=validcode123&state={state}")
         self.assertEqual(cb.status_code, 200)
-        # Dashboard only exchanged code + fetched /users/@me; worker assigned the role!
+        # verify_app only exchanged code + fetched /users/@me; worker assigned the role!
         self.assertEqual(len(calls), 2)
         saved = self.store.get_verified_member("100000000000000042")
         assert saved is not None
         self.assertEqual(saved["role_assigned_at"], self.now_dt.isoformat())
 
-    def test_admin_verified_members_endpoints_require_auth_and_escape_csv(self) -> None:
+    def test_verify_app_end_to_end_with_only_oauth_and_worker_env_vars(self) -> None:
+        worker_store = Store(":memory:")
+        self.addCleanup(worker_store.close)
+        bot_config = Config(
+            discord_token="worker-bot-token",
+            contributions_channel_id="111111111111111111",
+            announcements_channel_id="222222222222222222",
+            discord_guild_id="999888777666555444",
+            discord_verified_role_id="444555666777888999",
+            internal_api_token=_INTERNAL_TOKEN,
+            internal_api_port=0,
+        )
+        worker_server = start_internal_api_server(
+            bot_config,
+            store=worker_store,
+            host="127.0.0.1",
+            port=0,
+            prefer_aiohttp=False,
+        )
+        self.addCleanup(stop_internal_api_server, worker_server)
+
+        minimal_env = {
+            "DISCORD_CLIENT_ID": "123456789012345678",
+            "DISCORD_CLIENT_SECRET": "discord-oauth-client-secret",
+            "DISCORD_OAUTH_REDIRECT_URI": "https://aria-verify.onrender.com/auth/discord/callback",
+            "DISCORD_GUILD_ID": "999888777666555444",
+            "DISCORD_VERIFIED_ROLE_ID": "444555666777888999",
+            "WORKER_API_URL": f"http://127.0.0.1:{worker_server.port}",
+            "INTERNAL_API_TOKEN": _INTERNAL_TOKEN,
+        }
+        discord_client, calls = _mock_discord_oauth_client()
+        app = create_verify_app(
+            env=minimal_env,
+            discord_oauth_client_factory=lambda: discord_client,
+            clock=lambda: self.now_dt,
+        )
+        client = TestClient(app)
+
+        with mock.patch(
+            "aria.integrations.discord_verify.assign_verified_role",
+            return_value={"status": "assigned", "http_status": 204, "detail": ""},
+        ):
+            start = client.get("/auth/discord/verify", follow_redirects=False)
+            self.assertEqual(start.status_code, 302)
+            state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+            cb = client.get(f"/auth/discord/callback?code=validcode456&state={state}")
+
+        self.assertEqual(cb.status_code, 200)
+        self.assertIn("You&#x27;re verified!", cb.text)
+        self.assertEqual(len(calls), 2)
+        saved = worker_store.get_verified_member("100000000000000042")
+        assert saved is not None
+        self.assertEqual(saved["email"], "newcomer@gmail.com")
+        self.assertIsNotNone(saved["role_assigned_at"])
+
+    def test_dashboard_app_returns_404_for_oauth_routes_and_keeps_admin_verified_members(self) -> None:
         self.store.link_account("100000000000000077", "formula-dev", 777, "2026-12-01T00:00:00+00:00")
         self.store.upsert_verified_member(
             "100000000000000077",
@@ -376,10 +505,22 @@ class DiscordVerifyApiTests(unittest.TestCase):
             role_assigned_at="2026-12-21T19:00:00+00:00",
             verified_at="2026-12-21T19:00:00+00:00",
         )
-        app = self._build_app(env=_verify_env())
+        # Even if OAuth env vars are present, dashboard app must NOT expose public OAuth routes.
+        dashboard_env = _verify_env(DASHBOARD_PASSWORD=_ADMIN_PASS)
+        app = self._build_dashboard_app(env=dashboard_env)
         client = TestClient(app)
 
-        # Unauthenticated rejected
+        for path in (
+            "/auth/discord/verify",
+            "/auth/discord/callback",
+            "/auth/discord/callback?code=abc&state=xyz",
+            "/verify",
+        ):
+            with self.subTest(path=path):
+                resp = client.get(path, follow_redirects=False)
+                self.assertEqual(resp.status_code, 404)
+
+        # Unauthenticated admin verified-members endpoints rejected
         self.assertEqual(client.get("/api/verified-members").status_code, 401)
         self.assertEqual(client.get("/api/verified-members.csv").status_code, 401)
 
