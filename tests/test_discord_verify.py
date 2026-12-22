@@ -570,16 +570,27 @@ class DiscordBotVerifyCommandsTests(unittest.TestCase):
         self.assertIn("grandfather-verified-role", names)
 
     def test_verify_panel_message_and_admin_slash_command(self) -> None:
+        expected_title = "Verify to join the LiteLLM Discord"
+        expected_description = (
+            "Welcome to the LiteLLM community! Click **Verify** below to complete a quick "
+            "one-step verification and unlock the rest of the server."
+        )
         panel = build_verify_panel_message("https://aria-dashboard.onrender.com/auth/discord/verify")
         self.assertEqual(panel["allowed_mentions"], {"parse": []})
         embed = panel["embeds"][0]
+        self.assertEqual(embed["title"], expected_title)
+        self.assertEqual(embed["description"], expected_description)
+        self.assertTrue(embed["title"].isascii())
+        self.assertTrue(embed["description"].isascii())
         combined_text = f"{embed['title']} {embed['description']}".lower()
         self.assertNotIn("what this shares", combined_text)
         self.assertNotIn("email", combined_text)
         self.assertNotIn("spam-free", combined_text)
         self.assertNotIn("authorizing via discord shares", combined_text)
         self.assertNotIn("fields", embed)
-        self.assertIn("\U0001f685", embed["title"])
+        self.assertNotIn("\U0001f685", embed["title"])
+        self.assertNotIn("<:", f"{embed['title']} {embed['description']}")
+        self.assertNotIn("<a:", f"{embed['title']} {embed['description']}")
         button = panel["components"][0]["components"][0]
         self.assertEqual(button["type"], 2)
         self.assertEqual(button["style"], 5)
@@ -609,7 +620,7 @@ class DiscordBotVerifyCommandsTests(unittest.TestCase):
             )
             self.assertIn("only server admins", denied["data"]["content"])
 
-        # Admin succeeds and posts panel with LiteLLM server emojis to current channel
+        # Admin succeeds and posts panel with plain embed text and LiteLLM emoji only on Verify button
         fake_guild = SimpleNamespace(
             id=999888777666555444,
             emojis=[
@@ -639,10 +650,17 @@ class DiscordBotVerifyCommandsTests(unittest.TestCase):
         self.assertEqual(post_mock.call_args.args[0], "555666777888999000")
         posted_payload = post_mock.call_args.args[2]
         posted_embed = posted_payload["embeds"][0]
-        self.assertIn("<:litellm_logo:222222222222222222>", posted_embed["title"])
-        self.assertIn("<a:berri_spark:333333333333333333>", posted_embed["description"])
-        self.assertIn("<:train_fast:444444444444444444>", posted_embed["description"])
-        self.assertNotIn("random_cat", f"{posted_embed['title']} {posted_embed['description']}")
+        self.assertEqual(posted_embed["title"], expected_title)
+        self.assertEqual(posted_embed["description"], expected_description)
+        self.assertTrue(posted_embed["title"].isascii())
+        self.assertTrue(posted_embed["description"].isascii())
+        posted_embed_text = f"{posted_embed['title']} {posted_embed['description']}"
+        self.assertNotIn("<:", posted_embed_text)
+        self.assertNotIn("<a:", posted_embed_text)
+        self.assertNotIn("litellm_logo", posted_embed_text)
+        self.assertNotIn("berri_spark", posted_embed_text)
+        self.assertNotIn("train_fast", posted_embed_text)
+        self.assertNotIn("random_cat", posted_embed_text)
         self.assertNotIn("what this shares", posted_embed["description"].lower())
         posted_button = posted_payload["components"][0]["components"][0]
         self.assertEqual(posted_button["label"], "Verify")
@@ -654,6 +672,11 @@ class DiscordBotVerifyCommandsTests(unittest.TestCase):
 
     def test_verify_panel_emoji_priority_and_fallbacks(self) -> None:
         url = "https://aria-dashboard.onrender.com/auth/discord/verify"
+        expected_title = "Verify to join the LiteLLM Discord"
+        expected_description = (
+            "Welcome to the LiteLLM community! Click **Verify** below to complete a quick "
+            "one-step verification and unlock the rest of the server."
+        )
 
         # Prioritizes litellm > berri > train > aria > verify/verified, skips unavailable/invalid, caps at 3
         guild_full = SimpleNamespace(
@@ -677,7 +700,7 @@ class DiscordBotVerifyCommandsTests(unittest.TestCase):
             ],
         )
 
-        # Fallback to generic guild custom emojis when no LiteLLM-specific emojis exist
+        # Generic guild custom emojis do not appear in embed or on Verify button
         guild_generic = SimpleNamespace(
             emojis=[
                 SimpleNamespace(name="party", id=200000000000000001, animated=False),
@@ -685,20 +708,28 @@ class DiscordBotVerifyCommandsTests(unittest.TestCase):
             ]
         )
         generic_panel = build_verify_panel_message(url, guild=guild_generic)
-        self.assertIn("<:party:200000000000000001>", generic_panel["embeds"][0]["title"])
-        self.assertIn("<:wave:200000000000000002>", generic_panel["embeds"][0]["description"])
+        self.assertEqual(generic_panel["embeds"][0]["title"], expected_title)
+        self.assertEqual(generic_panel["embeds"][0]["description"], expected_description)
+        self.assertTrue(generic_panel["embeds"][0]["title"].isascii())
+        self.assertTrue(generic_panel["embeds"][0]["description"].isascii())
+        self.assertNotIn("<:", generic_panel["embeds"][0]["title"])
+        self.assertNotIn("<:", generic_panel["embeds"][0]["description"])
         self.assertNotIn("emoji", generic_panel["components"][0]["components"][0])
         self.assertEqual(generic_panel["components"][0]["components"][0]["label"], "Verify")
 
-        # Empty guild.emojis falls back cleanly to Unicode
+        # Empty guild.emojis keeps embed plain text (no Unicode fallback emoji) and omits button emoji
         guild_empty = SimpleNamespace(emojis=[])
         empty_panel = build_verify_panel_message(url, guild=guild_empty)
-        self.assertIn("\U0001f685", empty_panel["embeds"][0]["title"])
+        self.assertEqual(empty_panel["embeds"][0]["title"], expected_title)
+        self.assertEqual(empty_panel["embeds"][0]["description"], expected_description)
+        self.assertTrue(empty_panel["embeds"][0]["title"].isascii())
+        self.assertTrue(empty_panel["embeds"][0]["description"].isascii())
+        self.assertNotIn("\U0001f685", empty_panel["embeds"][0]["title"])
         self.assertNotIn("<:", empty_panel["embeds"][0]["title"])
         self.assertNotIn("<:", empty_panel["embeds"][0]["description"])
         self.assertNotIn("emoji", empty_panel["components"][0]["components"][0])
 
-        # Lazy fetch_emojis fallback when guild.emojis cache is empty during slash command
+        # Lazy fetch_emojis fallback when guild.emojis cache is empty puts emoji only on Verify button
         async def _fetch_emojis():
             return [SimpleNamespace(name="verify_litellm", id=300000000000000001, animated=False)]
 
@@ -725,7 +756,12 @@ class DiscordBotVerifyCommandsTests(unittest.TestCase):
                 },
             )
         lazy_payload = post_mock.call_args.args[2]
-        self.assertIn("<:verify_litellm:300000000000000001>", lazy_payload["embeds"][0]["title"])
+        self.assertEqual(lazy_payload["embeds"][0]["title"], expected_title)
+        self.assertEqual(lazy_payload["embeds"][0]["description"], expected_description)
+        self.assertTrue(lazy_payload["embeds"][0]["title"].isascii())
+        self.assertTrue(lazy_payload["embeds"][0]["description"].isascii())
+        self.assertNotIn("<:", lazy_payload["embeds"][0]["title"])
+        self.assertNotIn("<:", lazy_payload["embeds"][0]["description"])
         self.assertEqual(
             lazy_payload["components"][0]["components"][0]["emoji"],
             {"id": "300000000000000001", "name": "verify_litellm", "animated": False},
