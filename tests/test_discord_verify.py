@@ -6,6 +6,7 @@ import io
 import json
 import unittest
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest import mock
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
@@ -22,6 +23,7 @@ from aria.integrations.discord_verify import (
     format_grandfather_summary,
     grandfather_verified_role,
     is_server_admin,
+    select_verify_panel_emojis,
     verify_slash_commands,
 )
 from dashboard.server.discord_oauth import (
@@ -570,12 +572,20 @@ class DiscordBotVerifyCommandsTests(unittest.TestCase):
     def test_verify_panel_message_and_admin_slash_command(self) -> None:
         panel = build_verify_panel_message("https://aria-dashboard.onrender.com/auth/discord/verify")
         self.assertEqual(panel["allowed_mentions"], {"parse": []})
-        self.assertIn("email", panel["embeds"][0]["description"].lower())
+        embed = panel["embeds"][0]
+        combined_text = f"{embed['title']} {embed['description']}".lower()
+        self.assertNotIn("what this shares", combined_text)
+        self.assertNotIn("email", combined_text)
+        self.assertNotIn("spam-free", combined_text)
+        self.assertNotIn("authorizing via discord shares", combined_text)
+        self.assertNotIn("fields", embed)
+        self.assertIn("\U0001f685", embed["title"])
         button = panel["components"][0]["components"][0]
         self.assertEqual(button["type"], 2)
         self.assertEqual(button["style"], 5)
-        self.assertEqual(button["label"], "Verify to join")
+        self.assertEqual(button["label"], "Verify")
         self.assertEqual(button["url"], "https://aria-dashboard.onrender.com/auth/discord/verify")
+        self.assertNotIn("emoji", button)
 
         cfg = get_config(_base_bot_env(
             DISCORD_GUILD_ID="999888777666555444",
@@ -599,7 +609,16 @@ class DiscordBotVerifyCommandsTests(unittest.TestCase):
             )
             self.assertIn("only server admins", denied["data"]["content"])
 
-        # Admin succeeds and posts panel to current channel
+        # Admin succeeds and posts panel with LiteLLM server emojis to current channel
+        fake_guild = SimpleNamespace(
+            id=999888777666555444,
+            emojis=[
+                SimpleNamespace(name="random_cat", id=111111111111111111, animated=False),
+                SimpleNamespace(name="litellm_logo", id=222222222222222222, animated=False),
+                SimpleNamespace(name="berri_spark", id=333333333333333333, animated=True),
+                SimpleNamespace(name="train_fast", id=444444444444444444, animated=False),
+            ],
+        )
         with mock.patch(
             "aria.integrations.discord_verify.post_message",
             return_value={"id": "777", "channel_id": "555666777888999000"},
@@ -613,11 +632,104 @@ class DiscordBotVerifyCommandsTests(unittest.TestCase):
                     "channel_id": "555666777888999000",
                     "member": {"user": {"id": "100000000000000001"}, "permissions": str(1 << 3)},
                     "data": {"name": "post-verify-panel"},
+                    "_guild": fake_guild,
                 },
             )
         post_mock.assert_called_once()
         self.assertEqual(post_mock.call_args.args[0], "555666777888999000")
+        posted_payload = post_mock.call_args.args[2]
+        posted_embed = posted_payload["embeds"][0]
+        self.assertIn("<:litellm_logo:222222222222222222>", posted_embed["title"])
+        self.assertIn("<a:berri_spark:333333333333333333>", posted_embed["description"])
+        self.assertIn("<:train_fast:444444444444444444>", posted_embed["description"])
+        self.assertNotIn("random_cat", f"{posted_embed['title']} {posted_embed['description']}")
+        self.assertNotIn("what this shares", posted_embed["description"].lower())
+        posted_button = posted_payload["components"][0]["components"][0]
+        self.assertEqual(posted_button["label"], "Verify")
+        self.assertEqual(
+            posted_button["emoji"],
+            {"id": "222222222222222222", "name": "litellm_logo", "animated": False},
+        )
         self.assertIn("posted the verification panel", ok["data"]["content"])
+
+    def test_verify_panel_emoji_priority_and_fallbacks(self) -> None:
+        url = "https://aria-dashboard.onrender.com/auth/discord/verify"
+
+        # Prioritizes litellm > berri > train > aria > verify/verified, skips unavailable/invalid, caps at 3
+        guild_full = SimpleNamespace(
+            emojis=[
+                SimpleNamespace(name="shipit", id=100000000000000001, animated=False),
+                SimpleNamespace(name="verified_check", id=100000000000000002, animated=False),
+                SimpleNamespace(name="aria_bot", id=100000000000000003, animated=False),
+                SimpleNamespace(name="litellm_locked", id=100000000000000004, animated=False, available=False),
+                SimpleNamespace(name="bad name!", id=100000000000000005, animated=False),
+                SimpleNamespace(name="BerriHeart", id=100000000000000006, animated=True),
+                SimpleNamespace(name="LiteLLM_Train", id=100000000000000007, animated=False),
+            ]
+        )
+        picked = select_verify_panel_emojis(guild_full, limit=3)
+        self.assertEqual(
+            [str(e) for e in picked],
+            [
+                "<:LiteLLM_Train:100000000000000007>",
+                "<a:BerriHeart:100000000000000006>",
+                "<:aria_bot:100000000000000003>",
+            ],
+        )
+
+        # Fallback to generic guild custom emojis when no LiteLLM-specific emojis exist
+        guild_generic = SimpleNamespace(
+            emojis=[
+                SimpleNamespace(name="party", id=200000000000000001, animated=False),
+                SimpleNamespace(name="wave", id=200000000000000002, animated=False),
+            ]
+        )
+        generic_panel = build_verify_panel_message(url, guild=guild_generic)
+        self.assertIn("<:party:200000000000000001>", generic_panel["embeds"][0]["title"])
+        self.assertIn("<:wave:200000000000000002>", generic_panel["embeds"][0]["description"])
+        self.assertNotIn("emoji", generic_panel["components"][0]["components"][0])
+        self.assertEqual(generic_panel["components"][0]["components"][0]["label"], "Verify")
+
+        # Empty guild.emojis falls back cleanly to Unicode
+        guild_empty = SimpleNamespace(emojis=[])
+        empty_panel = build_verify_panel_message(url, guild=guild_empty)
+        self.assertIn("\U0001f685", empty_panel["embeds"][0]["title"])
+        self.assertNotIn("<:", empty_panel["embeds"][0]["title"])
+        self.assertNotIn("<:", empty_panel["embeds"][0]["description"])
+        self.assertNotIn("emoji", empty_panel["components"][0]["components"][0])
+
+        # Lazy fetch_emojis fallback when guild.emojis cache is empty during slash command
+        async def _fetch_emojis():
+            return [SimpleNamespace(name="verify_litellm", id=300000000000000001, animated=False)]
+
+        guild_lazy = SimpleNamespace(id=999888777666555444, emojis=(), fetch_emojis=_fetch_emojis)
+        cfg = get_config(_base_bot_env(
+            DISCORD_GUILD_ID="999888777666555444",
+            DISCORD_VERIFIED_ROLE_ID="444555666777888999",
+            DISCORD_VERIFY_URL=url,
+        ))
+        with mock.patch(
+            "aria.integrations.discord_verify.post_message",
+            return_value={"id": "778", "channel_id": "555666777888999000"},
+        ) as post_mock:
+            handle_interaction(
+                cfg,
+                self.store,
+                {
+                    "type": 2,
+                    "guild_id": "999888777666555444",
+                    "channel_id": "555666777888999000",
+                    "member": {"user": {"id": "100000000000000001"}, "permissions": str(1 << 3)},
+                    "data": {"name": "post-verify-panel"},
+                    "_guild": guild_lazy,
+                },
+            )
+        lazy_payload = post_mock.call_args.args[2]
+        self.assertIn("<:verify_litellm:300000000000000001>", lazy_payload["embeds"][0]["title"])
+        self.assertEqual(
+            lazy_payload["components"][0]["components"][0]["emoji"],
+            {"id": "300000000000000001", "name": "verify_litellm", "animated": False},
+        )
 
     def test_grandfather_dry_run_and_apply_with_pacing_and_retries(self) -> None:
         cfg = get_config(_base_bot_env(
