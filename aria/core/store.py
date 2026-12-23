@@ -655,6 +655,22 @@ CREATE INDEX IF NOT EXISTS idx_verified_members_verified_at
     ON verified_members (verified_at DESC);
 CREATE INDEX IF NOT EXISTS idx_verified_members_email
     ON verified_members (lower(email));
+
+CREATE TABLE IF NOT EXISTS spam_strikes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    category TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    action_taken TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_spam_strikes_guild_user
+    ON spam_strikes (guild_id, user_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_spam_strikes_message
+    ON spam_strikes (guild_id, message_id);
 """
 
 
@@ -8450,6 +8466,138 @@ class Store:
             "github_linked": int(row["github_linked"] or 0),
         }
 
+    def spam_strike_count(self, guild_id: str, user_id: str) -> int:
+        """Return total recorded spam strikes for ``user_id`` in ``guild_id``."""
+        gid = str(guild_id or "").strip()
+        uid = str(user_id or "").strip()
+        if not is_discord_id(gid) or not is_discord_id(uid):
+            raise ValueError("Invalid Discord guild or user ID")
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM spam_strikes WHERE guild_id = ? AND user_id = ?",
+                (gid, uid),
+            ).fetchone()
+        return int(row["cnt"] or 0) if row is not None else 0
+
+    def record_spam_strike(
+        self,
+        *,
+        guild_id: str,
+        user_id: str,
+        channel_id: str,
+        message_id: str,
+        category: str,
+        reason: str = "",
+        max_warnings: int = 3,
+        action_taken: str | None = None,
+        created_at: str | None = None,
+    ) -> dict[str, object]:
+        """Atomically record one spam strike and return its id, updated strike_count, and action."""
+        gid = str(guild_id or "").strip()
+        uid = str(user_id or "").strip()
+        cid = str(channel_id or "").strip()
+        mid = str(message_id or "").strip()
+        if not (is_discord_id(gid) and is_discord_id(uid) and is_discord_id(cid) and is_discord_id(mid)):
+            raise ValueError("Spam strike requires valid Discord IDs")
+        clean_category = re.sub(r"[^a-z0-9_.-]+", "_", str(category or "solicitation").strip().lower())[:40] or "solicitation"
+        clean_reason = _sanitize_spam_reason(reason)
+        timestamp = created_at or iso(datetime.now(UTC))
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT id, action_taken FROM spam_strikes WHERE guild_id = ? AND message_id = ?",
+                (gid, mid),
+            ).fetchone()
+            if existing is not None:
+                count_row = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM spam_strikes WHERE guild_id = ? AND user_id = ?",
+                    (gid, uid),
+                ).fetchone()
+                return {
+                    "id": int(existing["id"]),
+                    "strike_count": int(count_row["cnt"] or 0) if count_row is not None else 0,
+                    "action_taken": str(existing["action_taken"] or ""),
+                    "inserted": False,
+                }
+            count_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM spam_strikes WHERE guild_id = ? AND user_id = ?",
+                (gid, uid),
+            ).fetchone()
+            next_count = (int(count_row["cnt"] or 0) if count_row is not None else 0) + 1
+            resolved_action = (
+                str(action_taken).strip()[:40]
+                if action_taken
+                else ("warn" if next_count <= int(max_warnings) else "kick")
+            )
+            cursor = self._conn.execute(
+                """
+                INSERT INTO spam_strikes (
+                    guild_id, user_id, channel_id, message_id,
+                    category, reason, action_taken, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (gid, uid, cid, mid, clean_category, clean_reason, resolved_action, timestamp),
+            )
+            strike_id = int(cursor.lastrowid or 0)
+        return {
+            "id": strike_id,
+            "strike_count": next_count,
+            "action_taken": resolved_action,
+            "inserted": True,
+        }
+
+    def update_spam_strike_action(self, strike_id: int, action_taken: str) -> None:
+        """Update ``action_taken`` for a recorded spam strike (e.g. when a kick fails due to permissions)."""
+        if isinstance(strike_id, bool) or not isinstance(strike_id, int) or strike_id <= 0:
+            raise ValueError("Invalid spam strike ID")
+        clean_action = re.sub(r"[^a-z0-9_.-]+", "_", str(action_taken or "").strip().lower())[:40]
+        if not clean_action:
+            raise ValueError("action_taken must not be empty")
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE spam_strikes SET action_taken = ? WHERE id = ?",
+                (clean_action, strike_id),
+            )
+
+    def list_spam_strikes(
+        self,
+        guild_id: str,
+        user_id: str,
+        *,
+        limit: int = 50,
+    ) -> list[dict[str, object]]:
+        """Return recorded spam strikes for ``user_id`` in ``guild_id``, oldest first."""
+        gid = str(guild_id or "").strip()
+        uid = str(user_id or "").strip()
+        if not is_discord_id(gid) or not is_discord_id(uid):
+            raise ValueError("Invalid Discord guild or user ID")
+        bounded = max(1, min(int(limit), 500))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, guild_id, user_id, channel_id, message_id,
+                       category, reason, action_taken, created_at
+                FROM spam_strikes
+                WHERE guild_id = ? AND user_id = ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (gid, uid, bounded),
+            ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "guild_id": str(row["guild_id"]),
+                "user_id": str(row["user_id"]),
+                "channel_id": str(row["channel_id"]),
+                "message_id": str(row["message_id"]),
+                "category": str(row["category"]),
+                "reason": str(row["reason"]),
+                "action_taken": str(row["action_taken"]),
+                "created_at": str(row["created_at"]),
+            }
+            for row in rows
+        ]
+
     @staticmethod
     def _review_key(repository: str, number: int) -> None:
         if not _REPO.fullmatch(repository) or not isinstance(number, int) or number <= 0:
@@ -8459,6 +8607,17 @@ class Store:
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _ISO_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _CLAIM_FORBIDDEN = ("@everyone", "@here", "<@")
+
+
+def _sanitize_spam_reason(raw: object, *, limit: int = 200) -> str:
+    """Sanitize and bound a spam strike reason before persisting to SQLite."""
+    from aria.pr_review.review_agent import redact
+    from aria.pr_review.reviews import discord_safe
+
+    text = redact(discord_safe(str(raw or "")))
+    text = "".join(ch if ord(ch) >= 32 else " " for ch in text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
 
 
 def _optional_non_negative_int(value: object) -> int | None:

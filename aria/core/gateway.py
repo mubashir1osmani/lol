@@ -61,6 +61,7 @@ from aria.pr_review.review_feedback import (
     is_lens_feedback_configured,
 )
 from aria.engagement.roles_sync import log_roles_daily_boot_status, rehydrate_grants_from_discord
+from aria.core.spam_moderation import moderate_discord_message
 from aria.core.store import Store
 from aria.support.support_agent import is_support_channel_allowed
 from aria.engagement.weekly import log_weekly_boot_status, run_weekly_repost_once
@@ -373,10 +374,14 @@ class Gateway:
             channel_name = getattr(message.channel, "name", "") or ""
             payload["channel_name"] = channel_name
             channel_type = channel_type_value(getattr(message.channel, "type", None))
+            if message.author.bot or getattr(message, "webhook_id", None):
+                if channel_type in {0, 5} or channel_type in THREAD_CHANNEL_TYPES:
+                    record_channel_message(payload["channel_id"], payload)
+                return
+            if await _maybe_moderate_message(config, store, message):
+                return
             if channel_type in {0, 5} or channel_type in THREAD_CHANNEL_TYPES:
                 record_channel_message(payload["channel_id"], payload)
-            if message.author.bot or getattr(message, "webhook_id", None):
-                return
             record_recent_poster(str(message.guild.id), str(message.author.id))
             if store is not None:
                 try:
@@ -904,6 +909,25 @@ def message_is_thread(message, store: Store | None) -> bool:
     if store is None or not channel_id:
         return False
     return store.review_thread_by_discord(channel_id) is not None
+
+
+async def _maybe_moderate_message(
+    config: Config,
+    store: Store | None,
+    message,
+) -> bool:
+    """Run real-time spam moderation on ``message``; return True when flagged and handled."""
+    if not getattr(config, "spam_moderation_enabled", True):
+        return False
+    try:
+        outcome = await moderate_discord_message(config, store, message)
+    except Exception:
+        logging.exception(
+            "Spam moderation check failed for message %s",
+            getattr(message, "id", ""),
+        )
+        return False
+    return bool(outcome.flagged)
 
 
 def _is_review_thread(

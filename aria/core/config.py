@@ -214,6 +214,10 @@ class Config:
     contributor_card_cache_dir: str = ".data/contributor_cards"
     discord_verified_role_id: str | None = None
     discord_verify_url: str | None = None
+    spam_moderation_enabled: bool = True
+    spam_moderation_max_warnings: int = 3
+    spam_moderation_model: str = ""
+    spam_moderation_min_confidence: float = 0.85
 
     @property
     def kg_active(self) -> bool:
@@ -432,6 +436,22 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         raise ValueError("CONTRIBUTOR_CARD_CACHE_DIR must be a valid directory path")
     discord_verified_role_id = _optional_discord_id(values, "DISCORD_VERIFIED_ROLE_ID")
     discord_verify_url = _optional_discord_verify_url(values)
+    spam_moderation_enabled = _flag(values, "SPAM_MODERATION_ENABLED", True)
+    spam_moderation_max_warnings = _bounded_int(
+        values,
+        "SPAM_MODERATION_MAX_WARNINGS",
+        3,
+        0,
+        20,
+    )
+    spam_moderation_model = _optional_model(values, "SPAM_MODERATION_MODEL")
+    spam_moderation_min_confidence = _bounded_float(
+        values,
+        "SPAM_MODERATION_MIN_CONFIDENCE",
+        0.85,
+        0.0,
+        1.0,
+    )
 
     return Config(
         discord_token=token,
@@ -562,6 +582,10 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         contributor_card_cache_dir=contributor_card_cache_dir,
         discord_verified_role_id=discord_verified_role_id,
         discord_verify_url=discord_verify_url,
+        spam_moderation_enabled=spam_moderation_enabled,
+        spam_moderation_max_warnings=spam_moderation_max_warnings,
+        spam_moderation_model=spam_moderation_model,
+        spam_moderation_min_confidence=spam_moderation_min_confidence,
     )
 
 
