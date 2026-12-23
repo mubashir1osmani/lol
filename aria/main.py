@@ -396,6 +396,17 @@ def start_contributor_roles(config):
             config.support_kb_refresh_hours,
             repro_mode,
         )
+    if config.spam_moderation_enabled:
+        from aria.core.spam_moderation import resolve_spam_moderation_model
+
+        logging.info(
+            "Discord spam moderation is on (model=%s, max_warnings=%d, min_confidence=%.2f).",
+            resolve_spam_moderation_model(config),
+            config.spam_moderation_max_warnings,
+            config.spam_moderation_min_confidence,
+        )
+    else:
+        logging.info("Discord spam moderation is disabled (SPAM_MODERATION_ENABLED=false).")
     if config.contributor_roles_enabled:
         if not config.roles_announce_enabled:
             logging.info("Role announcements disabled (ROLES_ANNOUNCE_ENABLED=false); roles will be granted silently")
