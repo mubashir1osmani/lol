@@ -29,6 +29,11 @@ from aria.integrations.discord_verify import (
     select_verify_panel_emojis,
     verify_slash_commands,
 )
+from dashboard.server.auth import (
+    configured_verify_ingest_secret,
+    is_verify_ingest_configured,
+    verify_ingest_bearer_header,
+)
 from dashboard.server.discord_oauth import (
     STATE_TTL_SECONDS,
     DiscordOAuthClient,
@@ -41,8 +46,11 @@ from dashboard.server.discord_oauth import (
 )
 from dashboard.server.verified_members import (
     csv_safe_cell,
+    ingest_verified_member_to_store,
+    ingest_verified_member_to_worker,
     load_verified_members_from_store,
     load_verified_members_from_worker,
+    parse_verified_member_ingest_payload,
     parse_verified_members_query,
     render_verified_members_csv,
 )
@@ -1436,6 +1444,177 @@ class UnverifiedRoleTests(unittest.TestCase):
             asyncio.run(gw_off._serve(fake_discord, cfg_off, store=None))
         self.assertFalse(captured["intents"].members)
         self.assertEqual(added_off, [])
+
+
+class VerifiedMemberIngestHelpersTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.close)
+
+    def test_verify_ingest_secret_auth_helpers(self) -> None:
+        self.assertEqual(configured_verify_ingest_secret({}), "")
+        self.assertFalse(is_verify_ingest_configured({}))
+        self.assertFalse(is_verify_ingest_configured({"VERIFY_INGEST_SECRET": "   "}))
+        self.assertFalse(verify_ingest_bearer_header("Bearer anything", env={}))
+
+        env = {"VERIFY_INGEST_SECRET": "ingest-secret-xyz"}
+        self.assertTrue(is_verify_ingest_configured(env))
+        self.assertEqual(configured_verify_ingest_secret(env), "ingest-secret-xyz")
+        self.assertTrue(verify_ingest_bearer_header("Bearer ingest-secret-xyz", env=env))
+        self.assertTrue(verify_ingest_bearer_header("bearer ingest-secret-xyz", env=env))
+
+        for bad_hdr in (
+            None,
+            "",
+            "ingest-secret-xyz",
+            "Bearer",
+            "Bearer ",
+            "Bearer wrong-secret",
+            "Bearer ingest-secret-xyz extra",
+            "Basic aW5nZXN0LXNlY3JldC14eXo=",
+            "Token ingest-secret-xyz",
+        ):
+            with self.subTest(header=bad_hdr):
+                self.assertFalse(verify_ingest_bearer_header(bad_hdr, env=env))
+
+    def test_parse_verified_member_ingest_payload_validation_and_defaults(self) -> None:
+        minimal = parse_verified_member_ingest_payload({"discord_user_id": "100000000000000042"})
+        self.assertEqual(
+            minimal,
+            {
+                "discord_user_id": "100000000000000042",
+                "discord_username": "",
+                "discord_global_name": "",
+                "email": "",
+                "email_verified": False,
+                "guild_id": "",
+            },
+        )
+
+        with_nulls = parse_verified_member_ingest_payload({
+            "discord_user_id": " 100000000000000042 ",
+            "discord_username": "alice",
+            "discord_global_name": None,
+            "email": None,
+            "email_verified": False,
+            "guild_id": None,
+        })
+        self.assertEqual(with_nulls["discord_user_id"], "100000000000000042")
+        self.assertEqual(with_nulls["discord_username"], "alice")
+        self.assertEqual(with_nulls["discord_global_name"], "")
+        self.assertEqual(with_nulls["email"], "")
+        self.assertEqual(with_nulls["guild_id"], "")
+
+        full = parse_verified_member_ingest_payload({
+            "discord_user_id": "100000000000000042",
+            "discord_username": "alice",
+            "discord_global_name": "Alice Dev",
+            "email": "alice@example.com",
+            "email_verified": True,
+            "guild_id": "999888777666555444",
+        })
+        self.assertEqual(full["email"], "alice@example.com")
+        self.assertTrue(full["email_verified"])
+        self.assertEqual(full["guild_id"], "999888777666555444")
+
+        for bad_payload in (
+            None,
+            [],
+            {},
+            {"discord_user_id": ""},
+            {"discord_user_id": "   "},
+            {"discord_user_id": None},
+            {"discord_user_id": 100000000000000042},
+            {"discord_user_id": "not-a-snowflake"},
+            {"discord_user_id": "100000000000000042", "email": "not-an-email"},
+            {"discord_user_id": "100000000000000042", "email_verified": "true"},
+            {"discord_user_id": "100000000000000042", "email_verified": 1},
+            {"discord_user_id": "100000000000000042", "guild_id": "bad-guild"},
+            {"discord_user_id": "100000000000000042", "discord_username": 123},
+            {"discord_user_id": "100000000000000042", "access_token": "leak"},
+            {"discord_user_id": "100000000000000042", "refresh_token": "leak"},
+        ):
+            with self.subTest(payload=bad_payload):
+                with self.assertRaises(ValueError):
+                    parse_verified_member_ingest_payload(bad_payload)
+
+    def test_ingest_to_store_and_worker_idempotent_with_optional_email(self) -> None:
+        first_payload = parse_verified_member_ingest_payload({
+            "discord_user_id": "100000000000000088",
+            "discord_username": "oss_dev",
+            "discord_global_name": "OSS Dev",
+            "email": "oss@litellm.ai",
+            "email_verified": True,
+            "guild_id": "999888777666555444",
+        })
+        first = ingest_verified_member_to_store(
+            self.store,
+            first_payload,
+            now_iso="2026-12-24T10:00:00+00:00",
+        )
+        self.assertEqual(first["email"], "oss@litellm.ai")
+        self.assertTrue(first["email_verified"])
+        self.assertEqual(first["verified_at"], "2026-12-24T10:00:00+00:00")
+
+        # Repeated upsert with null email preserves original email and verified_at without duplicating
+        second_payload = parse_verified_member_ingest_payload({
+            "discord_user_id": "100000000000000088",
+            "discord_username": "oss_dev_v2",
+            "discord_global_name": "OSS Dev Updated",
+            "email": None,
+            "email_verified": False,
+            "guild_id": None,
+        })
+        second = ingest_verified_member_to_store(
+            self.store,
+            second_payload,
+            now_iso="2026-12-24T12:00:00+00:00",
+        )
+        self.assertEqual(self.store.count_verified_members(), 1)
+        self.assertEqual(second["discord_username"], "oss_dev_v2")
+        self.assertEqual(second["email"], "oss@litellm.ai")
+        self.assertTrue(second["email_verified"])
+        self.assertEqual(second["guild_id"], "999888777666555444")
+        self.assertEqual(second["verified_at"], "2026-12-24T10:00:00+00:00")
+        self.assertEqual(second["updated_at"], "2026-12-24T12:00:00+00:00")
+
+        # Worker API roundtrip with omitted email
+        worker_store = Store(":memory:")
+        self.addCleanup(worker_store.close)
+
+        def fake_opener(req, timeout=8.0):
+            target = req.full_url.removeprefix("http://worker:10000")
+            status, payload = dispatch_internal_request(
+                worker_store,
+                _REPO,
+                _INTERNAL_TOKEN,
+                method=req.get_method(),
+                target=target,
+                authorization=req.get_header("Authorization"),
+                body=req.data or b"",
+                now=lambda: datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc),
+            )
+            return _FakeHTTPResponse(payload, status=status)
+
+        worker = WorkerApiClient(
+            WorkerApiSettings(base_url="http://worker:10000", token=_INTERNAL_TOKEN),
+            opener=fake_opener,
+        )
+        no_email_payload = parse_verified_member_ingest_payload({
+            "discord_user_id": "100000000000000089",
+            "discord_username": "noemail_user",
+        })
+        ingest_verified_member_to_worker(
+            worker,
+            no_email_payload,
+            now_iso="2026-12-24T15:00:00+00:00",
+        )
+        loaded = load_verified_members_from_worker(worker, q="noemail_user", limit=50, offset=0)
+        self.assertEqual(loaded["total"], 1)
+        self.assertEqual(loaded["members"][0]["discord_user_id"], "100000000000000089")
+        self.assertEqual(loaded["members"][0]["email"], "")
+        csv_text = render_verified_members_csv(loaded["members"])
+        self.assertIn("100000000000000089,noemail_user", csv_text)
 
 
 if __name__ == "__main__":

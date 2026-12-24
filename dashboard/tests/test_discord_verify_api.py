@@ -639,6 +639,244 @@ class DiscordVerifyApiTests(unittest.TestCase):
             ],
         )
 
+    def test_internal_verified_members_ingest_returns_503_when_secret_unset(self) -> None:
+        for env in (
+            {"DASHBOARD_PASSWORD": _ADMIN_PASS},
+            {"DASHBOARD_PASSWORD": _ADMIN_PASS, "VERIFY_INGEST_SECRET": ""},
+            {"DASHBOARD_PASSWORD": _ADMIN_PASS, "VERIFY_INGEST_SECRET": "   "},
+            {},
+        ):
+            with self.subTest(env=env):
+                app = self._build_dashboard_app(env=env)
+                client = TestClient(app)
+                resp = client.post(
+                    "/api/internal/verified-members",
+                    json={"discord_user_id": "100000000000000042"},
+                    headers={"Authorization": "Bearer anything"},
+                )
+                self.assertEqual(resp.status_code, 503)
+                self.assertEqual(resp.headers.get("cache-control"), "no-store")
+                self.assertEqual(self.store.count_verified_members(), 0)
+
+    def test_internal_verified_members_ingest_returns_401_on_missing_malformed_or_wrong_auth(self) -> None:
+        ingest_secret = "cf-worker-ingest-secret-999"
+        app = self._build_dashboard_app(
+            env={"DASHBOARD_PASSWORD": _ADMIN_PASS, "VERIFY_INGEST_SECRET": ingest_secret},
+        )
+        client = TestClient(app)
+
+        for headers in (
+            {},
+            {"Authorization": ""},
+            {"Authorization": "Bearer"},
+            {"Authorization": "Bearer "},
+            {"Authorization": "Bearer wrong-secret"},
+            {"Authorization": f"Bearer {ingest_secret} extra"},
+            {"Authorization": ingest_secret},
+            _basic_auth_header(),
+        ):
+            with self.subTest(headers=headers):
+                resp = client.post(
+                    "/api/internal/verified-members",
+                    json={"discord_user_id": "100000000000000042"},
+                    headers=headers,
+                )
+                self.assertEqual(resp.status_code, 401)
+                self.assertEqual(resp.headers.get("www-authenticate"), "Bearer")
+                self.assertNotIn(ingest_secret, resp.text)
+                self.assertEqual(self.store.count_verified_members(), 0)
+
+    def test_internal_verified_members_ingest_rejects_missing_or_invalid_payloads(self) -> None:
+        ingest_secret = "cf-worker-ingest-secret-999"
+        app = self._build_dashboard_app(
+            env={"DASHBOARD_PASSWORD": _ADMIN_PASS, "VERIFY_INGEST_SECRET": ingest_secret},
+        )
+        client = TestClient(app)
+        bearer = {"Authorization": f"Bearer {ingest_secret}"}
+
+        invalid_json = client.post(
+            "/api/internal/verified-members",
+            content=b"not-json",
+            headers={**bearer, "Content-Type": "application/json"},
+        )
+        self.assertEqual(invalid_json.status_code, 400)
+
+        for bad_body in (
+            {},
+            {"discord_user_id": ""},
+            {"discord_user_id": "   "},
+            {"discord_user_id": None},
+            {"discord_user_id": 100000000000000042},
+            {"discord_user_id": "not-a-snowflake"},
+            {"discord_user_id": "100000000000000042", "email": "not-an-email"},
+            {"discord_user_id": "100000000000000042", "email_verified": "true"},
+            {"discord_user_id": "100000000000000042", "guild_id": "invalid-guild"},
+            {"discord_user_id": "100000000000000042", "access_token": "secret"},
+        ):
+            with self.subTest(body=bad_body):
+                resp = client.post(
+                    "/api/internal/verified-members",
+                    json=bad_body,
+                    headers=bearer,
+                )
+                self.assertIn(resp.status_code, (400, 422))
+                self.assertNotIn(ingest_secret, resp.text)
+                self.assertEqual(self.store.count_verified_members(), 0)
+
+    def test_internal_verified_members_ingest_persists_lists_exports_csv_and_is_idempotent(self) -> None:
+        ingest_secret = "cf-worker-ingest-secret-abc"
+        current_time = [datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc)]
+        app = create_app(
+            env={"DASHBOARD_PASSWORD": _ADMIN_PASS, "VERIFY_INGEST_SECRET": ingest_secret},
+            frontend_dir=self.frontend_dir,
+            store_factory=lambda: self.store,
+            clock=lambda: current_time[0],
+        )
+        client = TestClient(app)
+        bearer = {"Authorization": f"Bearer {ingest_secret}"}
+
+        # 1) Valid full payload persists and appears in JSON + CSV endpoints
+        first = client.post(
+            "/api/internal/verified-members",
+            json={
+                "discord_user_id": "100000000000000051",
+                "discord_username": "cf_member",
+                "discord_global_name": "CF Member",
+                "email": "cf@litellm.ai",
+                "email_verified": True,
+                "guild_id": "999888777666555444",
+            },
+            headers=bearer,
+        )
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json(), {"ok": True, "discord_user_id": "100000000000000051"})
+        self.assertNotIn(ingest_secret, first.text)
+
+        listed = client.get("/api/verified-members?q=cf@litellm.ai", headers=_basic_auth_header())
+        self.assertEqual(listed.status_code, 200)
+        listed_body = listed.json()
+        self.assertTrue(listed_body["available"])
+        self.assertEqual(listed_body["total"], 1)
+        self.assertEqual(len(listed_body["members"]), 1)
+        member = listed_body["members"][0]
+        self.assertEqual(member["discord_user_id"], "100000000000000051")
+        self.assertEqual(member["discord_username"], "cf_member")
+        self.assertEqual(member["discord_global_name"], "CF Member")
+        self.assertEqual(member["email"], "cf@litellm.ai")
+        self.assertTrue(member["email_verified"])
+        self.assertEqual(member["guild_id"], "999888777666555444")
+        self.assertEqual(member["verified_at"], "2026-12-24T10:00:00+00:00")
+
+        csv_resp = client.get("/api/verified-members.csv", headers=_basic_auth_header())
+        self.assertEqual(csv_resp.status_code, 200)
+        self.assertIn("text/csv", csv_resp.headers["content-type"])
+        self.assertIn("100000000000000051,cf_member,CF Member,cf@litellm.ai,true", csv_resp.text)
+
+        # 2) Second call for the same discord_user_id is idempotent (no duplicates, keeps verified_at)
+        current_time[0] = datetime(2026, 12, 24, 14, 30, tzinfo=timezone.utc)
+        second = client.post(
+            "/api/internal/verified-members",
+            json={
+                "discord_user_id": "100000000000000051",
+                "discord_username": "cf_member_renamed",
+                "discord_global_name": "CF Member V2",
+                "email": "cf.updated@litellm.ai",
+                "email_verified": True,
+                "guild_id": "999888777666555444",
+            },
+            headers=bearer,
+        )
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.json(), {"ok": True, "discord_user_id": "100000000000000051"})
+
+        listed_after = client.get("/api/verified-members", headers=_basic_auth_header()).json()
+        self.assertEqual(listed_after["total"], 1)
+        self.assertEqual(len(listed_after["members"]), 1)
+        updated = listed_after["members"][0]
+        self.assertEqual(updated["discord_username"], "cf_member_renamed")
+        self.assertEqual(updated["discord_global_name"], "CF Member V2")
+        self.assertEqual(updated["email"], "cf.updated@litellm.ai")
+        self.assertEqual(updated["verified_at"], "2026-12-24T10:00:00+00:00")
+        self.assertEqual(updated["updated_at"], "2026-12-24T14:30:00+00:00")
+
+        # 3) Minimal payload with optional/null fields also persists cleanly
+        minimal = client.post(
+            "/api/internal/verified-members",
+            json={
+                "discord_user_id": "100000000000000052",
+                "discord_global_name": None,
+                "email": None,
+                "guild_id": None,
+            },
+            headers=bearer,
+        )
+        self.assertEqual(minimal.status_code, 200)
+        self.assertEqual(minimal.json(), {"ok": True, "discord_user_id": "100000000000000052"})
+        listed_two = client.get("/api/verified-members", headers=_basic_auth_header()).json()
+        self.assertEqual(listed_two["total"], 2)
+        by_id = {row["discord_user_id"]: row for row in listed_two["members"]}
+        self.assertEqual(by_id["100000000000000052"]["discord_username"], "")
+        self.assertEqual(by_id["100000000000000052"]["email"], "")
+        self.assertFalse(by_id["100000000000000052"]["email_verified"])
+
+    def test_internal_verified_members_ingest_delegates_to_worker_api(self) -> None:
+        ingest_secret = "cf-worker-ingest-secret-worker-mode"
+        worker_store = Store(":memory:")
+        self.addCleanup(worker_store.close)
+        bot_config = Config(
+            discord_token="worker-bot-token",
+            contributions_channel_id="111111111111111111",
+            announcements_channel_id="222222222222222222",
+            discord_guild_id="999888777666555444",
+            internal_api_token=_INTERNAL_TOKEN,
+            internal_api_port=0,
+        )
+        worker_server = start_internal_api_server(
+            bot_config,
+            store=worker_store,
+            host="127.0.0.1",
+            port=0,
+            prefer_aiohttp=False,
+        )
+        self.addCleanup(stop_internal_api_server, worker_server)
+
+        app = create_app(
+            env={
+                "DASHBOARD_PASSWORD": _ADMIN_PASS,
+                "VERIFY_INGEST_SECRET": ingest_secret,
+                "WORKER_API_URL": f"http://127.0.0.1:{worker_server.port}",
+                "INTERNAL_API_TOKEN": _INTERNAL_TOKEN,
+            },
+            frontend_dir=self.frontend_dir,
+            clock=lambda: self.now_dt,
+        )
+        client = TestClient(app)
+
+        resp = client.post(
+            "/api/internal/verified-members",
+            json={
+                "discord_user_id": "100000000000000099",
+                "discord_username": "worker_member",
+                "discord_global_name": "Worker Member",
+                "email": "worker@litellm.ai",
+                "email_verified": True,
+                "guild_id": "999888777666555444",
+            },
+            headers={"Authorization": f"Bearer {ingest_secret}"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {"ok": True, "discord_user_id": "100000000000000099"})
+
+        listed = client.get("/api/verified-members", headers=_basic_auth_header())
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(listed.json()["total"], 1)
+        self.assertEqual(listed.json()["members"][0]["discord_user_id"], "100000000000000099")
+        self.assertEqual(listed.json()["members"][0]["email"], "worker@litellm.ai")
+
+        csv_resp = client.get("/api/verified-members.csv", headers=_basic_auth_header())
+        self.assertEqual(csv_resp.status_code, 200)
+        self.assertIn("100000000000000099,worker_member,Worker Member,worker@litellm.ai,true", csv_resp.text)
+
 
 if __name__ == "__main__":
     unittest.main()

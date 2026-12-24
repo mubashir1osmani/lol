@@ -8237,9 +8237,13 @@ class Store:
         return text[:limit]
 
     @staticmethod
-    def _normalize_verified_email(raw: object) -> str:
+    def _normalize_verified_email(raw: object, *, allow_empty: bool = False) -> str:
         email = "".join(ch for ch in str(raw or "") if ord(ch) >= 32).strip()
-        if not email or len(email) > 320 or any(ch.isspace() for ch in email):
+        if not email:
+            if allow_empty:
+                return ""
+            raise ValueError("Invalid verified member email")
+        if len(email) > 320 or any(ch.isspace() for ch in email):
             raise ValueError("Invalid verified member email")
         local, sep, domain = email.partition("@")
         if not sep or not local or not domain or "." not in domain:
@@ -8297,7 +8301,7 @@ class Store:
         *,
         discord_username: str = "",
         discord_global_name: str = "",
-        email: str,
+        email: str | None = "",
         email_verified: bool = False,
         guild_id: str = "",
         role_assigned_at: str | None = None,
@@ -8308,7 +8312,7 @@ class Store:
         uid = str(discord_user_id or "").strip()
         if not is_discord_id(uid):
             raise ValueError("Invalid Discord user ID")
-        clean_email = self._normalize_verified_email(email)
+        clean_email = self._normalize_verified_email(email, allow_empty=True)
         clean_guild = str(guild_id or "").strip()
         if clean_guild and not is_discord_id(clean_guild):
             raise ValueError("Invalid Discord guild ID")
@@ -8336,8 +8340,11 @@ class Store:
                 ON CONFLICT(discord_user_id) DO UPDATE SET
                     discord_username = excluded.discord_username,
                     discord_global_name = excluded.discord_global_name,
-                    email = excluded.email,
-                    email_verified = excluded.email_verified,
+                    email = CASE WHEN excluded.email != '' THEN excluded.email ELSE verified_members.email END,
+                    email_verified = CASE
+                        WHEN excluded.email != '' OR verified_members.email = '' THEN excluded.email_verified
+                        ELSE verified_members.email_verified
+                    END,
                     guild_id = CASE WHEN excluded.guild_id != '' THEN excluded.guild_id ELSE verified_members.guild_id END,
                     role_assigned_at = COALESCE(excluded.role_assigned_at, verified_members.role_assigned_at),
                     verified_at = COALESCE(NULLIF(verified_members.verified_at, ''), excluded.verified_at),

@@ -199,7 +199,12 @@ def _sanitize_error(text: str, *, secret: str = "") -> str:
     cleaned = redact_secrets(str(text or ""))
     if secret and len(secret) >= 4 and secret in cleaned:
         cleaned = cleaned.replace(secret, "[redacted]")
-    for env_name in ("INTERNAL_API_TOKEN", "LENS_ADMIN_TOKEN", "DASHBOARD_PASSWORD"):
+    for env_name in (
+        "INTERNAL_API_TOKEN",
+        "LENS_ADMIN_TOKEN",
+        "DASHBOARD_PASSWORD",
+        "VERIFY_INGEST_SECRET",
+    ):
         val = (os.environ.get(env_name) or "").strip()
         if len(val) >= 6 and val in cleaned:
             cleaned = cleaned.replace(val, "[redacted]")

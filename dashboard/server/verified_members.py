@@ -12,6 +12,7 @@ import io
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from aria.core.config import is_discord_id
 from aria.core.store import Store
 from aria.pr_review.reviews import discord_safe, redact_secrets
 from dashboard.server.worker_client import WorkerApiClient
@@ -177,6 +178,101 @@ def load_verified_members_from_worker(
 ) -> dict[str, Any]:
     raw = worker.fetch_verified_members(q=q, limit=limit, offset=offset)
     return _normalize_payload(raw, limit=limit, offset=offset)
+
+
+def _optional_ingest_str(body: Mapping[str, Any], key: str) -> str:
+    raw = body.get(key)
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"{key} must be a string.")
+    return raw.strip()
+
+
+def parse_verified_member_ingest_payload(body: object) -> dict[str, Any]:
+    """Validate and normalize the JSON body for ``POST /api/internal/verified-members``."""
+    if not isinstance(body, Mapping):
+        raise ValueError("Expected JSON object body.")
+    if "access_token" in body or "refresh_token" in body:
+        raise ValueError("OAuth tokens must never be sent or persisted.")
+
+    raw_uid = body.get("discord_user_id")
+    if not isinstance(raw_uid, str) or not raw_uid.strip():
+        raise ValueError("discord_user_id is required.")
+    discord_user_id = raw_uid.strip()
+    if not is_discord_id(discord_user_id):
+        raise ValueError("Invalid Discord user ID.")
+
+    discord_username = Store._clean_verified_field(
+        _optional_ingest_str(body, "discord_username"),
+        limit=120,
+    )
+    discord_global_name = Store._clean_verified_field(
+        _optional_ingest_str(body, "discord_global_name"),
+        limit=120,
+    )
+    raw_email = _optional_ingest_str(body, "email")
+    email = Store._normalize_verified_email(raw_email, allow_empty=True)
+
+    raw_email_verified = body.get("email_verified")
+    if raw_email_verified is None:
+        email_verified = False
+    elif isinstance(raw_email_verified, bool):
+        email_verified = raw_email_verified
+    else:
+        raise ValueError("email_verified must be a boolean.")
+
+    guild_id = _optional_ingest_str(body, "guild_id")
+    if guild_id and not is_discord_id(guild_id):
+        raise ValueError("Invalid Discord guild ID.")
+
+    return {
+        "discord_user_id": discord_user_id,
+        "discord_username": discord_username,
+        "discord_global_name": discord_global_name,
+        "email": email,
+        "email_verified": email_verified,
+        "guild_id": guild_id,
+    }
+
+
+def ingest_verified_member_to_store(
+    store: Store,
+    payload: Mapping[str, Any],
+    *,
+    now_iso: str,
+) -> dict[str, Any]:
+    """Persist an ingested verified member directly into the local SQLite store."""
+    return store.upsert_verified_member(
+        payload["discord_user_id"],
+        discord_username=payload.get("discord_username", ""),
+        discord_global_name=payload.get("discord_global_name", ""),
+        email=payload.get("email", ""),
+        email_verified=bool(payload.get("email_verified")),
+        guild_id=payload.get("guild_id", ""),
+        verified_at=now_iso,
+        updated_at=now_iso,
+    )
+
+
+def ingest_verified_member_to_worker(
+    worker: WorkerApiClient,
+    payload: Mapping[str, Any],
+    *,
+    now_iso: str,
+) -> dict[str, Any]:
+    """Forward an ingested verified member to the worker internal API."""
+    record = {
+        "discord_user_id": payload["discord_user_id"],
+        "discord_username": payload.get("discord_username", ""),
+        "discord_global_name": payload.get("discord_global_name", ""),
+        "email": payload.get("email", ""),
+        "email_verified": bool(payload.get("email_verified")),
+        "guild_id": payload.get("guild_id", ""),
+        "verified_at": now_iso,
+        "updated_at": now_iso,
+    }
+    return worker.upsert_verified_member(record, assign_role=False)
 
 
 def render_verified_members_csv(members: Sequence[Mapping[str, Any]]) -> str:

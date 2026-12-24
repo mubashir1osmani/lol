@@ -18,6 +18,8 @@ from dashboard.server.auth import (
     create_session_token,
     is_authenticated,
     is_password_configured,
+    is_verify_ingest_configured,
+    verify_ingest_bearer_header,
     verify_password,
 )
 from dashboard.server.lens_client import (
@@ -63,8 +65,11 @@ from dashboard.server.todo import (
 )
 from dashboard.server.verified_members import (
     MAX_VERIFIED_LIMIT,
+    ingest_verified_member_to_store,
+    ingest_verified_member_to_worker,
     load_verified_members_from_store,
     load_verified_members_from_worker,
+    parse_verified_member_ingest_payload,
     parse_verified_members_query,
     render_verified_members_csv,
     unavailable_verified_members,
@@ -81,6 +86,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 _DISABLED_MESSAGE = "Dashboard disabled: DASHBOARD_PASSWORD is not configured."
+_INGEST_DISABLED_MESSAGE = "Verified member ingest disabled: VERIFY_INGEST_SECRET is not configured."
 
 
 def _is_https_request(request: Any) -> bool:
@@ -143,6 +149,21 @@ def create_app(
             return store_factory()
         path = resolve_db_path(_current_env())
         if not path or not Path(path).is_file():
+            return None
+        cached = store_cache.get(path)
+        if cached is not None:
+            return cached
+        from aria.core.store import Store
+
+        opened = Store(path)
+        store_cache[path] = opened
+        return opened
+
+    def _open_store_for_write() -> Any:
+        if store_factory is not None:
+            return store_factory()
+        path = resolve_db_path(_current_env())
+        if not path:
             return None
         cached = store_cache.get(path)
         if cached is not None:
@@ -491,6 +512,26 @@ def create_app(
             is_api=True,
         )
 
+    def _require_verify_ingest_auth(request: Request) -> JSONResponse | None:
+        if not is_verify_ingest_configured(_current_env()):
+            return _add_security_headers(
+                JSONResponse({"detail": _INGEST_DISABLED_MESSAGE}, status_code=503),
+                is_api=True,
+            )
+        if verify_ingest_bearer_header(
+            request.headers.get("authorization"),
+            env=_current_env(),
+        ):
+            return None
+        return _add_security_headers(
+            JSONResponse(
+                {"detail": "Authentication required."},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            ),
+            is_api=True,
+        )
+
     app = FastAPI(
         title="Aria PR Review Dashboard",
         docs_url=None,
@@ -732,6 +773,91 @@ def create_app(
                 media_type="text/csv; charset=utf-8",
                 headers={"Content-Disposition": 'attachment; filename="verified-members.csv"'},
             ),
+            is_api=True,
+        )
+
+    @app.post("/api/internal/verified-members")
+    async def ingest_verified_member(request: Request) -> Any:
+        auth_error = _require_verify_ingest_auth(request)
+        if auth_error is not None:
+            return auth_error
+        try:
+            body = await request.json()
+        except ValueError:
+            return _add_security_headers(
+                JSONResponse({"detail": "Expected JSON object body."}, status_code=400),
+                is_api=True,
+            )
+        try:
+            parsed = parse_verified_member_ingest_payload(body)
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        when = _todo_now()
+        now_iso = when.isoformat() if hasattr(when, "isoformat") else str(when)
+        worker, worker_config_error = _resolve_worker_client()
+        if worker_config_error is not None:
+            return _add_security_headers(
+                JSONResponse({"detail": worker_config_error}, status_code=503),
+                is_api=True,
+            )
+        if worker is not None:
+            try:
+                await asyncio.to_thread(
+                    ingest_verified_member_to_worker,
+                    worker,
+                    parsed,
+                    now_iso=now_iso,
+                )
+            except ValueError as err:
+                return _add_security_headers(
+                    JSONResponse({"detail": str(err)}, status_code=400),
+                    is_api=True,
+                )
+            except WorkerRestartingError as err:
+                log.info("Dashboard Verified Member ingest worker API restarting (%s)", err.reason_code)
+                return _worker_restarting_response(err)
+            except WorkerApiError as err:
+                log.warning("Dashboard Verified Member ingest worker API request failed: %s", err)
+                return _add_security_headers(
+                    JSONResponse({"detail": f"Worker API unavailable: {err}"}, status_code=503),
+                    is_api=True,
+                )
+            return _add_security_headers(
+                JSONResponse({"ok": True, "discord_user_id": parsed["discord_user_id"]}),
+                is_api=True,
+            )
+
+        store = _open_store_for_write()
+        if store is None:
+            return _add_security_headers(
+                JSONResponse(
+                    {
+                        "detail": (
+                            "No contributor database found. Set WORKER_API_URL + INTERNAL_API_TOKEN "
+                            "or DASHBOARD_DB_PATH to ingest verified members."
+                        )
+                    },
+                    status_code=503,
+                ),
+                is_api=True,
+            )
+        try:
+            await asyncio.to_thread(
+                ingest_verified_member_to_store,
+                store,
+                parsed,
+                now_iso=now_iso,
+            )
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        return _add_security_headers(
+            JSONResponse({"ok": True, "discord_user_id": parsed["discord_user_id"]}),
             is_api=True,
         )
 

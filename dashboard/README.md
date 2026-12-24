@@ -43,6 +43,7 @@ Deploy this as a **separate Render Web Service** connected to the same repositor
 | `DASHBOARD_DB_PATH` | No | `ROLES_DB_PATH`, else `.data/contributor_roles.db` if that file exists | Local bot SQLite file used for dev/tests when `WORKER_API_URL` is unset. The Todo tab reads `pr_link_posters` from this database and writes pickup claims to `pr_claims`. The server does not create a database when the path is unset and the default file is missing. |
 | `GITHUB_TOKEN` | No | `GITHUB_ACTOR_TOKEN` if set | Optional read-only token so Todo rows can show live title, status, author, and avatar. Without it the server uses anonymous GitHub reads, then falls back to merged-PR rows already in SQLite. At most 40 of the most recently shared PRs are fetched per load, and responses are cached for 10 minutes. |
 | `DASHBOARD_SESSION_SECRET` | No | *(derived from `DASHBOARD_PASSWORD`)* | Optional separate HMAC signing key for session cookies. |
+| `VERIFY_INGEST_SECRET` | No | *(none)* | Shared Bearer token required by `POST /api/internal/verified-members` for external verified-member ingestion. Returns HTTP `503` when unset. |
 
 ## Standalone Public Verification Service (`aria-verify`)
 
@@ -89,6 +90,7 @@ Public Discord OAuth2 member verification runs as its own **separate Render Web 
 - `POST /api/todo/release`: body `{"number": 123}`. Clears that claim.
 - `GET /api/verified-members`: requires session cookie or HTTP Basic auth. Lists/searches verified members joined with linked GitHub handles (`?q=...&limit=...&offset=...`).
 - `GET /api/verified-members.csv`: requires session cookie or HTTP Basic auth. Exports matching verified members as formula-injection-safe CSV.
+- `POST /api/internal/verified-members`: requires `Authorization: Bearer <VERIFY_INGEST_SECRET>` (returns `503` when `VERIFY_INGEST_SECRET` is unset). Idempotently upserts an externally verified Discord member into `verified_members` via the worker internal API or local SQLite store.
 
 ### `aria-verify` (`dashboard/server/verify_app.py`, public OAuth only)
 

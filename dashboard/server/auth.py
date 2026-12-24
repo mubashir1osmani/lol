@@ -120,3 +120,32 @@ def is_authenticated(
     if verify_basic_auth_header(authorization, env=env):
         return True
     return verify_session_token(session_cookie, env=env, now=now)
+
+
+def configured_verify_ingest_secret(env: Mapping[str, str] | None = None) -> str:
+    """Return the configured ``VERIFY_INGEST_SECRET`` (empty string when unset)."""
+    source = os.environ if env is None else env
+    return (source.get("VERIFY_INGEST_SECRET") or "").strip()
+
+
+def is_verify_ingest_configured(env: Mapping[str, str] | None = None) -> bool:
+    """True only when ``VERIFY_INGEST_SECRET`` is non-empty."""
+    return bool(configured_verify_ingest_secret(env))
+
+
+def verify_ingest_bearer_header(
+    authorization: str | None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Validate an ``Authorization: Bearer <secret>`` header against ``VERIFY_INGEST_SECRET``."""
+    expected = configured_verify_ingest_secret(env)
+    if not expected or any(ch.isspace() for ch in expected) or not isinstance(authorization, str):
+        return False
+    scheme, sep, token = authorization.strip().partition(" ")
+    if not sep or scheme.lower() != "bearer":
+        return False
+    provided = token.strip()
+    if not provided or any(ch.isspace() for ch in provided):
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
