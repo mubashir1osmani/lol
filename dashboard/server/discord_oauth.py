@@ -69,6 +69,7 @@ class DiscordVerifySettings:
     require_verified_email: bool = True
     invite_url: str = ""
     timeout_seconds: float = DEFAULT_DISCORD_TIMEOUT_SECONDS
+    unverified_role_id: str | None = None
 
 
 def _valid_redirect_uri(raw: str) -> str:
@@ -152,6 +153,13 @@ def load_discord_verify_settings(
         default=True,
     )
     invite_url = _valid_https_url(source.get("DISCORD_INVITE_URL") or "")
+    raw_unverified_role_id = (source.get("DISCORD_UNVERIFIED_ROLE_ID") or "").strip()
+    unverified_role_id: str | None = None
+    if raw_unverified_role_id:
+        if not is_discord_id(raw_unverified_role_id) or raw_unverified_role_id == role_id:
+            log.warning("Ignoring invalid DISCORD_UNVERIFIED_ROLE_ID value")
+        else:
+            unverified_role_id = raw_unverified_role_id
 
     return DiscordVerifySettings(
         client_id=client_id,
@@ -163,6 +171,7 @@ def load_discord_verify_settings(
         bot_token=bot_token,
         require_verified_email=require_verified_email,
         invite_url=invite_url,
+        unverified_role_id=unverified_role_id,
     )
 
 
@@ -434,6 +443,90 @@ class DiscordOAuthClient:
         log.warning(
             "Discord role assignment returned unexpected HTTP %s for user %s in guild %s",
             status,
+            user_id,
+            guild_id,
+        )
+        return {
+            "status": "error",
+            "http_status": int(status),
+            "detail": f"Discord returned HTTP {status}.",
+        }
+
+    def remove_role(
+        self,
+        guild_id: str,
+        user_id: str,
+        role_id: str,
+        bot_token: str,
+    ) -> dict[str, Any]:
+        """Remove a role (e.g., Unverified) via Discord's bot REST API.
+
+        Treats 200/204 and 404 (role/member absent) as non-fatal; logs 403 or
+        other errors without raising so verification never fails on cleanup.
+        """
+        if not (is_discord_id(guild_id) and is_discord_id(user_id) and is_discord_id(role_id)):
+            raise ValueError("Invalid Discord guild, user, or role ID")
+        token = (bot_token or "").strip()
+        if not token:
+            raise ValueError("DISCORD_BOT_TOKEN is required")
+        url = f"{DISCORD_API_BASE}/guilds/{guild_id}/members/{user_id}/roles/{role_id}"
+        request = Request(
+            url,
+            method="DELETE",
+            headers={
+                "Authorization": f"Bot {token}",
+                "User-Agent": _USER_AGENT,
+                "X-Audit-Log-Reason": "Aria member email verification",
+            },
+        )
+        try:
+            response = self._opener(request, timeout=self._timeout)
+            with response:
+                status = getattr(response, "status", None) or response.getcode()
+                response.read(4096)
+        except HTTPError as err:
+            code = int(err.code)
+            if code == 404:
+                log.info(
+                    "Discord role removal returned 404 (role %s or user %s not present in guild %s)",
+                    role_id,
+                    user_id,
+                    guild_id,
+                )
+                return {"status": "not_present", "http_status": 404, "detail": ""}
+            log.warning(
+                "Discord role removal failed for role %s on user %s in guild %s (HTTP %s)",
+                role_id,
+                user_id,
+                guild_id,
+                code,
+            )
+            return {
+                "status": "error",
+                "http_status": code,
+                "detail": f"Discord returned HTTP {code}.",
+            }
+        except (URLError, TimeoutError, OSError, RuntimeError) as err:
+            cleaned = _sanitize_discord_error(getattr(err, "reason", err), secrets_to_scrub=(token,))
+            log.warning(
+                "Discord role removal network error for role %s on user %s in guild %s: %s",
+                role_id,
+                user_id,
+                guild_id,
+                cleaned,
+            )
+            return {
+                "status": "error",
+                "http_status": 502,
+                "detail": cleaned or "Could not reach Discord.",
+            }
+
+        if status in {200, 204}:
+            return {"status": "removed", "http_status": int(status), "detail": ""}
+        log.warning(
+            "Discord role removal returned unexpected HTTP %s for role %s on user %s in guild %s",
+            status,
+            role_id,
             user_id,
             guild_id,
         )

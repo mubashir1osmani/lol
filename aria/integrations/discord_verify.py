@@ -22,6 +22,7 @@ from aria.core.api import (
     add_member_role,
     fetch_guild_members,
     post_message,
+    remove_member_role,
 )
 from aria.core.config import Config, is_discord_id
 from aria.pr_review.reviews import redact_secrets
@@ -264,15 +265,218 @@ def post_verify_panel(
     return sender(channel_id, config.discord_token, payload)
 
 
+def _is_http_404(err: BaseException) -> bool:
+    if isinstance(err, HTTPError) and err.code == 404:
+        return True
+    cause = getattr(err, "__cause__", None)
+    if isinstance(cause, HTTPError) and cause.code == 404:
+        return True
+    return "HTTP 404" in str(err)
+
+
+def _extract_http_code(err: BaseException, *, default: int = 502) -> int:
+    if isinstance(err, HTTPError):
+        return int(err.code)
+    cause = getattr(err, "__cause__", None)
+    if isinstance(cause, HTTPError):
+        return int(cause.code)
+    msg = str(err)
+    match = re.search(r"HTTP (\d{3})", msg)
+    if match:
+        return int(match.group(1))
+    return default
+
+
+def _extract_member_role_ids(member: Any) -> set[str]:
+    """Return normalized role ID strings from a discord.Member-like object or dict."""
+    raw_roles = (
+        member.get("roles")
+        if isinstance(member, dict)
+        else getattr(member, "roles", None)
+    )
+    role_ids: set[str] = set()
+    for role in raw_roles or ():
+        if role is None:
+            continue
+        if isinstance(role, dict):
+            rid = role.get("id")
+        elif hasattr(role, "id"):
+            rid = getattr(role, "id", None)
+        else:
+            rid = role
+        if rid is not None:
+            text = str(rid).strip()
+            if text:
+                role_ids.add(text)
+    return role_ids
+
+
+def assign_unverified_role_on_join(
+    config: Config,
+    member: Any,
+    *,
+    add_role_fn: Callable[[str, str, str, str], None] | None = None,
+) -> dict[str, Any]:
+    """Assign ``DISCORD_UNVERIFIED_ROLE_ID`` to a joining non-bot member when configured.
+
+    No-op whenever ``DISCORD_UNVERIFIED_ROLE_ID`` is unset/empty, the member is
+    a bot, belongs to a different guild, already has ``Verified``, or already
+    has ``Unverified``. Never raises on Discord API errors.
+    """
+    unverified_role_id = (config.discord_unverified_role_id or "").strip()
+    if not unverified_role_id:
+        return {"status": "disabled"}
+    guild_id = (config.discord_guild_id or "").strip()
+    if not is_discord_id(guild_id):
+        return {"status": "skipped", "reason": "no_guild"}
+    if not is_discord_id(unverified_role_id):
+        return {"status": "skipped", "reason": "invalid_role"}
+    verified_role_id = (config.discord_verified_role_id or "").strip()
+    if verified_role_id and unverified_role_id == verified_role_id:
+        return {"status": "skipped", "reason": "same_as_verified_role"}
+    if member is None:
+        return {"status": "skipped", "reason": "no_member"}
+
+    guild = member.get("guild") if isinstance(member, dict) else getattr(member, "guild", None)
+    member_guild_id = str(
+        (guild.get("id") if isinstance(guild, dict) else getattr(guild, "id", None)) or ""
+    ).strip()
+    if not member_guild_id or member_guild_id != guild_id:
+        return {"status": "skipped", "reason": "wrong_guild"}
+
+    is_bot = bool(member.get("bot")) if isinstance(member, dict) else bool(getattr(member, "bot", False))
+    if is_bot:
+        return {"status": "skipped", "reason": "bot"}
+
+    user_id = str(
+        (member.get("id") if isinstance(member, dict) else getattr(member, "id", None)) or ""
+    ).strip()
+    if not is_discord_id(user_id):
+        return {"status": "skipped", "reason": "invalid_user"}
+
+    role_ids = _extract_member_role_ids(member)
+    if verified_role_id and verified_role_id in role_ids:
+        return {"status": "skipped", "reason": "already_verified"}
+    if unverified_role_id in role_ids:
+        return {"status": "skipped", "reason": "already_unverified"}
+
+    if not config.discord_token:
+        return {"status": "skipped", "reason": "no_token"}
+
+    assigner = add_role_fn or add_member_role
+    try:
+        assigner(guild_id, user_id, unverified_role_id, config.discord_token)
+        logging.info(
+            "Assigned Unverified role %s to joining member %s in guild %s",
+            unverified_role_id,
+            user_id,
+            guild_id,
+        )
+        return {"status": "assigned", "http_status": 204, "detail": ""}
+    except TransientAPIError as err:
+        detail = redact_secrets(str(err))
+        logging.warning(
+            "Transient Discord error assigning Unverified role %s to user %s in guild %s: %s",
+            unverified_role_id,
+            user_id,
+            guild_id,
+            detail,
+        )
+        return {"status": "error", "http_status": 503, "detail": detail[:200]}
+    except Exception as err:
+        msg = redact_secrets(str(err))
+        if _is_http_404(err):
+            logging.info(
+                "User %s left guild %s before Unverified role %s could be assigned (404)",
+                user_id,
+                guild_id,
+                unverified_role_id,
+            )
+            return {"status": "not_in_guild", "http_status": 404, "detail": ""}
+        code = _extract_http_code(err)
+        logging.warning(
+            "Failed to assign Unverified role %s to user %s in guild %s (HTTP %s): %s",
+            unverified_role_id,
+            user_id,
+            guild_id,
+            code,
+            msg,
+        )
+        return {"status": "error", "http_status": code, "detail": msg[:200]}
+
+
+def remove_unverified_role(
+    guild_id: str,
+    user_id: str,
+    unverified_role_id: str | None,
+    token: str,
+    *,
+    remove_role_fn: Callable[[str, str, str, str], None] | None = None,
+) -> dict[str, Any]:
+    """Best-effort removal of ``DISCORD_UNVERIFIED_ROLE_ID`` via bot REST API.
+
+    Gracefully ignores 404 / role-not-present and logs any 403 or other Discord
+    error without raising so verification never fails on cleanup.
+    """
+    role_id = (unverified_role_id or "").strip()
+    if not role_id:
+        return {"status": "skipped", "http_status": 0, "detail": ""}
+    if not (is_discord_id(guild_id) and is_discord_id(user_id) and is_discord_id(role_id)):
+        raise ValueError("Invalid Discord guild, user, or role ID")
+    if not token:
+        raise ValueError("DISCORD_BOT_TOKEN is required to remove roles")
+
+    remover = remove_role_fn or remove_member_role
+    try:
+        remover(guild_id, user_id, role_id, token)
+        return {"status": "removed", "http_status": 204, "detail": ""}
+    except TransientAPIError as err:
+        detail = redact_secrets(str(err))
+        logging.warning(
+            "Transient Discord error removing Unverified role %s from user %s in guild %s: %s",
+            role_id,
+            user_id,
+            guild_id,
+            detail,
+        )
+        return {"status": "error", "http_status": 503, "detail": detail[:200]}
+    except Exception as err:
+        msg = redact_secrets(str(err))
+        if _is_http_404(err):
+            logging.info(
+                "Unverified role %s or user %s not present in guild %s during removal (404); ignoring",
+                role_id,
+                user_id,
+                guild_id,
+            )
+            return {"status": "not_present", "http_status": 404, "detail": ""}
+        code = _extract_http_code(err)
+        logging.warning(
+            "Failed to remove Unverified role %s from user %s in guild %s (HTTP %s): %s",
+            role_id,
+            user_id,
+            guild_id,
+            code,
+            msg,
+        )
+        return {"status": "error", "http_status": code, "detail": msg[:200]}
+
+
 def assign_verified_role(
     guild_id: str,
     user_id: str,
     role_id: str,
     token: str,
     *,
+    unverified_role_id: str | None = None,
     add_role_fn: Callable[[str, str, str, str], None] | None = None,
+    remove_role_fn: Callable[[str, str, str, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Assign the configured Verified role via bot REST API with structured error handling."""
+    """Assign the configured Verified role via bot REST API with structured error handling.
+
+    When ``unverified_role_id`` is configured (and distinct from ``role_id``),
+    also removes ``unverified_role_id`` best-effort after granting ``Verified``.
+    """
     if not (is_discord_id(guild_id) and is_discord_id(user_id) and is_discord_id(role_id)):
         raise ValueError("Invalid Discord guild, user, or role ID")
     if not token:
@@ -280,7 +484,6 @@ def assign_verified_role(
     assigner = add_role_fn or add_member_role
     try:
         assigner(guild_id, user_id, role_id, token)
-        return {"status": "assigned", "http_status": 204, "detail": ""}
     except TransientAPIError as err:
         detail = redact_secrets(str(err))
         logging.warning(
@@ -315,6 +518,18 @@ def assign_verified_role(
         )
         return {"status": "error", "http_status": code, "detail": msg[:200]}
 
+    result: dict[str, Any] = {"status": "assigned", "http_status": 204, "detail": ""}
+    clean_unverified = (unverified_role_id or "").strip()
+    if clean_unverified and is_discord_id(clean_unverified) and clean_unverified != role_id:
+        result["unverified_role_removal"] = remove_unverified_role(
+            guild_id,
+            user_id,
+            clean_unverified,
+            token,
+            remove_role_fn=remove_role_fn,
+        )
+    return result
+
 
 def grandfather_verified_role(
     config: Config,
@@ -322,6 +537,7 @@ def grandfather_verified_role(
     dry_run: bool = True,
     fetch_members_fn: Callable[[str, str], list[dict[str, Any]]] | None = None,
     add_role_fn: Callable[[str, str, str, str], None] | None = None,
+    remove_role_fn: Callable[[str, str, str, str], None] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     pace_seconds: float = DEFAULT_GRANDFATHER_PACE_SECONDS,
 ) -> dict[str, Any]:
@@ -333,8 +549,16 @@ def grandfather_verified_role(
     if not is_discord_id(role_id):
         raise ValueError("DISCORD_VERIFIED_ROLE_ID is not configured")
 
+    raw_unverified = (config.discord_unverified_role_id or "").strip()
+    unverified_role_id = (
+        raw_unverified
+        if is_discord_id(raw_unverified) and raw_unverified != role_id
+        else ""
+    )
+
     fetcher = fetch_members_fn or fetch_guild_members
     assigner = add_role_fn or add_member_role
+    remover = remove_role_fn or remove_member_role
     sleeper = sleep_fn or time.sleep
     pace = max(0.0, float(pace_seconds))
 
@@ -342,7 +566,7 @@ def grandfather_verified_role(
     scanned = 0
     bots_skipped = 0
     already_verified = 0
-    eligible_ids: list[str] = []
+    eligible_members: list[tuple[str, bool]] = []
 
     for member in members:
         if not isinstance(member, dict):
@@ -360,25 +584,31 @@ def grandfather_verified_role(
         if role_id in role_set:
             already_verified += 1
             continue
-        eligible_ids.append(uid)
+        has_unverified = bool(unverified_role_id and unverified_role_id in role_set)
+        eligible_members.append((uid, has_unverified))
 
     granted = 0
     failed = 0
     not_found = 0
+    unverified_removed = 0
+    unverified_remove_failed = 0
 
     if not dry_run:
-        for idx, uid in enumerate(eligible_ids):
+        for idx, (uid, has_unverified) in enumerate(eligible_members):
             if idx > 0 and pace > 0:
                 sleeper(pace)
+            granted_this = False
             try:
                 assigner(guild_id, uid, role_id, config.discord_token)
                 granted += 1
+                granted_this = True
             except TransientAPIError as err:
                 wait = err.retry_after if err.retry_after is not None else max(1.0, pace * 2)
                 sleeper(min(max(0.1, float(wait)), 15.0))
                 try:
                     assigner(guild_id, uid, role_id, config.discord_token)
                     granted += 1
+                    granted_this = True
                 except Exception as retry_err:
                     logging.warning(
                         "Grandfather Verified role retry failed for user %s: %s",
@@ -399,6 +629,35 @@ def grandfather_verified_role(
                     )
                     failed += 1
 
+            if granted_this and has_unverified and unverified_role_id:
+                if pace > 0:
+                    sleeper(pace)
+                try:
+                    remover(guild_id, uid, unverified_role_id, config.discord_token)
+                    unverified_removed += 1
+                except TransientAPIError as err:
+                    wait = err.retry_after if err.retry_after is not None else max(1.0, pace * 2)
+                    sleeper(min(max(0.1, float(wait)), 15.0))
+                    try:
+                        remover(guild_id, uid, unverified_role_id, config.discord_token)
+                        unverified_removed += 1
+                    except Exception as retry_err:
+                        if not _is_http_404(retry_err):
+                            logging.warning(
+                                "Grandfather Unverified role removal retry failed for user %s: %s",
+                                uid,
+                                redact_secrets(str(retry_err)),
+                            )
+                            unverified_remove_failed += 1
+                except Exception as err:
+                    if not _is_http_404(err):
+                        logging.warning(
+                            "Grandfather Unverified role removal failed for user %s: %s",
+                            uid,
+                            redact_secrets(str(err)),
+                        )
+                        unverified_remove_failed += 1
+
     return {
         "dry_run": bool(dry_run),
         "guild_id": guild_id,
@@ -406,10 +665,12 @@ def grandfather_verified_role(
         "scanned": scanned,
         "bots_skipped": bots_skipped,
         "already_verified": already_verified,
-        "eligible": len(eligible_ids),
+        "eligible": len(eligible_members),
         "granted": granted,
         "not_found": not_found,
         "failed": failed,
+        "unverified_removed": unverified_removed,
+        "unverified_remove_failed": unverified_remove_failed,
     }
 
 
@@ -430,12 +691,18 @@ def format_grandfather_summary(result: dict[str, Any]) -> str:
     granted = int(result.get("granted", 0))
     not_found = int(result.get("not_found", 0))
     failed = int(result.get("failed", 0))
+    unverified_removed = int(result.get("unverified_removed", 0))
+    unverified_remove_failed = int(result.get("unverified_remove_failed", 0))
     lines = [
         "Grandfather Verified role complete.",
         f"- Members scanned: {scanned} (bots skipped: {bots})",
         f"- Already had Verified role: {already}",
         f"- Granted Verified role: {granted}/{eligible}",
     ]
+    if unverified_removed:
+        lines.append(f"- Removed Unverified role: {unverified_removed}")
+    if unverified_remove_failed:
+        lines.append(f"- Failed to remove Unverified role: {unverified_remove_failed}")
     if not_found:
         lines.append(f"- Left server during run (404): {not_found}")
     if failed:

@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from aria.pr_review.reviews import redact_secrets
 from dashboard.server.discord_oauth import (
     STATE_COOKIE_NAME,
     STATE_COOKIE_PATH,
@@ -199,11 +200,31 @@ def create_verify_app(
             "updated_at": now_iso,
         }
 
+        def _best_effort_remove_unverified(user_id: str) -> None:
+            unverified_role_id = getattr(settings, "unverified_role_id", None)
+            if not unverified_role_id or unverified_role_id == settings.verified_role_id:
+                return
+            try:
+                client.remove_role(
+                    settings.guild_id,
+                    user_id,
+                    unverified_role_id,
+                    settings.bot_token,
+                )
+            except Exception as err:
+                log.warning(
+                    "Best-effort removal of Unverified role %s failed for user %s: %s",
+                    unverified_role_id,
+                    user_id,
+                    redact_secrets(str(err)),
+                )
+
         if worker is not None and not settings.bot_token:
             res = worker.upsert_verified_member(
                 record,
                 assign_role=True,
                 role_id=settings.verified_role_id,
+                unverified_role_id=getattr(settings, "unverified_role_id", None),
             )
             role_res = res.get("role_assignment") or {"status": "error", "http_status": 502}
             return "completed", {"member": res.get("member") or record, "role": role_res}
@@ -217,6 +238,7 @@ def create_verify_app(
                 settings.bot_token,
             )
             if role_res.get("status") == "assigned":
+                _best_effort_remove_unverified(cleaned_user["discord_user_id"])
                 try:
                     worker.upsert_verified_member(
                         {**record, "role_assigned_at": now_iso},
@@ -247,6 +269,7 @@ def create_verify_app(
             settings.bot_token,
         )
         if role_res.get("status") == "assigned":
+            _best_effort_remove_unverified(cleaned_user["discord_user_id"])
             store.mark_verified_member_role_assigned(
                 cleaned_user["discord_user_id"],
                 now_iso,

@@ -66,6 +66,7 @@ Public Discord OAuth2 member verification runs as its own **separate Render Web 
 | `DISCORD_OAUTH_REDIRECT_URI` | **Yes** | *(none)* | Public callback URL registered in the Discord Developer Portal (e.g. `https://<aria-verify-host>/auth/discord/callback`). |
 | `DISCORD_GUILD_ID` | **Yes** | *(none)* | Discord server (guild) ID where the `Verified` role is assigned. |
 | `DISCORD_VERIFIED_ROLE_ID` | **Yes** | *(none)* | Discord role ID granted after OAuth2 email verification. |
+| `DISCORD_UNVERIFIED_ROLE_ID` | No | *(none)* | Optional Discord role ID assigned on member join (by the bot worker) and removed once `Verified` is granted. Disabled when unset. |
 | `WORKER_API_URL` | **Yes** *(recommended)* | *(none)* | Base URL of the bot's internal HTTP API over Render's private network (e.g. `http://lol-xxxx:10000`). Delegates verified-member persistence and role assignment to the bot worker so `aria-verify` does not need `DISCORD_BOT_TOKEN`. |
 | `INTERNAL_API_TOKEN` | **Yes** *(with `WORKER_API_URL`)* | *(none)* | Shared bearer token matching `INTERNAL_API_TOKEN` on the bot worker. Never exposed to the browser. |
 | `DISCORD_VERIFY_STATE_SECRET` | Recommended | *(falls back to `INTERNAL_API_TOKEN`)* | Separate HMAC signing key for OAuth CSRF `state` tokens. |

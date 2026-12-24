@@ -710,6 +710,7 @@ class WorkerApiClient:
         *,
         assign_role: bool = False,
         role_id: str | None = None,
+        unverified_role_id: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "discord_user_id": str(member.get("discord_user_id") or "").strip(),
@@ -729,6 +730,8 @@ class WorkerApiClient:
             body["assign_role"] = True
             if role_id:
                 body["role_id"] = str(role_id).strip()
+            if unverified_role_id:
+                body["unverified_role_id"] = str(unverified_role_id).strip()
         payload = self._request_json("PUT", "/internal/verified-members", payload=body)
         if not isinstance(payload.get("member"), Mapping):
             raise WorkerApiError("Worker API returned a malformed verified member response.")

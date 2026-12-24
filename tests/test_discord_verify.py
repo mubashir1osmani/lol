@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import unittest
@@ -13,16 +14,18 @@ from urllib.parse import parse_qs, urlsplit
 
 from aria.core.api import TransientAPIError
 from aria.core.config import get_config
-from aria.core.gateway import commands_for_guild
+from aria.core.gateway import Gateway, build_intents, commands_for_guild
 from aria.core.interactions import handle_interaction
 from aria.core.internal_api import dispatch_internal_request
 from aria.core.store import Store
 from aria.integrations.discord_verify import (
+    assign_unverified_role_on_join,
     assign_verified_role,
     build_verify_panel_message,
     format_grandfather_summary,
     grandfather_verified_role,
     is_server_admin,
+    remove_unverified_role,
     select_verify_panel_emojis,
     verify_slash_commands,
 )
@@ -862,6 +865,577 @@ class DiscordBotVerifyCommandsTests(unittest.TestCase):
         )
         self.assertEqual(res_403["status"], "error")
         self.assertEqual(res_403["http_status"], 403)
+
+
+class UnverifiedRoleTests(unittest.TestCase):
+    GUILD_ID = "999888777666555444"
+    VERIFIED_ROLE_ID = "444555666777888999"
+    UNVERIFIED_ROLE_ID = "555666777888999111"
+
+    def setUp(self) -> None:
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.close)
+        self.now = lambda: datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc)
+
+    def test_config_and_members_intent_default_for_unverified_role(self) -> None:
+        # Unset -> None and discord_members_intent remains False (100% unchanged)
+        unset_cfg = get_config(_base_bot_env(
+            DISCORD_GUILD_ID=self.GUILD_ID,
+            DISCORD_VERIFIED_ROLE_ID=self.VERIFIED_ROLE_ID,
+        ))
+        self.assertIsNone(unset_cfg.discord_unverified_role_id)
+        self.assertFalse(unset_cfg.discord_members_intent)
+
+        # Empty string -> treated as unset
+        empty_cfg = get_config(_base_bot_env(
+            DISCORD_GUILD_ID=self.GUILD_ID,
+            DISCORD_VERIFIED_ROLE_ID=self.VERIFIED_ROLE_ID,
+            DISCORD_UNVERIFIED_ROLE_ID="   ",
+        ))
+        self.assertIsNone(empty_cfg.discord_unverified_role_id)
+        self.assertFalse(empty_cfg.discord_members_intent)
+
+        # Set -> enables discord_members_intent by default so on_member_join fires
+        set_cfg = get_config(_base_bot_env(
+            DISCORD_GUILD_ID=self.GUILD_ID,
+            DISCORD_VERIFIED_ROLE_ID=self.VERIFIED_ROLE_ID,
+            DISCORD_UNVERIFIED_ROLE_ID=self.UNVERIFIED_ROLE_ID,
+        ))
+        self.assertEqual(set_cfg.discord_unverified_role_id, self.UNVERIFIED_ROLE_ID)
+        self.assertTrue(set_cfg.discord_members_intent)
+
+        # Verify build_intents enables intents.members when discord_members_intent is True
+        class _FakeIntents:
+            def __init__(self) -> None:
+                self.guilds = False
+                self.emojis_and_stickers = False
+                self.guild_messages = False
+                self.guild_reactions = False
+                self.message_content = False
+                self.members = False
+
+            @classmethod
+            def none(cls) -> _FakeIntents:
+                return cls()
+
+        fake_discord = SimpleNamespace(Intents=_FakeIntents)
+        intents_on = build_intents(fake_discord, members=set_cfg.discord_members_intent)
+        self.assertTrue(intents_on.members)
+        intents_off = build_intents(fake_discord, members=unset_cfg.discord_members_intent)
+        self.assertFalse(intents_off.members)
+
+        # Explicit DISCORD_MEMBERS_INTENT=false is still respected
+        explicit_false = get_config(_base_bot_env(
+            DISCORD_GUILD_ID=self.GUILD_ID,
+            DISCORD_VERIFIED_ROLE_ID=self.VERIFIED_ROLE_ID,
+            DISCORD_UNVERIFIED_ROLE_ID=self.UNVERIFIED_ROLE_ID,
+            DISCORD_MEMBERS_INTENT="false",
+        ))
+        self.assertFalse(explicit_false.discord_members_intent)
+
+        # Invalid or duplicate role ID rejected
+        with self.assertRaises(ValueError):
+            get_config(_base_bot_env(DISCORD_UNVERIFIED_ROLE_ID="not-a-snowflake"))
+        with self.assertRaises(ValueError):
+            get_config(_base_bot_env(
+                DISCORD_VERIFIED_ROLE_ID=self.VERIFIED_ROLE_ID,
+                DISCORD_UNVERIFIED_ROLE_ID=self.VERIFIED_ROLE_ID,
+            ))
+
+        # Dashboard OAuth settings parse optional DISCORD_UNVERIFIED_ROLE_ID
+        s_unset = load_discord_verify_settings(_base_verify_env())
+        assert s_unset is not None
+        self.assertIsNone(s_unset.unverified_role_id)
+
+        s_set = load_discord_verify_settings(
+            _base_verify_env(DISCORD_UNVERIFIED_ROLE_ID=self.UNVERIFIED_ROLE_ID)
+        )
+        assert s_set is not None
+        self.assertEqual(s_set.unverified_role_id, self.UNVERIFIED_ROLE_ID)
+
+        s_same = load_discord_verify_settings(
+            _base_verify_env(DISCORD_UNVERIFIED_ROLE_ID="444555666777888999")
+        )
+        assert s_same is not None
+        self.assertIsNone(s_same.unverified_role_id)
+
+    def test_unverified_role_unset_is_noop_on_join_and_verify(self) -> None:
+        cfg = get_config(_base_bot_env(
+            DISCORD_GUILD_ID=self.GUILD_ID,
+            DISCORD_VERIFIED_ROLE_ID=self.VERIFIED_ROLE_ID,
+        ))
+        added: list[tuple[str, str, str]] = []
+        removed: list[tuple[str, str, str]] = []
+
+        new_member = SimpleNamespace(
+            id=100000000000000050,
+            bot=False,
+            guild=SimpleNamespace(id=int(self.GUILD_ID)),
+            roles=[],
+        )
+        join_res = assign_unverified_role_on_join(
+            cfg,
+            new_member,
+            add_role_fn=lambda g, u, r, t: added.append((g, u, r)),
+        )
+        self.assertEqual(join_res["status"], "disabled")
+        self.assertEqual(added, [])
+
+        verify_res = assign_verified_role(
+            self.GUILD_ID,
+            "100000000000000050",
+            self.VERIFIED_ROLE_ID,
+            cfg.discord_token,
+            unverified_role_id=cfg.discord_unverified_role_id,
+            add_role_fn=lambda g, u, r, t: added.append((g, u, r)),
+            remove_role_fn=lambda g, u, r, t: removed.append((g, u, r)),
+        )
+        self.assertEqual(verify_res, {"status": "assigned", "http_status": 204, "detail": ""})
+        self.assertEqual(added, [(self.GUILD_ID, "100000000000000050", self.VERIFIED_ROLE_ID)])
+        self.assertEqual(removed, [])
+
+    def test_on_member_join_assigns_unverified_and_skips_bots_verified_and_wrong_guild(self) -> None:
+        cfg = get_config(_base_bot_env(
+            DISCORD_GUILD_ID=self.GUILD_ID,
+            DISCORD_VERIFIED_ROLE_ID=self.VERIFIED_ROLE_ID,
+            DISCORD_UNVERIFIED_ROLE_ID=self.UNVERIFIED_ROLE_ID,
+        ))
+        added: list[tuple[str, str, str]] = []
+
+        def record_add(g: str, u: str, r: str, t: str) -> None:
+            added.append((g, u, r))
+
+        # 1. Non-bot new member without Verified -> assigns Unverified
+        human = SimpleNamespace(
+            id=100000000000000060,
+            bot=False,
+            guild=SimpleNamespace(id=int(self.GUILD_ID)),
+            roles=[SimpleNamespace(id=int(self.GUILD_ID))],  # @everyone
+        )
+        res_human = assign_unverified_role_on_join(cfg, human, add_role_fn=record_add)
+        self.assertEqual(res_human["status"], "assigned")
+        self.assertEqual(added, [(self.GUILD_ID, "100000000000000060", self.UNVERIFIED_ROLE_ID)])
+
+        # 2. Bot member -> skipped
+        bot_member = SimpleNamespace(
+            id=100000000000000061,
+            bot=True,
+            guild=SimpleNamespace(id=int(self.GUILD_ID)),
+            roles=[],
+        )
+        res_bot = assign_unverified_role_on_join(cfg, bot_member, add_role_fn=record_add)
+        self.assertEqual(res_bot, {"status": "skipped", "reason": "bot"})
+
+        # 3. Member who already has Verified -> skipped
+        already_verified = SimpleNamespace(
+            id=100000000000000062,
+            bot=False,
+            guild=SimpleNamespace(id=int(self.GUILD_ID)),
+            roles=[SimpleNamespace(id=int(self.VERIFIED_ROLE_ID))],
+        )
+        res_verified = assign_unverified_role_on_join(cfg, already_verified, add_role_fn=record_add)
+        self.assertEqual(res_verified, {"status": "skipped", "reason": "already_verified"})
+
+        # 4. Member who already has Unverified -> skipped
+        already_unverified = SimpleNamespace(
+            id=100000000000000063,
+            bot=False,
+            guild=SimpleNamespace(id=int(self.GUILD_ID)),
+            roles=[SimpleNamespace(id=int(self.UNVERIFIED_ROLE_ID))],
+        )
+        res_unverified = assign_unverified_role_on_join(cfg, already_unverified, add_role_fn=record_add)
+        self.assertEqual(res_unverified, {"status": "skipped", "reason": "already_unverified"})
+
+        # 5. Member from a different guild -> skipped
+        other_guild = SimpleNamespace(
+            id=100000000000000064,
+            bot=False,
+            guild=SimpleNamespace(id=111222333444555666),
+            roles=[],
+        )
+        res_other = assign_unverified_role_on_join(cfg, other_guild, add_role_fn=record_add)
+        self.assertEqual(res_other, {"status": "skipped", "reason": "wrong_guild"})
+
+        # Still only the single human member got assigned
+        self.assertEqual(len(added), 1)
+
+        # 6. Discord HTTP 403 / 404 / transient errors handled gracefully without crashing
+        def raise_403(g: str, u: str, r: str, t: str) -> None:
+            raise RuntimeError("discord.com returned HTTP 403")
+
+        res_403 = assign_unverified_role_on_join(cfg, human, add_role_fn=raise_403)
+        self.assertEqual(res_403["status"], "error")
+        self.assertEqual(res_403["http_status"], 403)
+
+        def raise_404(g: str, u: str, r: str, t: str) -> None:
+            raise RuntimeError("discord.com returned HTTP 404")
+
+        res_404 = assign_unverified_role_on_join(cfg, human, add_role_fn=raise_404)
+        self.assertEqual(res_404["status"], "not_in_guild")
+        self.assertEqual(res_404["http_status"], 404)
+
+        def raise_transient(g: str, u: str, r: str, t: str) -> None:
+            raise TransientAPIError("rate limited", retry_after=1.0)
+
+        res_transient = assign_unverified_role_on_join(cfg, human, add_role_fn=raise_transient)
+        self.assertEqual(res_transient["status"], "error")
+        self.assertEqual(res_transient["http_status"], 503)
+
+    def test_verify_assigns_verified_and_removes_unverified_tolerating_404_and_errors(self) -> None:
+        calls: list[tuple[str, str, str, str]] = []
+
+        # Happy path: adds Verified then removes Unverified
+        res = assign_verified_role(
+            self.GUILD_ID,
+            "100000000000000070",
+            self.VERIFIED_ROLE_ID,
+            "bot-token",
+            unverified_role_id=self.UNVERIFIED_ROLE_ID,
+            add_role_fn=lambda g, u, r, t: calls.append(("add", g, u, r)),
+            remove_role_fn=lambda g, u, r, t: calls.append(("remove", g, u, r)),
+        )
+        self.assertEqual(res["status"], "assigned")
+        self.assertEqual(res["http_status"], 204)
+        self.assertEqual(res["unverified_role_removal"]["status"], "removed")
+        self.assertEqual(
+            calls,
+            [
+                ("add", self.GUILD_ID, "100000000000000070", self.VERIFIED_ROLE_ID),
+                ("remove", self.GUILD_ID, "100000000000000070", self.UNVERIFIED_ROLE_ID),
+            ],
+        )
+
+        # Unverified role absent (404) -> ignored gracefully, verification still succeeds
+        res_404 = assign_verified_role(
+            self.GUILD_ID,
+            "100000000000000071",
+            self.VERIFIED_ROLE_ID,
+            "bot-token",
+            unverified_role_id=self.UNVERIFIED_ROLE_ID,
+            add_role_fn=lambda g, u, r, t: None,
+            remove_role_fn=lambda g, u, r, t: (_ for _ in ()).throw(RuntimeError("discord.com returned HTTP 404")),
+        )
+        self.assertEqual(res_404["status"], "assigned")
+        self.assertEqual(res_404["unverified_role_removal"]["status"], "not_present")
+
+        # Unverified removal fails with 403 -> logged, verification still succeeds
+        with self.assertLogs(level="WARNING") as logs:
+            res_403 = assign_verified_role(
+                self.GUILD_ID,
+                "100000000000000072",
+                self.VERIFIED_ROLE_ID,
+                "bot-token",
+                unverified_role_id=self.UNVERIFIED_ROLE_ID,
+                add_role_fn=lambda g, u, r, t: None,
+                remove_role_fn=lambda g, u, r, t: (_ for _ in ()).throw(RuntimeError("discord.com returned HTTP 403")),
+            )
+        self.assertEqual(res_403["status"], "assigned")
+        self.assertEqual(res_403["unverified_role_removal"]["status"], "error")
+        self.assertEqual(res_403["unverified_role_removal"]["http_status"], 403)
+        self.assertTrue(any("Unverified role" in line for line in logs.output))
+
+        # If Verified assignment fails (e.g. 404), Unverified is NOT removed
+        removed_on_fail: list[str] = []
+        res_add_fail = assign_verified_role(
+            self.GUILD_ID,
+            "100000000000000073",
+            self.VERIFIED_ROLE_ID,
+            "bot-token",
+            unverified_role_id=self.UNVERIFIED_ROLE_ID,
+            add_role_fn=lambda g, u, r, t: (_ for _ in ()).throw(RuntimeError("discord.com returned HTTP 404")),
+            remove_role_fn=lambda g, u, r, t: removed_on_fail.append(u),
+        )
+        self.assertEqual(res_add_fail["status"], "not_in_guild")
+        self.assertEqual(removed_on_fail, [])
+
+        # remove_unverified_role with None is a skipped no-op
+        self.assertEqual(
+            remove_unverified_role(self.GUILD_ID, "100000000000000070", None, "bot-token")["status"],
+            "skipped",
+        )
+
+    def test_internal_api_verified_members_removes_unverified_when_configured(self) -> None:
+        cfg_with_unverified = get_config(_base_bot_env(
+            DISCORD_GUILD_ID=self.GUILD_ID,
+            DISCORD_VERIFIED_ROLE_ID=self.VERIFIED_ROLE_ID,
+            DISCORD_UNVERIFIED_ROLE_ID=self.UNVERIFIED_ROLE_ID,
+        ))
+        body = json.dumps({
+            "discord_user_id": "100000000000000080",
+            "discord_username": "newuser",
+            "discord_global_name": "New User",
+            "email": "newuser@example.com",
+            "email_verified": True,
+            "assign_role": True,
+        }).encode("utf-8")
+
+        events: list[tuple[str, str, str]] = []
+        with (
+            mock.patch(
+                "aria.integrations.discord_verify.add_member_role",
+                side_effect=lambda g, u, r, t: events.append(("add", u, r)),
+            ),
+            mock.patch(
+                "aria.integrations.discord_verify.remove_member_role",
+                side_effect=lambda g, u, r, t: events.append(("remove", u, r)),
+            ),
+        ):
+            status, payload = dispatch_internal_request(
+                self.store,
+                _REPO,
+                _INTERNAL_TOKEN,
+                method="PUT",
+                target="/internal/verified-members",
+                authorization=f"Bearer {_INTERNAL_TOKEN}",
+                body=body,
+                now=self.now,
+                config=cfg_with_unverified,
+                default_guild_id=self.GUILD_ID,
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["role_assignment"]["status"], "assigned")
+        self.assertEqual(payload["role_assignment"]["unverified_role_removal"]["status"], "removed")
+        self.assertEqual(payload["member"]["role_assigned_at"], "2026-12-24T15:00:00+00:00")
+        self.assertEqual(
+            events,
+            [
+                ("add", "100000000000000080", self.VERIFIED_ROLE_ID),
+                ("remove", "100000000000000080", self.UNVERIFIED_ROLE_ID),
+            ],
+        )
+
+        # Even if remove_member_role raises 403, internal API still succeeds and sets role_assigned_at
+        body2 = json.dumps({
+            "discord_user_id": "100000000000000081",
+            "discord_username": "newuser2",
+            "email": "newuser2@example.com",
+            "email_verified": True,
+            "assign_role": True,
+        }).encode("utf-8")
+        with (
+            mock.patch("aria.integrations.discord_verify.add_member_role"),
+            mock.patch(
+                "aria.integrations.discord_verify.remove_member_role",
+                side_effect=RuntimeError("discord.com returned HTTP 403"),
+            ),
+        ):
+            status2, payload2 = dispatch_internal_request(
+                self.store,
+                _REPO,
+                _INTERNAL_TOKEN,
+                method="PUT",
+                target="/internal/verified-members",
+                authorization=f"Bearer {_INTERNAL_TOKEN}",
+                body=body2,
+                now=self.now,
+                config=cfg_with_unverified,
+                default_guild_id=self.GUILD_ID,
+            )
+        self.assertEqual(status2, 200)
+        self.assertEqual(payload2["role_assignment"]["status"], "assigned")
+        self.assertEqual(payload2["role_assignment"]["unverified_role_removal"]["status"], "error")
+        self.assertEqual(payload2["member"]["role_assigned_at"], "2026-12-24T15:00:00+00:00")
+
+    def test_grandfather_removes_unverified_only_when_configured_and_present(self) -> None:
+        members = [
+            {"user": {"id": "100000000000000090", "bot": False}, "roles": [self.UNVERIFIED_ROLE_ID]},
+            {"user": {"id": "100000000000000091", "bot": False}, "roles": []},
+            {"user": {"id": "100000000000000092", "bot": False}, "roles": [self.VERIFIED_ROLE_ID]},
+            {"user": {"id": "100000000000000093", "bot": False}, "roles": [self.UNVERIFIED_ROLE_ID]},
+        ]
+
+        # 1. When DISCORD_UNVERIFIED_ROLE_ID is unset -> zero removals
+        cfg_unset = get_config(_base_bot_env(
+            DISCORD_GUILD_ID=self.GUILD_ID,
+            DISCORD_VERIFIED_ROLE_ID=self.VERIFIED_ROLE_ID,
+        ))
+        removed_unset: list[tuple[str, str]] = []
+        res_unset = grandfather_verified_role(
+            cfg_unset,
+            dry_run=False,
+            fetch_members_fn=lambda g, t: members,
+            add_role_fn=lambda g, u, r, t: None,
+            remove_role_fn=lambda g, u, r, t: removed_unset.append((u, r)),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(res_unset["granted"], 3)
+        self.assertEqual(res_unset["unverified_removed"], 0)
+        self.assertEqual(removed_unset, [])
+        self.assertNotIn("Removed Unverified role", format_grandfather_summary(res_unset))
+
+        # 2. When DISCORD_UNVERIFIED_ROLE_ID is set: dry run makes zero changes
+        cfg_set = get_config(_base_bot_env(
+            DISCORD_GUILD_ID=self.GUILD_ID,
+            DISCORD_VERIFIED_ROLE_ID=self.VERIFIED_ROLE_ID,
+            DISCORD_UNVERIFIED_ROLE_ID=self.UNVERIFIED_ROLE_ID,
+        ))
+        removed_dry: list[tuple[str, str]] = []
+        res_dry = grandfather_verified_role(
+            cfg_set,
+            dry_run=True,
+            fetch_members_fn=lambda g, t: members,
+            add_role_fn=lambda g, u, r, t: None,
+            remove_role_fn=lambda g, u, r, t: removed_dry.append((u, r)),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(removed_dry, [])
+        self.assertEqual(res_dry["granted"], 0)
+
+        # 3. Live run grants Verified and removes Unverified only for members who had it;
+        #    handles a 403 removal error gracefully without failing the run.
+        added_live: list[str] = []
+        removed_live: list[tuple[str, str]] = []
+
+        def fake_remove(g: str, u: str, r: str, t: str) -> None:
+            removed_live.append((u, r))
+            if u == "100000000000000093":
+                raise RuntimeError("discord.com returned HTTP 403")
+
+        res_live = grandfather_verified_role(
+            cfg_set,
+            dry_run=False,
+            fetch_members_fn=lambda g, t: members,
+            add_role_fn=lambda g, u, r, t: added_live.append(u),
+            remove_role_fn=fake_remove,
+            sleep_fn=lambda _s: None,
+            pace_seconds=0.0,
+        )
+        self.assertEqual(
+            added_live,
+            ["100000000000000090", "100000000000000091", "100000000000000093"],
+        )
+        self.assertEqual(
+            removed_live,
+            [
+                ("100000000000000090", self.UNVERIFIED_ROLE_ID),
+                ("100000000000000093", self.UNVERIFIED_ROLE_ID),
+            ],
+        )
+        self.assertEqual(res_live["granted"], 3)
+        self.assertEqual(res_live["unverified_removed"], 1)
+        self.assertEqual(res_live["unverified_remove_failed"], 1)
+        summary = format_grandfather_summary(res_live)
+        self.assertIn("Removed Unverified role: 1", summary)
+        self.assertIn("Failed to remove Unverified role: 1", summary)
+
+    def test_discord_oauth_client_remove_role_handles_204_404_403_and_network(self) -> None:
+        settings = load_discord_verify_settings(
+            _base_verify_env(DISCORD_UNVERIFIED_ROLE_ID=self.UNVERIFIED_ROLE_ID)
+        )
+        assert settings is not None
+
+        def opener_204(req, timeout=10.0):
+            self.assertEqual(req.get_method(), "DELETE")
+            self.assertTrue(req.full_url.endswith(f"/roles/{self.UNVERIFIED_ROLE_ID}"))
+            return _FakeHTTPResponse(b"", status=204)
+
+        res_204 = DiscordOAuthClient(opener=opener_204).remove_role(
+            settings.guild_id, "100000000000000099", self.UNVERIFIED_ROLE_ID, settings.bot_token
+        )
+        self.assertEqual(res_204["status"], "removed")
+
+        def opener_404(req, timeout=10.0):
+            raise HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b"{}"))
+
+        res_404 = DiscordOAuthClient(opener=opener_404).remove_role(
+            settings.guild_id, "100000000000000099", self.UNVERIFIED_ROLE_ID, settings.bot_token
+        )
+        self.assertEqual(res_404["status"], "not_present")
+
+        def opener_403(req, timeout=10.0):
+            raise HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b"{}"))
+
+        res_403 = DiscordOAuthClient(opener=opener_403).remove_role(
+            settings.guild_id, "100000000000000099", self.UNVERIFIED_ROLE_ID, settings.bot_token
+        )
+        self.assertEqual(res_403["status"], "error")
+        self.assertEqual(res_403["http_status"], 403)
+
+        def opener_net(req, timeout=10.0):
+            raise URLError("connection refused")
+
+        res_net = DiscordOAuthClient(opener=opener_net).remove_role(
+            settings.guild_id, "100000000000000099", self.UNVERIFIED_ROLE_ID, settings.bot_token
+        )
+        self.assertEqual(res_net["status"], "error")
+        self.assertEqual(res_net["http_status"], 502)
+
+    def test_gateway_on_member_join_wiring_and_intents(self) -> None:
+        class _FakeIntents:
+            def __init__(self) -> None:
+                self.guilds = False
+                self.emojis_and_stickers = False
+                self.guild_messages = False
+                self.guild_reactions = False
+                self.message_content = False
+                self.members = False
+
+            @classmethod
+            def none(cls) -> _FakeIntents:
+                return cls()
+
+        captured: dict[str, object] = {}
+
+        class _FakeClient:
+            def __init__(self, *, intents, max_messages=100) -> None:
+                captured["intents"] = intents
+                self.events: dict[str, object] = {}
+
+            def event(self, fn):
+                self.events[fn.__name__] = fn
+                return fn
+
+            async def start(self, _token: str) -> None:
+                handler = self.events["on_member_join"]
+                member = SimpleNamespace(
+                    id=100000000000000095,
+                    bot=False,
+                    guild=SimpleNamespace(id=int(self.guild_id)),
+                    roles=[],
+                )
+                await handler(member)
+
+        _FakeClient.guild_id = self.GUILD_ID
+        fake_discord = SimpleNamespace(Intents=_FakeIntents, Client=_FakeClient)
+
+        # 1. With DISCORD_UNVERIFIED_ROLE_ID set -> intents.members=True and assigns Unverified
+        cfg_on = get_config(_base_bot_env(
+            DISCORD_GUILD_ID=self.GUILD_ID,
+            DISCORD_VERIFIED_ROLE_ID=self.VERIFIED_ROLE_ID,
+            DISCORD_UNVERIFIED_ROLE_ID=self.UNVERIFIED_ROLE_ID,
+        ))
+        added_on: list[tuple[str, str, str]] = []
+        gw_on = Gateway()
+        with (
+            mock.patch("aria.core.gateway.install_gateway_patches"),
+            mock.patch("aria.core.gateway._bind_command_tree", return_value=None),
+            mock.patch(
+                "aria.integrations.discord_verify.add_member_role",
+                side_effect=lambda g, u, r, t: added_on.append((g, u, r)),
+            ),
+        ):
+            asyncio.run(gw_on._serve(fake_discord, cfg_on, store=None))
+        self.assertTrue(captured["intents"].members)
+        self.assertEqual(added_on, [(self.GUILD_ID, "100000000000000095", self.UNVERIFIED_ROLE_ID)])
+
+        # 2. With DISCORD_UNVERIFIED_ROLE_ID unset -> intents.members=False and no role assigned
+        cfg_off = get_config(_base_bot_env(
+            DISCORD_GUILD_ID=self.GUILD_ID,
+            DISCORD_VERIFIED_ROLE_ID=self.VERIFIED_ROLE_ID,
+        ))
+        added_off: list[tuple[str, str, str]] = []
+        gw_off = Gateway()
+        with (
+            mock.patch("aria.core.gateway.install_gateway_patches"),
+            mock.patch("aria.core.gateway._bind_command_tree", return_value=None),
+            mock.patch(
+                "aria.integrations.discord_verify.add_member_role",
+                side_effect=lambda g, u, r, t: added_off.append((g, u, r)),
+            ),
+        ):
+            asyncio.run(gw_off._serve(fake_discord, cfg_off, store=None))
+        self.assertFalse(captured["intents"].members)
+        self.assertEqual(added_off, [])
 
 
 if __name__ == "__main__":

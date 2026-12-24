@@ -39,6 +39,7 @@ from aria.core.interactions import (
 from aria.integrations.discord_verify import (
     GRANDFATHER_SLASH_COMMANDS,
     VERIFY_PANEL_SLASH_COMMANDS,
+    assign_unverified_role_on_join,
     verify_slash_commands,
 )
 from aria.engagement.contributors import process_discord_message_for_identity
@@ -259,6 +260,12 @@ class Gateway:
                 effective_members,
                 guild_info,
             )
+            if config.discord_unverified_role_id and not effective_members:
+                logging.warning(
+                    "DISCORD_UNVERIFIED_ROLE_ID is configured, but Server Members Intent is disabled; "
+                    "on_member_join will not fire until Server Members Intent is enabled in the Discord "
+                    "Developer Portal and DISCORD_MEMBERS_INTENT is not false."
+                )
             insights_guild = None
             insights_gid = target_guild_id(config)
             if hasattr(client, "get_guild"):
@@ -308,12 +315,18 @@ class Gateway:
 
         @client.event
         async def on_member_join(member):
-            if self._stop.is_set() or store is None:
+            if self._stop.is_set():
                 return
-            try:
-                await asyncio.to_thread(record_member_join_event, config, store, member)
-            except Exception:
-                logging.exception("Could not record member join for insights")
+            if store is not None:
+                try:
+                    await asyncio.to_thread(record_member_join_event, config, store, member)
+                except Exception:
+                    logging.exception("Could not record member join for insights")
+            if config.discord_unverified_role_id:
+                try:
+                    await asyncio.to_thread(assign_unverified_role_on_join, config, member)
+                except Exception:
+                    logging.exception("Could not assign Unverified role on member join")
 
         @client.event
         async def on_raw_member_remove(payload):
