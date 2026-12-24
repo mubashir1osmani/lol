@@ -2349,6 +2349,18 @@ def dispatch_internal_request(
                         or (config.discord_verified_role_id if config is not None else "")
                         or ""
                     ).strip()
+                    raw_unverified_role_id = str(
+                        payload.get("unverified_role_id")
+                        or (config.discord_unverified_role_id if config is not None else "")
+                        or ""
+                    ).strip()
+                    if raw_unverified_role_id and not is_discord_id(raw_unverified_role_id):
+                        raise ValueError("Invalid Discord unverified role ID")
+                    unverified_role_id = (
+                        raw_unverified_role_id
+                        if raw_unverified_role_id and raw_unverified_role_id != role_id
+                        else None
+                    )
                     bot_token = config.discord_token if config is not None else ""
                     if not bot_token or not is_discord_id(guild_id) or not is_discord_id(role_id):
                         result_payload["role_assignment"] = {
@@ -2357,11 +2369,15 @@ def dispatch_internal_request(
                             "detail": "Worker Discord role assignment is not configured.",
                         }
                     else:
+                        assign_kwargs: dict[str, Any] = {}
+                        if unverified_role_id:
+                            assign_kwargs["unverified_role_id"] = unverified_role_id
                         role_res = assign_verified_role(
                             guild_id,
                             member["discord_user_id"],
                             role_id,
                             bot_token,
+                            **assign_kwargs,
                         )
                         if role_res.get("status") == "assigned":
                             updated = store.mark_verified_member_role_assigned(

@@ -80,6 +80,7 @@ def _mock_discord_oauth_client(
     *,
     user_payload: dict | None = None,
     role_status: int = 204,
+    remove_role_status: int = 204,
     fail_token: bool = False,
 ) -> tuple[DiscordOAuthClient, list[tuple[str, str]]]:
     calls: list[tuple[str, str]] = []
@@ -105,9 +106,10 @@ def _mock_discord_oauth_client(
         if req.full_url.endswith("/users/@me"):
             return _MockResponse(user_data)
         if "/roles/" in req.full_url:
-            if role_status >= 400:
-                raise HTTPError(req.full_url, role_status, "Error", {}, io.BytesIO(b"{}"))
-            return _MockResponse(b"", status=role_status)
+            status = remove_role_status if req.get_method() == "DELETE" else role_status
+            if status >= 400:
+                raise HTTPError(req.full_url, status, "Error", {}, io.BytesIO(b"{}"))
+            return _MockResponse(b"", status=status)
         raise AssertionError(f"Unexpected Discord URL: {req.full_url}")
 
     return DiscordOAuthClient(opener=opener), calls
@@ -547,6 +549,95 @@ class DiscordVerifyApiTests(unittest.TestCase):
         self.assertIn("'=SUM(A1:A2)", res_csv.text)
         self.assertIn("'@Admin", res_csv.text)
         self.assertIn("formula-dev", res_csv.text)
+
+    def test_callback_removes_unverified_role_when_configured_and_tolerates_removal_errors(self) -> None:
+        unverified_role_id = "555666777888999111"
+
+        for case, remove_status in (("removed_204", 204), ("absent_404", 404), ("forbidden_403", 403)):
+            with self.subTest(case=case):
+                discord_client, calls = _mock_discord_oauth_client(remove_role_status=remove_status)
+                app = self._build_verify_app(
+                    env=_verify_env(DISCORD_UNVERIFIED_ROLE_ID=unverified_role_id),
+                    discord_client=discord_client,
+                )
+                client = TestClient(app)
+
+                start = client.get("/auth/discord/verify", follow_redirects=False)
+                state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+                cb = client.get(f"/auth/discord/callback?code=valid-oauth-code&state={state}")
+
+                self.assertEqual(cb.status_code, 200)
+                self.assertIn("You&#x27;re verified!", cb.text)
+                self.assertEqual(len(calls), 4)
+                self.assertEqual(calls[2][0], "PUT")
+                self.assertTrue(calls[2][1].endswith("/roles/444555666777888999"))
+                self.assertEqual(calls[3][0], "DELETE")
+                self.assertTrue(calls[3][1].endswith(f"/roles/{unverified_role_id}"))
+                saved = self.store.get_verified_member("100000000000000042")
+                assert saved is not None
+                self.assertEqual(saved["role_assigned_at"], self.now_dt.isoformat())
+
+    def test_worker_delegation_removes_unverified_role_from_worker_config(self) -> None:
+        unverified_role_id = "555666777888999111"
+        bot_config = Config(
+            discord_token="worker-bot-token",
+            contributions_channel_id="111111111111111111",
+            announcements_channel_id="222222222222222222",
+            discord_guild_id="999888777666555444",
+            discord_verified_role_id="444555666777888999",
+            discord_unverified_role_id=unverified_role_id,
+        )
+        role_events: list[tuple[str, str, str]] = []
+
+        def worker_opener(req, timeout=8.0):
+            target = req.full_url.removeprefix("http://worker:10000")
+            with (
+                mock.patch(
+                    "aria.integrations.discord_verify.add_member_role",
+                    side_effect=lambda g, u, r, t: role_events.append(("add", u, r)),
+                ),
+                mock.patch(
+                    "aria.integrations.discord_verify.remove_member_role",
+                    side_effect=lambda g, u, r, t: role_events.append(("remove", u, r)),
+                ),
+            ):
+                status, payload = dispatch_internal_request(
+                    self.store,
+                    "BerriAI/litellm",
+                    _INTERNAL_TOKEN,
+                    method=req.get_method(),
+                    target=target,
+                    authorization=req.get_header("Authorization"),
+                    body=req.data or b"",
+                    now=lambda: self.now_dt,
+                    config=bot_config,
+                    default_guild_id="999888777666555444",
+                )
+            return _MockResponse(payload, status=status)
+
+        worker = WorkerApiClient(
+            WorkerApiSettings(base_url="http://worker:10000", token=_INTERNAL_TOKEN),
+            opener=worker_opener,
+        )
+        env = _verify_env()
+        env.pop("DISCORD_BOT_TOKEN")
+        discord_client, calls = _mock_discord_oauth_client()
+        app = self._build_verify_app(env=env, discord_client=discord_client, worker_client=worker)
+        client = TestClient(app)
+
+        start = client.get("/auth/discord/verify", follow_redirects=False)
+        state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+        cb = client.get(f"/auth/discord/callback?code=validcode123&state={state}")
+
+        self.assertEqual(cb.status_code, 200)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            role_events,
+            [
+                ("add", "100000000000000042", "444555666777888999"),
+                ("remove", "100000000000000042", unverified_role_id),
+            ],
+        )
 
 
 if __name__ == "__main__":

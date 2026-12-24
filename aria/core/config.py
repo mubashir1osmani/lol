@@ -213,6 +213,7 @@ class Config:
     contributor_card_image_model: str = ""
     contributor_card_cache_dir: str = ".data/contributor_cards"
     discord_verified_role_id: str | None = None
+    discord_unverified_role_id: str | None = None
     discord_verify_url: str | None = None
     spam_moderation_enabled: bool = True
     spam_moderation_max_warnings: int = 3
@@ -305,7 +306,19 @@ def get_config(env: dict[str, str] | None = None) -> Config:
 
     roles_enabled = _flag(values, "CONTRIBUTOR_ROLES_ENABLED", False)
     review_enabled = _flag(values, "PR_REVIEW_ENABLED", False)
-    members_intent = _flag(values, "DISCORD_MEMBERS_INTENT", roles_enabled)
+    discord_verified_role_id = _optional_discord_id(values, "DISCORD_VERIFIED_ROLE_ID")
+    discord_unverified_role_id = _optional_discord_id(values, "DISCORD_UNVERIFIED_ROLE_ID")
+    if (
+        discord_verified_role_id
+        and discord_unverified_role_id
+        and discord_verified_role_id == discord_unverified_role_id
+    ):
+        raise ValueError("DISCORD_UNVERIFIED_ROLE_ID must differ from DISCORD_VERIFIED_ROLE_ID")
+    members_intent = _flag(
+        values,
+        "DISCORD_MEMBERS_INTENT",
+        roles_enabled or bool(discord_unverified_role_id),
+    )
     bind_host, bind_port = _http_bind(values)
     role_settings = _role_settings(values) if roles_enabled else None
     review_settings = _review_settings(values) if review_enabled else None
@@ -434,7 +447,6 @@ def get_config(env: dict[str, str] | None = None) -> Config:
     contributor_card_cache_dir = values.get("CONTRIBUTOR_CARD_CACHE_DIR", "").strip() or ".data/contributor_cards"
     if "\x00" in contributor_card_cache_dir:
         raise ValueError("CONTRIBUTOR_CARD_CACHE_DIR must be a valid directory path")
-    discord_verified_role_id = _optional_discord_id(values, "DISCORD_VERIFIED_ROLE_ID")
     discord_verify_url = _optional_discord_verify_url(values)
     spam_moderation_enabled = _flag(values, "SPAM_MODERATION_ENABLED", True)
     spam_moderation_max_warnings = _bounded_int(
@@ -581,6 +593,7 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         contributor_card_image_model=contributor_card_image_model,
         contributor_card_cache_dir=contributor_card_cache_dir,
         discord_verified_role_id=discord_verified_role_id,
+        discord_unverified_role_id=discord_unverified_role_id,
         discord_verify_url=discord_verify_url,
         spam_moderation_enabled=spam_moderation_enabled,
         spam_moderation_max_warnings=spam_moderation_max_warnings,
