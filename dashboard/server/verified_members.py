@@ -10,9 +10,15 @@ from __future__ import annotations
 import csv
 import io
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any
 
 from aria.core.store import Store
+from aria.integrations.discord_verify import (
+    DEFAULT_VERIFICATION_METRICS_DAYS,
+    build_verification_metrics_snapshot,
+    parse_verification_metrics_days,
+)
 from aria.pr_review.reviews import discord_safe, redact_secrets
 from dashboard.server.worker_client import WorkerApiClient
 
@@ -209,3 +215,172 @@ def render_verified_members_csv(members: Sequence[Mapping[str, Any]]) -> str:
             csv_safe_cell(row.get("updated_at") or ""),
         ])
     return buf.getvalue()
+
+
+def _opt_nonneg_float(raw: object) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return round(val, 4) if val >= 0.0 else None
+    return None
+
+
+def parse_verification_metrics_query(
+    *,
+    days: str | int | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize query parameters for ``GET /api/verification-metrics``."""
+    parsed_days = parse_verification_metrics_days(
+        days,
+        default=DEFAULT_VERIFICATION_METRICS_DAYS,
+    )
+    return {"days": parsed_days}
+
+
+def unavailable_verification_metrics(
+    detail: str,
+    *,
+    days: int | None = DEFAULT_VERIFICATION_METRICS_DAYS,
+    guild_id: str = "",
+) -> dict[str, Any]:
+    """Return a structured unavailable payload for the Verification Funnel section."""
+    safe_days = None if days is None else parse_verification_metrics_days(days)
+    return {
+        "available": False,
+        "detail": _clean_text(detail, limit=240),
+        "guild_id": _clean_text(guild_id, limit=32),
+        "days": safe_days,
+        "window": f"{safe_days}d" if safe_days is not None else "all",
+        "start_date": "",
+        "end_date": "",
+        "members_intent": False,
+        "summary": {
+            "joined": 0,
+            "verify_started": 0,
+            "verify_denied": 0,
+            "verify_error": 0,
+            "verified": 0,
+            "left_before_verifying": 0,
+            "still_unverified": 0,
+        },
+        "derived": {
+            "join_to_verify_rate": None,
+            "click_to_verify_rate": None,
+            "bounce_rate": None,
+            "median_time_to_verify_seconds": None,
+        },
+        "by_day": [],
+    }
+
+
+def normalize_verification_metrics_payload(
+    raw: Mapping[str, Any],
+    *,
+    fallback_days: int | None = DEFAULT_VERIFICATION_METRICS_DAYS,
+    fallback_guild_id: str = "",
+) -> dict[str, Any]:
+    """Sanitize and normalize a verification metrics JSON payload for the Elm UI."""
+    raw_days = raw.get("days")
+    if raw_days is None and str(raw.get("window") or "").strip().lower() == "all":
+        parsed_days: int | None = None
+    else:
+        try:
+            parsed_days = parse_verification_metrics_days(raw_days, default=fallback_days)
+        except ValueError:
+            parsed_days = fallback_days
+
+    raw_summary = raw.get("summary") if isinstance(raw.get("summary"), Mapping) else {}
+    raw_derived = raw.get("derived") if isinstance(raw.get("derived"), Mapping) else {}
+    raw_by_day = raw.get("by_day") if isinstance(raw.get("by_day"), Sequence) else []
+
+    by_day: list[dict[str, Any]] = []
+    for entry in raw_by_day[:400]:
+        if not isinstance(entry, Mapping):
+            continue
+        day_str = _clean_text(entry.get("date") or "", limit=16)
+        if not day_str:
+            continue
+        by_day.append({
+            "date": day_str,
+            "joined": _nonneg_int(entry.get("joined", 0)),
+            "verify_started": _nonneg_int(entry.get("verify_started", 0)),
+            "verified": _nonneg_int(entry.get("verified", 0)),
+            "left_before_verifying": _nonneg_int(entry.get("left_before_verifying", 0)),
+            "verify_denied": _nonneg_int(entry.get("verify_denied", 0)),
+            "verify_error": _nonneg_int(entry.get("verify_error", 0)),
+        })
+
+    median_raw = raw_derived.get("median_time_to_verify_seconds")
+    median_val: float | None = None
+    if median_raw is not None and not isinstance(median_raw, bool) and isinstance(median_raw, (int, float)):
+        if float(median_raw) >= 0.0:
+            median_val = round(float(median_raw), 1)
+
+    return {
+        "available": bool(raw.get("available", True)),
+        "detail": _clean_text(raw.get("detail") or "", limit=240),
+        "guild_id": _clean_text(raw.get("guild_id") or fallback_guild_id, limit=32),
+        "days": parsed_days,
+        "window": f"{parsed_days}d" if parsed_days is not None else "all",
+        "start_date": _clean_text(raw.get("start_date") or "", limit=16),
+        "end_date": _clean_text(raw.get("end_date") or "", limit=16),
+        "members_intent": bool(raw.get("members_intent", False)),
+        "summary": {
+            "joined": _nonneg_int(raw_summary.get("joined", 0)),
+            "verify_started": _nonneg_int(raw_summary.get("verify_started", 0)),
+            "verify_denied": _nonneg_int(raw_summary.get("verify_denied", 0)),
+            "verify_error": _nonneg_int(raw_summary.get("verify_error", 0)),
+            "verified": _nonneg_int(raw_summary.get("verified", 0)),
+            "left_before_verifying": _nonneg_int(raw_summary.get("left_before_verifying", 0)),
+            "still_unverified": _nonneg_int(raw_summary.get("still_unverified", 0)),
+        },
+        "derived": {
+            "join_to_verify_rate": _opt_nonneg_float(raw_derived.get("join_to_verify_rate")),
+            "click_to_verify_rate": _opt_nonneg_float(raw_derived.get("click_to_verify_rate")),
+            "bounce_rate": _opt_nonneg_float(raw_derived.get("bounce_rate")),
+            "median_time_to_verify_seconds": median_val,
+        },
+        "by_day": by_day,
+    }
+
+
+def load_verification_metrics_from_store(
+    store: Store,
+    *,
+    days: int | None = DEFAULT_VERIFICATION_METRICS_DAYS,
+    guild_id: str = "",
+    default_members_intent: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    parsed_days = None if days is None else parse_verification_metrics_days(days)
+    raw = build_verification_metrics_snapshot(
+        store,
+        guild_id=guild_id,
+        days=parsed_days,
+        now=now,
+        default_members_intent=default_members_intent,
+    )
+    return normalize_verification_metrics_payload(
+        raw,
+        fallback_days=parsed_days,
+        fallback_guild_id=guild_id,
+    )
+
+
+def load_verification_metrics_from_worker(
+    worker: WorkerApiClient,
+    *,
+    days: int | None = DEFAULT_VERIFICATION_METRICS_DAYS,
+    fallback_guild_id: str = "",
+) -> dict[str, Any]:
+    parsed_days = None if days is None else parse_verification_metrics_days(days)
+    raw = worker.fetch_verification_metrics(
+        days="all" if parsed_days is None else parsed_days,
+        guild_id=fallback_guild_id,
+    )
+    return normalize_verification_metrics_payload(
+        raw,
+        fallback_days=parsed_days,
+        fallback_guild_id=fallback_guild_id,
+    )
