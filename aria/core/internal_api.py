@@ -2403,6 +2403,65 @@ def dispatch_internal_request(
                 return 404, {"error": "verified member not found"}
             return 200, {"member": member}
 
+        if path == "/internal/verification-events":
+            if verb != "POST":
+                return 405, {"error": "method not allowed"}
+            payload = _parse_json_object(body)
+            forbidden = {
+                "access_token",
+                "refresh_token",
+                "code",
+                "token",
+                "ip",
+                "client_ip",
+                "remote_addr",
+                "user_agent",
+                "email",
+            }
+            if any(key in payload for key in forbidden):
+                raise ValueError("Sensitive OAuth or PII fields must not be sent in verification events")
+            now_moment = now_fn()
+            if now_moment.tzinfo is None:
+                now_moment = now_moment.replace(tzinfo=timezone.utc)
+            now_iso = now_moment.astimezone(timezone.utc).isoformat()
+            guild_id = str(
+                payload.get("guild_id")
+                or (config.discord_guild_id if config is not None else "")
+                or default_guild_id
+                or ""
+            ).strip()
+            event = store.record_verification_funnel_event(
+                str(payload.get("event_type") or ""),
+                guild_id=guild_id,
+                detail=str(payload.get("detail") or ""),
+                created_at=str(payload.get("created_at") or "").strip() or now_iso,
+            )
+            return 200, {"event": event}
+
+        if path == "/internal/verification-metrics":
+            if verb != "GET":
+                return 405, {"error": "method not allowed"}
+            from aria.integrations.discord_verify import (
+                build_verification_metrics_snapshot,
+                parse_verification_metrics_days,
+            )
+
+            parsed_days = parse_verification_metrics_days(_single_query_param(query, "days"))
+            raw_gid = (_single_query_param(query, "guild_id") or "").strip()
+            gid = (
+                raw_gid
+                or (config.discord_guild_id if config is not None else "")
+                or default_guild_id
+                or ""
+            ).strip()
+            return 200, build_verification_metrics_snapshot(
+                store,
+                guild_id=gid,
+                days=parsed_days,
+                now=now_fn(),
+                default_members_intent=bool(config.discord_members_intent) if config is not None else False,
+            )
+
         if path == "/internal/pr-queue":
             if verb != "GET":
                 return 405, {"error": "method not allowed"}

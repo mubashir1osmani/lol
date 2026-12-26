@@ -240,6 +240,7 @@ class WorkerApiClient:
         path: str,
         *,
         payload: Mapping[str, Any] | None = None,
+        timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         url = f"{self.settings.base_url}{path}"
         headers = {
@@ -252,8 +253,13 @@ class WorkerApiClient:
             data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
             headers["Content-Type"] = "application/json"
         request = Request(url, data=data, headers=headers, method=method)
+        effective_timeout = (
+            float(timeout_seconds)
+            if timeout_seconds is not None and timeout_seconds > 0
+            else self.settings.timeout_seconds
+        )
         try:
-            response = self._opener(request, timeout=self.settings.timeout_seconds)
+            response = self._opener(request, timeout=effective_timeout)
         except HTTPError as err:
             raw_err = b""
             try:
@@ -735,4 +741,60 @@ class WorkerApiClient:
         payload = self._request_json("PUT", "/internal/verified-members", payload=body)
         if not isinstance(payload.get("member"), Mapping):
             raise WorkerApiError("Worker API returned a malformed verified member response.")
+        return payload
+
+    def record_verification_event(
+        self,
+        event_type: str,
+        *,
+        guild_id: str = "",
+        detail: str = "",
+        created_at: str = "",
+        timeout_seconds: float = 1.5,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "event_type": str(event_type or "").strip().lower(),
+        }
+        if guild_id:
+            body["guild_id"] = str(guild_id).strip()
+        if detail:
+            body["detail"] = str(detail).strip()[:64]
+        if created_at:
+            body["created_at"] = str(created_at).strip()
+        payload = self._request_json(
+            "POST",
+            "/internal/verification-events",
+            payload=body,
+            timeout_seconds=timeout_seconds,
+        )
+        if not isinstance(payload.get("event"), Mapping):
+            raise WorkerApiError("Worker API returned a malformed verification event response.")
+        return payload
+
+    def fetch_verification_metrics(
+        self,
+        *,
+        days: int | str | None = 30,
+        guild_id: str = "",
+    ) -> dict[str, Any]:
+        params: list[str] = []
+        if days is None or (isinstance(days, str) and days.strip().lower() == "all"):
+            params.append("days=all")
+        else:
+            if isinstance(days, bool):
+                raise ValueError("days must be 'all' or an integer between 1 and 365")
+            days_int = int(days)
+            if not 1 <= days_int <= 365:
+                raise ValueError("days must be 'all' or an integer between 1 and 365")
+            params.append(f"days={days_int}")
+        clean_gid = (guild_id or "").strip()
+        if clean_gid:
+            params.append(f"guild_id={quote(clean_gid, safe='')}")
+        payload = self._request_json("GET", f"/internal/verification-metrics?{'&'.join(params)}")
+        if (
+            not isinstance(payload.get("summary"), Mapping)
+            or not isinstance(payload.get("derived"), Mapping)
+            or not isinstance(payload.get("by_day"), list)
+        ):
+            raise WorkerApiError("Worker API returned a malformed verification metrics payload.")
         return payload

@@ -656,6 +656,40 @@ CREATE INDEX IF NOT EXISTS idx_verified_members_verified_at
 CREATE INDEX IF NOT EXISTS idx_verified_members_email
     ON verified_members (lower(email));
 
+CREATE TABLE IF NOT EXISTS verification_funnel_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL,
+    discord_user_id TEXT NOT NULL DEFAULT '',
+    unverified_assigned INTEGER NOT NULL DEFAULT 0,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vfe_created_at
+    ON verification_funnel_events (created_at);
+CREATE INDEX IF NOT EXISTS idx_vfe_guild_type_created
+    ON verification_funnel_events (guild_id, event_type, created_at);
+CREATE INDEX IF NOT EXISTS idx_vfe_guild_user_type
+    ON verification_funnel_events (guild_id, discord_user_id, event_type, created_at);
+
+CREATE TABLE IF NOT EXISTS verification_join_state (
+    guild_id TEXT NOT NULL,
+    discord_user_id TEXT NOT NULL,
+    first_joined_at TEXT NOT NULL,
+    last_joined_at TEXT NOT NULL,
+    join_count INTEGER NOT NULL DEFAULT 1,
+    unverified_assigned INTEGER NOT NULL DEFAULT 0,
+    verified_at TEXT,
+    left_unverified_at TEXT,
+    status TEXT NOT NULL DEFAULT 'unverified',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (guild_id, discord_user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_vjs_guild_status
+    ON verification_join_state (guild_id, status);
+CREATE INDEX IF NOT EXISTS idx_vjs_guild_last_joined
+    ON verification_join_state (guild_id, last_joined_at);
+
 CREATE TABLE IF NOT EXISTS spam_strikes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     guild_id TEXT NOT NULL,
@@ -8355,6 +8389,18 @@ class Store:
                     u_at,
                 ),
             )
+            self._conn.execute(
+                """
+                UPDATE verification_join_state
+                SET
+                    verified_at = COALESCE(NULLIF(verified_at, ''), ?),
+                    status = 'verified',
+                    left_unverified_at = NULL,
+                    updated_at = ?
+                WHERE discord_user_id = ? AND (? = '' OR guild_id = ?)
+                """,
+                (v_at, u_at, uid, clean_guild, clean_guild),
+            )
             self._conn.commit()
         return self.get_verified_member(uid) or {}
 
@@ -8465,6 +8511,463 @@ class Store:
             "role_assigned": int(row["role_assigned"] or 0),
             "github_linked": int(row["github_linked"] or 0),
         }
+
+    @staticmethod
+    def _normalize_funnel_ts(raw: str | datetime | None) -> str:
+        if raw is None:
+            return iso(datetime.now(UTC))
+        if isinstance(raw, datetime):
+            moment = raw if raw.tzinfo is not None else raw.replace(tzinfo=UTC)
+            return iso(moment)
+        text = str(raw).strip()
+        if not text:
+            return iso(datetime.now(UTC))
+        return iso(parse_time(text))
+
+    def record_verification_member_join(
+        self,
+        guild_id: str,
+        discord_user_id: str,
+        *,
+        unverified_assigned: bool = False,
+        already_verified: bool = False,
+        joined_at: str | datetime | None = None,
+    ) -> dict[str, object]:
+        """Record a non-bot member join for verification funnel tracking.
+
+        Handles rejoins cleanly:
+        - Skips members already holding Verified or already in verified_members.
+        - Deduplicates rapid duplicate gateway join events within 60s while unverified.
+        - Resets status back to ``unverified`` on rejoin after leaving before verifying.
+        """
+        gid = str(guild_id or "").strip()
+        uid = str(discord_user_id or "").strip()
+        if not is_discord_id(gid) or not is_discord_id(uid):
+            raise ValueError("Invalid Discord guild or user ID")
+        ts = self._normalize_funnel_ts(joined_at)
+        assigned_int = 1 if unverified_assigned else 0
+        with self._lock:
+            if already_verified:
+                return {"recorded": False, "reason": "already_verified"}
+            verified_row = self._conn.execute(
+                "SELECT verified_at FROM verified_members WHERE discord_user_id = ?",
+                (uid,),
+            ).fetchone()
+            if verified_row is not None and str(verified_row["verified_at"] or "").strip():
+                existing_verified_at = str(verified_row["verified_at"]).strip()
+                self._conn.execute(
+                    """
+                    UPDATE verification_join_state
+                    SET status = 'verified',
+                        verified_at = COALESCE(NULLIF(verified_at, ''), ?),
+                        left_unverified_at = NULL,
+                        updated_at = ?
+                    WHERE guild_id = ? AND discord_user_id = ?
+                    """,
+                    (existing_verified_at, ts, gid, uid),
+                )
+                self._conn.commit()
+                return {"recorded": False, "reason": "already_verified"}
+
+            existing = self._conn.execute(
+                """
+                SELECT first_joined_at, last_joined_at, join_count, unverified_assigned, status
+                FROM verification_join_state
+                WHERE guild_id = ? AND discord_user_id = ?
+                """,
+                (gid, uid),
+            ).fetchone()
+            if existing is not None and str(existing["status"]) == "unverified":
+                try:
+                    prev_dt = parse_time(str(existing["last_joined_at"]))
+                    curr_dt = parse_time(ts)
+                    if abs((curr_dt - prev_dt).total_seconds()) <= 60.0:
+                        merged_assigned = max(int(existing["unverified_assigned"] or 0), assigned_int)
+                        self._conn.execute(
+                            """
+                            UPDATE verification_join_state
+                            SET unverified_assigned = ?, updated_at = ?
+                            WHERE guild_id = ? AND discord_user_id = ?
+                            """,
+                            (merged_assigned, ts, gid, uid),
+                        )
+                        self._conn.commit()
+                        return {
+                            "recorded": False,
+                            "reason": "duplicate_join",
+                            "join_count": int(existing["join_count"] or 1),
+                        }
+                except ValueError:
+                    pass
+
+            is_rejoin = existing is not None
+            new_join_count = (int(existing["join_count"] or 0) + 1) if existing is not None else 1
+            if existing is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO verification_join_state (
+                        guild_id,
+                        discord_user_id,
+                        first_joined_at,
+                        last_joined_at,
+                        join_count,
+                        unverified_assigned,
+                        verified_at,
+                        left_unverified_at,
+                        status,
+                        updated_at
+                    )
+                    VALUES (?, ?, ?, ?, 1, ?, NULL, NULL, 'unverified', ?)
+                    """,
+                    (gid, uid, ts, ts, assigned_int, ts),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE verification_join_state
+                    SET last_joined_at = ?,
+                        join_count = ?,
+                        unverified_assigned = ?,
+                        left_unverified_at = NULL,
+                        status = 'unverified',
+                        updated_at = ?
+                    WHERE guild_id = ? AND discord_user_id = ?
+                    """,
+                    (ts, new_join_count, assigned_int, ts, gid, uid),
+                )
+            cur = self._conn.execute(
+                """
+                INSERT INTO verification_funnel_events (
+                    guild_id,
+                    event_type,
+                    discord_user_id,
+                    unverified_assigned,
+                    detail,
+                    created_at
+                )
+                VALUES (?, 'member_joined', ?, ?, ?, ?)
+                """,
+                (gid, uid, assigned_int, "rejoin" if is_rejoin else "", ts),
+            )
+            event_id = int(cur.lastrowid or 0)
+            self._conn.commit()
+        return {
+            "recorded": True,
+            "id": event_id,
+            "event_type": "member_joined",
+            "guild_id": gid,
+            "discord_user_id": uid,
+            "rejoin": is_rejoin,
+            "join_count": new_join_count,
+            "unverified_assigned": bool(assigned_int),
+            "created_at": ts,
+        }
+
+    def record_verification_member_leave(
+        self,
+        guild_id: str,
+        discord_user_id: str,
+        *,
+        left_at: str | datetime | None = None,
+    ) -> dict[str, object]:
+        """Record when a tracked unverified joiner leaves the server before verifying."""
+        gid = str(guild_id or "").strip()
+        uid = str(discord_user_id or "").strip()
+        if not is_discord_id(gid) or not is_discord_id(uid):
+            raise ValueError("Invalid Discord guild or user ID")
+        ts = self._normalize_funnel_ts(left_at)
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT status, unverified_assigned
+                FROM verification_join_state
+                WHERE guild_id = ? AND discord_user_id = ?
+                """,
+                (gid, uid),
+            ).fetchone()
+            if row is None:
+                return {"recorded": False, "reason": "untracked"}
+            status = str(row["status"] or "")
+            if status != "unverified":
+                return {"recorded": False, "reason": f"status_{status}"}
+            verified_row = self._conn.execute(
+                "SELECT verified_at FROM verified_members WHERE discord_user_id = ?",
+                (uid,),
+            ).fetchone()
+            if verified_row is not None and str(verified_row["verified_at"] or "").strip():
+                self._conn.execute(
+                    """
+                    UPDATE verification_join_state
+                    SET status = 'verified',
+                        verified_at = COALESCE(NULLIF(verified_at, ''), ?),
+                        left_unverified_at = NULL,
+                        updated_at = ?
+                    WHERE guild_id = ? AND discord_user_id = ?
+                    """,
+                    (str(verified_row["verified_at"]).strip(), ts, gid, uid),
+                )
+                self._conn.commit()
+                return {"recorded": False, "reason": "already_verified"}
+
+            assigned_int = int(row["unverified_assigned"] or 0)
+            self._conn.execute(
+                """
+                UPDATE verification_join_state
+                SET status = 'left_unverified',
+                    left_unverified_at = ?,
+                    updated_at = ?
+                WHERE guild_id = ? AND discord_user_id = ?
+                """,
+                (ts, ts, gid, uid),
+            )
+            cur = self._conn.execute(
+                """
+                INSERT INTO verification_funnel_events (
+                    guild_id,
+                    event_type,
+                    discord_user_id,
+                    unverified_assigned,
+                    detail,
+                    created_at
+                )
+                VALUES (?, 'member_left_unverified', ?, ?, '', ?)
+                """,
+                (gid, uid, assigned_int, ts),
+            )
+            event_id = int(cur.lastrowid or 0)
+            self._conn.commit()
+        return {
+            "recorded": True,
+            "id": event_id,
+            "event_type": "member_left_unverified",
+            "guild_id": gid,
+            "discord_user_id": uid,
+            "created_at": ts,
+        }
+
+    def record_verification_funnel_event(
+        self,
+        event_type: str,
+        *,
+        guild_id: str = "",
+        detail: str = "",
+        created_at: str | datetime | None = None,
+    ) -> dict[str, object]:
+        """Record an anonymous OAuth verification funnel event (no tokens, codes, or PII)."""
+        clean_type = str(event_type or "").strip().lower()
+        if clean_type not in {"verify_started", "verify_denied", "verify_error"}:
+            raise ValueError(
+                "event_type must be one of verify_started, verify_denied, verify_error"
+            )
+        gid = str(guild_id or "").strip()
+        if gid and not is_discord_id(gid):
+            raise ValueError("Invalid Discord guild ID")
+        clean_detail = _sanitize_verification_detail(detail)
+        ts = self._normalize_funnel_ts(created_at)
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO verification_funnel_events (
+                    guild_id,
+                    event_type,
+                    discord_user_id,
+                    unverified_assigned,
+                    detail,
+                    created_at
+                )
+                VALUES (?, ?, '', 0, ?, ?)
+                """,
+                (gid, clean_type, clean_detail, ts),
+            )
+            event_id = int(cur.lastrowid or 0)
+            self._conn.commit()
+        return {
+            "id": event_id,
+            "event_type": clean_type,
+            "guild_id": gid,
+            "detail": clean_detail,
+            "created_at": ts,
+        }
+
+    def verification_funnel_events_list(
+        self,
+        *,
+        guild_id: str = "",
+        start_iso: str | None = None,
+        end_iso: str | None = None,
+    ) -> list[dict[str, object]]:
+        """Read verification funnel events for metrics aggregation."""
+        clauses: list[str] = []
+        params: list[object] = []
+        gid = str(guild_id or "").strip()
+        if gid:
+            clauses.append("guild_id = ?")
+            params.append(gid)
+        if start_iso:
+            clauses.append("created_at >= ?")
+            params.append(start_iso)
+        if end_iso:
+            clauses.append("created_at < ?")
+            params.append(end_iso)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT event_type, discord_user_id, unverified_assigned, detail, created_at
+                FROM verification_funnel_events
+                {where}
+                ORDER BY created_at ASC, id ASC
+                """,
+                params,
+            ).fetchall()
+        return [
+            {
+                "event_type": str(row["event_type"]),
+                "discord_user_id": str(row["discord_user_id"] or ""),
+                "unverified_assigned": bool(row["unverified_assigned"]),
+                "detail": str(row["detail"] or ""),
+                "created_at": str(row["created_at"]),
+            }
+            for row in rows
+        ]
+
+    def verified_members_timestamps(
+        self,
+        *,
+        guild_id: str = "",
+        start_iso: str | None = None,
+        end_iso: str | None = None,
+    ) -> list[dict[str, str]]:
+        """Read ``(discord_user_id, verified_at)`` rows from ``verified_members``."""
+        clauses: list[str] = ["verified_at != ''"]
+        params: list[object] = []
+        gid = str(guild_id or "").strip()
+        if gid:
+            clauses.append("guild_id = ?")
+            params.append(gid)
+        if start_iso:
+            clauses.append("verified_at >= ?")
+            params.append(start_iso)
+        if end_iso:
+            clauses.append("verified_at < ?")
+            params.append(end_iso)
+        where = f"WHERE {' AND '.join(clauses)}"
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT discord_user_id, verified_at
+                FROM verified_members
+                {where}
+                ORDER BY verified_at ASC
+                """,
+                params,
+            ).fetchall()
+        return [
+            {
+                "discord_user_id": str(row["discord_user_id"]),
+                "verified_at": str(row["verified_at"]),
+            }
+            for row in rows
+        ]
+
+    def verification_join_timestamps_for_users(
+        self,
+        user_ids: list[str],
+        *,
+        guild_id: str = "",
+    ) -> dict[str, list[str]]:
+        """Return recorded join timestamps for ``user_ids`` (for time-to-verify math)."""
+        clean_ids = sorted({str(uid).strip() for uid in user_ids if is_discord_id(str(uid).strip())})
+        if not clean_ids:
+            return {}
+        gid = str(guild_id or "").strip()
+        grouped: dict[str, list[str]] = {}
+        with self._lock:
+            for offset in range(0, len(clean_ids), 400):
+                batch = clean_ids[offset : offset + 400]
+                placeholders = ",".join("?" for _ in batch)
+                if gid:
+                    ev_rows = self._conn.execute(
+                        f"""
+                        SELECT discord_user_id, created_at
+                        FROM verification_funnel_events
+                        WHERE event_type = 'member_joined'
+                          AND guild_id = ?
+                          AND discord_user_id IN ({placeholders})
+                        """,
+                        [gid, *batch],
+                    ).fetchall()
+                    state_rows = self._conn.execute(
+                        f"""
+                        SELECT discord_user_id, first_joined_at, last_joined_at
+                        FROM verification_join_state
+                        WHERE guild_id = ?
+                          AND discord_user_id IN ({placeholders})
+                        """,
+                        [gid, *batch],
+                    ).fetchall()
+                else:
+                    ev_rows = self._conn.execute(
+                        f"""
+                        SELECT discord_user_id, created_at
+                        FROM verification_funnel_events
+                        WHERE event_type = 'member_joined'
+                          AND discord_user_id IN ({placeholders})
+                        """,
+                        batch,
+                    ).fetchall()
+                    state_rows = self._conn.execute(
+                        f"""
+                        SELECT discord_user_id, first_joined_at, last_joined_at
+                        FROM verification_join_state
+                        WHERE discord_user_id IN ({placeholders})
+                        """,
+                        batch,
+                    ).fetchall()
+                for row in ev_rows:
+                    uid = str(row["discord_user_id"])
+                    ts = str(row["created_at"] or "").strip()
+                    if ts:
+                        grouped.setdefault(uid, []).append(ts)
+                for row in state_rows:
+                    uid = str(row["discord_user_id"])
+                    for col in ("first_joined_at", "last_joined_at"):
+                        ts = str(row[col] or "").strip()
+                        if ts:
+                            grouped.setdefault(uid, []).append(ts)
+        return grouped
+
+    def count_still_unverified_members(
+        self,
+        *,
+        guild_id: str = "",
+        start_iso: str | None = None,
+        end_iso: str | None = None,
+    ) -> int:
+        """Count tracked joiners currently unverified (in guild, not in verified_members)."""
+        clauses = [
+            "vjs.status = 'unverified'",
+            "NOT EXISTS (SELECT 1 FROM verified_members vm WHERE vm.discord_user_id = vjs.discord_user_id)",
+        ]
+        params: list[object] = []
+        gid = str(guild_id or "").strip()
+        if gid:
+            clauses.append("vjs.guild_id = ?")
+            params.append(gid)
+        if start_iso:
+            clauses.append("vjs.last_joined_at >= ?")
+            params.append(start_iso)
+        if end_iso:
+            clauses.append("vjs.last_joined_at < ?")
+            params.append(end_iso)
+        sql = f"""
+            SELECT COUNT(*) AS cnt
+            FROM verification_join_state vjs
+            WHERE {' AND '.join(clauses)}
+        """
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+        return int(row["cnt"] or 0) if row is not None else 0
 
     def spam_strike_count(self, guild_id: str, user_id: str) -> int:
         """Return total recorded spam strikes for ``user_id`` in ``guild_id``."""
@@ -8618,6 +9121,20 @@ def _sanitize_spam_reason(raw: object, *, limit: int = 200) -> str:
     text = "".join(ch if ord(ch) >= 32 else " " for ch in text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:limit]
+
+
+_VERIFICATION_DETAIL_CLEAN = re.compile(r"[^a-z0-9_.-]+")
+
+
+def _sanitize_verification_detail(raw: object, *, limit: int = 64) -> str:
+    """Sanitize a funnel event detail code to a short safe slug (zero tokens/PII)."""
+    from aria.pr_review.reviews import redact_secrets
+
+    text = redact_secrets(str(raw or "")).strip().lower()
+    if not text:
+        return ""
+    slug = _VERIFICATION_DETAIL_CLEAN.sub("_", text).strip("_.-")
+    return slug[:limit]
 
 
 def _optional_non_negative_int(value: object) -> int | None:

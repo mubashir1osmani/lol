@@ -30,9 +30,11 @@ from dashboard.server.discord_oauth import (
     DiscordOAuthError,
     build_discord_authorize_url,
     create_oauth_state,
+    is_automated_verify_request,
     is_valid_oauth_code,
     load_discord_verify_settings,
     render_verify_html_page,
+    sanitize_oauth_error_code,
     validate_discord_user_for_verification,
     verify_oauth_state,
 )
@@ -81,7 +83,7 @@ def create_verify_app(
     clock: Callable[[], Any] | None = None,
 ) -> Any:
     """Build and configure the standalone FastAPI Discord verification application."""
-    from fastapi import FastAPI, Query, Request
+    from fastapi import BackgroundTasks, FastAPI, Query, Request
     from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
     def _current_env() -> Mapping[str, str]:
@@ -276,6 +278,53 @@ def create_verify_app(
             )
         return "completed", {"member": record, "role": role_res}
 
+    _funnel_event_timeout_seconds = 1.5
+
+    def _is_human_verify_request(request: Request) -> bool:
+        purpose = (
+            request.headers.get("sec-purpose")
+            or request.headers.get("purpose")
+            or request.headers.get("x-purpose")
+        )
+        return not is_automated_verify_request(
+            request.headers.get("user-agent"),
+            method=request.method,
+            purpose=purpose,
+        )
+
+    def _record_funnel_event_best_effort(
+        worker: WorkerApiClient | None,
+        guild_id: str,
+        event_type: str,
+        *,
+        detail: str = "",
+        created_at: str = "",
+    ) -> None:
+        try:
+            if worker is not None:
+                worker.record_verification_event(
+                    event_type,
+                    guild_id=guild_id,
+                    detail=detail,
+                    created_at=created_at,
+                    timeout_seconds=_funnel_event_timeout_seconds,
+                )
+                return
+            store = _open_store_for_write()
+            if store is not None:
+                store.record_verification_funnel_event(
+                    event_type,
+                    guild_id=guild_id,
+                    detail=detail,
+                    created_at=created_at,
+                )
+        except Exception as err:
+            log.debug(
+                "Best-effort verification funnel event (%s) failed: %s",
+                event_type,
+                redact_secrets(str(err)),
+            )
+
     app = FastAPI(
         title="Aria Discord Member Verification",
         docs_url=None,
@@ -288,8 +337,11 @@ def create_verify_app(
         return _add_security_headers(JSONResponse({"status": "ok"}))
 
     @app.get("/auth/discord/verify")
-    async def discord_verify_start(request: Request) -> Any:
-        settings, _worker, _worker_err = _resolve_verify_settings()
+    async def discord_verify_start(
+        request: Request,
+        background_tasks: BackgroundTasks,
+    ) -> Any:
+        settings, worker, _worker_err = _resolve_verify_settings()
         if settings is None:
             return _verify_html(
                 503,
@@ -301,13 +353,21 @@ def create_verify_app(
                 ),
                 status_kind="info",
             )
-        now_epoch, _now_iso = _now_epoch_and_iso()
+        now_epoch, now_iso = _now_epoch_and_iso()
         state = create_oauth_state(
             settings.state_secret,
             now=now_epoch,
             ttl_seconds=STATE_TTL_SECONDS,
         )
         authorize_url = build_discord_authorize_url(settings, state)
+        if _is_human_verify_request(request):
+            background_tasks.add_task(
+                _record_funnel_event_best_effort,
+                worker,
+                settings.guild_id,
+                "verify_started",
+                created_at=now_iso,
+            )
         response = RedirectResponse(url=authorize_url, status_code=302)
         response.set_cookie(
             key=STATE_COOKIE_NAME,
@@ -323,6 +383,7 @@ def create_verify_app(
     @app.get("/auth/discord/callback")
     async def discord_verify_callback(
         request: Request,
+        background_tasks: BackgroundTasks,
         code: str | None = Query(default=None),
         state: str | None = Query(default=None),
         error: str | None = Query(default=None),
@@ -341,8 +402,20 @@ def create_verify_app(
                 clear_state_cookie=True,
             )
 
+        now_epoch, now_iso = _now_epoch_and_iso()
+
         if error:
-            if error.strip().lower() == "access_denied":
+            cleaned_error = error.strip().lower()
+            if cleaned_error == "access_denied":
+                if _is_human_verify_request(request):
+                    background_tasks.add_task(
+                        _record_funnel_event_best_effort,
+                        worker,
+                        settings.guild_id,
+                        "verify_denied",
+                        detail="access_denied",
+                        created_at=now_iso,
+                    )
                 return _verify_html(
                     400,
                     title="Verification Cancelled",
@@ -356,6 +429,15 @@ def create_verify_app(
                     action_label="Try again",
                     clear_state_cookie=True,
                 )
+            if _is_human_verify_request(request):
+                background_tasks.add_task(
+                    _record_funnel_event_best_effort,
+                    worker,
+                    settings.guild_id,
+                    "verify_error",
+                    detail=sanitize_oauth_error_code(error),
+                    created_at=now_iso,
+                )
             return _verify_html(
                 400,
                 title="Verification Failed",
@@ -367,7 +449,6 @@ def create_verify_app(
                 clear_state_cookie=True,
             )
 
-        now_epoch, now_iso = _now_epoch_and_iso()
         cookie_state = request.cookies.get(STATE_COOKIE_NAME)
         if not verify_oauth_state(
             state,
@@ -411,6 +492,15 @@ def create_verify_app(
                 now_iso,
             )
         except DiscordOAuthError:
+            if _is_human_verify_request(request):
+                background_tasks.add_task(
+                    _record_funnel_event_best_effort,
+                    worker,
+                    settings.guild_id,
+                    "verify_error",
+                    detail="oauth_exchange_failed",
+                    created_at=now_iso,
+                )
             return _verify_html(
                 502,
                 title="Discord Error",

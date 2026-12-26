@@ -210,6 +210,7 @@ class DiscordVerifyApiTests(unittest.TestCase):
             "/api/contributors",
             "/api/verified-members",
             "/api/verified-members.csv",
+            "/api/verification-metrics",
         ):
             with self.subTest(method="GET", path=path):
                 self.assertEqual(client.get(path).status_code, 404)
@@ -638,6 +639,193 @@ class DiscordVerifyApiTests(unittest.TestCase):
                 ("remove", "100000000000000042", unverified_role_id),
             ],
         )
+
+    def test_verify_app_records_human_funnel_events_filters_bots_and_survives_worker_failures(self) -> None:
+        # 1. Human click recorded; link-previewers / bots / health-checkers filtered out
+        discord_client, _calls = _mock_discord_oauth_client(fail_token=True)
+        app = self._build_verify_app(env=_verify_env(), discord_client=discord_client)
+        client = TestClient(app)
+
+        human_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+        for bot_headers in (
+            {"User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"},
+            {"User-Agent": "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)"},
+            {"User-Agent": "GrokBot/1.0"},
+            {"User-Agent": "curl/8.5.0"},
+            {"User-Agent": "Go-http-client/1.1"},
+            {"User-Agent": ""},
+            {"User-Agent": human_ua, "Sec-Purpose": "prefetch"},
+        ):
+            r_bot = client.get("/auth/discord/verify", headers=bot_headers, follow_redirects=False)
+            self.assertEqual(r_bot.status_code, 302)
+
+        # Callback: access_denied -> verify_denied; other error -> verify_error
+        r_denied = client.get(
+            "/auth/discord/callback?error=access_denied",
+            headers={"User-Agent": human_ua},
+        )
+        self.assertEqual(r_denied.status_code, 400)
+
+        r_other_err = client.get(
+            "/auth/discord/callback?error=server_error",
+            headers={"User-Agent": human_ua},
+        )
+        self.assertEqual(r_other_err.status_code, 400)
+
+        # Human start -> verify_started; followed by DiscordOAuthError on code exchange -> verify_error
+        r_human = client.get(
+            "/auth/discord/verify",
+            headers={"User-Agent": human_ua},
+            follow_redirects=False,
+        )
+        self.assertEqual(r_human.status_code, 302)
+        state = parse_qs(urlsplit(r_human.headers["location"]).query)["state"][0]
+        r_tok_err = client.get(
+            f"/auth/discord/callback?code=secret-oauth-code-999&state={state}",
+            headers={"User-Agent": human_ua},
+        )
+        self.assertEqual(r_tok_err.status_code, 502)
+
+        events = self.store.verification_funnel_events_list(guild_id="999888777666555444")
+        self.assertEqual(
+            [e["event_type"] for e in events],
+            ["verify_denied", "verify_error", "verify_started", "verify_error"],
+        )
+        self.assertEqual(events[0]["detail"], "access_denied")
+        self.assertEqual(events[1]["detail"], "server_error")
+        self.assertEqual(events[3]["detail"], "oauth_exchange_failed")
+        dumped = json.dumps(events)
+        self.assertNotIn("secret-oauth-code-999", dumped)
+        self.assertNotIn(human_ua, dumped)
+
+        # 2. Best-effort resilience: worker timeout/failure NEVER breaks redirect or callback
+        def failing_opener(req, timeout=1.5):
+            raise TimeoutError("worker timed out")
+
+        failing_worker = WorkerApiClient(
+            WorkerApiSettings(base_url="http://worker:10000", token=_INTERNAL_TOKEN),
+            opener=failing_opener,
+        )
+        env_worker = _verify_env()
+        env_worker.pop("DISCORD_BOT_TOKEN")
+        resilient_app = self._build_verify_app(env=env_worker, worker_client=failing_worker)
+        resilient_client = TestClient(resilient_app)
+
+        r_redir = resilient_client.get(
+            "/auth/discord/verify",
+            headers={"User-Agent": human_ua},
+            follow_redirects=False,
+        )
+        self.assertEqual(r_redir.status_code, 302)
+        self.assertIn("discord.com/oauth2/authorize", r_redir.headers["location"])
+
+        r_cancel = resilient_client.get(
+            "/auth/discord/callback?error=access_denied",
+            headers={"User-Agent": human_ua},
+        )
+        self.assertEqual(r_cancel.status_code, 400)
+        self.assertIn("cancelled", r_cancel.text.lower())
+
+    def test_dashboard_verification_metrics_endpoint_auth_windows_and_ui_presence(self) -> None:
+        gid = "999888777666555444"
+        self.store.set_insights_meta("members_intent", "true", "2026-12-21T19:00:00+00:00")
+        self.store.record_verification_member_join(
+            gid, "100000000000000501", unverified_assigned=True, joined_at="2026-12-21T18:00:00+00:00"
+        )
+        self.store.record_verification_funnel_event(
+            "verify_started", guild_id=gid, created_at="2026-12-21T18:00:30+00:00"
+        )
+        self.store.upsert_verified_member(
+            "100000000000000501",
+            discord_username="alice",
+            email="alice@example.com",
+            email_verified=True,
+            guild_id=gid,
+            verified_at="2026-12-21T18:01:00+00:00",
+        )
+        self.store.record_verification_member_join(
+            gid, "100000000000000502", unverified_assigned=True, joined_at="2026-12-21T18:10:00+00:00"
+        )
+        self.store.record_verification_member_leave(
+            gid, "100000000000000502", left_at="2026-12-21T18:15:00+00:00"
+        )
+
+        dashboard_env = _verify_env(DASHBOARD_PASSWORD=_ADMIN_PASS)
+        app = self._build_dashboard_app(env=dashboard_env)
+        client = TestClient(app)
+
+        # Unauthenticated rejected
+        self.assertEqual(client.get("/api/verification-metrics").status_code, 401)
+        # Invalid days rejected
+        self.assertEqual(
+            client.get("/api/verification-metrics?days=bogus", headers=_basic_auth_header()).status_code,
+            400,
+        )
+
+        # Default 30d window
+        res = client.get("/api/verification-metrics", headers=_basic_auth_header())
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertTrue(data["available"])
+        self.assertEqual(data["window"], "30d")
+        self.assertEqual(data["days"], 30)
+        self.assertTrue(data["members_intent"])
+        self.assertEqual(data["summary"]["joined"], 2)
+        self.assertEqual(data["summary"]["verify_started"], 1)
+        self.assertEqual(data["summary"]["verified"], 1)
+        self.assertEqual(data["summary"]["left_before_verifying"], 1)
+        self.assertEqual(data["summary"]["still_unverified"], 0)
+        self.assertEqual(data["derived"]["join_to_verify_rate"], 0.5)
+        self.assertEqual(data["derived"]["click_to_verify_rate"], 1.0)
+        self.assertEqual(data["derived"]["bounce_rate"], 0.5)
+        self.assertEqual(data["derived"]["median_time_to_verify_seconds"], 60.0)
+        self.assertEqual(len(data["by_day"]), 30)
+        self.assertEqual(data["by_day"][0]["date"], "2026-12-21")
+
+        # 7d and all windows
+        res_7d = client.get("/api/verification-metrics?days=7", headers=_basic_auth_header())
+        self.assertEqual(res_7d.status_code, 200)
+        self.assertEqual(len(res_7d.json()["by_day"]), 7)
+
+        res_all = client.get("/api/verification-metrics?days=all", headers=_basic_auth_header())
+        self.assertEqual(res_all.status_code, 200)
+        self.assertIsNone(res_all.json()["days"])
+        self.assertEqual(res_all.json()["window"], "all")
+        self.assertEqual(len(res_all.json()["by_day"]), 1)
+
+        # Worker restarting -> 503 with Retry-After
+        def restarting_opener(req, timeout=8.0):
+            raise ConnectionRefusedError("worker restarting")
+
+        restarting_worker = WorkerApiClient(
+            WorkerApiSettings(base_url="http://worker:10000", token=_INTERNAL_TOKEN),
+            opener=restarting_opener,
+        )
+        restarting_app = self._build_dashboard_app(env=dashboard_env, worker_client=restarting_worker)
+        restarting_client = TestClient(restarting_app)
+        res_503 = restarting_client.get("/api/verification-metrics?days=7", headers=_basic_auth_header())
+        self.assertEqual(res_503.status_code, 503)
+        self.assertEqual(res_503.json()["status"], "worker_restarting")
+        self.assertIn("retry-after", {k.lower() for k in res_503.headers})
+
+        # Verify Elm UI renders Verification Funnel & Drop-Off section and controls
+        elm_src = (
+            Path(__file__).resolve().parent.parent / "frontend" / "src" / "Main.elm"
+        ).read_text(encoding="utf-8")
+        for needle in (
+            "Verification Funnel & Drop-Off",
+            "/api/verification-metrics?days=",
+            "Left Before Verifying",
+            "OAuth Declined",
+            "Median Time to Verify",
+            "All time",
+            "join_to_verify_rate",
+            "click_to_verify_rate",
+            "bounce_rate",
+            "median_time_to_verify_seconds",
+            "by_day",
+        ):
+            self.assertIn(needle, elm_src)
 
 
 if __name__ == "__main__":

@@ -1243,6 +1243,49 @@ a:focus-visible {
   font-weight: 700;
 }
 
+/* Verification Funnel & Drop-Off */
+
+.verify-funnel-card {
+  margin-top: 18px;
+}
+
+.verify-funnel-meta {
+  margin-top: 4px;
+}
+
+.verify-funnel-notice {
+  margin-bottom: 14px;
+}
+
+.verify-funnel-cards {
+  margin-bottom: 18px;
+}
+
+.verify-funnel-kpi {
+  background: var(--bg-subtle);
+  border-color: var(--hairline);
+}
+
+.verify-funnel-value {
+  font-size: clamp(36px, 3.8vw, 52px);
+}
+
+.verify-kpi-positive {
+  color: #11552e;
+}
+
+.verify-kpi-dropoff {
+  color: #961a1a;
+}
+
+.verify-kpi-duration {
+  font-size: clamp(30px, 3.2vw, 44px);
+}
+
+.verify-funnel-table-wrap {
+  margin-top: 4px;
+}
+
 .channel-cell {
   display: flex;
   align-items: baseline;

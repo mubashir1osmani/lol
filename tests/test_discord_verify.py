@@ -21,10 +21,14 @@ from aria.core.store import Store
 from aria.integrations.discord_verify import (
     assign_unverified_role_on_join,
     assign_verified_role,
+    build_verification_metrics_snapshot,
     build_verify_panel_message,
     format_grandfather_summary,
     grandfather_verified_role,
     is_server_admin,
+    parse_verification_metrics_days,
+    record_verification_join_event,
+    record_verification_leave_event,
     remove_unverified_role,
     select_verify_panel_emojis,
     verify_slash_commands,
@@ -35,16 +39,22 @@ from dashboard.server.discord_oauth import (
     DiscordOAuthError,
     build_discord_authorize_url,
     create_oauth_state,
+    is_automated_verify_request,
     load_discord_verify_settings,
+    sanitize_oauth_error_code,
     validate_discord_user_for_verification,
     verify_oauth_state,
 )
 from dashboard.server.verified_members import (
     csv_safe_cell,
+    load_verification_metrics_from_store,
+    load_verification_metrics_from_worker,
     load_verified_members_from_store,
     load_verified_members_from_worker,
+    parse_verification_metrics_query,
     parse_verified_members_query,
     render_verified_members_csv,
+    unavailable_verification_metrics,
 )
 from dashboard.server.worker_client import WorkerApiClient, WorkerApiSettings
 
@@ -1436,6 +1446,551 @@ class UnverifiedRoleTests(unittest.TestCase):
             asyncio.run(gw_off._serve(fake_discord, cfg_off, store=None))
         self.assertFalse(captured["intents"].members)
         self.assertEqual(added_off, [])
+
+
+class VerificationFunnelMetricsTests(unittest.TestCase):
+    GUILD_ID = "999888777666555444"
+    VERIFIED_ROLE_ID = "444555666777888999"
+    UNVERIFIED_ROLE_ID = "555666777888999111"
+
+    def setUp(self) -> None:
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.close)
+        self.now_dt = datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc)
+        self.config = get_config(_base_bot_env(
+            DISCORD_GUILD_ID=self.GUILD_ID,
+            DISCORD_VERIFIED_ROLE_ID=self.VERIFIED_ROLE_ID,
+            DISCORD_UNVERIFIED_ROLE_ID=self.UNVERIFIED_ROLE_ID,
+        ))
+
+    def _call_internal(
+        self,
+        method: str,
+        target: str,
+        *,
+        body: bytes = b"",
+        auth: str | None = f"Bearer {_INTERNAL_TOKEN}",
+    ) -> tuple[int, dict]:
+        return dispatch_internal_request(
+            self.store,
+            _REPO,
+            _INTERNAL_TOKEN,
+            method=method,
+            target=target,
+            authorization=auth,
+            body=body,
+            now=lambda: self.now_dt,
+            config=self.config,
+            default_guild_id=self.GUILD_ID,
+        )
+
+    def test_schema_migration_idempotent_on_existing_db_and_has_no_sensitive_columns(self) -> None:
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "existing.db")
+            # Simulate a pre-existing DB that only has verified_members
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """
+                CREATE TABLE verified_members (
+                    discord_user_id TEXT PRIMARY KEY,
+                    discord_username TEXT NOT NULL DEFAULT '',
+                    discord_global_name TEXT NOT NULL DEFAULT '',
+                    email TEXT NOT NULL,
+                    email_verified INTEGER NOT NULL DEFAULT 0,
+                    guild_id TEXT NOT NULL DEFAULT '',
+                    role_assigned_at TEXT,
+                    verified_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO verified_members (
+                    discord_user_id, discord_username, email, email_verified,
+                    guild_id, verified_at, updated_at
+                ) VALUES ('100000000000000001', 'legacy', 'legacy@example.com', 1, ?, ?, ?)
+                """,
+                (self.GUILD_ID, "2026-12-20T12:00:00+00:00", "2026-12-20T12:00:00+00:00"),
+            )
+            conn.commit()
+            conn.close()
+
+            # Reopen twice with Store -> idempotent migration preserves existing rows
+            s1 = Store(db_path)
+            s1.close()
+            s2 = Store(db_path)
+            self.addCleanup(s2.close)
+
+            existing = s2.get_verified_member("100000000000000001")
+            assert existing is not None
+            self.assertEqual(existing["discord_username"], "legacy")
+
+            ev_cols = {
+                row[1]
+                for row in s2._conn.execute("PRAGMA table_info(verification_funnel_events)").fetchall()
+            }
+            self.assertEqual(
+                ev_cols,
+                {"id", "guild_id", "event_type", "discord_user_id", "unverified_assigned", "detail", "created_at"},
+            )
+            for forbidden in ("access_token", "refresh_token", "code", "ip", "email", "user_agent"):
+                self.assertNotIn(forbidden, ev_cols)
+
+            state_cols = {
+                row[1]
+                for row in s2._conn.execute("PRAGMA table_info(verification_join_state)").fetchall()
+            }
+            self.assertIn("first_joined_at", state_cols)
+            self.assertIn("last_joined_at", state_cols)
+            self.assertIn("status", state_cols)
+
+    def test_join_leave_rejoin_and_verify_lifecycle(self) -> None:
+        # 1. Human joins -> recorded as unverified
+        j1 = self.store.record_verification_member_join(
+            self.GUILD_ID,
+            "100000000000000101",
+            unverified_assigned=True,
+            joined_at="2026-12-25T10:00:00+00:00",
+        )
+        self.assertTrue(j1["recorded"])
+        self.assertFalse(j1["rejoin"])
+        self.assertEqual(j1["join_count"], 1)
+
+        # Duplicate join within 60s -> deduplicated
+        j1_dup = self.store.record_verification_member_join(
+            self.GUILD_ID,
+            "100000000000000101",
+            unverified_assigned=True,
+            joined_at="2026-12-25T10:00:20+00:00",
+        )
+        self.assertFalse(j1_dup["recorded"])
+        self.assertEqual(j1_dup["reason"], "duplicate_join")
+
+        # User leaves before verifying -> recorded once
+        l1 = self.store.record_verification_member_leave(
+            self.GUILD_ID,
+            "100000000000000101",
+            left_at="2026-12-25T10:05:00+00:00",
+        )
+        self.assertTrue(l1["recorded"])
+        # Duplicate leave -> no-op
+        l1_dup = self.store.record_verification_member_leave(
+            self.GUILD_ID,
+            "100000000000000101",
+            left_at="2026-12-25T10:05:05+00:00",
+        )
+        self.assertFalse(l1_dup["recorded"])
+
+        # User rejoins later -> resets to unverified and increments join_count
+        j2 = self.store.record_verification_member_join(
+            self.GUILD_ID,
+            "100000000000000101",
+            unverified_assigned=True,
+            joined_at="2026-12-26T12:00:00+00:00",
+        )
+        self.assertTrue(j2["recorded"])
+        self.assertTrue(j2["rejoin"])
+        self.assertEqual(j2["join_count"], 2)
+
+        # User verifies at 12:01:30 -> join state flips to verified; subsequent leave NOT counted as bounce
+        self.store.upsert_verified_member(
+            "100000000000000101",
+            discord_username="rejoiner",
+            email="rejoiner@example.com",
+            email_verified=True,
+            guild_id=self.GUILD_ID,
+            verified_at="2026-12-26T12:01:30+00:00",
+        )
+        l_after = self.store.record_verification_member_leave(
+            self.GUILD_ID,
+            "100000000000000101",
+            left_at="2026-12-26T14:00:00+00:00",
+        )
+        self.assertFalse(l_after["recorded"])
+
+        # Untracked legacy member leaving -> NOT recorded as member_left_unverified
+        l_untracked = self.store.record_verification_member_leave(
+            self.GUILD_ID,
+            "100000000000000999",
+            left_at="2026-12-26T14:00:00+00:00",
+        )
+        self.assertFalse(l_untracked["recorded"])
+        self.assertEqual(l_untracked["reason"], "untracked")
+
+        # Already-verified member rejoining -> skipped so denominator stays clean
+        j_verified_rejoin = self.store.record_verification_member_join(
+            self.GUILD_ID,
+            "100000000000000101",
+            unverified_assigned=False,
+            joined_at="2026-12-26T16:00:00+00:00",
+        )
+        self.assertFalse(j_verified_rejoin["recorded"])
+        self.assertEqual(j_verified_rejoin["reason"], "already_verified")
+
+    def test_gateway_join_and_remove_funnel_tracking(self) -> None:
+        class _FakeIntents:
+            def __init__(self) -> None:
+                self.guilds = False
+                self.emojis_and_stickers = False
+                self.guild_messages = False
+                self.guild_reactions = False
+                self.message_content = False
+                self.members = False
+
+            @classmethod
+            def none(cls) -> _FakeIntents:
+                return cls()
+
+        class _FakeClient:
+            def __init__(self, *, intents, max_messages=100) -> None:
+                self.events: dict[str, object] = {}
+
+            def event(self, fn):
+                self.events[fn.__name__] = fn
+                return fn
+
+            def get_guild(self, _gid: int):
+                return SimpleNamespace(id=int(self.guild_id), member_count=100)
+
+            async def start(self, _token: str) -> None:
+                # 1. Human joins -> tracked + unverified assigned
+                human = SimpleNamespace(
+                    id=100000000000000201,
+                    bot=False,
+                    guild=SimpleNamespace(id=int(self.guild_id), member_count=101),
+                    roles=[],
+                )
+                await self.events["on_member_join"](human)
+                # 2. Bot joins -> ignored
+                bot_member = SimpleNamespace(
+                    id=100000000000000202,
+                    bot=True,
+                    guild=SimpleNamespace(id=int(self.guild_id), member_count=102),
+                    roles=[],
+                )
+                await self.events["on_member_join"](bot_member)
+                # 3. Human leaves without verifying -> tracked as member_left_unverified
+                await self.events["on_raw_member_remove"](
+                    SimpleNamespace(
+                        guild_id=int(self.guild_id),
+                        user=SimpleNamespace(id=100000000000000201, bot=False),
+                    )
+                )
+                # 4. Untracked legacy member leaves -> ignored for verification funnel
+                await self.events["on_raw_member_remove"](
+                    SimpleNamespace(
+                        guild_id=int(self.guild_id),
+                        user=SimpleNamespace(id=100000000000000299, bot=False),
+                    )
+                )
+
+        _FakeClient.guild_id = self.GUILD_ID
+        fake_discord = SimpleNamespace(Intents=_FakeIntents, Client=_FakeClient)
+        gw = Gateway()
+        with (
+            mock.patch("aria.core.gateway.install_gateway_patches"),
+            mock.patch("aria.core.gateway._bind_command_tree", return_value=None),
+            mock.patch("aria.integrations.discord_verify.add_member_role"),
+        ):
+            asyncio.run(gw._serve(fake_discord, self.config, store=self.store))
+
+        events = self.store.verification_funnel_events_list(guild_id=self.GUILD_ID)
+        self.assertEqual([e["event_type"] for e in events], ["member_joined", "member_left_unverified"])
+        self.assertTrue(events[0]["unverified_assigned"])
+        self.assertEqual(events[0]["discord_user_id"], "100000000000000201")
+        self.assertEqual(events[1]["discord_user_id"], "100000000000000201")
+
+        # Direct helper skips bots, wrong guild, and already_verified
+        self.assertFalse(
+            record_verification_join_event(
+                self.config,
+                self.store,
+                SimpleNamespace(
+                    id=100000000000000205,
+                    bot=False,
+                    guild=SimpleNamespace(id=int(self.GUILD_ID)),
+                    roles=[SimpleNamespace(id=int(self.VERIFIED_ROLE_ID))],
+                ),
+            )["recorded"]
+        )
+        self.assertFalse(
+            record_verification_leave_event(
+                self.config,
+                self.store,
+                guild_id="111222333444555666",
+                user=SimpleNamespace(id=100000000000000201, bot=False),
+            )["recorded"]
+        )
+
+    def test_automated_user_agent_filtering_and_error_sanitization(self) -> None:
+        for bot_ua in (
+            "",
+            "   ",
+            "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+            "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)",
+            "GrokBot/1.0",
+            "curl/8.5.0",
+            "Go-http-client/1.1",
+            "python-requests/2.32.3",
+            "UptimeRobot/2.0",
+            "Render/1.0",
+            "kube-probe/1.30",
+            "Twitterbot/1.0",
+            "facebookexternalhit/1.1",
+            "WhatsApp/2.23.20.0",
+            "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+        ):
+            with self.subTest(bot_ua=bot_ua):
+                self.assertTrue(is_automated_verify_request(bot_ua))
+
+        # Prefetch / HEAD requests also filtered
+        self.assertTrue(is_automated_verify_request("Mozilla/5.0 Chrome/131.0.0.0", method="HEAD"))
+        self.assertTrue(is_automated_verify_request("Mozilla/5.0 Chrome/131.0.0.0", purpose="prefetch"))
+
+        for human_ua in (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+            "testclient",
+        ):
+            with self.subTest(human_ua=human_ua):
+                self.assertFalse(is_automated_verify_request(human_ua))
+
+        self.assertEqual(sanitize_oauth_error_code("access_denied"), "access_denied")
+        self.assertEqual(sanitize_oauth_error_code("  Invalid Request!  "), "invalid_request")
+        self.assertEqual(sanitize_oauth_error_code(""), "oauth_error")
+
+    def test_metrics_aggregation_rates_zero_division_and_median_time_to_verify(self) -> None:
+        # 1. Empty DB -> zero-division safe (all rates and median None)
+        empty = build_verification_metrics_snapshot(
+            self.store,
+            guild_id=self.GUILD_ID,
+            days=7,
+            now=self.now_dt,
+        )
+        self.assertTrue(empty["available"])
+        self.assertEqual(empty["window"], "7d")
+        self.assertEqual(len(empty["by_day"]), 7)
+        self.assertEqual(empty["by_day"][0]["date"], "2026-12-26")
+        self.assertEqual(empty["by_day"][-1]["date"], "2026-12-20")
+        self.assertEqual(
+            empty["summary"],
+            {
+                "joined": 0,
+                "verify_started": 0,
+                "verify_denied": 0,
+                "verify_error": 0,
+                "verified": 0,
+                "left_before_verifying": 0,
+                "still_unverified": 0,
+            },
+        )
+        self.assertIsNone(empty["derived"]["join_to_verify_rate"])
+        self.assertIsNone(empty["derived"]["click_to_verify_rate"])
+        self.assertIsNone(empty["derived"]["bounce_rate"])
+        self.assertIsNone(empty["derived"]["median_time_to_verify_seconds"])
+
+        # 2. Populate realistic 7d + older data
+        # User A: joined Dec 25 10:00, verified Dec 25 10:00:30 -> 30s
+        self.store.record_verification_member_join(
+            self.GUILD_ID, "100000000000000301", unverified_assigned=True, joined_at="2026-12-25T10:00:00+00:00"
+        )
+        self.store.record_verification_funnel_event(
+            "verify_started", guild_id=self.GUILD_ID, created_at="2026-12-25T10:00:10+00:00"
+        )
+        self.store.upsert_verified_member(
+            "100000000000000301",
+            discord_username="user_a",
+            email="a@example.com",
+            email_verified=True,
+            guild_id=self.GUILD_ID,
+            verified_at="2026-12-25T10:00:30+00:00",
+        )
+
+        # User B: joined Dec 25 11:00, left 11:02, rejoined Dec 26 09:00, verified Dec 26 09:01:30 -> 90s (from latest join)
+        self.store.record_verification_member_join(
+            self.GUILD_ID, "100000000000000302", unverified_assigned=True, joined_at="2026-12-25T11:00:00+00:00"
+        )
+        self.store.record_verification_member_leave(
+            self.GUILD_ID, "100000000000000302", left_at="2026-12-25T11:02:00+00:00"
+        )
+        self.store.record_verification_member_join(
+            self.GUILD_ID, "100000000000000302", unverified_assigned=True, joined_at="2026-12-26T09:00:00+00:00"
+        )
+        self.store.record_verification_funnel_event(
+            "verify_started", guild_id=self.GUILD_ID, created_at="2026-12-26T09:00:45+00:00"
+        )
+        self.store.upsert_verified_member(
+            "100000000000000302",
+            discord_username="user_b",
+            email="b@example.com",
+            email_verified=True,
+            guild_id=self.GUILD_ID,
+            verified_at="2026-12-26T09:01:30+00:00",
+        )
+
+        # User C: joined Dec 26 10:00, clicked verify, denied OAuth, left before verifying
+        self.store.record_verification_member_join(
+            self.GUILD_ID, "100000000000000303", unverified_assigned=True, joined_at="2026-12-26T10:00:00+00:00"
+        )
+        self.store.record_verification_funnel_event(
+            "verify_started", guild_id=self.GUILD_ID, created_at="2026-12-26T10:01:00+00:00"
+        )
+        self.store.record_verification_funnel_event(
+            "verify_denied", guild_id=self.GUILD_ID, detail="access_denied", created_at="2026-12-26T10:01:15+00:00"
+        )
+        self.store.record_verification_member_leave(
+            self.GUILD_ID, "100000000000000303", left_at="2026-12-26T10:02:00+00:00"
+        )
+
+        # User D: joined Dec 26 11:00, still unverified; plus 1 OAuth error
+        self.store.record_verification_member_join(
+            self.GUILD_ID, "100000000000000304", unverified_assigned=True, joined_at="2026-12-26T11:00:00+00:00"
+        )
+        self.store.record_verification_funnel_event(
+            "verify_started", guild_id=self.GUILD_ID, created_at="2026-12-26T11:01:00+00:00"
+        )
+        self.store.record_verification_funnel_event(
+            "verify_error", guild_id=self.GUILD_ID, detail="server_error", created_at="2026-12-26T11:01:10+00:00"
+        )
+
+        # Older event outside 7d window (Dec 10) -> included in 30d & all, excluded from 7d
+        self.store.record_verification_member_join(
+            self.GUILD_ID, "100000000000000305", unverified_assigned=True, joined_at="2026-12-10T08:00:00+00:00"
+        )
+        self.store.upsert_verified_member(
+            "100000000000000305",
+            discord_username="user_old",
+            email="old@example.com",
+            email_verified=True,
+            guild_id=self.GUILD_ID,
+            verified_at="2026-12-10T08:10:00+00:00",  # 600s
+        )
+
+        snap_7d = build_verification_metrics_snapshot(
+            self.store, guild_id=self.GUILD_ID, days=7, now=self.now_dt
+        )
+        self.assertEqual(
+            snap_7d["summary"],
+            {
+                "joined": 5,  # A, B(1), B(2), C, D
+                "verify_started": 4,
+                "verify_denied": 1,
+                "verify_error": 1,
+                "verified": 2,  # A, B
+                "left_before_verifying": 2,  # B(first bounce), C
+                "still_unverified": 1,  # D
+            },
+        )
+        self.assertEqual(snap_7d["derived"]["join_to_verify_rate"], round(2 / 5, 4))
+        self.assertEqual(snap_7d["derived"]["click_to_verify_rate"], round(2 / 4, 4))
+        self.assertEqual(snap_7d["derived"]["bounce_rate"], round(2 / 5, 4))
+        # Median of [30.0, 90.0] = 60.0
+        self.assertEqual(snap_7d["derived"]["median_time_to_verify_seconds"], 60.0)
+
+        by_date = {row["date"]: row for row in snap_7d["by_day"]}
+        self.assertEqual(by_date["2026-12-26"]["joined"], 3)
+        self.assertEqual(by_date["2026-12-26"]["verify_started"], 3)
+        self.assertEqual(by_date["2026-12-26"]["verified"], 1)
+        self.assertEqual(by_date["2026-12-26"]["left_before_verifying"], 1)
+        self.assertEqual(by_date["2026-12-26"]["verify_denied"], 1)
+        self.assertEqual(by_date["2026-12-26"]["verify_error"], 1)
+
+        # All-time includes Dec 10 (deltas [30.0, 90.0, 600.0] -> median 90.0)
+        snap_all = build_verification_metrics_snapshot(
+            self.store, guild_id=self.GUILD_ID, days="all", now=self.now_dt
+        )
+        self.assertIsNone(snap_all["days"])
+        self.assertEqual(snap_all["window"], "all")
+        self.assertEqual(snap_all["summary"]["joined"], 6)
+        self.assertEqual(snap_all["summary"]["verified"], 3)
+        self.assertEqual(snap_all["derived"]["median_time_to_verify_seconds"], 90.0)
+        self.assertEqual([r["date"] for r in snap_all["by_day"]], ["2026-12-26", "2026-12-25", "2026-12-10"])
+
+    def test_internal_api_and_worker_client_verification_events_and_metrics(self) -> None:
+        # Unauthenticated rejected
+        st_unauth, _ = self._call_internal("POST", "/internal/verification-events", auth=None)
+        self.assertEqual(st_unauth, 401)
+        st_unauth_m, _ = self._call_internal("GET", "/internal/verification-metrics", auth=None)
+        self.assertEqual(st_unauth_m, 401)
+
+        # Reject sensitive/PII keys
+        for bad_key in ("access_token", "code", "ip", "user_agent", "email"):
+            bad_body = json.dumps({"event_type": "verify_started", bad_key: "secret"}).encode("utf-8")
+            st_bad, err_body = self._call_internal("POST", "/internal/verification-events", body=bad_body)
+            self.assertEqual(st_bad, 400)
+            self.assertIn("Sensitive", err_body["error"])
+
+        # Reject invalid event_type and invalid days
+        st_bad_ev, _ = self._call_internal(
+            "POST",
+            "/internal/verification-events",
+            body=json.dumps({"event_type": "unknown"}).encode("utf-8"),
+        )
+        self.assertEqual(st_bad_ev, 400)
+        st_bad_days, _ = self._call_internal("GET", "/internal/verification-metrics?days=0")
+        self.assertEqual(st_bad_days, 400)
+        st_bad_days2, _ = self._call_internal("GET", "/internal/verification-metrics?days=999")
+        self.assertEqual(st_bad_days2, 400)
+
+        # WorkerApiClient roundtrip + short timeout verification
+        seen_timeouts: list[float] = []
+
+        def fake_opener(req, timeout=8.0):
+            seen_timeouts.append(timeout)
+            target = req.full_url.removeprefix("http://worker:10000")
+            status, payload = self._call_internal(
+                req.get_method(),
+                target,
+                body=req.data or b"",
+                auth=req.get_header("Authorization"),
+            )
+            return _FakeHTTPResponse(payload, status=status)
+
+        client = WorkerApiClient(
+            WorkerApiSettings(base_url="http://worker:10000", token=_INTERNAL_TOKEN),
+            opener=fake_opener,
+        )
+        ev_res = client.record_verification_event(
+            "verify_started",
+            guild_id=self.GUILD_ID,
+            created_at="2026-12-26T17:00:00+00:00",
+        )
+        self.assertEqual(ev_res["event"]["event_type"], "verify_started")
+        self.assertLessEqual(seen_timeouts[-1], 2.0)
+
+        client.record_verification_event(
+            "verify_denied",
+            guild_id=self.GUILD_ID,
+            detail="access_denied",
+            created_at="2026-12-26T17:01:00+00:00",
+        )
+
+        metrics_30d = load_verification_metrics_from_worker(client, days=30, fallback_guild_id=self.GUILD_ID)
+        self.assertTrue(metrics_30d["available"])
+        self.assertEqual(metrics_30d["window"], "30d")
+        self.assertEqual(metrics_30d["summary"]["verify_started"], 1)
+        self.assertEqual(metrics_30d["summary"]["verify_denied"], 1)
+
+        metrics_all = load_verification_metrics_from_worker(client, days=None, fallback_guild_id=self.GUILD_ID)
+        self.assertIsNone(metrics_all["days"])
+        self.assertEqual(metrics_all["window"], "all")
+
+        # Local store loader + query parser + unavailable fallback + ROLES_ANNOUNCE_ENABLED stays False
+        self.assertEqual(parse_verification_metrics_days("all"), None)
+        self.assertEqual(parse_verification_metrics_query(days="7"), {"days": 7})
+        local = load_verification_metrics_from_store(self.store, days=7, guild_id=self.GUILD_ID, now=self.now_dt)
+        self.assertEqual(local["summary"]["verify_started"], 1)
+        unavail = unavailable_verification_metrics("worker down", days=7, guild_id=self.GUILD_ID)
+        self.assertFalse(unavail["available"])
+        self.assertEqual(unavail["window"], "7d")
+        self.assertFalse(self.config.roles_announce_enabled)
 
 
 if __name__ == "__main__":

@@ -648,3 +648,99 @@ def render_verify_html_page(
         "</body>"
         "</html>"
     )
+
+
+_AUTOMATED_UA_MARKERS: tuple[str, ...] = (
+    "discordbot",
+    "slackbot",
+    "slack-imgproxy",
+    "grokbot",
+    "twitterbot",
+    "facebookexternalhit",
+    "facebot",
+    "linkedinbot",
+    "whatsapp",
+    "telegrambot",
+    "applebot",
+    "googlebot",
+    "bingbot",
+    "yandexbot",
+    "duckduckbot",
+    "baiduspider",
+    "embedly",
+    "quora link preview",
+    "outbrain",
+    "pinterest",
+    "vkshare",
+    "w3c_validator",
+    "curl/",
+    "wget/",
+    "go-http-client",
+    "python-requests",
+    "python-urllib",
+    "python-httpx",
+    "aiohttp",
+    "okhttp",
+    "java/",
+    "node-fetch",
+    "undici",
+    "axios/",
+    "libwww-perl",
+    "postmanruntime",
+    "insomnia/",
+    "uptimerobot",
+    "render/",
+    "kube-probe",
+    "healthcheck",
+    "pingdom",
+    "datadog",
+    "better stack",
+    "checkly",
+    "statuscake",
+    "newrelicpinger",
+    "cloudflare-healthchecks",
+    "headlesschrome",
+    "phantomjs",
+    "playwright",
+    "puppeteer",
+    "selenium",
+    "crawler",
+    "spider",
+    "slurp",
+    "scraper",
+)
+_AUTOMATED_UA_REGEX = re.compile(
+    r"(?:^|[^a-z0-9])(?:curl|wget|bot|preview|probe|monitor|fetcher)(?:$|[^a-z0-9])"
+)
+_PREFETCH_PURPOSES = frozenset({"prefetch", "preview", "prerender"})
+_OAUTH_ERROR_CLEAN = re.compile(r"[^a-z0-9_.-]+")
+
+
+def is_automated_verify_request(
+    user_agent: str | None,
+    *,
+    method: str = "GET",
+    purpose: str | None = None,
+) -> bool:
+    """Return True for link-previewers, bots, health-checkers, prefetches, and CLI tools."""
+    if str(method or "GET").strip().upper() == "HEAD":
+        return True
+    if purpose:
+        cleaned_purpose = str(purpose).strip().lower()
+        if any(token in cleaned_purpose for token in _PREFETCH_PURPOSES):
+            return True
+    ua = str(user_agent or "").strip().lower()
+    if not ua:
+        return True
+    if any(marker in ua for marker in _AUTOMATED_UA_MARKERS):
+        return True
+    return bool(_AUTOMATED_UA_REGEX.search(ua))
+
+
+def sanitize_oauth_error_code(raw: str | None, *, fallback: str = "oauth_error") -> str:
+    """Return a short safe slug for an OAuth error parameter (never tokens/codes/PII)."""
+    text = redact_secrets(str(raw or "")).strip().lower()
+    if not text:
+        return fallback
+    slug = _OAUTH_ERROR_CLEAN.sub("_", text).strip("_.-")[:64]
+    return slug or fallback

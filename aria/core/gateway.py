@@ -40,6 +40,8 @@ from aria.integrations.discord_verify import (
     GRANDFATHER_SLASH_COMMANDS,
     VERIFY_PANEL_SLASH_COMMANDS,
     assign_unverified_role_on_join,
+    record_verification_join_event,
+    record_verification_leave_event,
     verify_slash_commands,
 )
 from aria.engagement.contributors import process_discord_message_for_identity
@@ -322,11 +324,23 @@ class Gateway:
                     await asyncio.to_thread(record_member_join_event, config, store, member)
                 except Exception:
                     logging.exception("Could not record member join for insights")
+            unverified_result = None
             if config.discord_unverified_role_id:
                 try:
-                    await asyncio.to_thread(assign_unverified_role_on_join, config, member)
+                    unverified_result = await asyncio.to_thread(assign_unverified_role_on_join, config, member)
                 except Exception:
                     logging.exception("Could not assign Unverified role on member join")
+            if store is not None:
+                try:
+                    await asyncio.to_thread(
+                        record_verification_join_event,
+                        config,
+                        store,
+                        member,
+                        unverified_result=unverified_result,
+                    )
+                except Exception:
+                    logging.exception("Could not record member join for verification funnel")
 
         @client.event
         async def on_raw_member_remove(payload):
@@ -355,6 +369,16 @@ class Gateway:
                 )
             except Exception:
                 logging.exception("Could not record member leave for insights")
+            try:
+                await asyncio.to_thread(
+                    record_verification_leave_event,
+                    config,
+                    store,
+                    guild_id=str(guild_id),
+                    user=getattr(payload, "user", None),
+                )
+            except Exception:
+                logging.exception("Could not record member leave for verification funnel")
 
         @client.event
         async def on_guild_channel_create(channel):

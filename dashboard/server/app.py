@@ -63,10 +63,14 @@ from dashboard.server.todo import (
 )
 from dashboard.server.verified_members import (
     MAX_VERIFIED_LIMIT,
+    load_verification_metrics_from_store,
+    load_verification_metrics_from_worker,
     load_verified_members_from_store,
     load_verified_members_from_worker,
+    parse_verification_metrics_query,
     parse_verified_members_query,
     render_verified_members_csv,
+    unavailable_verification_metrics,
     unavailable_verified_members,
 )
 from dashboard.server.worker_client import (
@@ -445,6 +449,50 @@ def create_app(
             offset=params["offset"],
         )
 
+    def _load_verification_metrics(days: int | None) -> dict[str, Any]:
+        from aria.core.config import is_discord_id
+
+        env_map = _current_env()
+        candidate_gid = (env_map.get("DISCORD_GUILD_ID") or "").strip()
+        raw_gid = candidate_gid if is_discord_id(candidate_gid) else ""
+        worker, worker_config_error = _resolve_worker_client()
+        if worker_config_error is not None:
+            return unavailable_verification_metrics(
+                worker_config_error,
+                days=days,
+                guild_id=raw_gid,
+            )
+        if worker is not None:
+            try:
+                return load_verification_metrics_from_worker(
+                    worker,
+                    days=days,
+                    fallback_guild_id=raw_gid,
+                )
+            except WorkerRestartingError:
+                raise
+            except WorkerApiError as err:
+                log.warning("Dashboard Verification Metrics worker API request failed: %s", err)
+                return unavailable_verification_metrics(
+                    f"Worker API unavailable: {err}",
+                    days=days,
+                    guild_id=raw_gid,
+                )
+        store = _open_store()
+        if store is None:
+            return unavailable_verification_metrics(
+                "No contributor database found. Set WORKER_API_URL + INTERNAL_API_TOKEN or DASHBOARD_DB_PATH.",
+                days=days,
+                guild_id=raw_gid,
+            )
+        return load_verification_metrics_from_store(
+            store,
+            days=days,
+            guild_id=raw_gid,
+            default_members_intent=members_intent_from_env(env_map),
+            now=_todo_now(),
+        )
+
     def _require_password_configured(request: Request) -> JSONResponse | HTMLResponse | None:
         if is_password_configured(_current_env()):
             return None
@@ -734,6 +782,33 @@ def create_app(
             ),
             is_api=True,
         )
+
+    @app.get("/api/verification-metrics")
+    async def get_verification_metrics(
+        request: Request,
+        days: str | None = Query(default=None),
+    ) -> Any:
+        unauthorized = _require_auth(request)
+        if unauthorized is not None:
+            return unauthorized
+        try:
+            params = parse_verification_metrics_query(days=days)
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        try:
+            payload = await asyncio.to_thread(_load_verification_metrics, params["days"])
+        except WorkerRestartingError as err:
+            log.info("Dashboard Verification Metrics worker API restarting (%s)", err.reason_code)
+            return _worker_restarting_response(err)
+        except ValueError as err:
+            return _add_security_headers(
+                JSONResponse({"detail": str(err)}, status_code=400),
+                is_api=True,
+            )
+        return _add_security_headers(JSONResponse(payload), is_api=True)
 
     @app.get("/api/contributors")
     async def get_contributors(

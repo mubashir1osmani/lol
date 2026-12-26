@@ -553,6 +553,64 @@ type VerifiedMembersRemote
     | VerifiedMembersFailed String
 
 
+type VerificationMetricsWindow
+    = VerifyWindow7d
+    | VerifyWindow30d
+    | VerifyWindowAll
+
+
+type alias VerificationFunnelSummary =
+    { joined : Int
+    , verifyStarted : Int
+    , verifyDenied : Int
+    , verifyError : Int
+    , verified : Int
+    , leftBeforeVerifying : Int
+    , stillUnverified : Int
+    }
+
+
+type alias VerificationFunnelDerived =
+    { joinToVerifyRate : Maybe Float
+    , clickToVerifyRate : Maybe Float
+    , bounceRate : Maybe Float
+    , medianTimeToVerifySeconds : Maybe Float
+    }
+
+
+type alias VerificationFunnelDay =
+    { date : String
+    , joined : Int
+    , verifyStarted : Int
+    , verified : Int
+    , leftBeforeVerifying : Int
+    , verifyDenied : Int
+    , verifyError : Int
+    }
+
+
+type alias VerificationMetricsPayload =
+    { available : Bool
+    , detail : String
+    , guildId : String
+    , window : String
+    , startDate : String
+    , endDate : String
+    , membersIntent : Bool
+    , summary : VerificationFunnelSummary
+    , derived : VerificationFunnelDerived
+    , byDay : List VerificationFunnelDay
+    }
+
+
+type VerificationMetricsRemote
+    = VerificationMetricsIdle
+    | VerificationMetricsLoading
+    | VerificationMetricsRestarting RestartingState
+    | VerificationMetricsLoaded VerificationMetricsPayload
+    | VerificationMetricsFailed String
+
+
 type DashboardTab
     = Reviews
     | Todo
@@ -616,6 +674,9 @@ type alias Model =
     , verifiedMembersRefreshing : Bool
     , verifiedMembersRequestSeq : Int
     , verifiedMembersSearchSeq : Int
+    , verificationMetrics : VerificationMetricsRemote
+    , verificationMetricsWindow : VerificationMetricsWindow
+    , verificationMetricsRequestSeq : Int
     }
 
 
@@ -689,6 +750,8 @@ type Msg
     | GotVerifiedMembers Int (Result ApiError VerifiedMembersPayload)
     | VerifiedMembersFilterChanged String
     | VerifiedMembersSearchDebounced Int
+    | GotVerificationMetrics Int (Result ApiError VerificationMetricsPayload)
+    | SelectVerificationMetricsWindow VerificationMetricsWindow
     | RestartingTick
 
 
@@ -828,8 +891,11 @@ subscriptions model =
                                 False
 
                     VerifiedMembers ->
-                        case model.verifiedMembers of
-                            VerifiedMembersRestarting _ ->
+                        case ( model.verifiedMembers, model.verificationMetrics ) of
+                            ( VerifiedMembersRestarting _, _ ) ->
+                                True
+
+                            ( _, VerificationMetricsRestarting _ ) ->
                                 True
 
                             _ ->
@@ -917,6 +983,9 @@ init flags =
             , verifiedMembersRefreshing = False
             , verifiedMembersRequestSeq = 0
             , verifiedMembersSearchSeq = 0
+            , verificationMetrics = VerificationMetricsIdle
+            , verificationMetricsWindow = VerifyWindow30d
+            , verificationMetricsRequestSeq = 0
             }
     in
     ( initialModel, fetchDashboard mtdStart today )
@@ -1054,6 +1123,8 @@ update msg model =
                 , verifiedMembersFilter = ""
                 , verifiedMembersRefreshing = False
                 , verifiedMembersRequestSeq = model.verifiedMembersRequestSeq + 1
+                , verificationMetrics = VerificationMetricsIdle
+                , verificationMetricsRequestSeq = model.verificationMetricsRequestSeq + 1
                 , passwordInput = ""
                 , loginError = Nothing
               }
@@ -1168,28 +1239,35 @@ update msg model =
                             requestContributors False model
 
                 VerifiedMembers ->
-                    case model.verifiedMembers of
-                        VerifiedMembersRestarting state ->
-                            if state.requestInFlight then
-                                ( model, Cmd.none )
+                    let
+                        ( m1, membersCmd ) =
+                            case model.verifiedMembers of
+                                VerifiedMembersRestarting state ->
+                                    if state.requestInFlight then
+                                        ( model, Cmd.none )
 
-                            else
-                                let
-                                    nextSeq =
-                                        model.verifiedMembersRequestSeq + 1
+                                    else
+                                        let
+                                            nextSeq =
+                                                model.verifiedMembersRequestSeq + 1
 
-                                    nextModel =
-                                        { model
-                                            | verifiedMembers = VerifiedMembersRestarting { state | requestInFlight = True, countdownSeconds = 0 }
-                                            , verifiedMembersRequestSeq = nextSeq
-                                        }
-                                in
-                                ( nextModel
-                                , fetchVerifiedMembers nextModel.verifiedMembersFilter nextSeq
-                                )
+                                            nextModel =
+                                                { model
+                                                    | verifiedMembers = VerifiedMembersRestarting { state | requestInFlight = True, countdownSeconds = 0 }
+                                                    , verifiedMembersRequestSeq = nextSeq
+                                                }
+                                        in
+                                        ( nextModel
+                                        , fetchVerifiedMembers nextModel.verifiedMembersFilter nextSeq
+                                        )
 
-                        _ ->
-                            requestVerifiedMembers False model
+                                _ ->
+                                    requestVerifiedMembers False model
+
+                        ( m2, metricsCmd ) =
+                            requestVerificationMetrics False m1
+                    in
+                    ( m2, Cmd.batch [ membersCmd, metricsCmd ] )
 
         HoverDay idx ->
             ( { model | hoveredDayIndex = Just idx }, Cmd.none )
@@ -1287,35 +1365,71 @@ update msg model =
                             ( { model | tab = Contributors }, Cmd.none )
 
                 VerifiedMembers ->
-                    case model.verifiedMembers of
-                        VerifiedMembersIdle ->
-                            requestVerifiedMembers True { model | tab = VerifiedMembers }
+                    let
+                        withTab =
+                            { model | tab = VerifiedMembers }
 
-                        VerifiedMembersFailed _ ->
-                            requestVerifiedMembers True { model | tab = VerifiedMembers }
+                        ( m1, membersCmd ) =
+                            case withTab.verifiedMembers of
+                                VerifiedMembersIdle ->
+                                    requestVerifiedMembers True withTab
 
-                        VerifiedMembersRestarting state ->
-                            if state.requestInFlight then
-                                ( { model | tab = VerifiedMembers }, Cmd.none )
+                                VerifiedMembersFailed _ ->
+                                    requestVerifiedMembers True withTab
 
-                            else
-                                let
-                                    nextSeq =
-                                        model.verifiedMembersRequestSeq + 1
+                                VerifiedMembersRestarting state ->
+                                    if state.requestInFlight then
+                                        ( withTab, Cmd.none )
 
-                                    nextModel =
-                                        { model
-                                            | tab = VerifiedMembers
-                                            , verifiedMembers = VerifiedMembersRestarting { state | requestInFlight = True, countdownSeconds = 0 }
-                                            , verifiedMembersRequestSeq = nextSeq
-                                        }
-                                in
-                                ( nextModel
-                                , fetchVerifiedMembers nextModel.verifiedMembersFilter nextSeq
-                                )
+                                    else
+                                        let
+                                            nextSeq =
+                                                withTab.verifiedMembersRequestSeq + 1
 
-                        _ ->
-                            ( { model | tab = VerifiedMembers }, Cmd.none )
+                                            nextModel =
+                                                { withTab
+                                                    | verifiedMembers = VerifiedMembersRestarting { state | requestInFlight = True, countdownSeconds = 0 }
+                                                    , verifiedMembersRequestSeq = nextSeq
+                                                }
+                                        in
+                                        ( nextModel
+                                        , fetchVerifiedMembers nextModel.verifiedMembersFilter nextSeq
+                                        )
+
+                                _ ->
+                                    ( withTab, Cmd.none )
+
+                        ( m2, metricsCmd ) =
+                            case m1.verificationMetrics of
+                                VerificationMetricsIdle ->
+                                    requestVerificationMetrics True m1
+
+                                VerificationMetricsFailed _ ->
+                                    requestVerificationMetrics True m1
+
+                                VerificationMetricsRestarting state ->
+                                    if state.requestInFlight then
+                                        ( m1, Cmd.none )
+
+                                    else
+                                        let
+                                            nextMetricsSeq =
+                                                m1.verificationMetricsRequestSeq + 1
+
+                                            nextMetricsModel =
+                                                { m1
+                                                    | verificationMetrics = VerificationMetricsRestarting { state | requestInFlight = True, countdownSeconds = 0 }
+                                                    , verificationMetricsRequestSeq = nextMetricsSeq
+                                                }
+                                        in
+                                        ( nextMetricsModel
+                                        , fetchVerificationMetrics nextMetricsModel.verificationMetricsWindow nextMetricsSeq
+                                        )
+
+                                _ ->
+                                    ( m1, Cmd.none )
+                    in
+                    ( m2, Cmd.batch [ membersCmd, metricsCmd ] )
 
         GotTodo (Ok payload) ->
             let
@@ -2068,9 +2182,17 @@ update msg model =
 
                         _ ->
                             ( model.verifiedMembers, Cmd.none )
+
+                ( nextVerificationMetrics, verificationMetricsCmd ) =
+                    case ( model.tab, model.verificationMetrics ) of
+                        ( VerifiedMembers, VerificationMetricsRestarting state ) ->
+                            stepRestarting state (fetchVerificationMetrics model.verificationMetricsWindow model.verificationMetricsRequestSeq) VerificationMetricsRestarting VerificationMetricsFailed
+
+                        _ ->
+                            ( model.verificationMetrics, Cmd.none )
             in
-            ( { model | todo = nextTodo, insights = nextInsights, contributors = nextContributors, verifiedMembers = nextVerified }
-            , Cmd.batch [ todoCmd, insightsCmd, contributorsCmd, verifiedCmd ]
+            ( { model | todo = nextTodo, insights = nextInsights, contributors = nextContributors, verifiedMembers = nextVerified, verificationMetrics = nextVerificationMetrics }
+            , Cmd.batch [ todoCmd, insightsCmd, contributorsCmd, verifiedCmd, verificationMetricsCmd ]
             )
 
         GotVerifiedMembers reqSeq (Ok payload) ->
@@ -2163,6 +2285,105 @@ update msg model =
 
             else
                 requestVerifiedMembers False model
+
+        GotVerificationMetrics reqSeq (Ok payload) ->
+            if reqSeq /= model.verificationMetricsRequestSeq then
+                ( model, Cmd.none )
+
+            else
+                ( { model
+                    | authState = Authenticated
+                    , verificationMetrics = VerificationMetricsLoaded payload
+                  }
+                , Cmd.none
+                )
+
+        GotVerificationMetrics reqSeq (Err Unauthorized) ->
+            if reqSeq /= model.verificationMetricsRequestSeq then
+                ( model, Cmd.none )
+
+            else
+                ( { model
+                    | authState = Unauthenticated
+                    , verificationMetrics = VerificationMetricsIdle
+                  }
+                , Cmd.none
+                )
+
+        GotVerificationMetrics reqSeq (Err (WorkerRestarting retryAfter)) ->
+            if reqSeq /= model.verificationMetricsRequestSeq then
+                ( model, Cmd.none )
+
+            else
+                let
+                    existing =
+                        case model.verificationMetrics of
+                            VerificationMetricsRestarting state ->
+                                Just state
+
+                            _ ->
+                                Nothing
+                in
+                ( { model
+                    | authState = Authenticated
+                    , verificationMetrics = nextRestartingAfterResponse existing retryAfter VerificationMetricsRestarting VerificationMetricsFailed
+                  }
+                , Cmd.none
+                )
+
+        GotVerificationMetrics reqSeq (Err (ServerMessage _ detail)) ->
+            if reqSeq /= model.verificationMetricsRequestSeq then
+                ( model, Cmd.none )
+
+            else
+                ( { model
+                    | authState = Authenticated
+                    , verificationMetrics = VerificationMetricsFailed detail
+                  }
+                , Cmd.none
+                )
+
+        GotVerificationMetrics reqSeq (Err (NetworkProblem detail)) ->
+            if reqSeq /= model.verificationMetricsRequestSeq then
+                ( model, Cmd.none )
+
+            else
+                ( { model
+                    | authState = Authenticated
+                    , verificationMetrics = VerificationMetricsFailed detail
+                  }
+                , Cmd.none
+                )
+
+        SelectVerificationMetricsWindow win ->
+            requestVerificationMetrics True { model | verificationMetricsWindow = win }
+
+
+requestVerificationMetrics : Bool -> Model -> ( Model, Cmd Msg )
+requestVerificationMetrics showFullLoader model =
+    let
+        nextSeq =
+            model.verificationMetricsRequestSeq + 1
+
+        nextRemote =
+            if showFullLoader then
+                VerificationMetricsLoading
+
+            else
+                case model.verificationMetrics of
+                    VerificationMetricsLoaded _ ->
+                        model.verificationMetrics
+
+                    _ ->
+                        VerificationMetricsLoading
+
+        nextModel =
+            { model
+                | verificationMetrics = nextRemote
+                , verificationMetricsRequestSeq = nextSeq
+            }
+    in
+    ( nextModel, fetchVerificationMetrics nextModel.verificationMetricsWindow nextSeq )
 
 
 requestVerifiedMembers : Bool -> Model -> ( Model, Cmd Msg )
@@ -2342,6 +2563,32 @@ fetchVerifiedMembers filterQuery reqSeq =
         , url = url
         , body = Http.emptyBody
         , expect = expectApiJson (GotVerifiedMembers reqSeq) verifiedMembersDecoder
+        , timeout = Just 25000
+        , tracker = Nothing
+        }
+
+
+verificationMetricsWindowParam : VerificationMetricsWindow -> String
+verificationMetricsWindowParam win =
+    case win of
+        VerifyWindow7d ->
+            "7"
+
+        VerifyWindow30d ->
+            "30"
+
+        VerifyWindowAll ->
+            "all"
+
+
+fetchVerificationMetrics : VerificationMetricsWindow -> Int -> Cmd Msg
+fetchVerificationMetrics win reqSeq =
+    Http.request
+        { method = "GET"
+        , headers = [ Http.header "X-Requested-With" "ElmDashboard" ]
+        , url = "/api/verification-metrics?days=" ++ verificationMetricsWindowParam win
+        , body = Http.emptyBody
+        , expect = expectApiJson (GotVerificationMetrics reqSeq) verificationMetricsDecoder
         , timeout = Just 25000
         , tracker = Nothing
         }
@@ -2899,6 +3146,54 @@ verifiedMemberRowDecoder =
         |> andMap (optionalString "role_assigned_at")
         |> andMap (optionalString "verified_at")
         |> andMap (optionalString "updated_at")
+
+
+verificationMetricsDecoder : Decoder VerificationMetricsPayload
+verificationMetricsDecoder =
+    Decode.succeed VerificationMetricsPayload
+        |> andMap (Decode.oneOf [ Decode.field "available" Decode.bool, Decode.succeed True ])
+        |> andMap (optionalString "detail")
+        |> andMap (optionalString "guild_id")
+        |> andMap (optionalString "window")
+        |> andMap (optionalString "start_date")
+        |> andMap (optionalString "end_date")
+        |> andMap (Decode.oneOf [ Decode.field "members_intent" Decode.bool, Decode.succeed False ])
+        |> andMap (Decode.field "summary" verificationFunnelSummaryDecoder)
+        |> andMap (Decode.field "derived" verificationFunnelDerivedDecoder)
+        |> andMap (Decode.field "by_day" (Decode.list verificationFunnelDayDecoder))
+
+
+verificationFunnelSummaryDecoder : Decoder VerificationFunnelSummary
+verificationFunnelSummaryDecoder =
+    Decode.succeed VerificationFunnelSummary
+        |> andMap (Decode.oneOf [ Decode.field "joined" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "verify_started" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "verify_denied" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "verify_error" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "verified" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "left_before_verifying" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "still_unverified" Decode.int, Decode.succeed 0 ])
+
+
+verificationFunnelDerivedDecoder : Decoder VerificationFunnelDerived
+verificationFunnelDerivedDecoder =
+    Decode.map4 VerificationFunnelDerived
+        (Decode.oneOf [ Decode.field "join_to_verify_rate" (Decode.nullable Decode.float), Decode.succeed Nothing ])
+        (Decode.oneOf [ Decode.field "click_to_verify_rate" (Decode.nullable Decode.float), Decode.succeed Nothing ])
+        (Decode.oneOf [ Decode.field "bounce_rate" (Decode.nullable Decode.float), Decode.succeed Nothing ])
+        (Decode.oneOf [ Decode.field "median_time_to_verify_seconds" (Decode.nullable Decode.float), Decode.succeed Nothing ])
+
+
+verificationFunnelDayDecoder : Decoder VerificationFunnelDay
+verificationFunnelDayDecoder =
+    Decode.succeed VerificationFunnelDay
+        |> andMap (optionalString "date")
+        |> andMap (Decode.oneOf [ Decode.field "joined" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "verify_started" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "verified" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "left_before_verifying" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "verify_denied" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "verify_error" Decode.int, Decode.succeed 0 ])
 
 
 contributorsDecoder : Decoder ContributorsPayload
@@ -8165,6 +8460,7 @@ viewLoadedVerifiedMembers model payload =
 
           else
             text ""
+        , viewVerificationFunnelSection model
         , section [ class "card" ]
             [ div [ class "contributors-toolbar" ]
                 [ div [ class "contributors-filters" ]
@@ -8284,6 +8580,305 @@ viewVerifiedMemberRow row =
                 span [ class "pill pill-neutral" ] [ text "Pending" ]
             ]
         ]
+
+
+viewVerificationFunnelSection : Model -> Html Msg
+viewVerificationFunnelSection model =
+    let
+        rangeMeta =
+            case model.verificationMetrics of
+                VerificationMetricsLoaded payload ->
+                    if not (String.isEmpty payload.startDate) && not (String.isEmpty payload.endDate) then
+                        payload.startDate ++ " to " ++ payload.endDate ++ " UTC"
+
+                    else
+                        verificationMetricsWindowLabel model.verificationMetricsWindow
+
+                _ ->
+                    verificationMetricsWindowLabel model.verificationMetricsWindow
+    in
+    section [ class "card verify-funnel-card" ]
+        [ div [ class "card-header" ]
+            [ div []
+                [ h3 [ class "card-title" ] [ text "Verification Funnel & Drop-Off" ]
+                , div [ class "contributor-sub mono verify-funnel-meta" ] [ text rangeMeta ]
+                ]
+            , div [ class "preset-group" ]
+                [ verificationWindowButton model.verificationMetricsWindow VerifyWindow7d "7d"
+                , verificationWindowButton model.verificationMetricsWindow VerifyWindow30d "30d"
+                , verificationWindowButton model.verificationMetricsWindow VerifyWindowAll "All time"
+                ]
+            ]
+        , viewVerificationFunnelBody model.verificationMetrics
+        ]
+
+
+verificationMetricsWindowLabel : VerificationMetricsWindow -> String
+verificationMetricsWindowLabel win =
+    case win of
+        VerifyWindow7d ->
+            "Last 7 days UTC"
+
+        VerifyWindow30d ->
+            "Last 30 days UTC"
+
+        VerifyWindowAll ->
+            "All time UTC"
+
+
+verificationWindowButton : VerificationMetricsWindow -> VerificationMetricsWindow -> String -> Html Msg
+verificationWindowButton active win labelText =
+    button
+        [ type_ "button"
+        , class
+            (if active == win then
+                "preset-btn active"
+
+             else
+                "preset-btn"
+            )
+        , onClick (SelectVerificationMetricsWindow win)
+        ]
+        [ text labelText ]
+
+
+viewVerificationFunnelBody : VerificationMetricsRemote -> Html Msg
+viewVerificationFunnelBody remote =
+    case remote of
+        VerificationMetricsIdle ->
+            div [ class "loading-state" ] [ text "Loading verification funnel metrics..." ]
+
+        VerificationMetricsLoading ->
+            div [ class "loading-state" ] [ text "Loading verification funnel metrics..." ]
+
+        VerificationMetricsRestarting state ->
+            div [ class "loading-state" ]
+                [ text ("Worker restarting — retrying funnel metrics in " ++ String.fromInt state.countdownSeconds ++ "s...") ]
+
+        VerificationMetricsFailed errMsg ->
+            div [ class "banner banner-error" ]
+                [ span [] [ text ("Could not load verification funnel metrics: " ++ errMsg) ]
+                , button [ class "btn btn-ghost", type_ "button", onClick RefreshNow ] [ text "Retry" ]
+                ]
+
+        VerificationMetricsLoaded payload ->
+            if not payload.available then
+                div [ class "banner banner-error" ]
+                    [ text
+                        (if String.isEmpty payload.detail then
+                            "Verification funnel metrics are unavailable."
+
+                         else
+                            payload.detail
+                        )
+                    ]
+
+            else
+                let
+                    s =
+                        payload.summary
+
+                    d =
+                        payload.derived
+
+                    joinRateSub =
+                        case d.joinToVerifyRate of
+                            Just rate ->
+                                formatPercent (rate * 100.0) ++ " of joiners verified"
+
+                            Nothing ->
+                                "No tracked joins in window"
+
+                    clickRateSub =
+                        case d.clickToVerifyRate of
+                            Just rate ->
+                                formatPercent (rate * 100.0) ++ " verified after click"
+
+                            Nothing ->
+                                "No verify clicks in window"
+
+                    bounceRateSub =
+                        case d.bounceRate of
+                            Just rate ->
+                                formatPercent (rate * 100.0) ++ " bounce rate"
+
+                            Nothing ->
+                                "No tracked joins in window"
+
+                    errorLabel =
+                        if s.verifyError == 1 then
+                            "1 OAuth error"
+
+                        else
+                            formatInt s.verifyError ++ " OAuth errors"
+                in
+                div []
+                    [ if not payload.membersIntent then
+                        div [ class "banner banner-warn verify-funnel-notice" ]
+                            [ text "Server Members Intent is not enabled on the bot worker yet — joins, leaves before verifying, and bounce rate require DISCORD_MEMBERS_INTENT=true." ]
+
+                      else
+                        text ""
+                    , div [ class "hero-cards verify-funnel-cards" ]
+                        [ verifyFunnelKpi "Joined" (formatInt s.joined) (formatInt s.stillUnverified ++ " still unverified") ""
+                        , verifyFunnelKpi "Clicked Verify" (formatInt s.verifyStarted) clickRateSub ""
+                        , verifyFunnelKpi "Verified" (formatInt s.verified) joinRateSub "verify-kpi-positive"
+                        , verifyFunnelKpi
+                            "Left Before Verifying"
+                            (formatInt s.leftBeforeVerifying)
+                            bounceRateSub
+                            (if s.leftBeforeVerifying > 0 then
+                                "verify-kpi-dropoff"
+
+                             else
+                                ""
+                            )
+                        , verifyFunnelKpi "OAuth Declined" (formatInt s.verifyDenied) errorLabel ""
+                        , verifyFunnelKpi "Median Time to Verify" (formatMedianDuration d.medianTimeToVerifySeconds) "Server join to verified" "verify-kpi-duration"
+                        ]
+                    , viewVerificationFunnelTable payload.byDay
+                    ]
+
+
+verifyFunnelKpi : String -> String -> String -> String -> Html Msg
+verifyFunnelKpi labelText valueText subText extraClass =
+    div [ class "kpi-card kpi-card-compact verify-funnel-kpi" ]
+        [ div [ class "kpi-label" ] [ text labelText ]
+        , div
+            [ class
+                (if String.isEmpty extraClass then
+                    "kpi-value verify-funnel-value"
+
+                 else
+                    "kpi-value verify-funnel-value " ++ extraClass
+                )
+            ]
+            [ text valueText ]
+        , p [ class "kpi-sub" ] [ text subText ]
+        ]
+
+
+viewVerificationFunnelTable : List VerificationFunnelDay -> Html Msg
+viewVerificationFunnelTable rows =
+    if List.isEmpty rows then
+        div [ class "empty-state" ] [ text "No verification funnel activity recorded in this window yet." ]
+
+    else
+        div [ class "table-wrap verify-funnel-table-wrap" ]
+            [ table [ class "data-table" ]
+                [ thead []
+                    [ tr []
+                        [ th [] [ text "Date (UTC)" ]
+                        , th [] [ text "Joined" ]
+                        , th [] [ text "Clicked Verify" ]
+                        , th [] [ text "Verified" ]
+                        , th [] [ text "Left Unverified" ]
+                        , th [] [ text "Declined" ]
+                        , th [] [ text "Verify Rate" ]
+                        , th [] [ text "Bounce Rate" ]
+                        ]
+                    ]
+                , tbody [] (List.map viewVerificationFunnelDayRow rows)
+                ]
+            ]
+
+
+viewVerificationFunnelDayRow : VerificationFunnelDay -> Html Msg
+viewVerificationFunnelDayRow day =
+    tr []
+        [ td [ class "mono" ] [ text day.date ]
+        , td [ class "mono" ] [ text (formatInt day.joined) ]
+        , td [ class "mono" ] [ text (formatInt day.verifyStarted) ]
+        , td
+            [ class
+                (if day.verified > 0 then
+                    "mono insights-join-text"
+
+                 else
+                    "mono"
+                )
+            ]
+            [ text (formatInt day.verified) ]
+        , td
+            [ class
+                (if day.leftBeforeVerifying > 0 then
+                    "mono insights-leave-text"
+
+                 else
+                    "mono"
+                )
+            ]
+            [ text (formatInt day.leftBeforeVerifying) ]
+        , td [ class "mono" ] [ text (formatInt day.verifyDenied) ]
+        , td [ class "mono" ] [ text (formatDayRatio day.verified day.joined) ]
+        , td [ class "mono" ] [ text (formatDayRatio day.leftBeforeVerifying day.joined) ]
+        ]
+
+
+formatDayRatio : Int -> Int -> String
+formatDayRatio numerator denominator =
+    if denominator <= 0 then
+        "—"
+
+    else
+        formatPercent ((toFloat numerator / toFloat denominator) * 100.0)
+
+
+formatMedianDuration : Maybe Float -> String
+formatMedianDuration maybeSeconds =
+    case maybeSeconds of
+        Nothing ->
+            "—"
+
+        Just rawSecs ->
+            let
+                totalSecs =
+                    max 0 (round rawSecs)
+            in
+            if totalSecs < 60 then
+                String.fromInt totalSecs ++ "s"
+
+            else if totalSecs < 3600 then
+                let
+                    mins =
+                        totalSecs // 60
+
+                    remSecs =
+                        modBy 60 totalSecs
+                in
+                if remSecs == 0 then
+                    String.fromInt mins ++ "m"
+
+                else
+                    String.fromInt mins ++ "m " ++ String.fromInt remSecs ++ "s"
+
+            else if totalSecs < 86400 then
+                let
+                    hours =
+                        totalSecs // 3600
+
+                    remMins =
+                        modBy 3600 totalSecs // 60
+                in
+                if remMins == 0 then
+                    String.fromInt hours ++ "h"
+
+                else
+                    String.fromInt hours ++ "h " ++ String.fromInt remMins ++ "m"
+
+            else
+                let
+                    days =
+                        totalSecs // 86400
+
+                    remHours =
+                        modBy 86400 totalSecs // 3600
+                in
+                if remHours == 0 then
+                    String.fromInt days ++ "d"
+
+                else
+                    String.fromInt days ++ "d " ++ String.fromInt remHours ++ "h"
 
 
 monthStart : String -> String
