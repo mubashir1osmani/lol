@@ -11,9 +11,11 @@ import asyncio
 import inspect
 import logging
 import re
+import statistics
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from urllib.error import HTTPError
 
@@ -25,6 +27,9 @@ from aria.core.api import (
     remove_member_role,
 )
 from aria.core.config import Config, is_discord_id
+from aria.core.insights import target_guild_id
+from aria.core.schedule import parse_time
+from aria.core.store import Store
 from aria.pr_review.reviews import redact_secrets
 
 _PERM_ADMINISTRATOR = 1 << 3
@@ -708,3 +713,333 @@ def format_grandfather_summary(result: dict[str, Any]) -> str:
     if failed:
         lines.append(f"- Failed (check bot role position / Manage Roles permission): {failed}")
     return "\n".join(lines)
+
+
+DEFAULT_VERIFICATION_METRICS_DAYS = 30
+MIN_VERIFICATION_METRICS_DAYS = 1
+MAX_VERIFICATION_METRICS_DAYS = 365
+_POSITIVE_INT_RE = re.compile(r"^[1-9][0-9]*$")
+
+
+def parse_verification_metrics_days(
+    raw: str | int | None,
+    *,
+    default: int | None = DEFAULT_VERIFICATION_METRICS_DAYS,
+) -> int | None:
+    """Parse ``days`` filter for verification funnel metrics (``1..365`` or ``'all'``)."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"days must be 'all' or an integer between {MIN_VERIFICATION_METRICS_DAYS} and {MAX_VERIFICATION_METRICS_DAYS}"
+        )
+    if isinstance(raw, int):
+        value = raw
+    else:
+        text = str(raw).strip().lower()
+        if not text:
+            return default
+        if text == "all":
+            return None
+        if not _POSITIVE_INT_RE.fullmatch(text):
+            raise ValueError(
+                f"days must be 'all' or an integer between {MIN_VERIFICATION_METRICS_DAYS} and {MAX_VERIFICATION_METRICS_DAYS}"
+            )
+        value = int(text)
+    if not MIN_VERIFICATION_METRICS_DAYS <= value <= MAX_VERIFICATION_METRICS_DAYS:
+        raise ValueError(
+            f"days must be 'all' or an integer between {MIN_VERIFICATION_METRICS_DAYS} and {MAX_VERIFICATION_METRICS_DAYS}"
+        )
+    return value
+
+
+def _utc_moment(now: datetime | None = None) -> datetime:
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _safe_parse_utc(raw: str | None) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return parse_time(text)
+    except ValueError:
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+
+def record_verification_join_event(
+    config: Config,
+    store: Store | None,
+    member: Any,
+    *,
+    unverified_result: Mapping[str, Any] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Record a human guild member join for verification funnel tracking."""
+    if store is None or member is None:
+        return {"recorded": False, "reason": "no_store_or_member"}
+    is_bot = bool(member.get("bot")) if isinstance(member, dict) else bool(getattr(member, "bot", False))
+    if is_bot:
+        return {"recorded": False, "reason": "bot"}
+
+    guild = member.get("guild") if isinstance(member, dict) else getattr(member, "guild", None)
+    member_guild_id = str(
+        (guild.get("id") if isinstance(guild, dict) else getattr(guild, "id", None)) or ""
+    ).strip()
+    expected_guild_id = target_guild_id(config)
+    if not member_guild_id or member_guild_id != expected_guild_id:
+        return {"recorded": False, "reason": "wrong_guild"}
+
+    user_id = str(
+        (member.get("id") if isinstance(member, dict) else getattr(member, "id", None)) or ""
+    ).strip()
+    if not is_discord_id(user_id):
+        return {"recorded": False, "reason": "invalid_user"}
+
+    role_ids = _extract_member_role_ids(member)
+    verified_role_id = (config.discord_verified_role_id or "").strip()
+    unverified_role_id = (config.discord_unverified_role_id or "").strip()
+
+    res_status = str((unverified_result or {}).get("status") or "")
+    res_reason = str((unverified_result or {}).get("reason") or "")
+    already_verified = bool(
+        (verified_role_id and verified_role_id in role_ids) or res_reason == "already_verified"
+    )
+    unverified_assigned = bool(
+        res_status == "assigned"
+        or res_reason == "already_unverified"
+        or (unverified_role_id and unverified_role_id in role_ids)
+    )
+    return store.record_verification_member_join(
+        expected_guild_id,
+        user_id,
+        unverified_assigned=unverified_assigned,
+        already_verified=already_verified,
+        joined_at=_utc_moment(now),
+    )
+
+
+def record_verification_leave_event(
+    config: Config,
+    store: Store | None,
+    *,
+    guild_id: str | int | None,
+    user: Any | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Record a tracked unverified joiner leaving the guild before verifying."""
+    if store is None or guild_id is None or user is None:
+        return {"recorded": False, "reason": "missing_context"}
+    is_bot = bool(user.get("bot")) if isinstance(user, dict) else bool(getattr(user, "bot", False))
+    if is_bot:
+        return {"recorded": False, "reason": "bot"}
+    expected_guild_id = target_guild_id(config)
+    if str(guild_id).strip() != expected_guild_id:
+        return {"recorded": False, "reason": "wrong_guild"}
+    user_id = str(
+        (user.get("id") if isinstance(user, dict) else getattr(user, "id", None)) or ""
+    ).strip()
+    if not is_discord_id(user_id):
+        return {"recorded": False, "reason": "invalid_user"}
+    return store.record_verification_member_leave(
+        expected_guild_id,
+        user_id,
+        left_at=_utc_moment(now),
+    )
+
+
+def _empty_day_bucket(day_str: str) -> dict[str, Any]:
+    return {
+        "date": day_str,
+        "joined": 0,
+        "verify_started": 0,
+        "verified": 0,
+        "left_before_verifying": 0,
+        "verify_denied": 0,
+        "verify_error": 0,
+    }
+
+
+def _safe_rate(numerator: int, denominator: int) -> float | None:
+    if denominator <= 0:
+        return None
+    return round(float(numerator) / float(denominator), 4)
+
+
+def _members_intent_status(store: Store, *, default: bool) -> bool:
+    raw = store.get_insights_meta("members_intent")
+    if raw is None:
+        return bool(default)
+    lowered = raw.strip().lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    return bool(default)
+
+
+def build_verification_metrics_snapshot(
+    store: Store,
+    *,
+    guild_id: str | None = None,
+    days: int | str | None = DEFAULT_VERIFICATION_METRICS_DAYS,
+    now: datetime | None = None,
+    default_members_intent: bool = False,
+) -> dict[str, Any]:
+    """Compute Discord verification funnel counts, rates, median time-to-verify, and daily series."""
+    parsed_days = (
+        None
+        if days is None
+        else parse_verification_metrics_days(days, default=DEFAULT_VERIFICATION_METRICS_DAYS)
+    )
+    gid = str(guild_id or "").strip()
+    if gid and not is_discord_id(gid):
+        raise ValueError("Invalid Discord guild ID")
+
+    moment = _utc_moment(now)
+    end_day = moment.date()
+    start_day: date | None = None
+    sql_start: str | None = None
+    sql_end: str | None = None
+    still_start: str | None = None
+    still_end: str | None = None
+    by_day_map: dict[str, dict[str, Any]] = {}
+
+    if parsed_days is not None:
+        start_day = end_day - timedelta(days=parsed_days - 1)
+        # Pad SQL scan by 1 day on each side so non-UTC offsets still bucket into exact UTC dates.
+        sql_start = f"{(start_day - timedelta(days=1)).isoformat()}T00:00:00+00:00"
+        sql_end = f"{(end_day + timedelta(days=2)).isoformat()}T00:00:00+00:00"
+        still_start = f"{start_day.isoformat()}T00:00:00+00:00"
+        still_end = f"{(end_day + timedelta(days=1)).isoformat()}T00:00:00+00:00"
+        for offset in range(parsed_days):
+            day_str = (start_day + timedelta(days=offset)).isoformat()
+            by_day_map[day_str] = _empty_day_bucket(day_str)
+
+    events = store.verification_funnel_events_list(
+        guild_id=gid,
+        start_iso=sql_start,
+        end_iso=sql_end,
+    )
+    verified_rows = store.verified_members_timestamps(
+        guild_id=gid,
+        start_iso=sql_start,
+        end_iso=sql_end,
+    )
+
+    joined = 0
+    verify_started = 0
+    verify_denied = 0
+    verify_error = 0
+    left_before_verifying = 0
+
+    for ev in events:
+        ev_dt = _safe_parse_utc(str(ev.get("created_at") or ""))
+        if ev_dt is None:
+            continue
+        ev_day = ev_dt.date()
+        if start_day is not None and (ev_day < start_day or ev_day > end_day):
+            continue
+        day_str = ev_day.isoformat()
+        bucket = by_day_map.setdefault(day_str, _empty_day_bucket(day_str))
+        ev_type = str(ev.get("event_type") or "")
+        if ev_type == "member_joined":
+            joined += 1
+            bucket["joined"] += 1
+        elif ev_type == "verify_started":
+            verify_started += 1
+            bucket["verify_started"] += 1
+        elif ev_type == "verify_denied":
+            verify_denied += 1
+            bucket["verify_denied"] += 1
+        elif ev_type == "verify_error":
+            verify_error += 1
+            bucket["verify_error"] += 1
+        elif ev_type == "member_left_unverified":
+            left_before_verifying += 1
+            bucket["left_before_verifying"] += 1
+
+    verified_in_window: list[tuple[str, datetime]] = []
+    for row in verified_rows:
+        v_dt = _safe_parse_utc(row.get("verified_at"))
+        if v_dt is None:
+            continue
+        v_day = v_dt.date()
+        if start_day is not None and (v_day < start_day or v_day > end_day):
+            continue
+        day_str = v_day.isoformat()
+        bucket = by_day_map.setdefault(day_str, _empty_day_bucket(day_str))
+        bucket["verified"] += 1
+        verified_in_window.append((str(row.get("discord_user_id") or ""), v_dt))
+
+    verified_count = len(verified_in_window)
+    still_unverified = store.count_still_unverified_members(
+        guild_id=gid,
+        start_iso=still_start,
+        end_iso=still_end,
+    )
+
+    deltas: list[float] = []
+    if verified_in_window:
+        join_map = store.verification_join_timestamps_for_users(
+            [uid for uid, _dt in verified_in_window],
+            guild_id=gid,
+        )
+        for uid, v_dt in verified_in_window:
+            candidates: list[datetime] = []
+            for raw_j in join_map.get(uid, ()):
+                j_dt = _safe_parse_utc(raw_j)
+                if j_dt is not None and j_dt <= v_dt:
+                    candidates.append(j_dt)
+            if candidates:
+                latest_join = max(candidates)
+                deltas.append((v_dt - latest_join).total_seconds())
+
+    median_ttv = round(float(statistics.median(deltas)), 1) if deltas else None
+
+    by_day = [by_day_map[key] for key in sorted(by_day_map.keys(), reverse=True)]
+    if start_day is not None:
+        resolved_start = start_day.isoformat()
+        resolved_end = end_day.isoformat()
+    elif by_day:
+        resolved_start = by_day[-1]["date"]
+        resolved_end = by_day[0]["date"]
+    else:
+        resolved_start = ""
+        resolved_end = ""
+
+    return {
+        "available": True,
+        "detail": "",
+        "guild_id": gid,
+        "days": parsed_days,
+        "window": f"{parsed_days}d" if parsed_days is not None else "all",
+        "start_date": resolved_start,
+        "end_date": resolved_end,
+        "members_intent": _members_intent_status(store, default=default_members_intent),
+        "summary": {
+            "joined": joined,
+            "verify_started": verify_started,
+            "verify_denied": verify_denied,
+            "verify_error": verify_error,
+            "verified": verified_count,
+            "left_before_verifying": left_before_verifying,
+            "still_unverified": still_unverified,
+        },
+        "derived": {
+            "join_to_verify_rate": _safe_rate(verified_count, joined),
+            "click_to_verify_rate": _safe_rate(verified_count, verify_started),
+            "bounce_rate": _safe_rate(left_before_verifying, joined),
+            "median_time_to_verify_seconds": median_ttv,
+        },
+        "by_day": by_day,
+    }
