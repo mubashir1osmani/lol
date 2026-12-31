@@ -263,6 +263,11 @@ def unavailable_verification_metrics(
             "verified": 0,
             "left_before_verifying": 0,
             "still_unverified": 0,
+            "verified_outside_cohort": 0,
+            "verified_before_tracking": 0,
+            "verified_from_earlier_cohort": 0,
+            "untracked_clicks": 0,
+            "unattributed_clicks": 0,
         },
         "derived": {
             "join_to_verify_rate": None,
@@ -307,8 +312,10 @@ def normalize_verification_metrics_payload(
             "verify_started": _nonneg_int(entry.get("verify_started", 0)),
             "verified": _nonneg_int(entry.get("verified", 0)),
             "left_before_verifying": _nonneg_int(entry.get("left_before_verifying", 0)),
+            "still_unverified": _nonneg_int(entry.get("still_unverified", 0)),
             "verify_denied": _nonneg_int(entry.get("verify_denied", 0)),
             "verify_error": _nonneg_int(entry.get("verify_error", 0)),
+            "verified_outside_cohort": _nonneg_int(entry.get("verified_outside_cohort", 0)),
         })
 
     median_raw = raw_derived.get("median_time_to_verify_seconds")
@@ -334,6 +341,11 @@ def normalize_verification_metrics_payload(
             "verified": _nonneg_int(raw_summary.get("verified", 0)),
             "left_before_verifying": _nonneg_int(raw_summary.get("left_before_verifying", 0)),
             "still_unverified": _nonneg_int(raw_summary.get("still_unverified", 0)),
+            "verified_outside_cohort": _nonneg_int(raw_summary.get("verified_outside_cohort", 0)),
+            "verified_before_tracking": _nonneg_int(raw_summary.get("verified_before_tracking", 0)),
+            "verified_from_earlier_cohort": _nonneg_int(raw_summary.get("verified_from_earlier_cohort", 0)),
+            "untracked_clicks": _nonneg_int(raw_summary.get("untracked_clicks", 0)),
+            "unattributed_clicks": _nonneg_int(raw_summary.get("unattributed_clicks", 0)),
         },
         "derived": {
             "join_to_verify_rate": _opt_nonneg_float(raw_derived.get("join_to_verify_rate")),

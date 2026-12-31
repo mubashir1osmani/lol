@@ -717,6 +717,7 @@ class WorkerApiClient:
         assign_role: bool = False,
         role_id: str | None = None,
         unverified_role_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "discord_user_id": str(member.get("discord_user_id") or "").strip(),
@@ -732,6 +733,9 @@ class WorkerApiClient:
             body["verified_at"] = str(member["verified_at"])
         if member.get("updated_at"):
             body["updated_at"] = str(member["updated_at"])
+        clean_sid = str(session_id or "").strip().lower()
+        if clean_sid:
+            body["session_id"] = clean_sid
         if assign_role:
             body["assign_role"] = True
             if role_id:
@@ -750,6 +754,8 @@ class WorkerApiClient:
         guild_id: str = "",
         detail: str = "",
         created_at: str = "",
+        session_id: str = "",
+        discord_user_id: str = "",
         timeout_seconds: float = 1.5,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
@@ -761,6 +767,10 @@ class WorkerApiClient:
             body["detail"] = str(detail).strip()[:64]
         if created_at:
             body["created_at"] = str(created_at).strip()
+        if session_id:
+            body["session_id"] = str(session_id).strip().lower()
+        if discord_user_id:
+            body["discord_user_id"] = str(discord_user_id).strip()
         payload = self._request_json(
             "POST",
             "/internal/verification-events",

@@ -567,6 +567,11 @@ type alias VerificationFunnelSummary =
     , verified : Int
     , leftBeforeVerifying : Int
     , stillUnverified : Int
+    , verifiedOutsideCohort : Int
+    , verifiedBeforeTracking : Int
+    , verifiedFromEarlierCohort : Int
+    , untrackedClicks : Int
+    , unattributedClicks : Int
     }
 
 
@@ -584,8 +589,10 @@ type alias VerificationFunnelDay =
     , verifyStarted : Int
     , verified : Int
     , leftBeforeVerifying : Int
+    , stillUnverified : Int
     , verifyDenied : Int
     , verifyError : Int
+    , verifiedOutsideCohort : Int
     }
 
 
@@ -3173,6 +3180,11 @@ verificationFunnelSummaryDecoder =
         |> andMap (Decode.oneOf [ Decode.field "verified" Decode.int, Decode.succeed 0 ])
         |> andMap (Decode.oneOf [ Decode.field "left_before_verifying" Decode.int, Decode.succeed 0 ])
         |> andMap (Decode.oneOf [ Decode.field "still_unverified" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "verified_outside_cohort" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "verified_before_tracking" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "verified_from_earlier_cohort" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "untracked_clicks" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "unattributed_clicks" Decode.int, Decode.succeed 0 ])
 
 
 verificationFunnelDerivedDecoder : Decoder VerificationFunnelDerived
@@ -3192,8 +3204,10 @@ verificationFunnelDayDecoder =
         |> andMap (Decode.oneOf [ Decode.field "verify_started" Decode.int, Decode.succeed 0 ])
         |> andMap (Decode.oneOf [ Decode.field "verified" Decode.int, Decode.succeed 0 ])
         |> andMap (Decode.oneOf [ Decode.field "left_before_verifying" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "still_unverified" Decode.int, Decode.succeed 0 ])
         |> andMap (Decode.oneOf [ Decode.field "verify_denied" Decode.int, Decode.succeed 0 ])
         |> andMap (Decode.oneOf [ Decode.field "verify_error" Decode.int, Decode.succeed 0 ])
+        |> andMap (Decode.oneOf [ Decode.field "verified_outside_cohort" Decode.int, Decode.succeed 0 ])
 
 
 contributorsDecoder : Decoder ContributorsPayload
@@ -8601,7 +8615,7 @@ viewVerificationFunnelSection model =
         [ div [ class "card-header" ]
             [ div []
                 [ h3 [ class "card-title" ] [ text "Verification Funnel & Drop-Off" ]
-                , div [ class "contributor-sub mono verify-funnel-meta" ] [ text rangeMeta ]
+                , div [ class "contributor-sub mono verify-funnel-meta" ] [ text (rangeMeta ++ " · Join cohort (unique tracked members)") ]
                 ]
             , div [ class "preset-group" ]
                 [ verificationWindowButton model.verificationMetricsWindow VerifyWindow7d "7d"
@@ -8684,18 +8698,25 @@ viewVerificationFunnelBody remote =
                     joinRateSub =
                         case d.joinToVerifyRate of
                             Just rate ->
-                                formatPercent (rate * 100.0) ++ " of joiners verified"
+                                formatPercent (rate * 100.0) ++ " of join cohort"
 
                             Nothing ->
                                 "No tracked joins in window"
 
-                    clickRateSub =
+                    clickRateBase =
                         case d.clickToVerifyRate of
                             Just rate ->
                                 formatPercent (rate * 100.0) ++ " verified after click"
 
                             Nothing ->
-                                "No verify clicks in window"
+                                "No cohort clicks in window"
+
+                    clickRateSub =
+                        if s.untrackedClicks > 0 then
+                            clickRateBase ++ " · " ++ formatInt s.untrackedClicks ++ " inferred"
+
+                        else
+                            clickRateBase
 
                     bounceRateSub =
                         case d.bounceRate of
@@ -8706,11 +8727,13 @@ viewVerificationFunnelBody remote =
                                 "No tracked joins in window"
 
                     errorLabel =
-                        if s.verifyError == 1 then
+                        (if s.verifyError == 1 then
                             "1 OAuth error"
 
-                        else
+                         else
                             formatInt s.verifyError ++ " OAuth errors"
+                        )
+                            ++ " · all sessions"
                 in
                 div []
                     [ if not payload.membersIntent then
@@ -8719,10 +8742,11 @@ viewVerificationFunnelBody remote =
 
                       else
                         text ""
+                    , viewVerificationCohortContextNote s
                     , div [ class "hero-cards verify-funnel-cards" ]
-                        [ verifyFunnelKpi "Joined" (formatInt s.joined) (formatInt s.stillUnverified ++ " still unverified") ""
-                        , verifyFunnelKpi "Clicked Verify" (formatInt s.verifyStarted) clickRateSub ""
-                        , verifyFunnelKpi "Verified" (formatInt s.verified) joinRateSub "verify-kpi-positive"
+                        [ verifyFunnelKpi "Joined (Cohort)" (formatInt s.joined) (formatInt s.stillUnverified ++ " still unverified") ""
+                        , verifyFunnelKpi "Clicked Verify (Cohort)" (formatInt s.verifyStarted) clickRateSub ""
+                        , verifyFunnelKpi "Verified (Cohort)" (formatInt s.verified) joinRateSub "verify-kpi-positive"
                         , verifyFunnelKpi
                             "Left Before Verifying"
                             (formatInt s.leftBeforeVerifying)
@@ -8734,10 +8758,80 @@ viewVerificationFunnelBody remote =
                                 ""
                             )
                         , verifyFunnelKpi "OAuth Declined" (formatInt s.verifyDenied) errorLabel ""
-                        , verifyFunnelKpi "Median Time to Verify" (formatMedianDuration d.medianTimeToVerifySeconds) "Server join to verified" "verify-kpi-duration"
+                        , verifyFunnelKpi "Median Time to Verify" (formatMedianDuration d.medianTimeToVerifySeconds) "Join to verified (cohort)" "verify-kpi-duration"
                         ]
                     , viewVerificationFunnelTable payload.byDay
                     ]
+
+
+viewVerificationCohortContextNote : VerificationFunnelSummary -> Html Msg
+viewVerificationCohortContextNote s =
+    let
+        outsideNote =
+            if s.verifiedOutsideCohort <= 0 then
+                Nothing
+
+            else if s.verifiedBeforeTracking > 0 && s.verifiedFromEarlierCohort == 0 then
+                Just
+                    ("Also verified: "
+                        ++ formatInt s.verifiedBeforeTracking
+                        ++ (if s.verifiedBeforeTracking == 1 then
+                                " member who joined before tracking started"
+
+                            else
+                                " members who joined before tracking started"
+                           )
+                        ++ " (excluded from cohort rates)."
+                    )
+
+            else if s.verifiedBeforeTracking == 0 && s.verifiedFromEarlierCohort > 0 then
+                Just
+                    ("Also verified in window: "
+                        ++ formatInt s.verifiedFromEarlierCohort
+                        ++ (if s.verifiedFromEarlierCohort == 1 then
+                                " member who joined before this window"
+
+                            else
+                                " members who joined before this window"
+                           )
+                        ++ " (excluded from cohort rates)."
+                    )
+
+            else
+                Just
+                    ("Also verified in window: "
+                        ++ formatInt s.verifiedOutsideCohort
+                        ++ " members outside this join cohort ("
+                        ++ formatInt s.verifiedBeforeTracking
+                        ++ " joined before tracking started, "
+                        ++ formatInt s.verifiedFromEarlierCohort
+                        ++ " joined before this window) — excluded from cohort rates."
+                    )
+
+        unattributedNote =
+            if s.unattributedClicks <= 0 then
+                Nothing
+
+            else
+                Just
+                    (formatInt s.unattributedClicks
+                        ++ (if s.unattributedClicks == 1 then
+                                " additional unattributed verify click outside this cohort."
+
+                            else
+                                " additional unattributed verify clicks outside this cohort."
+                           )
+                    )
+
+        notes =
+            List.filterMap identity [ outsideNote, unattributedNote ]
+    in
+    if List.isEmpty notes then
+        text ""
+
+    else
+        div [ class "verify-funnel-cohort-note" ]
+            [ text (String.join " " notes) ]
 
 
 verifyFunnelKpi : String -> String -> String -> String -> Html Msg
@@ -8768,11 +8862,12 @@ viewVerificationFunnelTable rows =
             [ table [ class "data-table" ]
                 [ thead []
                     [ tr []
-                        [ th [] [ text "Date (UTC)" ]
+                        [ th [] [ text "Join Date (UTC)" ]
                         , th [] [ text "Joined" ]
                         , th [] [ text "Clicked Verify" ]
                         , th [] [ text "Verified" ]
                         , th [] [ text "Left Unverified" ]
+                        , th [] [ text "Still Unverified" ]
                         , th [] [ text "Declined" ]
                         , th [] [ text "Verify Rate" ]
                         , th [] [ text "Bounce Rate" ]
@@ -8809,6 +8904,7 @@ viewVerificationFunnelDayRow day =
                 )
             ]
             [ text (formatInt day.leftBeforeVerifying) ]
+        , td [ class "mono" ] [ text (formatInt day.stillUnverified) ]
         , td [ class "mono" ] [ text (formatInt day.verifyDenied) ]
         , td [ class "mono" ] [ text (formatDayRatio day.verified day.joined) ]
         , td [ class "mono" ] [ text (formatDayRatio day.leftBeforeVerifying day.joined) ]
