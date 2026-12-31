@@ -2339,6 +2339,7 @@ def dispatch_internal_request(
                     role_assigned_at=role_assigned_at,
                     verified_at=str(payload.get("verified_at") or "").strip() or now_iso,
                     updated_at=str(payload.get("updated_at") or "").strip() or now_iso,
+                    session_id=str(payload.get("session_id") or "").strip() or None,
                 )
                 result_payload: dict[str, Any] = {"member": member}
                 if payload.get("assign_role") is True:
@@ -2435,6 +2436,8 @@ def dispatch_internal_request(
                 guild_id=guild_id,
                 detail=str(payload.get("detail") or ""),
                 created_at=str(payload.get("created_at") or "").strip() or now_iso,
+                session_id=str(payload.get("session_id") or "").strip(),
+                discord_user_id=str(payload.get("discord_user_id") or "").strip(),
             )
             return 200, {"event": event}
 
