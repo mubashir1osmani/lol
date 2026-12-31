@@ -132,6 +132,11 @@ class Config:
     review_max_steps: int = 0
     review_usage_cap: int = 0
     review_max_cost_usd: float = 1.0
+    review_hard_max_cost_usd: float = 4.0
+    review_cost_per_file_usd: float = 0.06
+    review_cost_per_100_lines_usd: float = 0.05
+    review_cost_per_subsystem_usd: float = 0.10
+    review_cost_risk_area_usd: float = 0.15
     review_timeout_seconds: int = 600
     review_daily_run_budget: int = 0
     review_followup_cooldown_seconds: int = 45
@@ -191,6 +196,7 @@ class Config:
     e2e_boot_timeout_seconds: int = 120
     e2e_requests_timeout_seconds: int = 120
     e2e_tests_timeout_seconds: int = 300
+    e2e_review_timeout_seconds: int = 180
     e2e_snapshot_name: str = "aria-e2e-base-main"
     e2e_snapshot_time: str = "04:00"
     e2e_snapshot_ttl_seconds: int = 604800
@@ -384,6 +390,7 @@ def get_config(env: dict[str, str] | None = None) -> Config:
     e2e_boot_timeout_seconds = _bounded_int(values, "E2E_BOOT_TIMEOUT_SECONDS", 120, 30, 600)
     e2e_requests_timeout_seconds = _bounded_int(values, "E2E_REQUESTS_TIMEOUT_SECONDS", 120, 30, 600)
     e2e_tests_timeout_seconds = _bounded_int(values, "E2E_TESTS_TIMEOUT_SECONDS", 300, 30, 1200)
+    e2e_review_timeout_seconds = _bounded_int(values, "E2E_REVIEW_TIMEOUT_SECONDS", 180, 30, 600)
     e2e_snapshot_name = values.get("E2E_SNAPSHOT_NAME", "").strip() or "aria-e2e-base-main"
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", e2e_snapshot_name) or e2e_snapshot_name.startswith("snp-"):
         raise ValueError("E2E_SNAPSHOT_NAME must be 1-80 safe characters and cannot start with snp-")
@@ -512,7 +519,36 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         review_watch_all_channels=True if review_settings is None else review_settings["review_watch_all_channels"],
         review_max_steps=0 if review_settings is None else review_settings["review_max_steps"],
         review_usage_cap=0 if review_settings is None else review_settings["review_usage_cap"],
-        review_max_cost_usd=_review_cost_usd(values, "REVIEW_MAX_COST_USD", 1.0) if review_settings is None else review_settings["review_max_cost_usd"],
+        review_max_cost_usd=(
+            _review_cost_usd(values, hard_cap=_review_hard_max_cost_usd(values))
+            if review_settings is None
+            else review_settings["review_max_cost_usd"]
+        ),
+        review_hard_max_cost_usd=(
+            _review_hard_max_cost_usd(values)
+            if review_settings is None
+            else review_settings["review_hard_max_cost_usd"]
+        ),
+        review_cost_per_file_usd=(
+            _bounded_float(values, "REVIEW_COST_PER_FILE_USD", 0.06, 0.0, 2.0)
+            if review_settings is None
+            else review_settings["review_cost_per_file_usd"]
+        ),
+        review_cost_per_100_lines_usd=(
+            _bounded_float(values, "REVIEW_COST_PER_100_LINES_USD", 0.05, 0.0, 2.0)
+            if review_settings is None
+            else review_settings["review_cost_per_100_lines_usd"]
+        ),
+        review_cost_per_subsystem_usd=(
+            _bounded_float(values, "REVIEW_COST_PER_SUBSYSTEM_USD", 0.10, 0.0, 2.0)
+            if review_settings is None
+            else review_settings["review_cost_per_subsystem_usd"]
+        ),
+        review_cost_risk_area_usd=(
+            _bounded_float(values, "REVIEW_COST_RISK_AREA_USD", 0.15, 0.0, 2.0)
+            if review_settings is None
+            else review_settings["review_cost_risk_area_usd"]
+        ),
         review_timeout_seconds=600 if review_settings is None else review_settings["review_timeout_seconds"],
         review_daily_run_budget=0 if review_settings is None else review_settings["review_daily_run_budget"],
         review_followup_cooldown_seconds=45 if review_settings is None else review_settings["review_followup_cooldown_seconds"],
@@ -572,6 +608,7 @@ def get_config(env: dict[str, str] | None = None) -> Config:
         e2e_boot_timeout_seconds=e2e_boot_timeout_seconds,
         e2e_requests_timeout_seconds=e2e_requests_timeout_seconds,
         e2e_tests_timeout_seconds=e2e_tests_timeout_seconds,
+        e2e_review_timeout_seconds=e2e_review_timeout_seconds,
         e2e_snapshot_name=e2e_snapshot_name,
         e2e_snapshot_time=e2e_snapshot_time,
         e2e_snapshot_ttl_seconds=e2e_snapshot_ttl_seconds,
@@ -675,12 +712,49 @@ def _optional_cost_usd(values: dict[str, str], name: str, default: float = 1.0) 
     return amount
 
 
-def _review_cost_usd(values: dict[str, str], name: str = "REVIEW_MAX_COST_USD", default: float = 1.0) -> float:
-    """Parse ``REVIEW_MAX_COST_USD`` strictly clamped to ``(0, 1.0]`` (never unlimited, never > $1.00)."""
+DEFAULT_REVIEW_BASE_COST_USD = 1.0
+DEFAULT_REVIEW_HARD_MAX_COST_USD = 4.0
+ABSOLUTE_REVIEW_HARD_CAP_USD = 25.0
+
+
+def _review_hard_max_cost_usd(
+    values: dict[str, str],
+    name: str = "REVIEW_HARD_MAX_COST_USD",
+    default: float = DEFAULT_REVIEW_HARD_MAX_COST_USD,
+) -> float:
+    """Parse ``REVIEW_HARD_MAX_COST_USD`` strictly in ``(0, 25.0]`` (never unlimited)."""
     amount = _optional_cost_usd(values, name, default)
-    if amount <= 0.0 or amount > 1.0:
-        logging.warning("%s=%s clamped to $1.00 per-review maximum", name, values.get(name, ""))
-        return 1.0
+    if amount <= 0.0:
+        logging.warning("%s=%s must be positive; using $%.2f hard cap", name, values.get(name, ""), default)
+        return default
+    if amount > ABSOLUTE_REVIEW_HARD_CAP_USD:
+        logging.warning(
+            "%s=%s clamped to $%.2f absolute per-review hard cap",
+            name,
+            values.get(name, ""),
+            ABSOLUTE_REVIEW_HARD_CAP_USD,
+        )
+        return ABSOLUTE_REVIEW_HARD_CAP_USD
+    return amount
+
+
+def _review_cost_usd(
+    values: dict[str, str],
+    name: str = "REVIEW_MAX_COST_USD",
+    default: float = DEFAULT_REVIEW_BASE_COST_USD,
+    *,
+    hard_cap: float | None = None,
+) -> float:
+    """Parse base review budget (``REVIEW_BASE_COST_USD`` or ``REVIEW_MAX_COST_USD``) in ``(0, hard_cap]``."""
+    cap = float(hard_cap) if hard_cap is not None and hard_cap > 0 else DEFAULT_REVIEW_HARD_MAX_COST_USD
+    effective_name = "REVIEW_BASE_COST_USD" if values.get("REVIEW_BASE_COST_USD", "").strip() else name
+    amount = _optional_cost_usd(values, effective_name, default)
+    if amount <= 0.0:
+        logging.warning("%s=%s must be positive; using $%.2f base budget", effective_name, values.get(effective_name, ""), min(default, cap))
+        return min(default, cap)
+    if amount > cap:
+        logging.warning("%s=%s clamped to $%.2f per-review hard cap", effective_name, values.get(effective_name, ""), cap)
+        return cap
     return amount
 
 
@@ -958,7 +1032,12 @@ def _review_settings(values: dict[str, str]) -> dict:
         "review_watch_all_channels": _flag(values, "REVIEW_WATCH_ALL_CHANNELS", True),
         "review_max_steps": _optional_cap(values, "REVIEW_AGENT_MAX_STEPS"),
         "review_usage_cap": _optional_cap(values, "REVIEW_AGENT_MAX_TOKENS"),
-        "review_max_cost_usd": _review_cost_usd(values, "REVIEW_MAX_COST_USD", 1.0),
+        "review_hard_max_cost_usd": (hard_cap := _review_hard_max_cost_usd(values)),
+        "review_max_cost_usd": _review_cost_usd(values, "REVIEW_MAX_COST_USD", 1.0, hard_cap=hard_cap),
+        "review_cost_per_file_usd": _bounded_float(values, "REVIEW_COST_PER_FILE_USD", 0.06, 0.0, 2.0),
+        "review_cost_per_100_lines_usd": _bounded_float(values, "REVIEW_COST_PER_100_LINES_USD", 0.05, 0.0, 2.0),
+        "review_cost_per_subsystem_usd": _bounded_float(values, "REVIEW_COST_PER_SUBSYSTEM_USD", 0.10, 0.0, 2.0),
+        "review_cost_risk_area_usd": _bounded_float(values, "REVIEW_COST_RISK_AREA_USD", 0.15, 0.0, 2.0),
         "review_timeout_seconds": _optional_timeout(values, "REVIEW_AGENT_TIMEOUT_SECONDS", 600),
         "review_daily_run_budget": _optional_cap(values, "REVIEW_DAILY_RUN_BUDGET"),
         "review_followup_cooldown_seconds": _bounded_int(values, "REVIEW_FOLLOWUP_COOLDOWN_SECONDS", 45, 10, 3600),

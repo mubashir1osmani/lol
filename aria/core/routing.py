@@ -9,6 +9,7 @@ import inspect
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 
 from aria.pr_review.reviews import asks_for_review, wants_recheck
@@ -481,23 +482,109 @@ def is_complex_pr(
     return (bool(reasons), ",".join(reasons))
 
 
-# Only these model families may run any review step (plan, substep, review, follow-up,
-# compose, wrap-up). Small/fast models (haiku, *-mini, flash, nano, ...) are never eligible.
-REVIEW_CAPABLE_MODEL_FAMILIES = ("claude-opus-", "claude-sonnet-")
+# Review-capable model families across providers (primary or cross-provider fallback).
+# Small/fast models (haiku, *-mini, flash, nano, lite, ...) are never eligible.
+REVIEW_CAPABLE_MODEL_FAMILIES = (
+    "claude-opus-",
+    "claude-sonnet-",
+    "gpt-5",
+    "gpt-4.1",
+    "gpt-4o",
+    "o3",
+    "o4",
+    "gemini-2.5-pro",
+    "gemini-3-pro",
+    "gemini-3.1-pro",
+)
 REVIEW_CAPABLE_MODELS = (STRONG_REVIEW_MODEL, FALLBACK_REVIEW_MODEL)
+_WEAK_REVIEW_MODEL_TOKENS = ("haiku", "mini", "nano", "flash", "lite", "small", "instant")
+_WEAK_REVIEW_MODEL_RE = re.compile(
+    r"(?:^|[-_.])(?:" + "|".join(_WEAK_REVIEW_MODEL_TOKENS) + r")(?:$|[-_.])"
+)
+
+_PROVIDER_ERROR_NAMES = frozenset({
+    "AuthenticationError",
+    "PermissionDeniedError",
+    "RateLimitError",
+    "ServiceUnavailableError",
+    "InternalServerError",
+    "APIConnectionError",
+    "APITimeoutError",
+    "BadGatewayError",
+    "APIStatusError",
+    "APIError",
+    "NotFoundError",
+    "BudgetExceededError",
+    "OverloadedError",
+})
+
+_PROVIDER_ERROR_PATTERNS = (
+    "credit balance",
+    "insufficient_quota",
+    "insufficient quota",
+    "quota exceeded",
+    "billing",
+    "payment required",
+    "invalid api key",
+    "invalid_api_key",
+    "authentication",
+    "unauthorized",
+    "permission denied",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "overloaded",
+    "service unavailable",
+    "internal server error",
+    "bad gateway",
+    "gateway timeout",
+    "not_found_error",
+    "model_not_found",
+)
+
+_PROVIDER_ERROR_STATUS_CODES = frozenset({401, 402, 403, 404, 429, 500, 502, 503, 504, 529})
+
+
+_ROUTING_SECRET_RE = re.compile(
+    r"(?i)(?:sk-[A-Za-z0-9_\-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}"
+    r"|xox[baprs]-[A-Za-z0-9\-]{10,}|Bearer\s+[A-Za-z0-9._\-]{10,}"
+    r"|(?:api[_-]?key|token|secret|password)\s*[=:]\s*['\"]?[^\s'\",;]{6,})"
+)
+
+
+def _redact_error_text(text: str) -> str:
+    return _ROUTING_SECRET_RE.sub("[redacted]", str(text or ""))
+
+
+def is_provider_error(error: BaseException) -> bool:
+    """True when ``error`` is a provider-side failure eligible for fallback model retry."""
+    name = type(error).__name__
+    if name in _PROVIDER_ERROR_NAMES:
+        return True
+    status_code = getattr(error, "status_code", None)
+    if isinstance(status_code, int) and status_code in _PROVIDER_ERROR_STATUS_CODES:
+        return True
+    resp = getattr(error, "response", None)
+    resp_status = getattr(resp, "status_code", None) if resp is not None else None
+    if isinstance(resp_status, int) and resp_status in _PROVIDER_ERROR_STATUS_CODES:
+        return True
+    low = str(error or "").lower()
+    if any(pat in low for pat in _PROVIDER_ERROR_PATTERNS):
+        return True
+    return any(f" {code}" in low or f"({code})" in low or f"status {code}" in low for code in (401, 402, 403, 429, 500, 502, 503, 504, 529))
 
 
 def is_review_capable_model(model: str | None) -> bool:
-    """True only for models allowed to do review work (Opus / Sonnet 5+ families)."""
+    """True only for flagship review-capable models (never haiku/mini/flash/nano)."""
     low = (model or "").strip().lower()
     if not low:
         return False
     if low in {m.lower() for m in REVIEW_CAPABLE_MODELS}:
         return True
     base = low.rpartition("/")[2]
-    if not base.startswith(REVIEW_CAPABLE_MODEL_FAMILIES):
+    if _WEAK_REVIEW_MODEL_RE.search(base):
         return False
-    return not any(tok in base for tok in ("haiku", "mini", "nano", "flash", "lite"))
+    return base.startswith(REVIEW_CAPABLE_MODEL_FAMILIES)
 
 
 def _capable_or(model: str, default: str, name: str) -> str:
@@ -631,10 +718,12 @@ def complete_with_fallback(
         if not route.fallback or route.fallback == route.primary:
             raise
         logging.warning(
-            "Autorouter primary model %s failed for %s (%s); falling back to %s",
+            "Autorouter primary model %s failed for %s (%s: %s, provider_error=%s); falling back to %s",
             route.primary,
             route.task,
-            primary_error,
+            type(primary_error).__name__,
+            _redact_error_text(str(primary_error))[:240],
+            is_provider_error(primary_error),
             route.fallback,
         )
         if meta_out is not None:
@@ -647,6 +736,7 @@ def complete_with_fallback(
             metadata=metadata,
             **extra_kwargs,
         )
+        logging.info("Autorouter completed %s on fallback model=%s", route.task, route.fallback)
         return text, route.fallback, True
 
 
