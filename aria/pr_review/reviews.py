@@ -1186,6 +1186,382 @@ def scan_patch_concurrency_signals(path: str, patch: str, *, max_signals: int = 
     return signals
 
 
+_TYPE_COERCION_BOOL_RE = re.compile(
+    r"\bbool\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\.(?:get|pop)\(|os\.(?:getenv|environ)|"
+    r"(?:config|settings|params|kwargs|optional_params|body|payload|headers|metadata|data)\b)"
+)
+_TYPE_COERCION_CHECK_RE = re.compile(
+    r"(?:\bisinstance\s*\([^,]+,\s*(?:bool|int|float|\(\s*(?:int|float)[^)]*\))\s*\)|"
+    r"\bis\s+(?:True|False)\b|==\s*(?:True|False)\b|"
+    r"\b(?:float|int)\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\.(?:get|pop)\(|"
+    r"(?:config|settings|params|kwargs|optional_params|body|payload|headers|metadata|val|value|raw)\b))"
+)
+_INVALID_NUMERIC_FIELD_RE = re.compile(
+    r"(?i)\b(?:temperature|top_p|top_k|budget|max_budget|max_tokens|timeout|cost|weight|score|"
+    r"threshold|rate|limit|ratio|penalty|rpm|tpm|spend|price|min_p|frequency_penalty|presence_penalty)\b"
+)
+_INVALID_NUMERIC_OP_RE = re.compile(
+    r"(?:\bfloat\s*\(|(?:<=|>=|<|>)\s*(?:0(?:\.0+)?|1(?:\.0+)?|[A-Za-z_][A-Za-z0-9_]*)|"
+    r"\b(?:max|min)\s*\()"
+)
+_FINITE_GUARD_RE = re.compile(r"\b(?:isfinite|isnan|isinf|math\.isfinite|math\.isnan|math\.isinf)\b")
+_EXTRA_BODY_SIGNAL_RE = re.compile(
+    r"(?:\bextra_body\b|supported_openai_params|get_supported_openai_params|\bdrop_params\b|"
+    r"non_default_params|\.update\s*\(\s*(?:extra_body|optional_params|kwargs|additional_drop_params))"
+)
+
+
+def scan_patch_type_coercion_signals(path: str, patch: str, *, max_signals: int = 4) -> list[dict]:
+    """Flag added/modified lines with config/request bool/number coercion where strings ('false', '0.3') or mistyped values can silently disable checks."""
+    if not path or not patch or _is_test_path(path):
+        return []
+    signals: list[dict] = []
+    new_line = 0
+    for raw in patch.splitlines():
+        if raw.startswith("@@ "):
+            m = _HUNK_HEADER_RE.match(raw)
+            if m:
+                new_line = int(m.group(1))
+            continue
+        if raw.startswith("-") and not raw.startswith("---"):
+            continue
+        if raw.startswith("+") and not raw.startswith("+++"):
+            code = raw[1:]
+            stripped = code.strip()
+            if stripped and not stripped.startswith("#"):
+                if _TYPE_COERCION_BOOL_RE.search(code) or _TYPE_COERCION_CHECK_RE.search(code):
+                    signals.append({
+                        "path": path,
+                        "line": max(1, new_line),
+                        "snippet": stripped[:140],
+                        "hint": (
+                            "Config/request bool or numeric coercion: verify string booleans/numbers "
+                            "('false', '0.3') and mistyped config values cannot silently flip or disable checks."
+                        ),
+                    })
+                    if len(signals) >= max_signals:
+                        break
+            new_line += 1
+        elif not raw.startswith("\\"):
+            new_line += 1
+    return signals
+
+
+def scan_patch_invalid_numeric_signals(path: str, patch: str, *, max_signals: int = 4) -> list[dict]:
+    """Flag numeric parsing/range checks where NaN/Inf/invalid numeric values can silently bypass bounds."""
+    if not path or not patch or _is_test_path(path):
+        return []
+    if _FINITE_GUARD_RE.search(patch):
+        # Still inspect individual lines lacking finite checks if float() is parsed.
+        pass
+    signals: list[dict] = []
+    new_line = 0
+    for raw in patch.splitlines():
+        if raw.startswith("@@ "):
+            m = _HUNK_HEADER_RE.match(raw)
+            if m:
+                new_line = int(m.group(1))
+            continue
+        if raw.startswith("-") and not raw.startswith("---"):
+            continue
+        if raw.startswith("+") and not raw.startswith("+++"):
+            code = raw[1:]
+            stripped = code.strip()
+            if (
+                stripped
+                and not stripped.startswith("#")
+                and not _FINITE_GUARD_RE.search(code)
+                and _INVALID_NUMERIC_FIELD_RE.search(code)
+                and _INVALID_NUMERIC_OP_RE.search(code)
+            ):
+                signals.append({
+                    "path": path,
+                    "line": max(1, new_line),
+                    "snippet": stripped[:140],
+                    "hint": (
+                        "Numeric bound/conversion without finiteness check: verify NaN/Inf/negative "
+                        "values cannot silently bypass comparisons or corrupt budgets/thresholds."
+                    ),
+                })
+                if len(signals) >= max_signals:
+                    break
+            new_line += 1
+        elif not raw.startswith("\\"):
+            new_line += 1
+    return signals
+
+
+def scan_patch_extra_body_param_signals(path: str, patch: str, *, max_signals: int = 4) -> list[dict]:
+    """Flag extra_body / provider param forwarding where unsupported params could bypass validation."""
+    if not path or not patch or _is_test_path(path):
+        return []
+    signals: list[dict] = []
+    new_line = 0
+    for raw in patch.splitlines():
+        if raw.startswith("@@ "):
+            m = _HUNK_HEADER_RE.match(raw)
+            if m:
+                new_line = int(m.group(1))
+            continue
+        if raw.startswith("-") and not raw.startswith("---"):
+            continue
+        if raw.startswith("+") and not raw.startswith("+++"):
+            code = raw[1:]
+            stripped = code.strip()
+            if stripped and not stripped.startswith("#") and _EXTRA_BODY_SIGNAL_RE.search(code):
+                signals.append({
+                    "path": path,
+                    "line": max(1, new_line),
+                    "snippet": stripped[:140],
+                    "hint": (
+                        "Provider param / extra_body handling: verify unsupported provider params are "
+                        "not forwarded raw and cannot bypass allowlist/drop_params validation via extra_body."
+                    ),
+                })
+                if len(signals) >= max_signals:
+                    break
+            new_line += 1
+        elif not raw.startswith("\\"):
+            new_line += 1
+    return signals
+
+
+_SIBLING_ROUTE_FAMILIES: tuple[tuple[str, re.Pattern[str], tuple[str, ...]], ...] = (
+    (
+        "streaming_parity",
+        re.compile(
+            r"(?i)(?:stream(?:ing)?|acompletion|custom_stream_wrapper|chunk_parser|"
+            r"streamGenerateContent|generateContent|async_streaming|sse|text/event-stream)"
+        ),
+        (
+            "Verify both streaming (stream=True) and non-streaming (stream=False) paths apply the same logic.",
+            "Check streamGenerateContent vs generateContent if touching Gemini/Vertex.",
+        ),
+    ),
+    (
+        "gemini_vertex_routes",
+        re.compile(r"(?i)(?:vertex_ai|gemini|generateContent|streamGenerateContent|v1beta\d?)"),
+        (
+            "Check both generateContent and streamGenerateContent routes and API-version aliases (v1, v1beta, v1beta1).",
+        ),
+    ),
+    (
+        "image_routes",
+        re.compile(r"(?i)(?:image_generation|image_edit|images/generations|images/edits|images/variations)"),
+        (
+            "Check sibling image endpoints (/images/generations, /images/edits, /images/variations) for parity.",
+        ),
+    ),
+    (
+        "responses_api",
+        re.compile(r"(?i)(?:litellm/responses/|/v1/responses|responses_api|responses/transformation|responses/main)"),
+        (
+            "Check Responses API input item formats (string vs list of items, streaming vs non-streaming, tool outputs).",
+        ),
+    ),
+    (
+        "anthropic_messages",
+        re.compile(r"(?i)(?:anthropic_interface|litellm/anthropic_interface|/v1/messages|messages/main|anthropic/chat)"),
+        (
+            "Check /v1/messages and /v1/chat/completions Anthropic paths (both streaming and non-streaming).",
+        ),
+    ),
+    (
+        "mcp_tool_results",
+        re.compile(r"(?i)(?:mcp_server|call_mcp_tool|mcp_router|mcp_client|tool_result|mcp/)"),
+        (
+            "Check MCP tool call & tool result handling across sync/async callers, guardrails, and proxy endpoints.",
+        ),
+    ),
+    (
+        "guardrails_and_middleware",
+        re.compile(r"(?i)(?:guardrail|pre_call_hook|post_call_hook|async_pre_call|async_post_call|middleware|normalize)"),
+        (
+            "Check normalization/hook ordering and concurrent request races across proxy routes (chat, responses, /v1/messages, MCP).",
+        ),
+    ),
+)
+
+
+def identify_caller_and_sibling_targets(files: list[dict]) -> dict:
+    """Extract changed production function/handler names and sibling route families for systematic sweep."""
+    changed_functions: list[str] = []
+    sibling_families: list[str] = []
+    sibling_hints: list[str] = []
+
+    for entry in files or []:
+        if not isinstance(entry, dict):
+            continue
+        path = str(entry.get("filename") or entry.get("path") or "").strip()
+        status = str(entry.get("status") or "modified").lower()
+        patch = entry.get("patch") if isinstance(entry.get("patch"), str) else ""
+        if not path or status == "removed" or _is_test_path(path):
+            continue
+        low = path.lower()
+        if low.endswith((".md", ".mdx", ".rst", ".txt")) or low.startswith(("docs/", ".github/")):
+            continue
+
+        # Extract changed function/handler names from hunk headers and modified/added defs.
+        for raw_line in patch.splitlines():
+            if raw_line.startswith("@@ "):
+                hm = _HUNK_HEADER_RE.match(raw_line)
+                if hm:
+                    sm = _HUNK_SYMBOL_RE.search(hm.group(2))
+                    if sm:
+                        fn_name = sm.group(1)
+                        if not fn_name.startswith("__") and fn_name not in changed_functions and len(changed_functions) < 12:
+                            changed_functions.append(fn_name)
+            elif raw_line.startswith("+") and not raw_line.startswith("+++"):
+                sm = _HUNK_SYMBOL_RE.match(raw_line[1:].lstrip())
+                if sm:
+                    fn_name = sm.group(1)
+                    if not fn_name.startswith("__") and fn_name not in changed_functions and len(changed_functions) < 12:
+                        changed_functions.append(fn_name)
+
+        probe = f"{path}\n{patch}"
+        for fam_name, pattern, hints in _SIBLING_ROUTE_FAMILIES:
+            if pattern.search(probe):
+                if fam_name not in sibling_families:
+                    sibling_families.append(fam_name)
+                for hint in hints:
+                    if hint not in sibling_hints and len(sibling_hints) < 8:
+                        sibling_hints.append(hint)
+
+    return {
+        "changed_functions": changed_functions,
+        "sibling_families": sibling_families,
+        "sibling_hints": sibling_hints,
+    }
+
+
+_COMPLEXITY_RISK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("auth", re.compile(r"(?i)(?:litellm/proxy/auth/|user_api_key_auth|auth_checks|login_utils|jwt|rbac|oauth|sso|key_management)")),
+    ("billing", re.compile(r"(?i)(?:cost_calculator|spend_tracking|spend|budget|pricing|billing)")),
+    ("routing", re.compile(r"(?i)(?:litellm/router\.py|litellm/router_utils/|litellm/router_strategy/|cooldown|fallback|deployment)")),
+    ("guardrails", re.compile(r"(?i)(?:guardrail|presidio|lakera|bedrock_guardrail|pii|content_filter|moderation)")),
+    ("proxy", re.compile(r"(?i)(?:litellm/proxy/proxy_server\.py|litellm/proxy/.*endpoints|litellm/proxy/pass_through|litellm/proxy/hooks/)")),
+)
+_PER_FILE_COMPLEXITY_LINE_CAP = 800
+
+
+def _subsystem_for_path(path: str) -> str:
+    parts = [p for p in (path or "").strip().split("/") if p]
+    if not parts:
+        return "root"
+    if parts[0] == "litellm" and len(parts) >= 3:
+        if parts[1] in {"llms", "proxy", "integrations", "responses", "router_utils", "caching"}:
+            return f"{parts[0]}/{parts[1]}/{parts[2]}"
+        return f"{parts[0]}/{parts[1]}"
+    if len(parts) >= 2:
+        return f"{parts[0]}/{parts[1]}"
+    return parts[0]
+
+
+def compute_pr_complexity(files: Iterable[dict] | None) -> dict:
+    """Measure meaningful production PR size/complexity while excluding low-value churn.
+
+    Excluded churn: lockfiles, generated files, vendored code, snapshots, minified/binary
+    assets, docs/markdown, pure renames, and whitespace/formatting-only diffs.
+    """
+    from aria.pr_review.difftool import classify_file, is_whitespace_only_patch
+
+    total_files = 0
+    total_raw_lines = 0
+    meaningful_files = 0
+    meaningful_lines = 0
+    test_files = 0
+    churn_files = 0
+    churn_lines = 0
+    subsystems: set[str] = set()
+    risk_areas: set[str] = set()
+    meaningful_paths: list[str] = []
+    excluded_churn_paths: list[str] = []
+
+    for entry in files or ():
+        if not isinstance(entry, dict):
+            continue
+        path = str(entry.get("filename") or entry.get("path") or "").strip()
+        if not path:
+            continue
+        total_files += 1
+        status = str(entry.get("status") or "modified").lower()
+        patch = entry.get("patch") if isinstance(entry.get("patch"), str) else ""
+        adds = int(entry.get("additions") or 0)
+        dels = int(entry.get("deletions") or 0)
+        raw_changes = int(entry.get("changes") or 0)
+        if raw_changes <= 0:
+            raw_changes = adds + dels
+        if raw_changes <= 0 and patch:
+            raw_changes = sum(
+                1
+                for ln in patch.splitlines()
+                if (ln.startswith("+") and not ln.startswith("+++"))
+                or (ln.startswith("-") and not ln.startswith("---"))
+            )
+        total_raw_lines += raw_changes
+
+        info = classify_file(path, patch=patch, status=status)
+        category = str(info.get("category") or "code")
+
+        if info.get("skip_by_default") or category == "docs":
+            churn_files += 1
+            churn_lines += raw_changes
+            excluded_churn_paths.append(path)
+            continue
+
+        # Pure rename or formatting/whitespace-only diff counts as low-value churn.
+        if status == "renamed" and (raw_changes == 0 or not patch.strip() or is_whitespace_only_patch(patch)):
+            churn_files += 1
+            churn_lines += raw_changes
+            excluded_churn_paths.append(path)
+            continue
+        if patch and is_whitespace_only_patch(patch):
+            churn_files += 1
+            churn_lines += raw_changes
+            excluded_churn_paths.append(path)
+            continue
+
+        if category == "test" or _is_test_path(path):
+            test_files += 1
+            continue
+
+        # Meaningful production file (code or config).
+        meaningful_files += 1
+        meaningful_lines += min(raw_changes, _PER_FILE_COMPLEXITY_LINE_CAP)
+        meaningful_paths.append(path)
+        subsystems.add(_subsystem_for_path(path))
+        probe = f"{path}\n{patch[:1500]}"
+        for risk_name, risk_re in _COMPLEXITY_RISK_PATTERNS:
+            if risk_re.search(probe):
+                risk_areas.add(risk_name)
+
+    churn_ratio = (churn_lines / total_raw_lines) if total_raw_lines > 0 else (
+        (churn_files / total_files) if total_files > 0 else 0.0
+    )
+    is_low_value_huge_pr = bool(
+        (total_files >= 12 or total_raw_lines >= 1000)
+        and (
+            meaningful_files == 0
+            or (churn_ratio >= 0.85 and meaningful_files <= 2 and meaningful_lines <= 120)
+        )
+    )
+    return {
+        "total_files": total_files,
+        "total_raw_lines": total_raw_lines,
+        "meaningful_files": meaningful_files,
+        "meaningful_lines": meaningful_lines,
+        "test_files": test_files,
+        "churn_files": churn_files,
+        "churn_lines": churn_lines,
+        "churn_ratio": round(churn_ratio, 3),
+        "subsystems": sorted(subsystems),
+        "risk_areas": sorted(risk_areas),
+        "meaningful_paths": meaningful_paths,
+        "excluded_churn_paths": excluded_churn_paths,
+        "is_low_value_huge_pr": is_low_value_huge_pr,
+    }
+
+
 def analyze_pr_files(
     files: list[dict],
     *,
@@ -1211,6 +1587,9 @@ def analyze_pr_files(
     concurrency_signals: list[dict] = []
     arithmetic_budget_signals: list[dict] = []
     round_trip_mask_signals: list[dict] = []
+    type_coercion_signals: list[dict] = []
+    invalid_numeric_signals: list[dict] = []
+    extra_body_param_signals: list[dict] = []
     shared_paths_touched: list[str] = []
     new_provider_dirs: list[str] = []
     touches_openai_like_providers_json = False
@@ -1246,14 +1625,20 @@ def analyze_pr_files(
                 arithmetic_budget_signals.extend(scan_patch_arithmetic_budget_signals(path, patch))
             if len(round_trip_mask_signals) < 8:
                 round_trip_mask_signals.extend(scan_patch_round_trip_mask_signals(path, patch))
+            if len(type_coercion_signals) < 8:
+                type_coercion_signals.extend(scan_patch_type_coercion_signals(path, patch))
+            if len(invalid_numeric_signals) < 8:
+                invalid_numeric_signals.extend(scan_patch_invalid_numeric_signals(path, patch))
+            if len(extra_body_param_signals) < 8:
+                extra_body_param_signals.extend(scan_patch_extra_body_param_signals(path, patch))
             if len(added_comments) < 10:
                 remaining = 10 - len(added_comments)
                 added_comments.extend(scan_patch_added_comments(path, patch, max_per_file=min(5, remaining)))
 
     missing_test_findings = scan_missing_tests(files)
-    # .md files (maintainer house rule) and missing tests deterministically block looks good;
-    # inline imports are advisory nits only and never block looks good.
-    deterministic_findings = md_findings + missing_test_findings
+    # House-rule/scope nits (.md edits, inline imports) do not drive verdicts; only
+    # missing tests stay deterministic.
+    deterministic_findings = list(missing_test_findings)
     advisory_nits = list(inline_import_findings)
     return {
         "deterministic_findings": deterministic_findings,
@@ -1270,6 +1655,9 @@ def analyze_pr_files(
         "concurrency_signals": concurrency_signals[:8],
         "arithmetic_budget_signals": arithmetic_budget_signals[:8],
         "round_trip_mask_signals": round_trip_mask_signals[:8],
+        "type_coercion_signals": type_coercion_signals[:8],
+        "invalid_numeric_signals": invalid_numeric_signals[:8],
+        "extra_body_param_signals": extra_body_param_signals[:8],
         "added_comments": added_comments,
         "shared_paths_touched": shared_paths_touched,
         "new_provider_dirs": new_provider_dirs,
@@ -1426,6 +1814,15 @@ def deterministic_risk_map(title: str, files: list[dict], body: str = "") -> dic
         if scan_patch_arithmetic_budget_signals(path, patch, max_signals=1):
             _add(checks, "budget_arithmetic")
 
+        if scan_patch_type_coercion_signals(path, patch, max_signals=1):
+            _add(checks, "type_coercion")
+
+        if scan_patch_invalid_numeric_signals(path, patch, max_signals=1):
+            _add(checks, "invalid_numeric")
+
+        if scan_patch_extra_body_param_signals(path, patch, max_signals=1):
+            _add(checks, "extra_body_params")
+
         module_stem = Path(path).stem
         for raw_line in patch.splitlines():
             if raw_line.startswith("@@ "):
@@ -1439,12 +1836,21 @@ def deterministic_risk_map(title: str, files: list[dict], body: str = "") -> dic
                 if sm and not sm.group(1).startswith("__"):
                     _add(symbols, f"{module_stem}.{sm.group(1)}", limit=8)
 
+    sweep = identify_caller_and_sibling_targets(non_removed)
+    if sweep["changed_functions"]:
+        _add(checks, "caller_sweep")
+    if sweep["sibling_families"]:
+        _add(checks, "sibling_routes")
+
     return {
         "pr_type": pr_types,
         "changed_public_symbols": symbols[:8],
         "checks_required": checks,
         "sibling_dirs": sibling_dirs[:2],
         "inverse_paths_hint": inverse_hints[:6],
+        "caller_sweep_targets": sweep["changed_functions"][:10],
+        "sibling_route_families": sweep["sibling_families"][:6],
+        "sibling_route_hints": sweep["sibling_hints"][:6],
     }
 
 
@@ -1456,6 +1862,9 @@ def merge_risk_maps(base_map: dict, llm_map: dict | None) -> dict:
         "checks_required": list(base_map.get("checks_required") or []),
         "sibling_dirs": list(base_map.get("sibling_dirs") or []),
         "inverse_paths_hint": list(base_map.get("inverse_paths_hint") or []),
+        "caller_sweep_targets": list(base_map.get("caller_sweep_targets") or []),
+        "sibling_route_families": list(base_map.get("sibling_route_families") or []),
+        "sibling_route_hints": list(base_map.get("sibling_route_hints") or []),
     }
     if not isinstance(llm_map, dict):
         return out
@@ -1466,7 +1875,8 @@ def merge_risk_maps(base_map: dict, llm_map: dict | None) -> dict:
     valid_checks = {
         "shared_helper", "round_trip", "provider_layout", "lifetime",
         "auth_identities", "sdk_without_proxy", "hot_path", "live_proof_in_body",
-        "concurrency_bound", "budget_arithmetic",
+        "concurrency_bound", "budget_arithmetic", "caller_sweep", "sibling_routes",
+        "type_coercion", "invalid_numeric", "extra_body_params",
     }
     for key, allowed, cap in (
         ("pr_type", valid_types, 8),
@@ -1798,15 +2208,10 @@ def verify_findings(
         )
         lint_delta_ev = evidence.get("lint_delta")
 
-        # House rule: .md file findings apply to contributor PRs only (never BerriAI staff PRs).
-        if _is_md_house_rule_item(item):
-            if is_staff_author:
-                dropped.append({"index": idx, "path": path, "reason": "no-.md house rule applies to contributor PRs only"})
-                continue
-            normalized_md = dict(item)
-            if normalize_severity(normalized_md.get("severity")) is None:
-                normalized_md["severity"] = SEVERITY_BLOCKER
-            kept_raw.append((idx, normalized_md))
+        # Drop house-rule and scope nits (.md edits, unrelated headers/boilerplate):
+        # they must never count as findings or drive the verdict.
+        if _is_house_rule_or_scope_nit(item):
+            dropped.append({"index": idx, "path": path, "reason": "house-rule or scope nit dropped"})
             continue
 
         # 0. Structural reviewer-note partition (tool failures / uncertainty / unanchored notes).
@@ -2371,15 +2776,74 @@ def _finding_problem_text(item: dict) -> str:
     ).strip()
 
 
-def _is_blocking_md_house_rule(item: dict) -> bool:
+_SCOPE_OR_HEADER_NIT_RE = re.compile(
+    r"(?i)(?:"
+    r"\bno\s+\.?md\s+files?\b|"
+    r"\bmarkdown\s+files?\b.*\b(?:remove|revert|should\s+not|shouldn't|don't|do\s+not|edit|add)\b|"
+    r"\b(?:remove|revert|drop)\b.*\b[A-Za-z0-9_./-]+\.md\b|"
+    r"\bunrelated\s+(?:file\s+)?headers?\b|"
+    r"\b(?:file|comment|license|copyright|spdx|doc)\s+header\b.*\b(?:unrelated|out\s+of\s+scope|nit|remove|revert)\b|"
+    r"\b(?:unrelated|out[- ]of[- ]scope)\s+(?:edit|change|diff|hunk|markdown|doc|documentation|comment|formatting)\b"
+    r")"
+)
+
+_DEFECT_QUESTION_LEAD_RE = re.compile(
+    r"(?i)(?:\b(?:won't|wouldn't|doesn't|don't|can't|couldn't|isn't|aren't|will|could|can|does|do)\s+(?:this|that|it|a|an|the)\b|"
+    r"\bwhat\s+happens\s+(?:if|when)\b|\bhow\s+does\s+this\s+handle\b)"
+)
+_DEFECT_HTTP_OR_EXC_RE = re.compile(
+    r"(?i)(?:\b(?:400|401|402|403|404|409|422|429|500|502|503|504)\b|"
+    r"\b(?:KeyError|TypeError|ValueError|AttributeError|IndexError|ZeroDivisionError|RuntimeError|NoneType|NaN|extra_body)\b|"
+    r"\b(?:silently\s+(?:disable|skip|drop|ignore|bypass|fail|allow)|bypass(?:es|ed|ing)?|race\s+condition|"
+    r"drop(?:s|ped|ping)?\s+(?:turns?|messages?|events?|chunks?|requests?|params?|headers?|fields?|data))\b)"
+)
+
+
+def _is_house_rule_or_scope_nit(item: dict) -> bool:
+    """True for house-rule or scope nits (.md edits, unrelated headers) that must not count as findings."""
     rule = str(item.get("rule") or "").strip().lower()
     if rule == "no_md_files":
         return True
     path = str(item.get("path") or item.get("file") or "").strip().lower()
-    text = _finding_problem_text(item).lower()
-    if "no .md files" in text or (".md" in text and any(w in text for w in ("revert", "remove", "shouldn't", "should not"))):
+    text = _finding_problem_text(item)
+    if _is_md_house_rule_item(item):
         return True
-    return path.endswith(".md") and not path.startswith("docs/")
+    if path.endswith(".md") and not _CONCRETE_RUNTIME_TEXT_FAILURE_RE.search(text):
+        return True
+    if text and _SCOPE_OR_HEADER_NIT_RE.search(text) and not _DEFECT_HTTP_OR_EXC_RE.search(text):
+        return True
+    return False
+
+
+def _is_blocking_md_house_rule(item: dict) -> bool:
+    """Deprecated house rule: .md edits no longer drive verdicts."""
+    return False
+
+
+def _is_real_defect_question(item: dict) -> bool:
+    """True when a finding phrased as a question raises a concrete runtime/correctness/security defect."""
+    if not isinstance(item, dict):
+        return False
+    if _is_house_rule_or_scope_nit(item):
+        return False
+    path = str(item.get("path") or item.get("file") or "").strip()
+    if path and _is_doc_or_test_path(path):
+        return False
+    if _is_style_only_finding(item):
+        return False
+    problem_text = _finding_problem_text(item)
+    failure_mode = str(item.get("failure_mode") or "").strip()
+    if failure_mode and not _is_style_only_failure_mode(failure_mode):
+        return True
+    if not problem_text or "?" not in problem_text:
+        return False
+    if _OPEN_DESIGN_QUESTION_RE.search(problem_text):
+        return False
+    if _DEFECT_HTTP_OR_EXC_RE.search(problem_text):
+        return True
+    if _DEFECT_QUESTION_LEAD_RE.search(problem_text) and _CONCRETE_RUNTIME_TEXT_FAILURE_RE.search(problem_text):
+        return True
+    return False
 
 
 def is_verdict_driving_finding(item: object) -> bool:
@@ -2387,37 +2851,35 @@ def is_verdict_driving_finding(item: object) -> bool:
 
     Classification uses the reviewing model's structured ``kind`` (``defect`` vs ``advisory`` /
     ``maintainer_question`` / ``reviewer_note``), optional ``failure_mode``, and ``severity``:
-    - Maintainer ``.md`` house-rule items and explicit ``blocker`` / ``bug`` findings always
-      drive ``needs work``.
-    - Explicit ``nit`` severity, ``maintainer_call=True``, advisory kinds (``advisory``,
-      ``reviewer_note``, ``maintainer_question``), and docs/test-only notes stay advisory.
-    - A ``suggestion`` (or missing-severity item) on production code drives ``needs work`` ONLY
-      when explicitly classified as ``kind="defect"`` and not style-only:
-      - Open design questions stay advisory unless ``failure_mode`` is set.
-      - When ``failure_mode`` is non-empty, style words in the problem text never veto the defect;
-        ``failure_mode`` itself is treated as style-only only when it names nothing that breaks at
-        runtime (no error, crash, leak, wrong result, auth failure, timeout, or data loss).
-      - When ``failure_mode`` is empty, the style check applies to the problem text (unless it
-        explicitly describes a concrete runtime failure).
-    - If ``kind`` is missing on a ``suggestion`` or missing-severity finding, falls back
-      conservatively to advisory (never promotes on missing fields, including on docs/test paths).
+    - House-rule/scope nits (e.g. ``.md`` edits, unrelated headers) never drive verdicts.
+    - Explicit ``blocker`` / ``bug`` findings always drive ``needs work``.
+    - Explicit ``nit`` severity, ``kind="advisory"`` / ``"reviewer_note"``, ``maintainer_call=True``,
+      and docs/test-only notes stay advisory.
+    - Real defects phrased as questions (even with ``kind="maintainer_question"`` or missing
+      ``kind``) drive ``needs work`` when they describe a concrete runtime/correctness/security
+      failure (not an open design-intent question).
+    - A ``suggestion`` (or missing-severity item) on production code drives ``needs work`` when
+      classified as ``kind="defect"`` (and not style-only or an open design question), or when
+      it is a real defect question.
     """
     if isinstance(item, dict):
-        if _is_blocking_md_house_rule(item):
-            return True
+        if _is_house_rule_or_scope_nit(item):
+            return False
         sev = normalize_severity(item.get("severity"))
         if sev in {SEVERITY_BLOCKER, SEVERITY_BUG}:
             return True
         if sev == SEVERITY_NIT:
             return False
         kind = str(item.get("kind") or "").strip().lower()
-        if kind in {KIND_ADVISORY, KIND_REVIEWER_NOTE, KIND_MAINTAINER_QUESTION}:
+        if kind in {KIND_ADVISORY, KIND_REVIEWER_NOTE}:
             return False
         if bool(item.get("maintainer_call")):
             return False
+        if kind == KIND_MAINTAINER_QUESTION:
+            return _is_real_defect_question(item)
         if sev in {SEVERITY_SUGGESTION, None}:
             if kind != KIND_DEFECT:
-                return False
+                return _is_real_defect_question(item)
             path = str(item.get("path") or item.get("file") or "").strip()
             if _is_doc_or_test_path(path):
                 return False
@@ -2549,6 +3011,8 @@ def resolve_verdict(
         and normalize_severity(item.get("severity")) == SEVERITY_BLOCKER
     )
     for item in ordered_items:
+        if isinstance(item, dict) and _is_house_rule_or_scope_nit(item):
+            continue
         sev = normalize_severity(item.get("severity")) if isinstance(item, dict) else None
         if blocker_count >= 2 and sev in {SEVERITY_SUGGESTION, SEVERITY_NIT}:
             continue
@@ -2564,6 +3028,8 @@ def resolve_verdict(
 
     det_bullets: list[str] = []
     for item in deterministic_findings or ():
+        if isinstance(item, dict) and _is_house_rule_or_scope_nit(item):
+            continue
         if isinstance(item, dict) and _already_covered(item, agent_bullets):
             continue
         bullet = format_finding_bullet(item)
