@@ -250,21 +250,105 @@ def needs_full_rebuild(files: Sequence[object] | None) -> bool:
     return False
 
 
+_NON_UNIT_TEST_TOKENS = (
+    "load_test",
+    "loadtest",
+    "stress",
+    "benchmark",
+    "e2e",
+    "live_",
+    "/live/",
+    "integration_test",
+    "/integration/",
+)
+_SAFE_LITELLM_MODULE_RE = re.compile(r"^litellm/[A-Za-z0-9_./-]+\.py$")
+
+
 def extract_touched_unit_tests(files: Sequence[object] | None, *, limit: int = 20) -> tuple[str, ...]:
-    """Return safe repo-relative pytest file paths touched by the PR."""
+    """Return safe repo-relative runnable unit pytest file paths touched by the PR."""
     out: list[str] = []
     for path in normalize_file_list(files):
         if ".." in path.split("/"):
             continue
-        if not _SAFE_TEST_PATH_RE.fullmatch(path):
-            continue
-        base = path.rsplit("/", 1)[-1]
-        if base in {"conftest.py", "__init__.py"}:
+        if not _is_runnable_unit_test_path(path):
             continue
         out.append(path)
         if len(out) >= limit:
             break
     return tuple(out)
+
+
+def extract_changed_litellm_modules(files: Sequence[object] | None, *, limit: int = 20) -> tuple[str, ...]:
+    """Return changed production ``litellm/**/*.py`` paths suitable for targeted test discovery."""
+    out: list[str] = []
+    for path in normalize_file_list(files):
+        if ".." in path.split("/"):
+            continue
+        if not _SAFE_LITELLM_MODULE_RE.fullmatch(path):
+            continue
+        base = path.rsplit("/", 1)[-1]
+        if base == "__init__.py":
+            continue
+        out.append(path)
+        if len(out) >= limit:
+            break
+    return tuple(out)
+
+
+def _is_runnable_unit_test_path(path: str) -> bool:
+    norm = _normalize_path(path)
+    if not _SAFE_TEST_PATH_RE.fullmatch(norm):
+        return False
+    base = norm.rsplit("/", 1)[-1]
+    if base in {"conftest.py", "__init__.py"} or not (base.startswith("test_") or base.endswith("_test.py")):
+        return False
+    low = norm.lower()
+    if any(tok in low for tok in _NON_UNIT_TEST_TOKENS):
+        return False
+    return True
+
+
+def discover_targeted_tests(
+    files: Sequence[object] | None,
+    *,
+    repo_test_paths: Sequence[str] | None = None,
+    max_files: int = 8,
+) -> dict[str, tuple[str, ...]]:
+    """Return touched PR unit tests plus unit tests matching changed ``litellm/`` modules."""
+    cap = max(1, int(max_files))
+    touched = extract_touched_unit_tests(files, limit=cap)
+    modules = extract_changed_litellm_modules(files, limit=20)
+    module_matched: list[str] = []
+
+    if repo_test_paths and modules and len(touched) < cap:
+        stems: list[str] = []
+        for mod in modules:
+            stem = mod.rsplit("/", 1)[-1][:-3].lower()
+            if len(stem) >= 4 and stem not in {"utils", "main", "common", "types", "base", "helpers", "client", "transformation"}:
+                if stem not in stems:
+                    stems.append(stem)
+            elif mod.startswith("litellm/llms/"):
+                parts = mod.split("/")
+                if len(parts) >= 3 and len(parts[2]) >= 3 and parts[2].lower() not in stems:
+                    stems.append(parts[2].lower())
+
+        touched_set = set(touched)
+        for raw_candidate in repo_test_paths:
+            cand = _normalize_path(raw_candidate)
+            if cand in touched_set or cand in module_matched or not _is_runnable_unit_test_path(cand):
+                continue
+            cand_base = cand.rsplit("/", 1)[-1][:-3].lower()
+            if any(cand_base == f"test_{s}" or f"_{s}" in cand_base or f"{s}_" in cand_base for s in stems):
+                module_matched.append(cand)
+                if len(touched) + len(module_matched) >= cap:
+                    break
+
+    combined = tuple(list(touched) + module_matched)[:cap]
+    return {
+        "touched": touched,
+        "module_matched": tuple(module_matched),
+        "all": combined,
+    }
 
 
 def deterministic_e2e_skip(

@@ -567,7 +567,21 @@ def render_minimal_neutral_reply(reply: dict) -> str:
 
     if incomplete:
         files = _code_list(reviewed_files or checked_files)
+        unread_list = [str(f) for f in (reply.get("unread_files") or ()) if str(f).strip()]
+        unread = _code_list(unread_list)
+        need_verb = "still needs" if len(unread_list) == 1 else "still need"
         waiting = _waiting_on(all_notes)
+        if files and unread and waiting:
+            return (
+                f"Thanks for the PR. I reviewed {files}, and {unread} {need_verb} a closer look "
+                f"before sign-off (still waiting on {waiting})."
+            )
+        if files and unread:
+            return f"Thanks for the PR. I reviewed {files}, and {unread} {need_verb} a closer look before sign-off."
+        if unread and waiting:
+            return f"Thanks for the PR. {unread} {need_verb} a closer look before sign-off (still waiting on {waiting})."
+        if unread:
+            return f"Thanks for the PR. {unread} {need_verb} a closer look before sign-off."
         if files and waiting:
             return f"Thanks for the PR. I reviewed {files}, and this needs a follow-up pass (still waiting on {waiting})."
         if files:

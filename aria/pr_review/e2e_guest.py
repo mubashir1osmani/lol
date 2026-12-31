@@ -612,3 +612,150 @@ fi
 bash /root/boot_proxy.sh 2>&1 | tail -n 5
 /root/venv/bin/python /root/requests_test.py {safe_checks}
 """
+
+
+def build_targeted_pytest_script(
+    touched_tests: Sequence[str],
+    changed_modules: Sequence[str],
+    *,
+    max_files: int = 8,
+) -> str:
+    """Build guest ``run_targeted_tests.py`` that discovers and runs PR touched + module unit tests."""
+    payload = json.dumps(
+        {
+            "touched_tests": [str(p) for p in touched_tests if str(p).strip()],
+            "changed_modules": [str(p) for p in changed_modules if str(p).strip()],
+            "max_files": max(1, min(20, int(max_files))),
+        },
+        ensure_ascii=False,
+    )
+    return f"""#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+
+SPEC = {payload}
+ROOT = "/root/litellm"
+SKIP_TOKENS = (
+    "load_test", "loadtest", "stress", "benchmark", "e2e",
+    "live_", "/live/", "integration_test", "/integration/",
+)
+GENERIC_STEMS = {{
+    "utils", "main", "common", "types", "base", "helpers",
+    "client", "transformation", "handler", "config", "init",
+}}
+
+
+def is_unit_test(rel):
+    low = rel.lower()
+    if not low.startswith("tests/") or not low.endswith(".py"):
+        return False
+    base = os.path.basename(low)
+    if base in ("conftest.py", "__init__.py"):
+        return False
+    if not (base.startswith("test_") or base.endswith("_test.py")):
+        return False
+    return not any(tok in low for tok in SKIP_TOKENS)
+
+
+def discover():
+    max_files = int(SPEC["max_files"])
+    touched = []
+    for rel in SPEC["touched_tests"]:
+        if os.path.isfile(os.path.join(ROOT, rel)):
+            touched.append(rel)
+    touched = touched[:max_files]
+
+    modules = SPEC["changed_modules"]
+    stems = []
+    dotted_modules = []
+    for mod in modules:
+        if not mod.endswith(".py"):
+            continue
+        dotted = mod[:-3].replace("/", ".")
+        dotted_modules.append(dotted)
+        stem = os.path.basename(mod)[:-3].lower()
+        if len(stem) >= 4 and stem not in GENERIC_STEMS and stem not in stems:
+            stems.append(stem)
+        elif mod.startswith("litellm/llms/"):
+            parts = mod.split("/")
+            if len(parts) >= 3 and len(parts[2]) >= 3 and parts[2].lower() not in stems:
+                stems.append(parts[2].lower())
+
+    module_matched = []
+    if modules and len(touched) < max_files:
+        search_roots = [
+            os.path.join(ROOT, "tests", "test_litellm"),
+            os.path.join(ROOT, "tests", "proxy_unit_tests"),
+            os.path.join(ROOT, "tests", "litellm"),
+        ]
+        seen = set(touched)
+        candidates = []
+        for sroot in search_roots:
+            if not os.path.isdir(sroot):
+                continue
+            for dirpath, _dirnames, filenames in os.walk(sroot):
+                for fname in sorted(filenames):
+                    full = os.path.join(dirpath, fname)
+                    rel = os.path.relpath(full, ROOT).replace(os.sep, "/")
+                    if rel in seen or not is_unit_test(rel):
+                        continue
+                    base = fname[:-3].lower()
+                    score = 0
+                    for st in stems:
+                        if base == f"test_{{st}}":
+                            score = max(score, 3)
+                        elif f"_{{st}}" in base or f"{{st}}_" in base:
+                            score = max(score, 2)
+                    if score == 0 and dotted_modules:
+                        try:
+                            with open(full, "r", encoding="utf-8", errors="ignore") as fh:
+                                head = fh.read(2500)
+                            if any(dm in head for dm in dotted_modules):
+                                score = 1
+                        except Exception:
+                            pass
+                    if score > 0:
+                        candidates.append((-score, rel))
+        candidates.sort()
+        for _neg_score, rel in candidates:
+            if rel in seen:
+                continue
+            seen.add(rel)
+            module_matched.append(rel)
+            if len(touched) + len(module_matched) >= max_files:
+                break
+
+    selected = (touched + module_matched)[:max_files]
+    return touched, module_matched, selected
+
+
+def main():
+    touched, module_matched, selected = discover()
+    print("TARGETED_TESTS_JSON " + json.dumps({{
+        "touched": touched,
+        "module_matched": module_matched,
+        "selected": selected,
+    }}))
+    if not selected:
+        sys.exit(5)
+    cmd = [
+        "/root/venv/bin/python",
+        "-m",
+        "pytest",
+        "--tb=short",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--disable-socket",
+        "--allow-hosts=127.0.0.1,localhost",
+        *selected,
+    ]
+    proc = subprocess.run(cmd, cwd=ROOT)
+    sys.exit(proc.returncode)
+
+
+if __name__ == "__main__":
+    main()
+"""

@@ -27,22 +27,26 @@ Severity is set by the worst realistic outcome for a LiteLLM user, mapped onto `
 - **nit** (optional, at most 1 per review, dropped if 2+ blockers exist):
   - Naming, redundant `Final`, a comment that merely restates code (`AGENTS.md:1`), or an inline import in new non-test code.
 
-**Maintainer house rule (always enforced, never filtered out):**
-- **No `.md` files in contributor PRs**: Contributors should not add or change `.md` files at all, so Aria deterministically flags any added or modified `.md` file (no exemptions for `AGENTS.md`, `.github/`, or `docs/`). Never drop this finding in the never-flag or evidence checks.
-
 **Never flag (drop before submitting):**
-1. `[insert handwritten description here]`, an empty handwritten description section, or any line `.github/PULL_REQUEST_TEMPLATE/general.md:9-10` tells authors/agents to leave as is.
-2. Anything a linter config explicitly allows: `cast(...)  # cast-ok: <reason>` (`LIT006`), `# mutable-ok:`, `# rebind-ok:`, `# guard-ok:`, `# kwargs-ok:`, `# writable-ok:`, `# comprehension-ok:`, `# frozen-ok:`, `# pyright: ignore[rule]  # reason`, or `PLC0415` inline imports (`pyproject.toml:562` lists `PLC0415` as not run in litellm CI).
-3. Pre-existing lint violations whose count the PR does not increase (`lint_delta` <= 0), and code the PR did not change.
-4. Style the file already uses throughout when the PR is a small fix in a legacy file (`AGENTS.md:103`). New modules do not get this pass (`AGENTS.md:10`).
-5. "Missing tests" when the diff only touches tests, docs, `.github/`, or `model_prices_and_context_window*.json`, or when the mapped test file was extended.
-6. Speculation with no concrete trigger (e.g. "could break callers" without naming a real caller and failure).
-7. A finding another bot already raised that the head commit already fixed.
-8. Rules from other repos or generic Python taste not enforced by LiteLLM.
+1. House-rule or scope nits: `.md` file edits, unrelated file/comment headers, or minor scope nits must not count as findings or drive the verdict.
+2. `[insert handwritten description here]`, an empty handwritten description section, or any line `.github/PULL_REQUEST_TEMPLATE/general.md:9-10` tells authors/agents to leave as is.
+3. Anything a linter config explicitly allows: `cast(...)  # cast-ok: <reason>` (`LIT006`), `# mutable-ok:`, `# rebind-ok:`, `# guard-ok:`, `# kwargs-ok:`, `# writable-ok:`, `# comprehension-ok:`, `# frozen-ok:`, `# pyright: ignore[rule]  # reason`, or `PLC0415` inline imports (`pyproject.toml:562` lists `PLC0415` as not run in litellm CI).
+4. Pre-existing lint violations whose count the PR does not increase (`lint_delta` <= 0), and code the PR did not change.
+5. Style the file already uses throughout when the PR is a small fix in a legacy file (`AGENTS.md:103`). New modules do not get this pass (`AGENTS.md:10`).
+6. "Missing tests" when the diff only touches tests, docs, `.github/`, or `model_prices_and_context_window*.json`, or when the mapped test file was extended.
+7. Speculation with no concrete trigger (e.g. "could break callers" without naming a real caller and failure).
+8. A finding another bot already raised that the head commit already fixed.
+9. Rules from other repos or generic Python taste not enforced by LiteLLM.
 
-## 1. Root-Cause Analysis First (Do Not Patch Around Bugs)
-- **Understand the actual problem before judging code**: Read the linked GitHub issue, PR description, diff, and surrounding code outside the diff (`find_callers`, `symbol`, `read_file`, `search_code`) to trace the real execution path in `BerriAI/litellm`.
+## 1. Root-Cause Analysis First (Caller Sweep, Sibling Routes, and Bug Classes)
+- **Understand the actual problem before judging code**: Read every changed production hunk (paginate truncated diffs until complete), linked GitHub issue, PR description, and surrounding code outside the diff (`find_callers`, `symbol`, `read_file`, `search_code`) to trace the real execution path in `BerriAI/litellm`.
+- **Caller and sibling-route sweep**: For each changed function or handler, systematically find its callers (`find_callers` / `search_code`) and check sibling routes/handlers for parity and ordering/race interactions: streaming vs non-streaming, `streamGenerateContent` vs `generateContent`, image routes (`/images/generations`, `/images/edits`, `/images/variations`), Responses API `input`, `/v1/messages`, MCP tool results, and API-version aliases (`v1`/`v1beta`/`v1beta1`).
 - **Trace callers and inverse/round-trip paths**: When a PR changes a shared helper or alters masking, redaction, serialization, encoding, or caching, trace all callers (`find_callers`) and the inverse write-back/restore/decode path on a concrete value. If a masked or transformed value gets written back over real data, that is a `blocker`.
+- **Specific bug classes to check explicitly**:
+  - **String booleans/numbers & mistyped config**: Values from YAML/JSON config, env vars, or request bodies arriving as `"false"`, `"0"`, or `"0.3"` where `bool(val)`, `isinstance(...)`, or silent type coercion flips or disables a check/guard.
+  - **NaN / Inf / invalid numeric values**: Numeric parsing or range checks (`<`, `>`, `<=`, `>=`) on temperature, top_p, budgets, timeouts, weights, scores, or limits without finiteness checks (`math.isfinite`), since `NaN` comparisons evaluate to `False` and silently bypass bounds.
+  - **Unsupported provider params & `extra_body` bypass**: Unsupported provider params forwarded raw or smuggling disallowed/unvalidated fields past allowlists or `drop_params` via `extra_body`.
+- **Verdict follows findings**: Any real defect — even when phrased as a question — must produce a `needs work` verdict (never `looks good`).
 - **Weigh security trade-offs**: Never recommend narrowing a security or secret-masking fix in a way that reopens a leak it closed; instead recommend fixing the broken inverse/update path so both security and round-trip correctness hold.
 - **Identify the actual root cause**: Determine why the bug happens, not just what the PR author assumed. Reject symptom-level workarounds (provider `if`-branches in `litellm/main.py` or `litellm/utils.py`, `try/except` swallowing, post-hoc patching) and name the exact file and function where the real fix belongs.
 - **Be constructive and concise**: Keep each inline finding to 15-25 words (`AGENTS.md:93`) combining the problem and concrete fix in plain lowercase engineering prose.
@@ -93,9 +97,8 @@ Enforced by `basedpyright` (`pyproject.toml` `[tool.pyright]`), `.github/linters
 - **Say no to comments in code** that merely restate what the code does (`AGENTS.md:1`); keep comments only for non-obvious invariants or required tool directives (`# pyright: ignore[rule]  # reason`, `# cast-ok: <reason>`, `# mutable-ok:`, `# noqa`, TODO/FIXME with issue link). Treat restating comments as a `nit` unless severe.
 - Remove unused imports, unused variables, commented-out code, and `print()` statements (`T20`).
 
-## 9. Focused Diffs, No `.md` Files, and PR Hygiene
-- **No `.md` files in PRs**: Contributors should not add or change `.md` files at all, so Aria flags any added or modified `.md` file in a contributor PR (no exemptions for `AGENTS.md`, `.github/`, or `docs/`, also enforced deterministically).
-- One logical change per PR. Avoid unrelated churn in `deploy/`, root `README.md`, or generated OpenAPI/UI schemas unless required.
+## 9. Focused Diffs and PR Hygiene
+- One logical change per PR. Do not let minor house-rule/scope nits (such as `.md` edits or unrelated headers) drive the review verdict.
 - **PR template placeholder**: `.github/PULL_REQUEST_TEMPLATE/general.md:9-10` explicitly instructs agents to leave `[insert handwritten description here]` untouched — NEVER flag it.
 - **Live proof for LLM translation PRs (`AGENTS.md:49`)**: PRs changing LLM request/response/stream translation should include live-call proof in the PR body (record missing live-call or before/after proof strictly in `reviewer_notes`, never in contributor-facing `reply_text`, `findings`, or `summary`).
 - **Anchoring**: PR-body, CI, Actions-approval, and bot-review findings belong strictly in `reviewer_notes` (maintainer-only), never anchored to a source file line and never posted inline to the contributor.

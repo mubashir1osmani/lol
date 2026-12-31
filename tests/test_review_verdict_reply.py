@@ -407,7 +407,8 @@ class SubmitVerdictCitationTests(unittest.TestCase):
         self.assertNotIn("bot reviews", body.lower())
         self.assertFalse(mentions_review_limits(body))
         self.assertNotIn("didn't spot any code issues", body.lower())
-        self.assertNotIn("health.py", body)
+        # Honest partial review names the unread file instead of pretending it's clean.
+        self.assertIn("`litellm/router_rust/surface/health.py`", body)
 
         # Same result through the plan path (collect -> compose -> post), with compose's draft.
         outcome = PRReviewOutcome(number=51974, status="reviewed", verdict=out["verdict"], ready=False,
@@ -598,17 +599,28 @@ class ProductionFailureTraceRegressions(unittest.TestCase):
                 self.assertTrue(ok, reason)
 
     def test_40655_md_house_rule_stays_needs_work_and_blocks_approval_continuation(self) -> None:
-        """PR #40655: needs-work with .md house-rule finding must stay needs-work and never sound like approval."""
+        """PR #40655: needs-work with a real code defect must stay needs-work and block approval continuation while .md nits are dropped."""
+        code_path = "litellm/router_strategy/complexity_router/router.py"
+        code_patch = (
+            "@@ -456,3 +456,5 @@ def route_request(key):\n"
+            " existing = key\n"
+            "+if not key:\n"
+            "+    return True\n"
+        )
         md_path = "litellm/router_strategy/complexity_router/README.md"
         md_patch = (
-            "@@ -456,3 +456,5 @@ ## Notes\n"
+            "@@ -1,2 +1,4 @@ ## Notes\n"
             " existing line\n"
             "+added contributor note\n"
-            "+second note\n"
         )
-        files = [{"filename": md_path, "status": "modified", "patch": md_patch}]
+        files = [
+            {"filename": code_path, "status": "modified", "patch": code_patch},
+            {"filename": md_path, "status": "modified", "patch": md_patch},
+        ]
         ctx = self._ctx(40655, files)
         ctx.post_to_discord = True
+        ctx.model_read_paths.add(code_path)
+        ctx.called_tools.add("find_callers")
         posted_msgs: list[str] = []
 
         def fake_post(_cid, _tok, payload, **_kw):
@@ -622,13 +634,22 @@ class ProductionFailureTraceRegressions(unittest.TestCase):
             out = json.loads(tool_submit_verdict(ctx, {
                 "verdict": VERDICT_NEEDS_WORK,
                 "summary": "The code change looks correct.",
-                "findings": [{
-                    "severity": "suggestion",
-                    "kind": "defect",
-                    "path": md_path,
-                    "line": 457,
-                    "text": "Contributor PRs shouldn't add or change .md files; please revert the edits to README.md before merging.",
-                }],
+                "findings": [
+                    {
+                        "severity": "bug",
+                        "kind": "defect",
+                        "path": code_path,
+                        "line": 457,
+                        "text": "Returning True when key is empty bypasses validation; reject empty keys instead.",
+                    },
+                    {
+                        "severity": "suggestion",
+                        "kind": "defect",
+                        "path": md_path,
+                        "line": 2,
+                        "text": "Contributor PRs shouldn't add or change .md files; please revert the edits to README.md before merging.",
+                    },
+                ],
             }))
             # A later model continuation trying to post or overwrite with approval wording is refused.
             cont_post = json.loads(execute_tool(ctx, "post_message", {"content": "The code change looks correct."}))
@@ -643,8 +664,8 @@ class ProductionFailureTraceRegressions(unittest.TestCase):
         self.assertIn("error", cont_edit)
         self.assertEqual(len(posted_msgs), 1)
         body = posted_msgs[0]
-        self.assertIn(pr_diff_link(REPO, 40655, md_path, 457), body)
-        self.assertIn("README.md", body)
+        self.assertIn(pr_diff_link(REPO, 40655, code_path, 457), body)
+        self.assertNotIn("README.md", body)
         for forbidden in ("looks good", "everything looks good", "didn't spot any code issues", "no code issues", "code change looks correct"):
             self.assertNotIn(forbidden, body.lower())
 
@@ -661,7 +682,7 @@ class ProductionFailureTraceRegressions(unittest.TestCase):
             reply=ctx.verdict_reply,
         )
         for bad_rewrite in (
-            "Thank you for the PR! The code change looks correct, just revert README.md.",
+            "Thank you for the PR! The code change looks correct, just fix route_request.",
             "Thank you for the PR! I didn't spot any code issues in what I read.",
             "Thank you for the PR! Everything looks good on my end.",
         ):
@@ -673,7 +694,7 @@ class ProductionFailureTraceRegressions(unittest.TestCase):
                     complete_fn=lambda *_a, _r=bad_rewrite, **_k: _r,
                 )
             self.assertFalse(composed.self_check_passed, bad_rewrite)
-            self.assertIn(pr_diff_link(REPO, 40655, md_path, 457), composed.text)
+            self.assertIn(pr_diff_link(REPO, 40655, code_path, 457), composed.text)
             self.assertNotIn("looks good", composed.text.lower())
             self.assertNotIn("didn't spot any code issues", composed.text.lower())
             self.assertNotIn("code change looks correct", composed.text.lower())

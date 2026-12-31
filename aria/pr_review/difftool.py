@@ -29,7 +29,7 @@ from urllib.parse import quote
 
 DEFAULT_HUNK_CONTEXT = 2
 LARGE_DELETION_THRESHOLD = 12
-DEFAULT_MAX_FILE_CHARS = 3600
+DEFAULT_MAX_FILE_CHARS = 9000
 DEFAULT_MAX_CALL_CHARS = 5500
 DEFAULT_MAX_SYMBOL_CHARS = 3600
 DEFAULT_MAX_GREP_HITS = 25
@@ -633,6 +633,70 @@ def _last_new_line_in_rendered_hunk(rendered_lines: list[str], fallback_start: i
     return last_seen
 
 
+def extract_patch_hunk_ranges(patch: str) -> list[list[int]]:
+    """Return inclusive new-file ``[start, end]`` line ranges for every ``@@ ... @@`` hunk."""
+    raw = patch or ""
+    if not raw.strip():
+        return []
+    hunks: list[tuple[str, list[str]]] = []
+    current_header = ""
+    current_body: list[str] = []
+    for line in raw.splitlines():
+        if _HUNK_HEADER_RE.match(line):
+            if current_header or current_body:
+                hunks.append((current_header, current_body))
+            current_header = line
+            current_body = []
+        else:
+            current_body.append(line)
+    if current_header or current_body:
+        hunks.append((current_header, current_body))
+    ranges: list[list[int]] = []
+    for header, body in hunks:
+        if not header and not body:
+            continue
+        lo, hi = _hunk_new_line_range(header, body)
+        ranges.append([int(lo), int(hi)])
+    return ranges
+
+
+def is_whitespace_only_patch(patch: str) -> bool:
+    """True when every added/removed line in ``patch`` differs only by whitespace/blank lines."""
+    raw = patch or ""
+    if not raw.strip():
+        return False
+    saw_change = False
+    dels: list[str] = []
+    adds: list[str] = []
+
+    def _flush() -> bool:
+        nonlocal dels, adds
+        if not dels and not adds:
+            return True
+        ok = "".join(_strip_ws(x) for x in dels) == "".join(_strip_ws(x) for x in adds)
+        dels = []
+        adds = []
+        return ok
+
+    for line in raw.splitlines():
+        if line.startswith(("@@ ", "+++", "---")):
+            if not _flush():
+                return False
+            continue
+        if line.startswith("-"):
+            saw_change = True
+            dels.append(line[1:])
+        elif line.startswith("+"):
+            saw_change = True
+            adds.append(line[1:])
+        else:
+            if not _flush():
+                return False
+    if not _flush():
+        return False
+    return saw_change
+
+
 def compact_unified_patch(
     patch: str,
     *,
@@ -780,6 +844,7 @@ def compact_unified_patch(
         "omitted_hunks": omitted_count,
         "shown_line_ranges": shown_ranges,
         "omitted_line_ranges": omitted_ranges,
+        "next_start_line": omitted_ranges[0][0] if (truncated and omitted_ranges) else None,
         "whitespace_collapsed": total_ws,
         "deletions_collapsed": total_del,
         "truncated": truncated,
@@ -851,6 +916,8 @@ def pr_hunks(
         out["omitted_hunks"] = compacted["omitted_hunks"]
         out["shown_line_ranges"] = compacted["shown_line_ranges"]
         out["omitted_line_ranges"] = compacted["omitted_line_ranges"]
+        if compacted.get("next_start_line") is not None:
+            out["next_start_line"] = compacted["next_start_line"]
     return out
 
 

@@ -599,12 +599,22 @@ def replay_case_mock(case: dict, *, kg_enabled: bool, kg_db_path: str | Path) ->
                 turn["n"] += 1
                 if turn["n"] == 1:
                     return Completion(None, [ToolCall("c1", "review_bundle", {})], 100)
-                if turn["n"] == 2 and kg_enabled:
-                    calls = [ToolCall("c2", "kg_impact", {"changed_files": [f["filename"] for f in files]})]
-                    for idx, f in enumerate(files):
-                        fn = str(f.get("filename") or "")
-                        if fn.startswith("litellm/llms/") and fn.endswith(".py") and idx < 2:
-                            calls.append(ToolCall(f"c2_l{idx}", "kg_lookup_path", {"path": fn}))
+                if turn["n"] == 2:
+                    calls = [
+                        ToolCall(f"c2_h{idx}", "pr_hunks", {"path": str(f.get("filename") or "")})
+                        for idx, f in enumerate(files)
+                        if str(f.get("filename") or "")
+                    ]
+                    if kg_enabled:
+                        calls.append(ToolCall("c2", "kg_impact", {"changed_files": [f["filename"] for f in files]}))
+                        for idx, f in enumerate(files):
+                            fn = str(f.get("filename") or "")
+                            if fn.startswith("litellm/llms/") and fn.endswith(".py") and idx < 2:
+                                calls.append(ToolCall(f"c2_l{idx}", "kg_lookup_path", {"path": fn}))
+                    risk_map = observed_bundle.get("risk_map") if isinstance(observed_bundle, dict) else {}
+                    sweep_targets = (risk_map or {}).get("caller_sweep_targets") or []
+                    if sweep_targets:
+                        calls.append(ToolCall("c2_callers", "find_callers", {"symbol": str(sweep_targets[0])}))
                     return Completion(None, calls, 120)
                 if not ctx.verdict_posted:
                     verdict, findings = _mock_reviewer_synthesize_findings(

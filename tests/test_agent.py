@@ -189,7 +189,7 @@ class AgentLoopTests(unittest.TestCase):
         payload = _json({"patch": "x" * 20_000})
         parsed = json.loads(payload)
         self.assertTrue(parsed["truncated"])
-        self.assertLess(len(payload), 9000)
+        self.assertLessEqual(len(payload), 12_000)
         messages = [{"role": "tool", "tool_call_id": "1", "content": "y" * 5000}]
         calls = {"n": 0}
 
