@@ -1257,6 +1257,17 @@ a:focus-visible {
   margin-bottom: 14px;
 }
 
+.verify-funnel-cohort-note {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--hairline);
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
 .verify-funnel-cards {
   margin-bottom: 18px;
 }

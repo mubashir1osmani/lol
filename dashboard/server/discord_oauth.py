@@ -36,6 +36,9 @@ DISCORD_API_BASE = "https://discord.com/api/v10"
 STATE_COOKIE_NAME = "aria_discord_verify_state"
 STATE_COOKIE_PATH = "/auth/discord"
 STATE_TTL_SECONDS = 600
+VERIFY_SESSION_COOKIE_NAME = "aria_discord_verify_sid"
+VERIFY_SESSION_TTL_SECONDS = 86400
+_VERIFY_SESSION_ID_RE = re.compile(r"^[0-9a-f]{16,64}$")
 MAX_DISCORD_RESPONSE_BYTES = 1_000_000
 DEFAULT_DISCORD_TIMEOUT_SECONDS = 10.0
 
@@ -744,3 +747,19 @@ def sanitize_oauth_error_code(raw: str | None, *, fallback: str = "oauth_error")
         return fallback
     slug = _OAUTH_ERROR_CLEAN.sub("_", text).strip("_.-")[:64]
     return slug or fallback
+
+
+def validate_verify_session_id(raw: str | None) -> str:
+    """Return a validated opaque hex verification session ID, or '' if invalid."""
+    text = str(raw or "").strip().lower()
+    if _VERIFY_SESSION_ID_RE.fullmatch(text):
+        return text
+    return ""
+
+
+def get_or_create_verify_session_id(existing: str | None) -> str:
+    """Reuse an existing valid opaque session ID cookie or mint a new random hex ID."""
+    cleaned = validate_verify_session_id(existing)
+    if cleaned:
+        return cleaned
+    return secrets.token_hex(16)

@@ -1536,7 +1536,16 @@ class VerificationFunnelMetricsTests(unittest.TestCase):
             }
             self.assertEqual(
                 ev_cols,
-                {"id", "guild_id", "event_type", "discord_user_id", "unverified_assigned", "detail", "created_at"},
+                {
+                    "id",
+                    "guild_id",
+                    "event_type",
+                    "discord_user_id",
+                    "session_id",
+                    "unverified_assigned",
+                    "detail",
+                    "created_at",
+                },
             )
             for forbidden in ("access_token", "refresh_token", "code", "ip", "email", "user_agent"):
                 self.assertNotIn(forbidden, ev_cols)
@@ -1548,6 +1557,40 @@ class VerificationFunnelMetricsTests(unittest.TestCase):
             self.assertIn("first_joined_at", state_cols)
             self.assertIn("last_joined_at", state_cols)
             self.assertIn("status", state_cols)
+
+        # Also verify upgrading a PR #119 DB that has verification_funnel_events WITHOUT session_id
+        with tempfile.TemporaryDirectory() as tmp2:
+            v1_path = str(Path(tmp2) / "v1_funnel.db")
+            conn = sqlite3.connect(v1_path)
+            conn.execute(
+                """
+                CREATE TABLE verification_funnel_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id TEXT NOT NULL DEFAULT '',
+                    event_type TEXT NOT NULL,
+                    discord_user_id TEXT NOT NULL DEFAULT '',
+                    unverified_assigned INTEGER NOT NULL DEFAULT 0,
+                    detail TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO verification_funnel_events (
+                    guild_id, event_type, discord_user_id, unverified_assigned, detail, created_at
+                ) VALUES (?, 'verify_started', '', 0, '', '2026-12-25T10:00:00+00:00')
+                """,
+                (self.GUILD_ID,),
+            )
+            conn.commit()
+            conn.close()
+
+            migrated = Store(v1_path)
+            self.addCleanup(migrated.close)
+            rows = migrated.verification_funnel_events_list(guild_id=self.GUILD_ID)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["session_id"], "")
 
     def test_join_leave_rejoin_and_verify_lifecycle(self) -> None:
         # 1. Human joins -> recorded as unverified
@@ -1766,6 +1809,65 @@ class VerificationFunnelMetricsTests(unittest.TestCase):
         self.assertEqual(sanitize_oauth_error_code("  Invalid Request!  "), "invalid_request")
         self.assertEqual(sanitize_oauth_error_code(""), "oauth_error")
 
+    def _assert_funnel_invariants(self, snap: dict[str, object]) -> None:
+        summary = snap["summary"]
+        derived = snap["derived"]
+        by_day = snap["by_day"]
+        assert isinstance(summary, dict)
+        assert isinstance(derived, dict)
+        assert isinstance(by_day, list)
+
+        # Cohort partition invariant
+        self.assertEqual(
+            summary["joined"],
+            summary["verified"] + summary["left_before_verifying"] + summary["still_unverified"],
+        )
+        # Monotonic stage subset invariant
+        self.assertGreaterEqual(summary["verified"], 0)
+        self.assertLessEqual(summary["verified"], summary["verify_started"])
+        self.assertLessEqual(summary["verify_started"], summary["joined"])
+
+        # Rates bounded in [0, 1]
+        for rate_key, denom_key in (
+            ("join_to_verify_rate", "joined"),
+            ("click_to_verify_rate", "verify_started"),
+            ("bounce_rate", "joined"),
+        ):
+            rate = derived[rate_key]
+            if summary[denom_key] == 0:
+                self.assertIsNone(rate)
+            else:
+                self.assertIsNotNone(rate)
+                self.assertGreaterEqual(rate, 0.0)
+                self.assertLessEqual(rate, 1.0)
+        if derived["join_to_verify_rate"] is not None and derived["bounce_rate"] is not None:
+            self.assertLessEqual(
+                derived["join_to_verify_rate"] + derived["bounce_rate"],
+                1.0001,
+            )
+
+        # Per-day invariants and sum consistency with summary
+        for day in by_day:
+            self.assertEqual(
+                day["joined"],
+                day["verified"] + day["left_before_verifying"] + day["still_unverified"],
+            )
+            self.assertGreaterEqual(day["verified"], 0)
+            self.assertLessEqual(day["verified"], day["verify_started"])
+            self.assertLessEqual(day["verify_started"], day["joined"])
+
+        for key in (
+            "joined",
+            "verify_started",
+            "verified",
+            "left_before_verifying",
+            "still_unverified",
+            "verify_denied",
+            "verify_error",
+            "verified_outside_cohort",
+        ):
+            self.assertEqual(sum(d[key] for d in by_day), summary[key], f"mismatch for {key}")
+
     def test_metrics_aggregation_rates_zero_division_and_median_time_to_verify(self) -> None:
         # 1. Empty DB -> zero-division safe (all rates and median None)
         empty = build_verification_metrics_snapshot(
@@ -1774,6 +1876,7 @@ class VerificationFunnelMetricsTests(unittest.TestCase):
             days=7,
             now=self.now_dt,
         )
+        self._assert_funnel_invariants(empty)
         self.assertTrue(empty["available"])
         self.assertEqual(empty["window"], "7d")
         self.assertEqual(len(empty["by_day"]), 7)
@@ -1789,6 +1892,11 @@ class VerificationFunnelMetricsTests(unittest.TestCase):
                 "verified": 0,
                 "left_before_verifying": 0,
                 "still_unverified": 0,
+                "verified_outside_cohort": 0,
+                "verified_before_tracking": 0,
+                "verified_from_earlier_cohort": 0,
+                "untracked_clicks": 0,
+                "unattributed_clicks": 0,
             },
         )
         self.assertIsNone(empty["derived"]["join_to_verify_rate"])
@@ -1796,13 +1904,14 @@ class VerificationFunnelMetricsTests(unittest.TestCase):
         self.assertIsNone(empty["derived"]["bounce_rate"])
         self.assertIsNone(empty["derived"]["median_time_to_verify_seconds"])
 
-        # 2. Populate realistic 7d + older data
-        # User A: joined Dec 25 10:00, verified Dec 25 10:00:30 -> 30s
+        # 2. Populate realistic 7d + older data (unique cohort members: A, B, C, D in 7d; E on Dec 10)
+        # User A: joined Dec 25 10:00, clicked with session, verified Dec 25 10:00:30 -> 30s
+        sid_a = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
         self.store.record_verification_member_join(
             self.GUILD_ID, "100000000000000301", unverified_assigned=True, joined_at="2026-12-25T10:00:00+00:00"
         )
         self.store.record_verification_funnel_event(
-            "verify_started", guild_id=self.GUILD_ID, created_at="2026-12-25T10:00:10+00:00"
+            "verify_started", guild_id=self.GUILD_ID, session_id=sid_a, created_at="2026-12-25T10:00:10+00:00"
         )
         self.store.upsert_verified_member(
             "100000000000000301",
@@ -1811,9 +1920,12 @@ class VerificationFunnelMetricsTests(unittest.TestCase):
             email_verified=True,
             guild_id=self.GUILD_ID,
             verified_at="2026-12-25T10:00:30+00:00",
+            session_id=sid_a,
         )
 
-        # User B: joined Dec 25 11:00, left 11:02, rejoined Dec 26 09:00, verified Dec 26 09:01:30 -> 90s (from latest join)
+        # User B: joined Dec 25 11:00, left 11:02, rejoined Dec 26 09:00, verified Dec 26 09:01:30 -> 90s
+        # Counted ONCE in cohort (on Dec 26), NOT twice in joined and NOT as bounced!
+        sid_b = "b1b2c3d4e5f60718293a4b5c6d7e8f90"
         self.store.record_verification_member_join(
             self.GUILD_ID, "100000000000000302", unverified_assigned=True, joined_at="2026-12-25T11:00:00+00:00"
         )
@@ -1824,7 +1936,7 @@ class VerificationFunnelMetricsTests(unittest.TestCase):
             self.GUILD_ID, "100000000000000302", unverified_assigned=True, joined_at="2026-12-26T09:00:00+00:00"
         )
         self.store.record_verification_funnel_event(
-            "verify_started", guild_id=self.GUILD_ID, created_at="2026-12-26T09:00:45+00:00"
+            "verify_started", guild_id=self.GUILD_ID, session_id=sid_b, created_at="2026-12-26T09:00:45+00:00"
         )
         self.store.upsert_verified_member(
             "100000000000000302",
@@ -1833,34 +1945,46 @@ class VerificationFunnelMetricsTests(unittest.TestCase):
             email_verified=True,
             guild_id=self.GUILD_ID,
             verified_at="2026-12-26T09:01:30+00:00",
+            session_id=sid_b,
         )
 
-        # User C: joined Dec 26 10:00, clicked verify, denied OAuth, left before verifying
+        # User C: joined Dec 26 10:00, clicked verify (anonymous), denied OAuth, left before verifying
+        sid_c = "c1b2c3d4e5f60718293a4b5c6d7e8f90"
         self.store.record_verification_member_join(
             self.GUILD_ID, "100000000000000303", unverified_assigned=True, joined_at="2026-12-26T10:00:00+00:00"
         )
         self.store.record_verification_funnel_event(
-            "verify_started", guild_id=self.GUILD_ID, created_at="2026-12-26T10:01:00+00:00"
+            "verify_started", guild_id=self.GUILD_ID, session_id=sid_c, created_at="2026-12-26T10:01:00+00:00"
         )
         self.store.record_verification_funnel_event(
-            "verify_denied", guild_id=self.GUILD_ID, detail="access_denied", created_at="2026-12-26T10:01:15+00:00"
+            "verify_denied",
+            guild_id=self.GUILD_ID,
+            detail="access_denied",
+            session_id=sid_c,
+            created_at="2026-12-26T10:01:15+00:00",
         )
         self.store.record_verification_member_leave(
             self.GUILD_ID, "100000000000000303", left_at="2026-12-26T10:02:00+00:00"
         )
 
-        # User D: joined Dec 26 11:00, still unverified; plus 1 OAuth error
+        # User D: joined Dec 26 11:00, clicked verify (anonymous), hit OAuth error, still unverified
+        sid_d = "d1b2c3d4e5f60718293a4b5c6d7e8f90"
         self.store.record_verification_member_join(
             self.GUILD_ID, "100000000000000304", unverified_assigned=True, joined_at="2026-12-26T11:00:00+00:00"
         )
         self.store.record_verification_funnel_event(
-            "verify_started", guild_id=self.GUILD_ID, created_at="2026-12-26T11:01:00+00:00"
+            "verify_started", guild_id=self.GUILD_ID, session_id=sid_d, created_at="2026-12-26T11:01:00+00:00"
         )
         self.store.record_verification_funnel_event(
-            "verify_error", guild_id=self.GUILD_ID, detail="server_error", created_at="2026-12-26T11:01:10+00:00"
+            "verify_error",
+            guild_id=self.GUILD_ID,
+            detail="server_error",
+            session_id=sid_d,
+            created_at="2026-12-26T11:01:10+00:00",
         )
 
         # Older event outside 7d window (Dec 10) -> included in 30d & all, excluded from 7d
+        # Verified without recorded click -> click inferred!
         self.store.record_verification_member_join(
             self.GUILD_ID, "100000000000000305", unverified_assigned=True, joined_at="2026-12-10T08:00:00+00:00"
         )
@@ -1876,42 +2000,295 @@ class VerificationFunnelMetricsTests(unittest.TestCase):
         snap_7d = build_verification_metrics_snapshot(
             self.store, guild_id=self.GUILD_ID, days=7, now=self.now_dt
         )
+        self._assert_funnel_invariants(snap_7d)
         self.assertEqual(
             snap_7d["summary"],
             {
-                "joined": 5,  # A, B(1), B(2), C, D
-                "verify_started": 4,
+                "joined": 4,  # unique members A, B, C, D
+                "verify_started": 4,  # A, B, C, D
                 "verify_denied": 1,
                 "verify_error": 1,
                 "verified": 2,  # A, B
-                "left_before_verifying": 2,  # B(first bounce), C
+                "left_before_verifying": 1,  # C (B rejoined & verified)
                 "still_unverified": 1,  # D
+                "verified_outside_cohort": 0,
+                "verified_before_tracking": 0,
+                "verified_from_earlier_cohort": 0,
+                "untracked_clicks": 0,
+                "unattributed_clicks": 0,
             },
         )
-        self.assertEqual(snap_7d["derived"]["join_to_verify_rate"], round(2 / 5, 4))
+        self.assertEqual(snap_7d["derived"]["join_to_verify_rate"], round(2 / 4, 4))
         self.assertEqual(snap_7d["derived"]["click_to_verify_rate"], round(2 / 4, 4))
-        self.assertEqual(snap_7d["derived"]["bounce_rate"], round(2 / 5, 4))
+        self.assertEqual(snap_7d["derived"]["bounce_rate"], round(1 / 4, 4))
         # Median of [30.0, 90.0] = 60.0
         self.assertEqual(snap_7d["derived"]["median_time_to_verify_seconds"], 60.0)
 
         by_date = {row["date"]: row for row in snap_7d["by_day"]}
+        # Dec 25 cohort: User A only (User B's cohort join date moved to Dec 26 on rejoin)
+        self.assertEqual(by_date["2026-12-25"]["joined"], 1)
+        self.assertEqual(by_date["2026-12-25"]["verified"], 1)
+        self.assertEqual(by_date["2026-12-25"]["left_before_verifying"], 0)
+        self.assertEqual(by_date["2026-12-25"]["still_unverified"], 0)
+        # Dec 26 cohort: Users B (verified), C (left), D (still unverified)
         self.assertEqual(by_date["2026-12-26"]["joined"], 3)
         self.assertEqual(by_date["2026-12-26"]["verify_started"], 3)
         self.assertEqual(by_date["2026-12-26"]["verified"], 1)
         self.assertEqual(by_date["2026-12-26"]["left_before_verifying"], 1)
+        self.assertEqual(by_date["2026-12-26"]["still_unverified"], 1)
         self.assertEqual(by_date["2026-12-26"]["verify_denied"], 1)
         self.assertEqual(by_date["2026-12-26"]["verify_error"], 1)
 
-        # All-time includes Dec 10 (deltas [30.0, 90.0, 600.0] -> median 90.0)
+        # All-time includes Dec 10 (deltas [30.0, 90.0, 600.0] -> median 90.0; Dec 10 click inferred)
         snap_all = build_verification_metrics_snapshot(
             self.store, guild_id=self.GUILD_ID, days="all", now=self.now_dt
         )
+        self._assert_funnel_invariants(snap_all)
         self.assertIsNone(snap_all["days"])
         self.assertEqual(snap_all["window"], "all")
-        self.assertEqual(snap_all["summary"]["joined"], 6)
+        self.assertEqual(snap_all["summary"]["joined"], 5)
+        self.assertEqual(snap_all["summary"]["verify_started"], 5)
         self.assertEqual(snap_all["summary"]["verified"], 3)
+        self.assertEqual(snap_all["summary"]["untracked_clicks"], 1)
         self.assertEqual(snap_all["derived"]["median_time_to_verify_seconds"], 90.0)
         self.assertEqual([r["date"] for r in snap_all["by_day"]], ["2026-12-26", "2026-12-25", "2026-12-10"])
+
+    def test_live_prod_inconsistent_shape_is_cohort_consistent(self) -> None:
+        """Reproduce the live 30d contradiction: 25 joined (16 still unverified, 1 left, 8 verified),
+        11 pre-tracking verified members (19 total verified), and 12 legacy anonymous clicks.
+        """
+        # 25 tracked joiners in the 30d window
+        for i in range(25):
+            uid = str(200000000000000000 + i)
+            day_offset = i % 5
+            join_ts = f"2026-12-{22 + day_offset:02d}T10:00:00+00:00"
+            self.store.record_verification_member_join(
+                self.GUILD_ID, uid, unverified_assigned=True, joined_at=join_ts
+            )
+            if i < 8:
+                # 8 cohort joiners verified (legacy rows with no linked click)
+                verify_ts = f"2026-12-{22 + day_offset:02d}T10:05:00+00:00"
+                self.store.upsert_verified_member(
+                    uid,
+                    discord_username=f"cohort_{i}",
+                    email=f"cohort_{i}@example.com",
+                    email_verified=True,
+                    guild_id=self.GUILD_ID,
+                    verified_at=verify_ts,
+                )
+            elif i == 8:
+                # 1 cohort joiner left before verifying
+                leave_ts = f"2026-12-{22 + day_offset:02d}T10:15:00+00:00"
+                self.store.record_verification_member_leave(
+                    self.GUILD_ID, uid, left_at=leave_ts
+                )
+            # Remaining 16 (i = 9..24) stay unverified
+
+        # 11 members who joined BEFORE tracking started verify during the 30d window (19 total verified!)
+        for j in range(11):
+            uid = str(300000000000000000 + j)
+            self.store.upsert_verified_member(
+                uid,
+                discord_username=f"pretracking_{j}",
+                email=f"pre_{j}@example.com",
+                email_verified=True,
+                guild_id=self.GUILD_ID,
+                verified_at=f"2026-12-{20 + (j % 6):02d}T12:00:00+00:00",
+            )
+
+        # 12 legacy anonymous verify_started events (fewer than 19 total verified!)
+        for k in range(12):
+            self.store.record_verification_funnel_event(
+                "verify_started",
+                guild_id=self.GUILD_ID,
+                created_at=f"2026-12-{22 + (k % 5):02d}T10:02:00+00:00",
+            )
+
+        snap = build_verification_metrics_snapshot(
+            self.store, guild_id=self.GUILD_ID, days=30, now=self.now_dt
+        )
+        self._assert_funnel_invariants(snap)
+
+        s = snap["summary"]
+        d = snap["derived"]
+        self.assertEqual(s["joined"], 25)
+        self.assertEqual(s["verified"], 8)
+        self.assertEqual(s["left_before_verifying"], 1)
+        self.assertEqual(s["still_unverified"], 16)
+        self.assertEqual(s["verified_outside_cohort"], 11)
+        self.assertEqual(s["verified_before_tracking"], 11)
+        self.assertEqual(s["verified_from_earlier_cohort"], 0)
+        self.assertGreaterEqual(s["verify_started"], s["verified"])
+        self.assertLessEqual(s["verify_started"], s["joined"])
+        self.assertEqual(s["untracked_clicks"], 8)
+
+        # Rates must be honest and <= 100%
+        self.assertEqual(d["join_to_verify_rate"], round(8 / 25, 4))  # 32.0%, NOT 76.0%
+        self.assertLessEqual(d["click_to_verify_rate"], 1.0)  # <= 100%, NOT 158.3%
+        self.assertEqual(d["bounce_rate"], round(1 / 25, 4))  # 4.0%
+        self.assertEqual(d["median_time_to_verify_seconds"], 300.0)
+
+    def test_cohort_dedupes_repeat_clicks_rejoins_reverifications_and_earlier_cohorts(self) -> None:
+        # 1. Repeat clicks + re-verification by one cohort member -> counted ONCE
+        u1 = "400000000000000001"
+        sid1 = "11111111111111111111111111111111"
+        self.store.record_verification_member_join(
+            self.GUILD_ID, u1, unverified_assigned=True, joined_at="2026-12-25T10:00:00+00:00"
+        )
+        for sec in ("05", "10", "15", "20"):
+            self.store.record_verification_funnel_event(
+                "verify_started",
+                guild_id=self.GUILD_ID,
+                session_id=sid1,
+                created_at=f"2026-12-25T10:00:{sec}+00:00",
+            )
+        self.store.upsert_verified_member(
+            u1,
+            discord_username="repeater",
+            email="rep@example.com",
+            email_verified=True,
+            guild_id=self.GUILD_ID,
+            verified_at="2026-12-25T10:01:00+00:00",
+            session_id=sid1,
+        )
+        # Re-verification on Dec 26 with a new session
+        sid1_re = "12121212121212121212121212121212"
+        self.store.record_verification_funnel_event(
+            "verify_started",
+            guild_id=self.GUILD_ID,
+            session_id=sid1_re,
+            created_at="2026-12-26T10:00:00+00:00",
+        )
+        self.store.upsert_verified_member(
+            u1,
+            discord_username="repeater",
+            email="rep@example.com",
+            email_verified=True,
+            guild_id=self.GUILD_ID,
+            verified_at="2026-12-26T10:01:00+00:00",
+            session_id=sid1_re,
+        )
+
+        # 2. Cohort member who verified with NO recorded click (click-tracking gap)
+        u2 = "400000000000000002"
+        self.store.record_verification_member_join(
+            self.GUILD_ID, u2, unverified_assigned=True, joined_at="2026-12-25T12:00:00+00:00"
+        )
+        self.store.upsert_verified_member(
+            u2,
+            discord_username="gap_user",
+            email="gap@example.com",
+            email_verified=True,
+            guild_id=self.GUILD_ID,
+            verified_at="2026-12-25T12:02:00+00:00",
+        )
+
+        # 3. Cohort member who clicked Verify 3 times in same session and hit unverified_email -> counted ONCE
+        u3 = "400000000000000003"
+        sid3 = "33333333333333333333333333333333"
+        self.store.record_verification_member_join(
+            self.GUILD_ID, u3, unverified_assigned=True, joined_at="2026-12-26T08:00:00+00:00"
+        )
+        for sec in ("10", "20", "30"):
+            self.store.record_verification_funnel_event(
+                "verify_started",
+                guild_id=self.GUILD_ID,
+                session_id=sid3,
+                created_at=f"2026-12-26T08:01:{sec}+00:00",
+            )
+        self.store.record_verification_funnel_event(
+            "verify_error",
+            guild_id=self.GUILD_ID,
+            detail="unverified_email",
+            session_id=sid3,
+            discord_user_id=u3,
+            created_at="2026-12-26T08:01:40+00:00",
+        )
+
+        # 4. Cohort member who joined Dec 24, left Dec 24, rejoined Dec 26, and stayed unverified (never clicked)
+        u4 = "400000000000000004"
+        self.store.record_verification_member_join(
+            self.GUILD_ID, u4, unverified_assigned=True, joined_at="2026-12-24T09:00:00+00:00"
+        )
+        self.store.record_verification_member_leave(
+            self.GUILD_ID, u4, left_at="2026-12-24T09:05:00+00:00"
+        )
+        self.store.record_verification_member_join(
+            self.GUILD_ID, u4, unverified_assigned=True, joined_at="2026-12-26T09:00:00+00:00"
+        )
+
+        # 5. Earlier-cohort tracked joiner (Dec 10, outside 7d) who verifies on Dec 26 (inside 7d!)
+        u_early = "400000000000000005"
+        sid_early = "55555555555555555555555555555555"
+        self.store.record_verification_member_join(
+            self.GUILD_ID, u_early, unverified_assigned=True, joined_at="2026-12-10T09:00:00+00:00"
+        )
+        self.store.record_verification_funnel_event(
+            "verify_started",
+            guild_id=self.GUILD_ID,
+            session_id=sid_early,
+            created_at="2026-12-26T11:00:00+00:00",
+        )
+        self.store.upsert_verified_member(
+            u_early,
+            discord_username="early_joiner",
+            email="early@example.com",
+            email_verified=True,
+            guild_id=self.GUILD_ID,
+            verified_at="2026-12-26T11:01:00+00:00",
+            session_id=sid_early,
+        )
+
+        # 6. Pre-tracking member who clicks & verifies on Dec 26 with session linking -> excluded from cohort clicks!
+        u_pre = "400000000000000006"
+        sid_pre = "66666666666666666666666666666666"
+        self.store.record_verification_funnel_event(
+            "verify_started",
+            guild_id=self.GUILD_ID,
+            session_id=sid_pre,
+            created_at="2026-12-26T12:00:00+00:00",
+        )
+        self.store.upsert_verified_member(
+            u_pre,
+            discord_username="pre_member",
+            email="pre_member@example.com",
+            email_verified=True,
+            guild_id=self.GUILD_ID,
+            verified_at="2026-12-26T12:01:00+00:00",
+            session_id=sid_pre,
+        )
+
+        # Check 7d window: cohort is {u1, u2, u3, u4} = 4 unique joiners
+        snap_7d = build_verification_metrics_snapshot(
+            self.store, guild_id=self.GUILD_ID, days=7, now=self.now_dt
+        )
+        self._assert_funnel_invariants(snap_7d)
+        s7 = snap_7d["summary"]
+        self.assertEqual(s7["joined"], 4)
+        self.assertEqual(s7["verify_started"], 3)  # u1 (recorded), u2 (inferred), u3 (recorded); u4 didn't click
+        self.assertEqual(s7["untracked_clicks"], 1)  # u2
+        self.assertEqual(s7["verified"], 2)  # u1, u2
+        self.assertEqual(s7["left_before_verifying"], 0)  # u4 rejoined so currently still_unverified
+        self.assertEqual(s7["still_unverified"], 2)  # u3, u4
+        self.assertEqual(s7["verified_outside_cohort"], 2)  # u_early + u_pre
+        self.assertEqual(s7["verified_from_earlier_cohort"], 1)  # u_early
+        self.assertEqual(s7["verified_before_tracking"], 1)  # u_pre
+        self.assertEqual(snap_7d["derived"]["join_to_verify_rate"], 0.5)
+        self.assertEqual(snap_7d["derived"]["click_to_verify_rate"], round(2 / 3, 4))
+
+        # Check 30d window: u_early moves INTO the cohort, leaving only u_pre outside!
+        snap_30d = build_verification_metrics_snapshot(
+            self.store, guild_id=self.GUILD_ID, days=30, now=self.now_dt
+        )
+        self._assert_funnel_invariants(snap_30d)
+        s30 = snap_30d["summary"]
+        self.assertEqual(s30["joined"], 5)  # u1, u2, u3, u4, u_early
+        self.assertEqual(s30["verify_started"], 4)  # u1, u2, u3, u_early
+        self.assertEqual(s30["verified"], 3)  # u1, u2, u_early
+        self.assertEqual(s30["still_unverified"], 2)  # u3, u4
+        self.assertEqual(s30["verified_outside_cohort"], 1)  # u_pre only
+        self.assertEqual(s30["verified_before_tracking"], 1)
+        self.assertEqual(s30["verified_from_earlier_cohort"], 0)
 
     def test_internal_api_and_worker_client_verification_events_and_metrics(self) -> None:
         # Unauthenticated rejected
@@ -1975,7 +2352,10 @@ class VerificationFunnelMetricsTests(unittest.TestCase):
         metrics_30d = load_verification_metrics_from_worker(client, days=30, fallback_guild_id=self.GUILD_ID)
         self.assertTrue(metrics_30d["available"])
         self.assertEqual(metrics_30d["window"], "30d")
-        self.assertEqual(metrics_30d["summary"]["verify_started"], 1)
+        # With 0 tracked joins, cohort verify_started stays <= joined (0) and the click is tracked as unattributed
+        self.assertEqual(metrics_30d["summary"]["joined"], 0)
+        self.assertEqual(metrics_30d["summary"]["verify_started"], 0)
+        self.assertEqual(metrics_30d["summary"]["unattributed_clicks"], 1)
         self.assertEqual(metrics_30d["summary"]["verify_denied"], 1)
 
         metrics_all = load_verification_metrics_from_worker(client, days=None, fallback_guild_id=self.GUILD_ID)
@@ -1986,7 +2366,8 @@ class VerificationFunnelMetricsTests(unittest.TestCase):
         self.assertEqual(parse_verification_metrics_days("all"), None)
         self.assertEqual(parse_verification_metrics_query(days="7"), {"days": 7})
         local = load_verification_metrics_from_store(self.store, days=7, guild_id=self.GUILD_ID, now=self.now_dt)
-        self.assertEqual(local["summary"]["verify_started"], 1)
+        self.assertEqual(local["summary"]["verify_started"], 0)
+        self.assertEqual(local["summary"]["unattributed_clicks"], 1)
         unavail = unavailable_verification_metrics("worker down", days=7, guild_id=self.GUILD_ID)
         self.assertFalse(unavail["available"])
         self.assertEqual(unavail["window"], "7d")

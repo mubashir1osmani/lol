@@ -808,14 +808,18 @@ class DiscordVerifyApiTests(unittest.TestCase):
         self.assertEqual(res_503.json()["status"], "worker_restarting")
         self.assertIn("retry-after", {k.lower() for k in res_503.headers})
 
-        # Verify Elm UI renders Verification Funnel & Drop-Off section and controls
+        # Verify Elm UI renders Verification Funnel & Drop-Off section and cohort labels/fields
         elm_src = (
             Path(__file__).resolve().parent.parent / "frontend" / "src" / "Main.elm"
         ).read_text(encoding="utf-8")
         for needle in (
             "Verification Funnel & Drop-Off",
             "/api/verification-metrics?days=",
+            "Joined (Cohort)",
+            "Clicked Verify (Cohort)",
+            "Verified (Cohort)",
             "Left Before Verifying",
+            "Still Unverified",
             "OAuth Declined",
             "Median Time to Verify",
             "All time",
@@ -823,9 +827,76 @@ class DiscordVerifyApiTests(unittest.TestCase):
             "click_to_verify_rate",
             "bounce_rate",
             "median_time_to_verify_seconds",
+            "verified_outside_cohort",
+            "verified_before_tracking",
+            "untracked_clicks",
             "by_day",
         ):
             self.assertIn(needle, elm_src)
+
+    def test_verify_app_links_session_cookie_to_user_and_separates_outside_cohort_verifications(self) -> None:
+        gid = "999888777666555444"
+        human_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+
+        # Cohort user 100000000000000042 joined, clicks Verify twice (repeat click), then completes OAuth
+        self.store.record_verification_member_join(
+            gid, "100000000000000042", unverified_assigned=True, joined_at="2026-12-21T18:00:00+00:00"
+        )
+        # Second cohort user stays unverified
+        self.store.record_verification_member_join(
+            gid, "100000000000000043", unverified_assigned=True, joined_at="2026-12-21T18:05:00+00:00"
+        )
+
+        discord_client, _calls = _mock_discord_oauth_client()
+        verify_app = self._build_verify_app(env=_verify_env(), discord_client=discord_client)
+        v_client = TestClient(verify_app)
+
+        first = v_client.get("/auth/discord/verify", headers={"User-Agent": human_ua}, follow_redirects=False)
+        self.assertEqual(first.status_code, 302)
+        second = v_client.get("/auth/discord/verify", headers={"User-Agent": human_ua}, follow_redirects=False)
+        self.assertEqual(second.status_code, 302)
+        state = parse_qs(urlsplit(second.headers["location"]).query)["state"][0]
+        cb = v_client.get(f"/auth/discord/callback?code=validcode123&state={state}", headers={"User-Agent": human_ua})
+        self.assertEqual(cb.status_code, 200)
+
+        # Pre-tracking member (no join row) also clicks Verify and completes OAuth
+        pre_discord, _ = _mock_discord_oauth_client(
+            user_payload={
+                "id": "100000000000000099",
+                "username": "pretracking",
+                "global_name": "Pre Tracking",
+                "email": "pre@example.com",
+                "verified": True,
+            }
+        )
+        pre_app = self._build_verify_app(env=_verify_env(), discord_client=pre_discord)
+        pre_client = TestClient(pre_app)
+        pre_start = pre_client.get("/auth/discord/verify", headers={"User-Agent": human_ua}, follow_redirects=False)
+        pre_state = parse_qs(urlsplit(pre_start.headers["location"]).query)["state"][0]
+        pre_cb = pre_client.get(
+            f"/auth/discord/callback?code=validcode456&state={pre_state}",
+            headers={"User-Agent": human_ua},
+        )
+        self.assertEqual(pre_cb.status_code, 200)
+
+        # Dashboard API returns consistent cohort metrics (no >100% rates, outside-cohort separated)
+        dashboard_env = _verify_env(DASHBOARD_PASSWORD=_ADMIN_PASS)
+        dash_app = self._build_dashboard_app(env=dashboard_env)
+        dash_client = TestClient(dash_app)
+        res = dash_client.get("/api/verification-metrics?days=30", headers=_basic_auth_header())
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        s = data["summary"]
+        self.assertEqual(s["joined"], 2)
+        self.assertEqual(s["verify_started"], 1)  # repeat clicks deduped, pre-tracking click excluded
+        self.assertEqual(s["verified"], 1)
+        self.assertEqual(s["still_unverified"], 1)
+        self.assertEqual(s["left_before_verifying"], 0)
+        self.assertEqual(s["untracked_clicks"], 0)  # session linked to user!
+        self.assertEqual(s["verified_outside_cohort"], 1)
+        self.assertEqual(s["verified_before_tracking"], 1)
+        self.assertEqual(data["derived"]["join_to_verify_rate"], 0.5)
+        self.assertEqual(data["derived"]["click_to_verify_rate"], 1.0)
 
 
 if __name__ == "__main__":
