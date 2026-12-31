@@ -167,18 +167,28 @@ class Round3SectionAFixesTests(unittest.TestCase):
         self.assertIn("error", b2)
         self.assertEqual(ctx.coverage_retry_count, 2)
 
-        # Third submission is allowed through after 2 bounces, and `checked` has the union of all read files.
-        ctx.model_read_paths.add("litellm/d_third.py")
+        # Reading all remaining production files and required check paths lets looks good pass.
+        ctx.model_read_paths.update({
+            "litellm/d_third.py",
+            "litellm/a_small.py",
+            "litellm/extra/mcp_server_manager.py",
+        })
         accepted = json.loads(review_agent.tool_submit_verdict(ctx, {"verdict": reviews.VERDICT_LOOKS_GOOD, "findings": []}))
         self.assertEqual(accepted["verdict"], reviews.VERDICT_LOOKS_GOOD)
         self.assertEqual(
-            accepted["checked"],
-            ["litellm/b_large.py", "litellm/c_medium.py", "litellm/d_third.py"],
+            sorted(accepted["checked"]),
+            sorted([
+                "litellm/a_small.py",
+                "litellm/b_large.py",
+                "litellm/c_medium.py",
+                "litellm/d_third.py",
+                "litellm/extra/mcp_server_manager.py",
+            ]),
         )
         prefix = citations._checked_files_prefix(accepted["checked"])
+        self.assertIn("`a_small.py`", prefix)
         self.assertIn("`b_large.py`", prefix)
         self.assertIn("`c_medium.py`", prefix)
-        self.assertIn("`d_third.py`", prefix)
 
     def test_a1_skeptic_pass_reopens_clean_verdict_on_high_risk_or_large_pr(self) -> None:
         files = [
@@ -246,13 +256,13 @@ class Round3SectionAFixesTests(unittest.TestCase):
         ctx2.snapshot = _make_snapshot(number=54148)
         ctx2.files = large_files
         ctx2.risk_map = {"pr_type": ["refactor"], "checks_required": []}
-        for f in large_files[:3]:
+        for f in large_files[:10]:
             ctx2.model_read_paths.add(f["filename"])
         ok_res = json.loads(review_agent.tool_submit_verdict(ctx2, {"verdict": reviews.VERDICT_LOOKS_GOOD, "findings": []}))
         self.assertEqual(ok_res["verdict"], reviews.VERDICT_LOOKS_GOOD)
         self.assertTrue(ctx2.skeptic_pass_used)
 
-    # A2: Budget-cut incomplete review never ships looks good (review_agent, internal_api, review_job)
+    # A2: Budget-cut incomplete review never ships looks good and posts an honest partial review naming unread files
     def test_a2_budget_cut_runs_forced_coverage_turn_and_never_ships_looks_good(self) -> None:
         files = [
             {"filename": "litellm/proxy/billing.py", "status": "modified", "additions": 30, "deletions": 5, "patch": "@@ -1 +1 @@\n-a\n+b\n"},
@@ -276,13 +286,23 @@ class Round3SectionAFixesTests(unittest.TestCase):
         self.assertTrue(ctx.budget_coverage_retry_used)
         self.assertFalse(ctx.verdict_posted)
 
-        # Second attempt still missing coverage -> marked incomplete and NOT posted as looks good to Discord.
-        with mock.patch.object(review_agent, "post_message", side_effect=AssertionError("must not post looks good")):
+        # Second attempt still missing coverage -> marked incomplete and posts honest partial review (never looks good).
+        posted_bodies: list[str] = []
+
+        def fake_post(_cid, _tok, payload, **_kw):
+            posted_bodies.append(payload["content"])
+            return {"id": "msg-partial", "channel_id": _cid}
+
+        with mock.patch.object(review_agent, "post_message", side_effect=fake_post):
             second = json.loads(review_agent.tool_submit_verdict(ctx, {"verdict": reviews.VERDICT_LOOKS_GOOD, "findings": []}))
         self.assertEqual(second["verdict"], "incomplete")
         self.assertEqual(second["code_verdict"], "incomplete")
         self.assertTrue(second["incomplete"])
-        self.assertFalse(ctx.verdict_posted)
+        self.assertTrue(ctx.verdict_posted)
+        self.assertEqual(len(posted_bodies), 1)
+        self.assertIn("litellm/proxy/billing.py", posted_bodies[0])
+        self.assertNotIn("looks good", posted_bodies[0].lower())
+        self.assertFalse(citations.mentions_review_limits(posted_bodies[0]))
 
     def test_a2_internal_api_and_review_job_override_looks_good_when_incomplete(self) -> None:
         # internal_api: outcome has verdict="looks good" yet reply.review_incomplete=True -> must emit "incomplete"

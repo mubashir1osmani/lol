@@ -161,9 +161,10 @@ class MdHouseRuleTests(unittest.TestCase):
             findings=[],
             deterministic_findings=found,
         )
-        self.assertEqual(verdict, VERDICT_NEEDS_WORK)
-        self.assertFalse(ready)
-        self.assertTrue(any("AGENTS.md" in b for b in bullets))
+        # House-rule .md nits no longer flip looks good to needs work.
+        self.assertEqual(verdict, VERDICT_LOOKS_GOOD)
+        self.assertTrue(ready)
+        self.assertFalse(any("AGENTS.md" in b for b in bullets))
 
     def test_verify_findings_never_drops_md_house_rule_findings(self) -> None:
         findings = [
@@ -227,10 +228,11 @@ class MdHouseRuleTests(unittest.TestCase):
         }
         res = verify_findings(findings, head_files=head_files, strict_word_count=True)
         kept_paths = [f["path"] for f in res["kept"]]
-        self.assertIn("AGENTS.md", kept_paths)
+        # House-rule .md nits are dropped while real code defects are kept.
+        self.assertNotIn("AGENTS.md", kept_paths)
         self.assertEqual(kept_paths[0], "litellm/proxy/credential_endpoints/endpoints.py")
         self.assertNotIn("litellm/d.py", kept_paths)
-        self.assertEqual(res["dropped"], [])
+        self.assertEqual(len(res["dropped"]), 1)
 
     def test_prompt_and_standards_clearly_state_md_house_rule_reason(self) -> None:
         standards_path = Path(__file__).resolve().parent.parent / "review_standards" / "LITELLM_STANDARDS.md"
@@ -238,10 +240,10 @@ class MdHouseRuleTests(unittest.TestCase):
         for doc in (SYSTEM_PROMPT, standards_text):
             lower = doc.lower()
             self.assertIn(".md", lower)
-            self.assertIn("contributors", lower)
+            self.assertIn("house-rule", lower)
             self.assertIn("agents.md", lower)
             self.assertIn(".github/", lower)
-            self.assertIn("docs/", lower)
+            self.assertIn("docs", lower)
 
 
 class Section0RemovedFalseRulesTests(unittest.TestCase):
@@ -1119,7 +1121,8 @@ class MaintainerToneAndLiveEvalFixesTests(unittest.TestCase):
 
         rendered = render_review(verdict, bullets)
         self.assertIn("thank", rendered.lower())
-        self.assertIn("REVIEW_NOTES.md", rendered)
+        # .md house-rule nit is dropped from rendered review while real code blockers remain.
+        self.assertNotIn("REVIEW_NOTES.md", rendered)
         low = rendered.lower()
         for forbidden in (
             "doesn't meet our standards",

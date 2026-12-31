@@ -526,7 +526,8 @@ class ReviewFixesR1ToR10Tests(unittest.TestCase):
 
         community_analysis = analyze_pr_files(md_files, author_login="external-dev", author_association="CONTRIBUTOR")
         self.assertFalse(community_analysis["is_staff_author"])
-        self.assertTrue(any(f.get("rule") == "no_md_files" for f in community_analysis["deterministic_findings"]))
+        # .md edits are house-rule nits and no longer emitted as verdict-driving deterministic findings.
+        self.assertFalse(any(f.get("rule") == "no_md_files" for f in community_analysis["deterministic_findings"]))
 
         verified_staff = verify_findings(
             [

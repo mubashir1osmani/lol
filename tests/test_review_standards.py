@@ -231,7 +231,7 @@ class StandardsDocTests(unittest.TestCase):
             ".github/linters/ruff-strict.toml",
             "tests/unit/AGENTS.md",
             "httpx._types",
-            "No `.md` files in PRs",
+            "House-rule or scope nits",
             "PLC0415",
             "# cast-ok: <reason>",
             "[insert handwritten description here]",
@@ -740,18 +740,17 @@ class StrictRuleChecksTests(unittest.TestCase):
                 bundle["standards_signals"]["md_files"],
                 ["NOTES.md", "AGENTS.md", ".github/PULL_REQUEST_TEMPLATE/general.md", "docs/GUIDE.md"],
             )
-            # Even if the model tries to say "looks good", deterministic .md check blocks it.
+            # .md edits are house-rule nits and must NOT block looks good.
             verdict_res = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_LOOKS_GOOD, "findings": []}))
             ping_res = json.loads(tool_ping_maintainer(ctx, {}))
 
-        self.assertEqual(verdict_res["verdict"], VERDICT_NEEDS_WORK)
-        self.assertFalse(verdict_res["ready"])
-        self.assertIn("refusing", ping_res["error"])
+        self.assertEqual(verdict_res["verdict"], VERDICT_LOOKS_GOOD)
+        self.assertTrue(verdict_res["ready"])
+        self.assertNotIn("error", ping_res)
         posted = post.call_args_list[0].args[2]["content"]
         self.assertIn("thank", posted.lower())
-        self.assertNotIn("needs work", posted.lower())
-        self.assertIn("NOTES.md", posted)
-        self.assertIn("AGENTS.md", posted)
+        self.assertNotIn("NOTES.md", posted)
+        self.assertNotIn("AGENTS.md", posted)
         self.assertNotIn("OLD_AI_SLOP.md", posted)
 
     def test_rule2_md_files_caught_via_unified_diff_fallback(self):
@@ -770,9 +769,10 @@ class StrictRuleChecksTests(unittest.TestCase):
         with mock.patch("aria.pr_review.review_agent.gather_snapshot", return_value=self._green_snapshot(diff=diff)), \
                 mock.patch("aria.pr_review.review_agent.post_message", return_value={"id": "1", "channel_id": "900"}):
             res = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_LOOKS_GOOD, "findings": []}))
-        self.assertEqual(res["verdict"], VERDICT_NEEDS_WORK)
-        self.assertFalse(res["ready"])
-        self.assertTrue(any("SUMMARY.md" in reason for reason in res["reasons"]))
+        # Markdown-only house-rule nits do not drive the verdict to needs work.
+        self.assertEqual(res["verdict"], VERDICT_LOOKS_GOOD)
+        self.assertTrue(res["ready"])
+        self.assertFalse(any("SUMMARY.md" in reason for reason in res["reasons"]))
 
     def test_rule3_and_rule4_and_rule5_signals_in_review_bundle(self):
         files = [
@@ -879,6 +879,7 @@ class StrictRuleChecksTests(unittest.TestCase):
             bundle = json.loads(execute_tool(ctx, "review_bundle", {}))
             self.assertEqual(len(bundle["standards_signals"]["inline_imports"]), 2)
             execute_tool(ctx, "read_file_diff", {"path": "litellm/llms/foo/chat/transformation.py"})
+            ctx.called_tools.add("find_callers")
             res = json.loads(tool_submit_verdict(ctx, {"verdict": VERDICT_LOOKS_GOOD, "findings": []}))
 
         self.assertEqual(res["verdict"], VERDICT_LOOKS_GOOD)
@@ -944,8 +945,8 @@ class StrictRuleChecksTests(unittest.TestCase):
         )
         self.assertEqual(verdict, VERDICT_NEEDS_WORK)
         self.assertFalse(ready)
-        # NOTES.md and litellm/foo.py:14 are deduplicated; missing_tests is appended -> 3 bullets total.
-        self.assertEqual(len(bullets), 3)
+        # NOTES.md house-rule nit is dropped; litellm/foo.py:14 is deduplicated; missing_tests is appended -> 2 bullets total.
+        self.assertEqual(len(bullets), 2)
         self.assertLessEqual(len(bullets), MAX_REVIEW_BULLETS)
         self.assertTrue(any("no tests added or updated" in b for b in bullets))
 
@@ -1147,8 +1148,8 @@ class RootCauseAnalysisTests(unittest.TestCase):
         self.assertIn("patches around the root cause", bullets[0])
         self.assertIn("litellm/llms/gemini/chat/transformation.py", bullets[0])
         self.assertIn("transform_response", bullets[0])
-        # Deterministic checks (.md file + missing tests) still appear after it within the 5-bullet cap.
-        self.assertIn("NOTES.md", posted)
+        # Missing-tests deterministic check appears after root-cause bullet while .md house-rule nit is dropped.
+        self.assertNotIn("NOTES.md", posted)
         self.assertIn("no tests added or updated", posted)
         self.assertIsNone(_EMOJI_RE.search(posted))
         self.assertNotIn("<@&555>", "\n".join(call.args[2]["content"] for call in post.call_args_list))

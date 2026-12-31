@@ -500,7 +500,7 @@ class SectionA2VerifierAndScannerTests(unittest.TestCase):
         self.assertEqual(missing[0]["path"], "litellm/proxy/new_handler.py")
         self.assertEqual(missing[0]["line"], 1)
 
-        # Keep .md house rule (#40655)
+        # House-rule .md nits are dropped and never count as findings or drive the verdict.
         from aria.pr_review.reviews import _is_md_house_rule_item
 
         md_item = {
@@ -514,7 +514,7 @@ class SectionA2VerifierAndScannerTests(unittest.TestCase):
             [md_item],
             diff_files=[{"filename": "NEW_NOTES.md", "status": "added", "additions": 10, "patch": "@@ -0,0 +1,2 @@\n+# Notes\n"}],
         )
-        self.assertEqual(len(md_res["kept"]), 1)
+        self.assertEqual(len(md_res["kept"]), 0)
 
     def test_rules_corpus_preload_and_append_never_drops_head(self) -> None:
         cfg = get_config(_base_env())

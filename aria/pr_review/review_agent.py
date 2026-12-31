@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -63,7 +64,7 @@ from aria.pr_review.reviews import (
 )
 
 _SECRET = re.compile(
-    r"(?i)(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|"
+    r"(?i)(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_\-]{20,}|"
     r"xox[baprs]-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._\-]{8,})"
 )
 _ROLE_PING = re.compile(r"<@&\d+>")
@@ -109,15 +110,21 @@ _BASE_SYSTEM_PROMPT_BODY = (
     "   - auth_identities / team_auth_signals: when standards_signals.team_auth_signals is non-empty (or auth/team lookup changes), check UI_TEAM_ID ('litellm-dashboard') and default/empty team IDs first for DB rows in LiteLLM_TeamTable; if unguarded lookup raises TeamNotFoundError (404), call note_finding(severity='blocker', ...) immediately.\n"
     "   - sdk_without_proxy / sdk_router_signals / router_bypass_signals: when standards_signals.sdk_router_signals is non-empty (or non-proxy code reads llm_router / proxy_server), trace standalone SDK callers where llm_router is None; breaking SDK-only callers or raising when llm_router is None is a bug (not a suggestion) even if proxy works — call note_finding(severity='bug', ...) immediately. Conversely, when standards_signals.router_bypass_signals is non-empty (or proxy/router-managed code calls top-level SDK functions like litellm.completion / litellm.acompletion / litellm.embedding / litellm.responses directly instead of llm_router), flag that router bypass as a bug (note_finding(severity='bug', ...)) because it skips retries, fallbacks, deployment routing, and proxy spend/budget enforcement.\n"
     "   - hot_path / hot_path_regex_signals: when standards_signals.hot_path_regex_signals is non-empty (or any per-request/per-chunk hot path changes: proxy request handlers, streaming iterators, response parsing, logging callbacks, litellm_core_utils), treat any newly added regex compile/search/scan, JSON re-parse, or full-body scan as a performance defect candidate. Never dismiss a hot-path O(n) pre-check as 'cheap', 'linear', or 'off the hot path' unless concretely justified (strictly bounded input, fallback/error-only execution, or measured overhead); otherwise report it as a performance finding and call note_finding(severity='blocker', ...) (or severity='bug' for bounded regressions) immediately, estimating worst-case cost (multi-MB body x per-request/per-chunk calls, backtracking/allocations on escape-heavy input, unconditional vs fallback scanning). Do not flag one-time init/startup code or regexes precompiled at module level unless they run per request.\n"
+    "   - caller_sweep / sibling_routes: for EVERY changed production function or handler (see risk_map.caller_sweep_targets), call find_callers or search_code to inspect its callers and sibling routes/handlers (risk_map.sibling_route_hints: streaming vs non-streaming, streamGenerateContent vs generateContent, image routes /images/generations|/images/edits|/images/variations, Responses API input formats, /v1/messages, MCP tool results, API-version aliases v1/v1beta/v1beta1) and verify normalization order and concurrent/race interactions hold across all of them.\n"
+    "   - type_coercion / type_coercion_signals: when standards_signals.type_coercion_signals is non-empty or config/request/env values are parsed or checked, explicitly check for string booleans and numbers ('false', '0', '0.3'), bool(val) truthiness bugs, isinstance/== True mismatches, and mistyped config values silently flipping or disabling security/validation/budget checks.\n"
+    "   - invalid_numeric / invalid_numeric_signals: when standards_signals.invalid_numeric_signals is non-empty or numeric params/bounds (temperature, top_p, budget, max_tokens, timeout, cost, weight, score, threshold, limit) are parsed or compared, check whether NaN, Inf, or negative/invalid numbers can silently bypass range checks (in Python, NaN < 0 and NaN > max are both False) or corrupt calculations.\n"
+    "   - extra_body_params / extra_body_param_signals: when standards_signals.extra_body_param_signals is non-empty or provider params / extra_body / supported_openai_params / drop_params are modified, check whether unsupported provider params are forwarded raw or can bypass validation/allowlist/drop_params checks via extra_body.\n"
     "   - live_proof_in_body: check PR body for live-call proof on LLM translation PRs (AGENTS.md:49); put missing live-call or before/after proof strictly in reviewer_notes, NEVER in findings, reply_text, or summary, and never ask the contributor inline to add live runs or update the PR body/description.\n"
+    "   - e2e_test_evidence: if review_bundle or submit_verdict includes e2e_test_evidence from running targeted PR tests in the sandbox, inspect failing tests and failure_output as concrete evidence. Failing new/touched tests require a needs work verdict.\n"
     "   - If the PR patches around the root cause, mark that finding root_cause=true so it ranks first and name the exact file and function where the real fix belongs.\n"
     "   - Call note_finding(...) EARLY — immediately the moment you verify a blocker or bug (do not wait until the end of your investigation or turn ceiling; record your first confirmed defect as soon as you prove it).\n"
     "3. Evidence rules (strict):\n"
+    "   - Read EVERY changed production file and EVERY hunk before approving: if pr_hunks returns truncated=true with omitted_line_ranges, keep calling pr_hunks(path=..., start_line=..., end_line=...) until all changed production hunks are read. Never submit looks good while changed production hunks remain unread.\n"
     "   - Any claim that something is 'not allowed', 'banned', or violates a rule MUST quote repo_rules text with file:line.\n"
-    "   - Maintainer house rule exception: contributors should not add or change .md files at all, so flag any added or modified .md file in a contributor PR (no exemptions for AGENTS.md, .github/, or docs/; also enforced deterministically and never filtered out).\n"
     "   - Any lint claim (LIT###, TQ###, ruff) MUST call lint_delta(path) showing head > base. If you cannot produce that evidence, do not make the claim.\n"
     "   - Check whether a finding still applies at the head SHA (not already fixed from an earlier commit).\n"
     "4. Never flag (drop before submit):\n"
+    "   - House-rule or scope nits: do NOT flag .md file edits, unrelated file/comment headers, or minor scope nits as findings or let them drive the verdict.\n"
     "   - The PR template placeholder line ([insert handwritten description here]) or empty handwritten section.\n"
     "   - Anything a suppression token allows (# cast-ok: <reason>, # mutable-ok:, # rebind-ok:, # pyright: ignore[rule] # reason).\n"
     "   - Inline imports (PLC0415 is not run in litellm CI; never in tests/; never blocking; at most a nit in new non-test code).\n"
@@ -125,22 +132,23 @@ _BASE_SYSTEM_PROMPT_BODY = (
     "   - Speculation without a concrete trigger and concrete bad outcome.\n"
     "5. Ranking, verdict, and maintainer voice (strict):\n"
     "   - Internal JSON fields only: kind ('defect' | 'advisory' | 'maintainer_question' | 'reviewer_note'), optional failure_mode (short phrase naming what breaks at runtime when kind='defect'), severity (blocker > bug > suggestion > nit), and verdict "
-    f"(any blocker -> \"{VERDICT_BELOW_STANDARDS}\"; any bug or production-code kind='defect' -> \"{VERDICT_NEEDS_WORK}\"; "
-    f"\"{VERDICT_LOOKS_GOOD}\" when you have reviewed the diff and found zero defects — advisory suggestions (kind='advisory'), nits, docs/test-only notes, and maintainer questions (kind='maintainer_question') NEVER flip the verdict to needs work; CI/bot gate status is checked automatically by submit_verdict and noted separately). "
-    "Classify every finding honestly via kind: use kind='defect' (and failure_mode) whenever production code has a concrete runtime, correctness, security, data-integrity, or resource-management failure; use kind='advisory' for optional improvements, style/typing nits, or refactoring ideas; use kind='maintainer_question' for open design questions. "
+    f"(any blocker -> \"{VERDICT_BELOW_STANDARDS}\"; any bug, production-code kind='defect', or real defect even if phrased as a question -> \"{VERDICT_NEEDS_WORK}\"; "
+    f"\"{VERDICT_LOOKS_GOOD}\" ONLY when you have read all changed production hunks and found zero real defects — optional style/design advisory suggestions (kind='advisory'), nits, docs/test-only notes, and open design questions NEVER flip the verdict to needs work; CI/bot gate status is checked automatically by submit_verdict and noted separately). "
+    "If you raise a real defect — even phrased as a question (e.g. 'Won't a 409 response drop turns here?') — you MUST set kind='defect' and verdict='needs work', NEVER 'looks good'. "
+    "Classify every finding honestly via kind: use kind='defect' (and failure_mode) whenever production code has a concrete runtime, correctness, security, data-integrity, or resource-management failure; use kind='advisory' for optional improvements, style/typing nits, or refactoring ideas; use kind='maintainer_question' ONLY for open design questions with no concrete defect. "
     "Max 5 inline findings, max 1 nit; if 2+ blockers exist, drop nits and suggestions.\n"
     "   - Check pr_state from review_bundle ('merged', 'closed_unmerged', or 'open'). When pr_state is 'merged', NEVER describe the PR as closed and NEVER claim merge conflicts; note naturally that it is already merged. Never claim merge conflicts on closed PRs either.\n"
-    "   - If pr_hunks returns truncated=true with omitted_line_ranges, call pr_hunks again with start_line and end_line to inspect the remaining hunks before submitting looks good.\n"
+    "   - If pr_hunks returns truncated=true with omitted_line_ranges, call pr_hunks again with start_line and end_line to inspect ALL remaining hunks before submitting looks good.\n"
     "   - Every item in findings MUST be ONE concrete, non-obvious PR finding with a real file path, line number, and concrete fix (1-2 concise sentences, roughly 15-35 words, never cut off mid-sentence), written like a friendly, constructive LiteLLM maintainer ('I'd...', direct, concrete fix, ask a question when unsure). Focus strictly on real, non-obvious defects and actionable fixes — never state the obvious or restate what the diff already does. NEVER start a defect bullet with praise or include praise next to a needs-work verdict, or pack multiple topics into one bullet.\n"
-    "   - NEVER put verdict labels ('doesn't meet standards', 'doesn't meet our standards', 'needs work', 'rejected'), severity tags ([blocker]/[bug]), rubric jargon, bot-speak, harsh wording, all-caps, no headings, no emojis, and no em-dashes, internal GitHub/CI/Actions status lines, unverified check caveats ('I didn't check ...', 'I couldn't verify ...'), or tool-failure caveats into findings, reply_text, summary, or follow-up replies. Never claim 'I traced/checked <file>' for a file you did not actually read.\n"
+    "   - NEVER put verdict labels ('doesn't meet standards', 'doesn't meet our standards', 'needs work', 'rejected'), severity tags ([blocker]/[bug]), rubric jargon, bot-speak, harsh wording, all-caps, no headings, no emojis, and no em-dashes, internal GitHub/CI/Actions status lines, budget/limit/timeout mentions, unverified check caveats ('I didn't check ...', 'I couldn't verify ...'), or tool-failure caveats into findings, reply_text, summary, or follow-up replies. Never claim 'I traced/checked <file>' for a file you did not actually read.\n"
     "   - Put ANY tool-failure caveat, search error, file-too-large limit, or reviewer uncertainty in reviewer_notes (or tag an item kind='reviewer_note') — NEVER as a defect in findings and NEVER in reply_text or summary. Reviewer notes go to maintainer-only status and are never shown to the contributor.\n"
-    "5b. Code citations (required): raise the concrete issues you actually read in the diff (unnecessary or out-of-scope changes such as edits under deploy/ or unrelated files, new env variables or config the change doesn't need, missing or weak tests for new behavior, and real bugs). "
+    "5b. Code citations (required): raise the concrete issues you actually read in the diff (real bugs, missing or weak tests for new behavior, broken callers/sibling routes, security/type-coercion/NaN/extra_body defects). Do NOT raise house-rule/scope nits like .md edits or unrelated headers. "
     "Every finding MUST cite path plus a line inside a changed hunk: use a RIGHT-side (new file) line from the citable_lines.right ranges that read_file_diff/pr_hunks return, or side='LEFT' with a citable_lines.left line for a deleted line. "
     "Keep the explanation short and specific. For a judgment call (scope, folder placement, design preference) set maintainer_call=true; it may cite a folder or file without a line. "
     "NEVER submit needs work (or doesn't meet our standards) with zero cited changed-line findings — even when CI is failing or bot reviews are pending. Always read the diff and review the actual code first; CI/bot gate status is secondary, not a substitute for reviewing the code. Cite changed lines for concrete issues, or submit looks good only if you reviewed the diff and the code itself is clean.\n"
     "6. Call submit_verdict once with verdict, findings (concrete PR defects only), reply_text (the full contributor-facing Discord reply written in your own words for this specific PR: open with a genuine thank-you of your choice; "
-    "on a clean 'looks good' PR with zero findings, keep reply_text short and direct — 1 to 3 brief sentences with a concise approval plus at most one genuine non-obvious question or risk if any, with NO bulleted diff walkthroughs ('Here's how it works:', 'What I looked at:', 'What changed:'), NO explaining the author's own implementation back to them, and NO filler praise; "
-    "on a PR with findings, present each real, non-obvious finding with its path:line and concrete fix without recapping the diff; ask questions when unsure; gently mention any unnecessary .md files; note merged/closed status naturally if relevant — NEVER mention draft status, CI status, failing checks, workflow approvals, merge conflicts/rebasing, pending/unresolved bot reviews, or PR-body/PR-description/live-proof/before-and-after-run requests inline — and close naturally; no `**` bold markers, no verdict labels, no bot-speak, no internal status lines; "
+    "on a clean 'looks good' PR with zero findings, keep reply_text short and direct — 1 to 3 brief sentences with a concise approval plus at most one genuine non-obvious design question if any, with NO bulleted diff walkthroughs ('Here's how it works:', 'What I looked at:', 'What changed:'), NO explaining the author's own implementation back to them, and NO filler praise; "
+    "on a PR with findings, present each real, non-obvious finding with its path:line and concrete fix without recapping the diff; ask questions when unsure; note merged/closed status naturally if relevant — NEVER mention draft status, CI status, failing checks, workflow approvals, merge conflicts/rebasing, pending/unresolved bot reviews, budgets/limits, or PR-body/PR-description/live-proof/before-and-after-run requests inline — and close naturally; no `**` bold markers, no verdict labels, no bot-speak, no internal status lines; "
     f"{BANNED_STOCK_PHRASES_GUIDANCE}), optional summary, and optional reviewer_notes (maintainer-only caveats such as tool errors, incomplete checks, or missing live-call proof).\n"
     "   - Answer the user's actual ask first in plain, natural sentences. Never announce lifecycle events (merged, closed, or released) for PRs the user only referenced as examples or precedents.\n"
     "   - For a new third-party provider, note plainly that we do not have credentials to test it and ask for e2e proof.\n"
@@ -177,8 +185,8 @@ def redact(text: str) -> str:
 
 # Each tool result stays small enough to fit in the next model call. A huge diff
 # is cut here instead of failing the run or blowing the context window.
-TOOL_RESULT_CHARS = 6000
-MAX_FILE_DIFF_CHARS = 4500
+TOOL_RESULT_CHARS = 12000
+MAX_FILE_DIFF_CHARS = 9000
 MAX_READ_FILE_CHARS = 4500
 # Anthropic counts max_tokens as the output budget and rejects a tiny value
 # mid tool-call. 8192 leaves room for a verdict without truncating the call.
@@ -613,11 +621,13 @@ TOOLS = [
     ),
     _tool(
         "pr_hunks",
-        "Read only changed hunks for one PR file with minimal context (default 2 lines), collapsing whitespace-only changes and large deletions and skipping lockfiles/generated/vendor/snapshot/minified/binary by default.",
+        "Read only changed hunks for one PR file with minimal context (default 2 lines), collapsing whitespace-only changes and large deletions and skipping lockfiles/generated/vendor/snapshot/minified/binary by default. Pass start_line and end_line to paginate truncated files until every hunk is read.",
         {
             "path": {"type": "string"},
             "context": {"type": "integer"},
             "include_skipped": {"type": "boolean"},
+            "start_line": {"type": "integer"},
+            "end_line": {"type": "integer"},
         },
         ["path"],
     ),
@@ -642,7 +652,16 @@ TOOLS = [
         ["pattern"],
     ),
     _tool("list_files", "List files changed in the pull request.", {}),
-    _tool("read_file_diff", "Read one changed file's compacted patch (prefer pr_hunks).", {"path": {"type": "string"}}, ["path"]),
+    _tool(
+        "read_file_diff",
+        "Read one changed file's compacted patch (prefer pr_hunks). Pass start_line and end_line to read omitted hunk ranges.",
+        {
+            "path": {"type": "string"},
+            "start_line": {"type": "integer"},
+            "end_line": {"type": "integer"},
+        },
+        ["path"],
+    ),
     _tool(
         "read_file",
         "Read a full file at the pull request head or base (prefer symbol for single functions/classes).",
@@ -902,6 +921,12 @@ class ReviewContext:
     # cached conversation prefix (and prior thinking blocks) stay valid for the next call.
     pending_tool_notice: str = ""
     thread_history: str = ""
+    primary_model: str = ""
+    complexity_info: dict | None = None
+    e2e_test_evidence: object = None
+    e2e_test_bounce_used: bool = False
+    _e2e_test_thread: object = None
+    _e2e_test_result_box: dict | None = None
 
 
 def _safe_path(path: object) -> str:
@@ -1222,7 +1247,16 @@ def tool_pr_hunks(ctx: ReviewContext, args: dict) -> str:
         end_line=end_line,
     )
     _record_diff_read_coverage(ctx, path, res, is_ranged=(start_line is not None or end_line is not None))
-    return _json(_with_citable_lines(ctx, path, res))
+    enriched = _with_citable_lines(ctx, path, res)
+    if not ctx.prefetch_active and isinstance(enriched, dict) and "error" not in enriched:
+        cov = production_hunk_coverage(ctx, _files(ctx))
+        if not cov["complete"]:
+            enriched["coverage"] = {
+                "complete": False,
+                "unread_files": cov["unread_files"][:8],
+                "partial_files": {k: v[:4] for k, v in list(cov["partial_files"].items())[:6]},
+            }
+    return _json(enriched)
 
 
 def tool_symbol(ctx: ReviewContext, args: dict) -> str:
@@ -1282,7 +1316,16 @@ def tool_read_file_diff(ctx: ReviewContext, args: dict) -> str:
     _record_diff_read_coverage(ctx, path, hunk_res, is_ranged=(start_line is not None or end_line is not None))
     payload = dict(hunk_res)
     payload["patch"] = hunk_res.get("diff") or "(no patch text)"
-    return _json(_with_citable_lines(ctx, path, payload))
+    enriched = _with_citable_lines(ctx, path, payload)
+    if not ctx.prefetch_active and isinstance(enriched, dict) and "error" not in enriched:
+        cov = production_hunk_coverage(ctx, _files(ctx))
+        if not cov["complete"]:
+            enriched["coverage"] = {
+                "complete": False,
+                "unread_files": cov["unread_files"][:8],
+                "partial_files": {k: v[:4] for k, v in list(cov["partial_files"].items())[:6]},
+            }
+    return _json(enriched)
 
 
 def _with_citable_lines(ctx: ReviewContext, path: str, payload: dict) -> dict:
@@ -2389,7 +2432,10 @@ def tool_review_bundle(ctx: ReviewContext, _args: dict) -> str:
         "risk_map": ctx.risk_map,
         "linked_issues": linked_issues,
         "standards_signals": signals,
+        "production_coverage": production_hunk_coverage(ctx, listed),
     }
+    if ctx.e2e_test_evidence is not None and getattr(ctx.e2e_test_evidence, "status", "") in {"passed", "failed"}:
+        payload["e2e_test_evidence"] = ctx.e2e_test_evidence.to_prompt_dict()
     if pr_state == "open":
         payload["mergeable"] = pull.mergeable
         payload["mergeable_state"] = pull.mergeable_state
@@ -2674,6 +2720,101 @@ def _extract_staff_asks(pull: object, *, maintainer_logins: tuple[str, ...] | li
     return asks
 
 
+def _start_in_review_e2e_tests(ctx: ReviewContext) -> None:
+    """Launch bounded targeted unit-test execution in a Render Sandbox in parallel with LLM review."""
+    if ctx.e2e_test_evidence is not None or ctx._e2e_test_thread is not None:
+        return
+    if getattr(ctx, "mode", "review") != "review":
+        return
+    from aria.pr_review.e2e_sandbox import check_e2e_enabled, run_targeted_pr_tests_for_review
+
+    active, _reason = check_e2e_enabled(ctx.config)
+    if not active:
+        return
+    files = list(ctx.files or ())
+    if not files:
+        return
+    box: dict[str, object] = {}
+    ctx._e2e_test_result_box = box
+    pr_num = int(ctx.number)
+    cfg = ctx.config
+    store = ctx.store
+
+    def _worker() -> None:
+        try:
+            box["evidence"] = run_targeted_pr_tests_for_review(
+                cfg,
+                store,
+                pr_number=pr_num,
+                files=files,
+            )
+        except Exception as error:
+            logging.warning("Background in-review E2E test worker failed for #%s: %s", pr_num, redact(str(error))[:140])
+
+    thread = threading.Thread(target=_worker, name=f"e2e-review-tests-{pr_num}", daemon=True)
+    ctx._e2e_test_thread = thread
+    thread.start()
+
+
+def _collect_e2e_test_evidence(ctx: ReviewContext, *, wait_seconds: float | None = None):
+    """Return completed ``E2ETestEvidence`` if available, waiting up to a bounded cap for background execution."""
+    if ctx.e2e_test_evidence is not None:
+        return ctx.e2e_test_evidence
+    if ctx._e2e_test_thread is None:
+        _start_in_review_e2e_tests(ctx)
+    thread = ctx._e2e_test_thread
+    box = ctx._e2e_test_result_box
+    if thread is not None:
+        cap = (
+            float(wait_seconds)
+            if wait_seconds is not None
+            else float(getattr(ctx.config, "e2e_review_timeout_seconds", 180) or 180)
+        )
+        if getattr(thread, "is_alive", lambda: False)():
+            thread.join(timeout=max(0.0, cap))
+        if isinstance(box, dict) and "evidence" in box:
+            ctx.e2e_test_evidence = box["evidence"]
+    return ctx.e2e_test_evidence
+
+
+def _build_e2e_failure_finding(evidence: object, files_for_checks: list | None) -> dict | None:
+    """Turn a failing sandbox test run into a concrete, sanitized ``needs work`` finding."""
+    if evidence is None or not getattr(evidence, "has_failures", False):
+        return None
+    failed_touched = tuple(getattr(evidence, "failed_touched_tests", ()) or ())
+    failed_all = tuple(getattr(evidence, "failed_tests", ()) or ())
+    target_nodes = failed_touched or failed_all
+    first_node = target_nodes[0] if target_nodes else ""
+    test_path = first_node.split("::", 1)[0] if first_node else ""
+    if not test_path:
+        sel = tuple(getattr(evidence, "selected_tests", ()) or ())
+        test_path = sel[0] if sel else ""
+    summary = str(getattr(evidence, "summary", "") or "targeted unit tests failed").strip()
+    excerpt = str(getattr(evidence, "failure_output", "") or "").strip()
+    short_nodes = ", ".join(target_nodes[:3])
+    detail_bits = [f"Targeted sandbox test run failed ({summary})"]
+    if short_nodes:
+        detail_bits.append(f"failing: {short_nodes}")
+    if excerpt:
+        first_err = next(
+            (ln.strip() for ln in excerpt.splitlines() if ln.strip().startswith("E   ")),
+            "",
+        )
+        if first_err:
+            detail_bits.append(first_err[:140])
+    text = redact(discord_safe("; ".join(detail_bits) + ". Fix the failing tests before merge."))
+    return {
+        "path": test_path or "tests/",
+        "line": 1,
+        "severity": SEVERITY_BUG,
+        "kind": KIND_DEFECT,
+        "failure_mode": "test_failure",
+        "rule": "e2e_test_failure",
+        "text": text[:380],
+        "suggestion": "Fix the failing targeted unit tests and verify pytest passes.",
+    }
+
+
 def _checked_files(ctx: ReviewContext) -> list[str]:
     """Union of files actually inspected during this session (tool log, never model text)."""
     model_reads = _model_read_paths(ctx)
@@ -2693,21 +2834,38 @@ _SKEPTIC_HIGH_RISK_KEYS = frozenset({"auth", "billing", "shared_helper", "persis
 _SKEPTIC_LARGE_SOURCE_THRESHOLD = 10
 
 
-def _ranked_changed_source_files(files_for_checks: list | None) -> list[str]:
-    """Changed non-test, non-generated source files ranked by changed line count descending."""
+def _is_meaningful_production_file_entry(item: dict) -> bool:
+    """True when a PR file entry is a meaningful changed production file (not test/docs/generated/lock/whitespace-only)."""
+    from aria.pr_review.difftool import classify_file, is_whitespace_only_patch
     from aria.pr_review.reviews import _is_test_path
 
+    if not isinstance(item, dict):
+        return False
+    fname = str(item.get("filename") or item.get("path") or "").strip()
+    if not fname or _is_generated_or_lock_path(fname) or _is_test_path(fname):
+        return False
+    if fname.lower().endswith(_NON_SOURCE_DOC_EXTS):
+        return False
+    status = str(item.get("status") or "modified").lower()
+    patch = item.get("patch") if isinstance(item.get("patch"), str) else ""
+    info = classify_file(fname, patch=patch, status=status)
+    if info.get("skip_by_default") or info.get("category") in {"docs", "test"}:
+        return False
+    raw_changes = int(item.get("changes") or 0) or (int(item.get("additions") or 0) + int(item.get("deletions") or 0))
+    if status == "renamed" and (raw_changes == 0 or not patch.strip() or is_whitespace_only_patch(patch)):
+        return False
+    if patch and is_whitespace_only_patch(patch):
+        return False
+    return True
+
+
+def _ranked_changed_source_files(files_for_checks: list | None) -> list[str]:
+    """Changed non-test, non-generated, non-churn production source files ranked by changed line count descending."""
     candidates: list[tuple[int, int, str]] = []
     for idx, item in enumerate(files_for_checks or ()):
-        if not isinstance(item, dict):
+        if not _is_meaningful_production_file_entry(item):
             continue
         fname = str(item.get("filename") or item.get("path") or "").strip()
-        if not fname:
-            continue
-        if _is_generated_or_lock_path(fname) or _is_test_path(fname):
-            continue
-        if fname.lower().endswith(_NON_SOURCE_DOC_EXTS):
-            continue
         raw_changes = item.get("changes")
         if isinstance(raw_changes, int) and not isinstance(raw_changes, bool) and raw_changes >= 0:
             changed_lines = raw_changes
@@ -2725,6 +2883,72 @@ def _ranked_changed_source_files(files_for_checks: list | None) -> list[str]:
         candidates.append((changed_lines, idx, fname))
     candidates.sort(key=lambda entry: (-entry[0], entry[1]))
     return [fname for _chg, _idx, fname in candidates]
+
+
+def production_hunk_coverage(ctx: ReviewContext, files_for_checks: list | None) -> dict:
+    """Compute complete hunk-level coverage across all changed production files in the PR."""
+    from aria.pr_review.difftool import extract_patch_hunk_ranges
+
+    model_reads = _model_read_paths(ctx)
+    truncated_map = ctx.truncated_reads if isinstance(ctx.truncated_reads, dict) else {}
+    ranked = _ranked_changed_source_files(files_for_checks)
+    by_path = {
+        str(item.get("filename") or item.get("path") or "").strip(): item
+        for item in (files_for_checks or ())
+        if isinstance(item, dict)
+    }
+
+    fully_read_files: list[str] = []
+    unread_files: list[str] = []
+    partial_files: dict[str, list[list[int]]] = {}
+    total_hunks = 0
+    unread_hunks = 0
+
+    for path in ranked:
+        entry = by_path.get(path) or {}
+        patch = str(entry.get("patch") or "")
+        hunk_ranges = extract_patch_hunk_ranges(patch) if patch else []
+        file_hunks = max(1, len(hunk_ranges)) if patch else 0
+        total_hunks += file_hunks
+
+        trunc_info = truncated_map.get(path)
+        if path not in model_reads:
+            unread_files.append(path)
+            unread_hunks += file_hunks
+        elif isinstance(trunc_info, dict):
+            rem_ranges = [
+                [int(r[0]), int(r[1])]
+                for r in (trunc_info.get("omitted_line_ranges") or ())
+                if isinstance(r, (list, tuple)) and len(r) == 2
+            ]
+            partial_files[path] = rem_ranges
+            unread_hunks += max(1, int(trunc_info.get("omitted_hunks") or len(rem_ranges) or 1))
+        else:
+            fully_read_files.append(path)
+
+    # Also capture any truncated read on a non-generated file not in ranked (defensive).
+    for path, trunc_info in sorted(truncated_map.items()):
+        if not path or _is_generated_or_lock_path(path) or path in partial_files or path in unread_files:
+            continue
+        rem_ranges = [
+            [int(r[0]), int(r[1])]
+            for r in ((trunc_info.get("omitted_line_ranges") if isinstance(trunc_info, dict) else None) or ())
+            if isinstance(r, (list, tuple)) and len(r) == 2
+        ]
+        partial_files[path] = rem_ranges
+        unread_hunks += max(1, len(rem_ranges))
+
+    incomplete_files = list(unread_files) + [p for p in sorted(partial_files.keys()) if p not in unread_files]
+    return {
+        "total_files": len(ranked),
+        "fully_read_files": fully_read_files,
+        "unread_files": unread_files,
+        "partial_files": partial_files,
+        "incomplete_files": incomplete_files,
+        "total_hunks": total_hunks,
+        "unread_hunks": unread_hunks,
+        "complete": not incomplete_files,
+    }
 
 
 _DEFAULT_INVERSE_HINTS = ("update", "restore", "unmask", "decode", "_kept_value", "_without_masked")
@@ -2820,15 +3044,15 @@ def _has_round_trip_mask_diff(files_for_checks: list | None) -> bool:
 
 
 def _missing_coverage_checks(ctx: ReviewContext, files_for_checks: list | None) -> list[str]:
-    """Return required risk-map checks, top-K changed source files, or truncated diff regions not yet inspected."""
+    """Return all unread production files, unread truncated hunks, and unsatisfied risk-map checks."""
     missing: list[str] = []
     model_reads = _model_read_paths(ctx)
     called = set(ctx.called_tools or ())
     inspected_syms = {s.lower() for s in (ctx.inspected_symbols or ()) if isinstance(s, str) and s}
 
+    # Every changed production file must be inspected before approving (not just top 3).
     ranked_source = _ranked_changed_source_files(files_for_checks)
-    top_k = ranked_source[: min(3, len(ranked_source))]
-    for path in top_k:
+    for path in ranked_source:
         if path not in model_reads and path not in missing:
             missing.append(path)
 
@@ -2871,8 +3095,10 @@ def _missing_coverage_checks(ctx: ReviewContext, files_for_checks: list | None) 
             satisfied = bool(
                 any(hint in sym for sym in inspected_syms for hint in inverse_hints)
             )
-        elif "caller" in low or "find_callers" in low:
+        elif low == "caller_sweep" or "caller" in low or "find_callers" in low:
             satisfied = bool({"find_callers", "search_code"} & called)
+        elif low == "sibling_routes":
+            satisfied = bool({"search_code", "find_callers", "sibling_layout", "grep"} & called)
         elif "lint_delta" in low or "lint" in low or "type_discipline" in low:
             satisfied = "lint_delta" in called
         elif "sibling" in low:
@@ -2885,6 +3111,8 @@ def _missing_coverage_checks(ctx: ReviewContext, files_for_checks: list | None) 
             satisfied = bool({"get_ci", "review_bundle"} & called)
         elif "bot" in low:
             satisfied = bool({"list_bot_reviews", "review_bundle"} & called)
+        elif low in {"type_coercion", "invalid_numeric", "extra_body_params"}:
+            satisfied = bool(model_reads)
         elif any(tok in low for tok in ("read", "diff", "hunk", "symbol", "source", "test")):
             satisfied = bool(model_reads)
         else:
@@ -2896,8 +3124,33 @@ def _missing_coverage_checks(ctx: ReviewContext, files_for_checks: list | None) 
     return missing
 
 
+def _has_bug_class_signals_diff(files_for_checks: list | None) -> bool:
+    """True when any non-test source patch triggers type coercion, invalid numeric, or extra_body signals."""
+    from aria.pr_review.reviews import (
+        _is_test_path,
+        scan_patch_extra_body_param_signals,
+        scan_patch_invalid_numeric_signals,
+        scan_patch_type_coercion_signals,
+    )
+
+    for item in files_for_checks or ():
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("filename") or item.get("path") or "").strip()
+        if not path or _is_test_path(path) or _is_generated_or_lock_path(path):
+            continue
+        patch = str(item.get("patch") or "")
+        if (
+            scan_patch_type_coercion_signals(path, patch, max_signals=1)
+            or scan_patch_invalid_numeric_signals(path, patch, max_signals=1)
+            or scan_patch_extra_body_param_signals(path, patch, max_signals=1)
+        ):
+            return True
+    return False
+
+
 def _should_run_skeptic_pass(ctx: ReviewContext, files_for_checks: list | None) -> bool:
-    """True when a zero-finding looks_good on a high-risk, arithmetic/budget, round-trip, or large PR warrants a skeptic check."""
+    """True when a zero-finding looks_good on a high-risk, signal-bearing, or large PR warrants a skeptic check."""
     if ctx.skeptic_pass_used or ctx.forced_final_turn or ctx.budget_forced_submit or ctx.budget_exceeded:
         return False
     risk_map = ctx.risk_map if isinstance(ctx.risk_map, dict) else {}
@@ -2907,9 +3160,12 @@ def _should_run_skeptic_pass(ctx: ReviewContext, files_for_checks: list | None) 
         for tok in (risk_map.get(key) or ())
         if str(tok or "").strip()
     }
-    if risk_tokens & (_SKEPTIC_HIGH_RISK_KEYS | {"round_trip", "concurrency_bound", "budget_arithmetic"}):
+    if risk_tokens & (
+        _SKEPTIC_HIGH_RISK_KEYS
+        | {"round_trip", "concurrency_bound", "budget_arithmetic", "type_coercion", "invalid_numeric", "extra_body_params"}
+    ):
         return True
-    if _has_arithmetic_or_budget_diff(files_for_checks) or _has_round_trip_mask_diff(files_for_checks):
+    if _has_arithmetic_or_budget_diff(files_for_checks) or _has_round_trip_mask_diff(files_for_checks) or _has_bug_class_signals_diff(files_for_checks):
         return True
     return len(_ranked_changed_source_files(files_for_checks)) >= _SKEPTIC_LARGE_SOURCE_THRESHOLD
 
@@ -2942,11 +3198,14 @@ def _extract_skeptic_snippets(
         _is_test_path,
         scan_patch_arithmetic_budget_signals,
         scan_patch_concurrency_signals,
+        scan_patch_extra_body_param_signals,
+        scan_patch_invalid_numeric_signals,
         scan_patch_round_trip_mask_signals,
+        scan_patch_type_coercion_signals,
     )
 
     # Collect (priority, path_idx, hunk_idx, label, text)
-    # priority 0: signal-matching hunk (arithmetic/truncation, round-trip/mask, concurrency)
+    # priority 0: signal-matching hunk (arithmetic/truncation, round-trip/mask, concurrency, type coercion, NaN, extra_body)
     # priority 1: other hunks in checked non-test source files
     # priority 2: remaining non-test, non-generated hunks
     candidates: list[tuple[int, int, int, str]] = []
@@ -2967,6 +3226,9 @@ def _extract_skeptic_snippets(
                     scan_patch_arithmetic_budget_signals(path, hunk, max_signals=1)
                     or scan_patch_round_trip_mask_signals(path, hunk, max_signals=1)
                     or scan_patch_concurrency_signals(path, hunk, max_signals=1)
+                    or scan_patch_type_coercion_signals(path, hunk, max_signals=1)
+                    or scan_patch_invalid_numeric_signals(path, hunk, max_signals=1)
+                    or scan_patch_extra_body_param_signals(path, hunk, max_signals=1)
                 )
             )
             if has_signal:
@@ -3549,9 +3811,10 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
 
     checked = _checked_files(ctx)
     missing_coverage = _missing_coverage_checks(ctx, files_for_checks)
+    coverage_info = production_hunk_coverage(ctx, files_for_checks)
     model_reads = _model_read_paths(ctx)
 
-    # A1/R7: Coverage guard before accepting a zero-finding looks_good verdict (up to 2 bounces).
+    # A1/R7: Complete production hunk coverage guard before accepting a zero-finding looks_good verdict (up to 4 bounces).
     if (
         normalize_verdict(requested_verdict) == VERDICT_LOOKS_GOOD
         and not kept_findings
@@ -3561,19 +3824,22 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         and missing_coverage
     ):
         budget_cut = bool(ctx.budget_forced_submit or ctx.budget_exceeded)
-        if not budget_cut and ctx.coverage_retry_count < 2:
+        if not budget_cut and ctx.coverage_retry_count < 4:
             ctx.coverage_retry_count += 1
             ctx.coverage_retry_used = True
             logging.info(
-                "Review #%s coverage guard bounced zero-finding looks_good (%d/2); missing=%s",
+                "Review #%s coverage guard bounced zero-finding looks_good (%d/4); missing=%s",
                 ctx.number, ctx.coverage_retry_count, missing_coverage,
             )
             return _json({
                 "error": (
                     "coverage check incomplete before submitting a zero-finding looks good verdict: "
-                    "read the missing files and complete the missing checks first, then resubmit submit_verdict."
+                    "read every unread production file/hunk (using pr_hunks with start_line/end_line for "
+                    "truncated files) and complete the missing checks first, then resubmit submit_verdict."
                 ),
                 "missing_checks": missing_coverage,
+                "unread_files": coverage_info["unread_files"],
+                "partial_files": coverage_info["partial_files"],
                 "checked": checked,
             })
         if budget_cut and not ctx.budget_coverage_retry_used:
@@ -3590,6 +3856,8 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
                     "the missing files before submitting a verdict (do not submit looks good without checking them)."
                 ),
                 "missing_checks": missing_coverage,
+                "unread_files": coverage_info["unread_files"],
+                "partial_files": coverage_info["partial_files"],
                 "checked": checked,
             })
 
@@ -3688,6 +3956,33 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
             "note": "Review marked incomplete because no code-grounded findings were cited; no gate-only reply was posted.",
         })
 
+    # Outcome 7: Collect in-review targeted sandbox test evidence (degrades silently when disabled/unavailable/timeout).
+    e2e_evidence = _collect_e2e_test_evidence(ctx)
+    if e2e_evidence is not None and getattr(e2e_evidence, "has_failures", False):
+        if (
+            normalize_verdict(requested_verdict) == VERDICT_LOOKS_GOOD
+            and not ctx.e2e_test_bounce_used
+            and not ctx.forced_final_turn
+            and not ctx.budget_forced_submit
+        ):
+            ctx.e2e_test_bounce_used = True
+            logging.info(
+                "Review #%s targeted E2E tests failed (%s); bouncing looks_good so agent can diagnose",
+                ctx.number,
+                getattr(e2e_evidence, "summary", ""),
+            )
+            return _json({
+                "resubmit_required": True,
+                "e2e_test_evidence": e2e_evidence.to_prompt_dict(),
+                "note": (
+                    "Targeted unit tests failed in the sandbox for this PR. Inspect the failure_output, "
+                    "identify the root cause in the diff, and resubmit submit_verdict with verdict='needs work'."
+                ),
+            })
+        e2e_finding = _build_e2e_failure_finding(e2e_evidence, files_for_checks)
+        if e2e_finding is not None:
+            deterministic = list(deterministic) + [e2e_finding]
+
     # If the model only submitted optional suggestions/nits/maintainer_questions or maintainer-only
     # reviewer_notes (zero verdict-driving bugs/blockers), never flip a clean PR to needs work.
     has_verdict_driving = any(is_verdict_driving_finding(f) for f in kept_findings)
@@ -3712,8 +4007,9 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         for path in sorted((ctx.truncated_reads or {}).keys())
         if path and not _is_generated_or_lock_path(path)
     ]
+    unread_prod_files = list(coverage_info.get("incomplete_files") or ())
     if (
-        truncated_unread_notes
+        (truncated_unread_notes or unread_prod_files)
         and not has_verdict_driving
         and not deterministic
         and not summary_items
@@ -3722,14 +4018,25 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         for note in truncated_unread_notes:
             if note not in reviewer_notes:
                 reviewer_notes.append(note)
+        for upath in unread_prod_files:
+            unote = f"unread_hunks:{upath}"
+            if unote not in reviewer_notes:
+                reviewer_notes.append(unote)
 
+    incomplete_coverage_forced = (
+        bool(unread_prod_files)
+        and normalize_verdict(effective_requested) == VERDICT_LOOKS_GOOD
+        and not has_verdict_driving
+        and not deterministic
+        and not summary_items
+    )
     budget_forced_incomplete = (
         (ctx.budget_forced_submit or ctx.budget_exceeded or (ctx.budget_degraded and ctx.forced_final_turn))
         and not has_verdict_driving
         and not deterministic
         and not summary_items
         and bool(missing_coverage or ctx.budget_exceeded)
-    )
+    ) or incomplete_coverage_forced
 
     if (
         normalize_verdict(effective_requested) == VERDICT_LOOKS_GOOD
@@ -3806,13 +4113,16 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         praise=praise_line,
         files_for_checks=files_for_checks,
         checked_files=checked,
+        unread_files=unread_prod_files,
         is_staff_author=is_staff,
         force_incomplete=budget_forced_incomplete,
         reply_text=raw_reply_text,
         pr_title=pr_title,
     )
     if reply.get("review_incomplete"):
-        # Partial coverage is never handed to a maintainer as ready and never shipped as looks good.
+        # Partial coverage is never handed to a maintainer as ready and never shipped as looks good,
+        # but we ALWAYS post an honest partial review naming reviewed/unread files (never mentioning
+        # budgets/limits) so budget exhaustion or large diffs never end in silence.
         ready = False
         ctx.verdict_incomplete = True
         if verdict == VERDICT_LOOKS_GOOD:
@@ -3820,42 +4130,14 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
             code_verdict = "incomplete"
             reply["verdict"] = "incomplete"
             reply["code_verdict"] = "incomplete"
-        if (
-            ctx.post_to_discord
-            and not kept_findings
-            and not deterministic
-            and not summary_items
-        ):
-            ctx.verdict_reply = reply
-            ctx.verdict_posted = False
-            ctx.verdict_ready = False
-            ctx.verdict = verdict
-            ctx.verdict_findings = []
-            ctx.verdict_bullets = list(bullets)
-            ctx.verdict_summary = raw_summary
-            ctx.verdict_praise = ""
-            ctx.verdict_reviewer_notes = list(reviewer_notes)
-            ctx.author_id = pull.author_id
-            ctx.pr_title = pr_title
-            ctx.pinged = False
+        if not kept_findings and not deterministic and not summary_items:
+            reply.pop("reply_text", None)
+            raw_reply_text = ""
             logging.warning(
-                "Review #%s marked incomplete with zero findings; refusing to post looks good to Discord",
+                "Review #%s incomplete with zero findings (unread=%s); posting honest partial review without approving",
                 ctx.number,
+                unread_prod_files[:6],
             )
-            return _json({
-                "verdict": verdict,
-                "code_verdict": code_verdict,
-                "ready": False,
-                "review_incomplete": True,
-                "incomplete": True,
-                "checked": checked,
-                "reasons": list(bullets),
-                "status_notes": list(status_notes),
-                "reviewer_notes": list(reviewer_notes),
-                "dropped": verified["dropped"],
-                "posted_message_ids": [],
-                "note": "Review marked incomplete with zero findings; not posted to Discord.",
-            })
     from aria.pr_review.citations import _try_use_model_draft, render_verdict_reply
 
     if (
@@ -3955,6 +4237,8 @@ def tool_submit_verdict(ctx: ReviewContext, args: dict) -> str:
         "code_verdict": code_verdict,
         "ready": ready,
         "incomplete": bool(reply.get("review_incomplete")),
+        "review_incomplete": bool(reply.get("review_incomplete")),
+        "unread_files": list(reply.get("unread_files") or ()),
         "checked": checked,
         "reasons": list(bullets),
         "status_notes": list(status_notes),
@@ -3979,6 +4263,7 @@ def _build_verdict_reply(
     praise: str,
     files_for_checks,
     checked_files: list | None = None,
+    unread_files: list | None = None,
     is_staff_author: bool = False,
     force_incomplete: bool = False,
     reply_text: str = "",
@@ -4040,6 +4325,7 @@ def _build_verdict_reply(
         "reviewer_notes": list(reviewer_notes),
         "review_incomplete": bool(incomplete),
         "reviewed_files": reviewed_files_from(files_for_checks, read_paths=ctx.read_diff_paths) if incomplete else [],
+        "unread_files": list(unread_files or ())[:8] if incomplete else [],
         "checked": checked,
         "is_staff_author": bool(is_staff_author),
         "praise": praise,
@@ -4233,6 +4519,7 @@ def run_agent_loop(
     timeout_seconds: float,
     max_cost_usd: float = 0.0,
     degrade_model: str | None = None,
+    fallback_model: str | None = None,
     degrade_ratio: float = 0.60,
     now=time.monotonic,
     force_submit_on_last_turn: bool = True,
@@ -4246,6 +4533,7 @@ def run_agent_loop(
     through the Agents SDK. This loop is the same budget and truncation behavior,
     tested without that package installed.
     """
+    from aria.core.routing import is_provider_error
     from aria.pr_review.review_llm import estimate_cost_usd
     from aria.core.tracing import normalize_model_name
 
@@ -4258,6 +4546,7 @@ def run_agent_loop(
     total_cost = 0.0
     current_model = model
     degraded = False
+    fallback_used = False
     steps = step_cap(max_steps)
     completed_steps = 0
     supports_tool_choice = _accepts_kwarg(complete, "tool_choice")
@@ -4324,8 +4613,25 @@ def run_agent_loop(
                 if _is_context_error(error) and shrink_tool_outputs(messages, 2000 // (attempt + 1)):
                     logging.warning("Review context was too large; truncated tool output and retrying")
                     continue
-                logging.warning("Review model call failed: %s", error)
-                return AgentResult("the model call failed. try /recheck in a bit.", exhausted="error")
+                if fallback_model and current_model != fallback_model and is_provider_error(error):
+                    logging.warning(
+                        "Review model %s failed with provider error (%s: %s); retrying on fallback model %s",
+                        current_model,
+                        type(error).__name__,
+                        redact(str(error))[:240],
+                        fallback_model,
+                    )
+                    current_model = fallback_model
+                    fallback_used = True
+                    allow_forced_choice = is_final_turn and supports_tool_choice and _supports_forced_tool_choice(current_model)
+                    continue
+                logging.warning("Review model call failed (%s): %s", type(error).__name__, redact(str(error))[:240])
+                return AgentResult(
+                    "the model call failed. try /recheck in a bit.",
+                    exhausted="error",
+                    model_used=normalize_model_name(current_model),
+                    fallback_used=fallback_used,
+                )
         if completion is None:
             return AgentResult("the diff was too big to send after trimming. try /recheck in a bit.", exhausted="error")
         completed_steps += 1
@@ -4395,6 +4701,7 @@ def run_agent_loop(
                 cost_usd=round(total_cost, 6),
                 budget_degraded=degraded,
                 model_used=normalize_model_name(current_model),
+                fallback_used=fallback_used,
             )
         messages.append({
             "role": "assistant",
@@ -4429,6 +4736,7 @@ def run_agent_loop(
                 cost_usd=round(total_cost, 6),
                 budget_degraded=degraded,
                 model_used=normalize_model_name(current_model),
+                fallback_used=fallback_used,
             )
     return AgentResult(
         _UNFINISHED_REVIEW_TEXT,
@@ -4441,6 +4749,7 @@ def run_agent_loop(
         cost_usd=round(total_cost, 6),
         budget_degraded=degraded,
         model_used=normalize_model_name(current_model),
+        fallback_used=fallback_used,
     )
 
 
@@ -4548,7 +4857,7 @@ def _wrap_up_stop_behavior(ctx):
 
 # Deterministic (no-LLM) prefetch put into the first prompt so every review reads the real
 # diffs plus CI/bot state before any model turn; it sits in the cached stable prefix.
-PREFETCH_DIFF_CHARS = 60_000
+PREFETCH_DIFF_CHARS = 90_000
 
 
 def _prefetch_review_context(ctx: ReviewContext, *, max_chars: int = PREFETCH_DIFF_CHARS) -> str:
@@ -4595,7 +4904,17 @@ def _prefetch_review_context(ctx: ReviewContext, *, max_chars: int = PREFETCH_DI
         f"{len(ctx.prefetched_diff_paths)} of {len(ranked)} changed file diffs plus review_bundle."
     )
     if skipped:
-        note += " Not prefetched (read with read_file_diff if relevant): " + ", ".join(skipped[:20])
+        note += " Not prefetched (read with read_file_diff/pr_hunks if relevant): " + ", ".join(skipped[:20])
+    truncated_notes = [
+        f"{p} (lines {','.join(f'{r[0]}-{r[1]}' for r in (info.get('omitted_line_ranges') or ())[:4])})"
+        for p, info in sorted((ctx.truncated_reads or {}).items())
+        if isinstance(info, dict) and not _is_generated_or_lock_path(p)
+    ]
+    if truncated_notes:
+        note += (
+            " Truncated diffs requiring follow-up pr_hunks(path=..., start_line=..., end_line=...) before approval: "
+            + "; ".join(truncated_notes[:10])
+        )
     return note + "\n\n" + "\n\n".join(sections)
 
 
@@ -4628,16 +4947,87 @@ def _is_unsupported_params_error(error: BaseException) -> bool:
     )
 
 
-MAX_REVIEW_BUDGET_USD = 1.0
+DEFAULT_BASE_REVIEW_BUDGET_USD = 1.0
+MAX_REVIEW_BUDGET_USD = 4.0
+DEFAULT_REVIEW_COST_PER_FILE_USD = 0.06
+DEFAULT_REVIEW_COST_PER_100_LINES_USD = 0.05
+DEFAULT_REVIEW_COST_PER_SUBSYSTEM_USD = 0.10
+DEFAULT_REVIEW_COST_RISK_AREA_USD = 0.15
 
 
-def effective_review_budget_usd(base_budget_usd: float, *, changed_files: int = 0) -> float:
-    """Return the per-PR USD review budget cap: always in (0, $1.00], never unlimited."""
-    del changed_files
+def effective_review_budget_usd(
+    base_budget_usd: float,
+    *,
+    changed_files: int = 0,
+    files: list[dict] | None = None,
+    config: object | None = None,
+    hard_cap_usd: float | None = None,
+    per_file_usd: float | None = None,
+    per_100_lines_usd: float | None = None,
+    per_subsystem_usd: float | None = None,
+    risk_area_usd: float | None = None,
+) -> float:
+    """Compute per-PR USD review budget scaled by meaningful complexity, excluding low-value churn.
+
+    - Small PRs keep the configured base budget (default ``$1.00``).
+    - Large meaningful PRs scale with production files, production lines, touched subsystems,
+      and high-risk areas (auth, billing, routing, guardrails, proxy), strictly capped at
+      ``REVIEW_HARD_MAX_COST_USD`` (default ``$4.00``; never unlimited).
+    - Huge low-value PRs (lockfiles, generated, vendored, snapshots, docs, whitespace/formatting,
+      pure renames) do NOT scale above the base budget.
+    """
+    from aria.pr_review.reviews import compute_pr_complexity
+
+    cap = float(
+        hard_cap_usd
+        if hard_cap_usd is not None
+        else (getattr(config, "review_hard_max_cost_usd", MAX_REVIEW_BUDGET_USD) or MAX_REVIEW_BUDGET_USD)
+    )
+    if cap <= 0.0:
+        cap = MAX_REVIEW_BUDGET_USD
     base = float(base_budget_usd or 0.0)
-    if base <= 0.0 or base > MAX_REVIEW_BUDGET_USD:
-        return MAX_REVIEW_BUDGET_USD
-    return base
+    if base <= 0.0:
+        base = min(DEFAULT_BASE_REVIEW_BUDGET_USD, cap)
+    elif base > cap:
+        base = cap
+
+    p_file = float(
+        per_file_usd
+        if per_file_usd is not None
+        else getattr(config, "review_cost_per_file_usd", DEFAULT_REVIEW_COST_PER_FILE_USD)
+    )
+    p_100_lines = float(
+        per_100_lines_usd
+        if per_100_lines_usd is not None
+        else getattr(config, "review_cost_per_100_lines_usd", DEFAULT_REVIEW_COST_PER_100_LINES_USD)
+    )
+    p_subsystem = float(
+        per_subsystem_usd
+        if per_subsystem_usd is not None
+        else getattr(config, "review_cost_per_subsystem_usd", DEFAULT_REVIEW_COST_PER_SUBSYSTEM_USD)
+    )
+    p_risk = float(
+        risk_area_usd
+        if risk_area_usd is not None
+        else getattr(config, "review_cost_risk_area_usd", DEFAULT_REVIEW_COST_RISK_AREA_USD)
+    )
+
+    if files is not None:
+        comp = compute_pr_complexity(files)
+        if comp["is_low_value_huge_pr"] or comp["meaningful_files"] == 0:
+            return round(base, 4)
+        extra_files = max(0, comp["meaningful_files"] - 3) * max(0.0, p_file)
+        extra_lines = (max(0, comp["meaningful_lines"] - 100) / 100.0) * max(0.0, p_100_lines)
+        extra_subsystems = max(0, len(comp["subsystems"]) - 1) * max(0.0, p_subsystem)
+        extra_risk = len(comp["risk_areas"]) * max(0.0, p_risk)
+        scaled = min(cap, base + extra_files + extra_lines + extra_subsystems + extra_risk)
+        return round(max(base, scaled), 4)
+
+    if changed_files and int(changed_files) > 3:
+        extra_files = max(0, int(changed_files) - 3) * max(0.0, p_file)
+        return round(min(cap, base + extra_files), 4)
+
+    return round(base, 4)
 
 
 def _force_agent_submit_only(sdk, agent, *, model_name: str = "") -> None:
@@ -5195,11 +5585,41 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
     ctx.dedupe_repeated_tool_outputs = True
     ctx.strict_rubric_verifier = True
     base_budget = float(getattr(config, "review_max_cost_usd", 1.0) or 0.0)
-    ctx.budget_usd = effective_review_budget_usd(base_budget)
+    ctx.budget_usd = effective_review_budget_usd(base_budget, config=config)
     if (getattr(ctx, "mode", mode) or mode) == "review" and not ctx.prefetched_diff_paths:
         prefetched = _prefetch_review_context(ctx)
         if prefetched:
             prompt = f"{prompt}\n\n{prefetched}"
+    if (getattr(ctx, "mode", mode) or mode) == "review" and ctx.files:
+        from aria.pr_review.review_llm import active_cost_tracker
+        from aria.pr_review.reviews import compute_pr_complexity
+
+        ctx.complexity_info = compute_pr_complexity(ctx.files)
+        ctx.budget_usd = effective_review_budget_usd(base_budget, files=ctx.files, config=config)
+        tracker = active_cost_tracker()
+        if tracker is not None:
+            tracker.budget_usd = float(ctx.budget_usd)
+        logging.info(
+            "Review #%s budget scaled to $%.2f (base=$%.2f meaningful_files=%d meaningful_lines=%d "
+            "subsystems=%d risk_areas=%s churn_files=%d low_value_huge=%s)",
+            ctx.number,
+            ctx.budget_usd,
+            base_budget,
+            ctx.complexity_info["meaningful_files"],
+            ctx.complexity_info["meaningful_lines"],
+            len(ctx.complexity_info["subsystems"]),
+            ",".join(ctx.complexity_info["risk_areas"]) or "none",
+            ctx.complexity_info["churn_files"],
+            ctx.complexity_info["is_low_value_huge_pr"],
+        )
+        if ctx.complexity_info["is_low_value_huge_pr"]:
+            meaningful_note = ", ".join(ctx.complexity_info["meaningful_paths"][:10]) or "none"
+            prompt = (
+                f"{prompt}\n\nSCOPED REVIEW NOTE: Most changed lines are low-value churn "
+                "(generated/lockfile/docs/vendored/formatting/rename). Skip that churn and focus strictly "
+                f"on the meaningful production file(s): {meaningful_note}."
+            )
+        _start_in_review_e2e_tests(ctx)
     if (getattr(ctx, "mode", mode) or mode) == "review" and not ctx.examples_in_prompt:
         # Examples need the PR files, which prefetch just loaded: put them in the first
         # message so they are part of the cached prefix instead of a per-call tail.
@@ -5209,6 +5629,7 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
         if ctx.examples_block:
             prompt = f"{prompt}\n\n{ctx.examples_block}"
     route = _select_session_route(ctx, config, getattr(ctx, "mode", mode) or mode)
+    ctx.primary_model = route.primary
     ctx.model_used = route.primary
     ctx.fallback_used = False
     ctx.escalated = route.escalated
@@ -5407,6 +5828,8 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
         except (TokenBudgetExceeded, CostBudgetExceeded, TimeoutError):
             raise
         except Exception as primary_error:
+            from aria.core.routing import is_provider_error
+
             if (
                 type(primary_error).__name__ == "MaxTurnsExceeded"
                 or _is_context_error(primary_error)
@@ -5417,10 +5840,12 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
             ):
                 raise
             logging.warning(
-                "Review primary model %s failed for #%s (%s); falling back to %s",
+                "Review primary model %s failed for #%s (%s: %s, provider_error=%s); retrying on fallback model %s",
                 route.primary,
                 ctx.number,
-                primary_error,
+                type(primary_error).__name__,
+                redact(str(primary_error))[:240],
+                is_provider_error(primary_error),
                 route.fallback,
             )
             ctx.model_used = route.fallback
@@ -5429,6 +5854,7 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
                 "review.model": normalize_model_name(route.fallback),
                 "review.fallback_used": True,
                 "review.fallback_from": normalize_model_name(route.primary),
+                "review.fallback_provider_error": bool(is_provider_error(primary_error)),
             })
             result = _execute_with_model(
                 route.fallback,
@@ -5451,26 +5877,54 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
             if ctx.verdict_posted:
                 return _stamp(AgentResult("verdict submitted on final turn."), ctx)
             if getattr(ctx, "mode", mode) == "review":
+                from aria.core.routing import is_provider_error
+
                 ctx.forced_final_turn = True
                 ctx.verdict_resubmits = max(ctx.verdict_resubmits, 1)
                 forced_prompt = _build_recovery_prompt(prompt, ctx.noted_findings, ctx.last_input_items)
+                active_forced_model = ctx.model_used or route.primary
                 try:
                     _execute_with_model(
-                        ctx.model_used or route.primary,
+                        active_forced_model,
                         run_prompt=forced_prompt,
                         run_turns=1,
                         can_degrade=False,
                         force_submit_only=True,
                     )
                 except Exception as forced_error:
-                    if not ctx.verdict_posted:
-                        logging.warning("Forced final-turn submit_verdict failed for #%s: %s", ctx.number, forced_error)
-                if not ctx.verdict_posted and ctx.noted_findings:
-                    # Last-resort deterministic submission so noted candidate findings are never dropped.
-                    tool_submit_verdict(ctx, {
-                        "verdict": VERDICT_NEEDS_WORK,
-                        "findings": list(ctx.noted_findings),
-                    })
+                    if (
+                        not ctx.verdict_posted
+                        and route.fallback
+                        and route.fallback != active_forced_model
+                        and is_provider_error(forced_error)
+                    ):
+                        logging.warning(
+                            "Forced final-turn submit on %s failed for #%s (%s); retrying on fallback %s",
+                            active_forced_model,
+                            ctx.number,
+                            redact(str(forced_error))[:200],
+                            route.fallback,
+                        )
+                        ctx.model_used = route.fallback
+                        ctx.fallback_used = True
+                        try:
+                            _execute_with_model(
+                                route.fallback,
+                                run_prompt=forced_prompt,
+                                run_turns=1,
+                                can_degrade=False,
+                                force_submit_only=True,
+                            )
+                        except Exception as fb_err:
+                            logging.warning(
+                                "Fallback forced final-turn submit failed for #%s: %s",
+                                ctx.number,
+                                redact(str(fb_err))[:200],
+                            )
+                    elif not ctx.verdict_posted:
+                        logging.warning("Forced final-turn submit_verdict failed for #%s: %s", ctx.number, redact(str(forced_error))[:200])
+                if not ctx.verdict_posted:
+                    _submit_on_what_was_read(ctx)
                 if ctx.verdict_posted:
                     return _stamp(AgentResult("verdict submitted on final turn."), ctx)
             return _stamp(AgentResult(
@@ -5494,14 +5948,15 @@ def _run_sdk_session(ctx: ReviewContext, prompt: str, config, *, mode: str = "re
 
 
 def _submit_on_what_was_read(ctx: ReviewContext) -> bool:
-    """Last-resort verdict from the diffs already read, so a hard stop still yields a review.
+    """Last-resort verdict from the diffs already read, so a hard stop still posts a review.
 
-    No extra model call: noted findings become the verdict (needs work), otherwise the
-    review is marked incomplete and asks for a human pass rather than posting looks good.
+    No extra model call: noted findings become the verdict (needs work), otherwise an honest
+    partial review (incomplete) naming reviewed and unread files is posted rather than silence
+    or a false looks good.
     """
     if ctx.verdict_posted or getattr(ctx, "mode", "review") != "review":
         return bool(ctx.verdict_posted)
-    if not (ctx.noted_findings or ctx.read_diff_paths):
+    if not (ctx.noted_findings or ctx.read_diff_paths or ctx.files or ctx.snapshot is not None):
         return False
     ctx.forced_final_turn = True
     ctx.budget_forced_submit = True
@@ -5512,7 +5967,7 @@ def _submit_on_what_was_read(ctx: ReviewContext) -> bool:
         else:
             tool_submit_verdict(ctx, {"verdict": VERDICT_LOOKS_GOOD, "findings": []})
     except Exception as error:
-        logging.warning("Deterministic wrap-up submit failed for #%s: %s", ctx.number, error)
+        logging.warning("Deterministic wrap-up submit failed for #%s: %s", ctx.number, redact(str(error))[:200])
     return bool(ctx.verdict_posted)
 
 
@@ -5554,9 +6009,14 @@ def _stamp(result: AgentResult, ctx: ReviewContext) -> AgentResult:
         )
     result.cost_usd = round(cost, 6)
     logging.info(
-        "Review model=%s cost_usd=%.6f calls=%d input_tokens=%d cache_read_tokens=%d output_tokens=%d",
+        "Review #%s completed model=%s fallback_used=%s primary_model=%s cost_usd=%.6f budget_usd=%.2f "
+        "calls=%d input_tokens=%d cache_read_tokens=%d output_tokens=%d",
+        ctx.number,
         model,
+        result.fallback_used,
+        normalize_model_name(ctx.primary_model or model),
         result.cost_usd,
+        float(ctx.budget_usd or 0.0),
         result.steps,
         result.input_tokens,
         result.cache_read_tokens,

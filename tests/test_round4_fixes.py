@@ -582,12 +582,12 @@ class Round4PRReviewFixesTests(unittest.TestCase):
         review_agent._force_agent_submit_only(SimpleNamespace(), sonnet_agent)
         self.assertEqual(sonnet_agent.model_settings.tool_choice, "submit_verdict")
 
-        # Strict $1.00 budget cap for every PR size (no scaling above configured base cap)
-        self.assertEqual(review_agent.effective_review_budget_usd(1.0, changed_files=5), 1.0)
-        self.assertEqual(review_agent.effective_review_budget_usd(1.0, changed_files=10), 1.0)
-        self.assertEqual(review_agent.effective_review_budget_usd(0.05, changed_files=29), 0.05)
-        self.assertEqual(review_agent.effective_review_budget_usd(1.0, changed_files=29), 1.0)
-        self.assertEqual(review_agent.effective_review_budget_usd(1.0, changed_files=80), 1.0)
+        # Dynamic budget scaling with changed files and hard upper cap (default $4.00)
+        self.assertEqual(review_agent.effective_review_budget_usd(1.0, changed_files=3), 1.0)
+        self.assertGreater(review_agent.effective_review_budget_usd(1.0, changed_files=10), 1.0)
+        self.assertEqual(review_agent.effective_review_budget_usd(0.05, changed_files=1), 0.05)
+        self.assertGreater(review_agent.effective_review_budget_usd(1.0, changed_files=29), 1.0)
+        self.assertLessEqual(review_agent.effective_review_budget_usd(1.0, changed_files=80), 4.0)
 
         # Non-SDK run_agent_loop also never sends forced tool_choice='submit_verdict' to Opus
         loop_choices: list[object] = []
@@ -1751,7 +1751,7 @@ class PR89ReReviewFixesTests(unittest.TestCase):
         self.assertEqual(skip_res["cost_usd"], 0.0)
 
     def test_outcome6_review_budget_clamped_to_1_usd_and_060_wrapup_threshold(self) -> None:
-        """REVIEW_MAX_COST_USD is clamped to <= $1.00 regardless of env; wrap-up threshold is 0.60."""
+        """REVIEW_MAX_COST_USD is clamped to <= REVIEW_HARD_MAX_COST_USD ($4.00 default); wrap-up threshold is 0.60."""
         from aria.core.config import get_config
 
         base_env = {
@@ -1759,11 +1759,12 @@ class PR89ReReviewFixesTests(unittest.TestCase):
             "OSS_CONTRIBUTIONS_CHANNEL_ID": "222222222222222222",
             "ANNOUNCEMENTS_CHANNEL_ID": "333333333333333333",
         }
-        self.assertEqual(get_config({**base_env, "REVIEW_MAX_COST_USD": "5.0"}).review_max_cost_usd, 1.0)
+        self.assertEqual(get_config({**base_env, "REVIEW_MAX_COST_USD": "5.0"}).review_max_cost_usd, 4.0)
         self.assertEqual(get_config({**base_env, "REVIEW_MAX_COST_USD": "0"}).review_max_cost_usd, 1.0)
         self.assertAlmostEqual(get_config({**base_env, "REVIEW_MAX_COST_USD": "0.65"}).review_max_cost_usd, 0.65, places=4)
-        self.assertEqual(review_agent.effective_review_budget_usd(3.5, changed_files=50), 1.0)
-        self.assertEqual(review_agent.effective_review_budget_usd(0.75, changed_files=50), 0.75)
+        self.assertEqual(review_agent.effective_review_budget_usd(5.0, changed_files=50), 4.0)
+        self.assertGreater(review_agent.effective_review_budget_usd(0.75, changed_files=50), 0.75)
+        self.assertLessEqual(review_agent.effective_review_budget_usd(0.75, changed_files=50), 4.0)
 
         # Verify SDK hooks wrap-up threshold is 0.60 (not 0.75)
         src = Path(review_agent.__file__).read_text(encoding="utf-8")
@@ -2236,17 +2237,17 @@ class PR89ReviewV3FixesTests(unittest.TestCase):
         self.assertEqual(get_config({**base_env, "SUPPORT_MAX_COST_USD": "0"}).support_max_cost_usd, 0.0)
         self.assertAlmostEqual(get_config({**base_env, "SUPPORT_MAX_COST_USD": "2.5"}).support_max_cost_usd, 2.5, places=4)
 
-        # Review budget strictly in (0, $1.00]: unset, 0, and >1 all become $1.00; negative rejected
+        # Review budget strictly in (0, REVIEW_HARD_MAX_COST_USD ($4.00 default)]: unset/0 -> $1.00, >hard_cap clamped; negative rejected
         self.assertEqual(get_config(base_env).review_max_cost_usd, 1.0)
         self.assertEqual(get_config({**base_env, "REVIEW_MAX_COST_USD": "0"}).review_max_cost_usd, 1.0)
         with self.assertRaises(ValueError):
             get_config({**base_env, "REVIEW_MAX_COST_USD": "-2"})
-        self.assertEqual(get_config({**base_env, "REVIEW_MAX_COST_USD": "5.0"}).review_max_cost_usd, 1.0)
+        self.assertEqual(get_config({**base_env, "REVIEW_MAX_COST_USD": "5.0"}).review_max_cost_usd, 4.0)
         self.assertAlmostEqual(get_config({**base_env, "REVIEW_MAX_COST_USD": "0.40"}).review_max_cost_usd, 0.40, places=4)
 
         self.assertEqual(review_agent.effective_review_budget_usd(0.0), 1.0)
         self.assertEqual(review_agent.effective_review_budget_usd(-1.0), 1.0)
-        self.assertEqual(review_agent.effective_review_budget_usd(3.0), 1.0)
+        self.assertEqual(review_agent.effective_review_budget_usd(10.0), 4.0)
         self.assertAlmostEqual(review_agent.effective_review_budget_usd(0.55), 0.55, places=4)
 
     def test_item5_owned_idempotent_ab_slot_lease_and_untestable_scope_marking(self) -> None:
@@ -3071,6 +3072,7 @@ class PR89ReviewV5FixesTests(unittest.TestCase):
             skeptic_complete_fn=capture_skeptic,
         )
         ctx_arith.model_read_paths.add("litellm/utils/trimmer.py")
+        ctx_arith.called_tools.add("find_callers")
         bounced = json.loads(review_agent.tool_submit_verdict(ctx_arith, {"verdict": reviews.VERDICT_LOOKS_GOOD, "findings": []}))
         self.assertTrue(bounced.get("resubmit_required"))
         self.assertEqual(len(skeptic_messages), 1)
