@@ -43,9 +43,12 @@ from aria.pr_review.e2e_guest import (
     build_fake_openai_server_script,
     build_install_script,
     build_requests_test_script,
+    build_targeted_pytest_script,
 )
 from aria.pr_review.e2e_judge import (
     E2EDecision,
+    extract_changed_litellm_modules,
+    extract_touched_unit_tests,
     judge_e2e_need,
     normalize_file_list,
 )
@@ -53,6 +56,7 @@ from aria.pr_review.e2e_report import (
     E2ECheckResult,
     E2EControlResult,
     E2ERunReport,
+    E2ETestEvidence,
     estimate_sandbox_cost_usd,
     sanitize_sandbox_text,
     update_review_comment_with_e2e,
@@ -61,9 +65,11 @@ from aria.pr_review.review_llm import active_cost_tracker, cost_tracking_scope
 
 _PHASE_RE = re.compile(r"^PHASE\s+(\S+)\s+([\d.]+)", re.M)
 _RESULTS_RE = re.compile(r"^RESULTS_JSON\s+(.*)$", re.M)
+_TARGETED_TESTS_RE = re.compile(r"^TARGETED_TESTS_JSON\s+(.*)$", re.M)
 _BASE_SHA_RE = re.compile(r"^BASE_SHA\s+([0-9a-f]{7,40})\b", re.M)
 _CONTROL_APPLY_FAIL_RE = re.compile(r"^CONTROL_APPLY_FAILED\s*(.*)$", re.M)
 _PYTEST_SUMMARY_RE = re.compile(r"\b(\d+\s+(?:passed|failed|error|errors|skipped|xfailed))\b", re.I)
+_PYTEST_FAILED_LINE_RE = re.compile(r"^(?:FAILED|ERROR)\s+(tests/[^\s]+)")
 
 _FORBIDDEN_ENV_SUBSTRINGS: tuple[str, ...] = (
     "RENDER_API_KEY",
@@ -1415,6 +1421,353 @@ def maybe_run_e2e_after_review(
     return _execute_and_edit(in_background=False)
 
 
+def parse_targeted_tests_json(text: str) -> dict[str, tuple[str, ...]]:
+    """Extract ``TARGETED_TESTS_JSON`` emitted by the guest targeted test runner."""
+    matches = _TARGETED_TESTS_RE.findall(text or "")
+    if not matches:
+        return {"touched": (), "module_matched": (), "selected": ()}
+    try:
+        parsed = json.loads(matches[-1])
+    except json.JSONDecodeError:
+        return {"touched": (), "module_matched": (), "selected": ()}
+    if not isinstance(parsed, dict):
+        return {"touched": (), "module_matched": (), "selected": ()}
+    return {
+        "touched": tuple(str(p) for p in (parsed.get("touched") or ()) if str(p).strip()),
+        "module_matched": tuple(str(p) for p in (parsed.get("module_matched") or ()) if str(p).strip()),
+        "selected": tuple(str(p) for p in (parsed.get("selected") or ()) if str(p).strip()),
+    }
+
+
+def parse_pytest_failure_evidence(
+    output: str,
+    *,
+    touched_tests: Sequence[str] = (),
+    max_output_chars: int = 1500,
+) -> tuple[str, tuple[str, ...], tuple[str, ...], str]:
+    """Parse summary line, failed test node IDs, failed touched test IDs, and bounded sanitized failure output."""
+    from aria.pr_review.review_agent import redact
+    from aria.pr_review.reviews import discord_safe
+
+    raw_lines = (output or "").splitlines()
+    summary_line = ""
+    for line in reversed(raw_lines):
+        stripped = line.strip()
+        if stripped and (_PYTEST_SUMMARY_RE.search(stripped) or "no tests ran" in stripped.lower()):
+            summary_line = stripped
+            break
+
+    failed_ids: list[str] = []
+    for line in raw_lines:
+        m = _PYTEST_FAILED_LINE_RE.match(line.strip())
+        if m:
+            node_id = m.group(1).strip()
+            if node_id and node_id not in failed_ids:
+                failed_ids.append(node_id)
+
+    touched_set = {str(p).strip() for p in touched_tests if str(p).strip()}
+    failed_touched = [
+        node for node in failed_ids if node.split("::", 1)[0] in touched_set
+    ]
+
+    # Prefer the FAILURES/ERRORS section or tail of pytest output, sanitized & redacted.
+    excerpt_lines: list[str] = []
+    in_failures = False
+    for line in raw_lines:
+        if line.startswith("TARGETED_TESTS_JSON "):
+            continue
+        if "FAILURES" in line or "ERRORS" in line or line.startswith(("FAILED ", "ERROR ", "E   ")):
+            in_failures = True
+        if in_failures:
+            excerpt_lines.append(line)
+    if not excerpt_lines:
+        excerpt_lines = [ln for ln in raw_lines if not ln.startswith("TARGETED_TESTS_JSON ")][-40:]
+    raw_excerpt = "\n".join(excerpt_lines).strip()
+    clean_excerpt = redact(discord_safe(raw_excerpt))
+    if len(clean_excerpt) > max_output_chars:
+        clean_excerpt = clean_excerpt[-max_output_chars:]
+
+    return (
+        sanitize_sandbox_text(summary_line, max_len=140),
+        tuple(failed_ids[:15]),
+        tuple(failed_touched[:15]),
+        clean_excerpt,
+    )
+
+
+async def _run_targeted_pr_tests_async(
+    config: object,
+    store: object | None,
+    *,
+    pr_number: int,
+    touched_tests: tuple[str, ...],
+    changed_modules: tuple[str, ...],
+    timeout_seconds: int,
+    sandboxes_client=None,
+    sdk: dict | None = None,
+    poll_interval: float = 5.0,
+    now: datetime | None = None,
+) -> E2ETestEvidence:
+    moment = now or datetime.now(UTC)
+    plan = str(getattr(config, "e2e_sandbox_plan", "4c-8g") or "4c-8g")
+    snapshot_name = str(getattr(config, "e2e_snapshot_name", "aria-e2e-base-main") or "aria-e2e-base-main")
+    repository = str(getattr(config, "github_repository", "BerriAI/litellm") or "BerriAI/litellm")
+
+    if sandboxes_client is None:
+        sdk = _load_render_sdk()
+        sandboxes = _create_sandboxes_client(config, sdk)
+    else:
+        sandboxes = sandboxes_client
+
+    policy = _build_network_policy(sdk)
+    guest_env = build_safe_guest_env()
+    created_ids: list[str] = []
+    started_mono = time.monotonic()
+    deadline_mono = started_mono + float(timeout_seconds)
+
+    def _cost() -> tuple[float, float]:
+        dur = round(max(0.0, time.monotonic() - started_mono), 2)
+        return dur, estimate_sandbox_cost_usd(plan, dur)
+
+    try:
+        snapshot_meta = _load_stored_snapshot(store, snapshot_name, moment)
+        if snapshot_meta is None:
+            snapshot_meta = await _discover_remote_snapshot(sandboxes, snapshot_name, moment)
+        if snapshot_meta is None:
+            dur, cost = _cost()
+            return E2ETestEvidence(
+                status="unavailable",
+                touched_tests=touched_tests,
+                duration_seconds=dur,
+                estimated_cost_usd=cost,
+                error="no base snapshot available for fast in-review test execution",
+            )
+
+        sbx = await sandboxes.create(
+            name=f"aria-e2e-test-pr{pr_number}-{uuid.uuid4().hex[:6]}",
+            plan=plan,
+            snapshot_id=snapshot_meta["snapshot_id"],
+            sandbox_group_id=snapshot_meta["sandbox_group_id"],
+            timeout_seconds=timeout_seconds,
+            idle_timeout_seconds=timeout_seconds,
+            network_policy=policy,
+            env=guest_env,
+        )
+        created_ids.append(sbx.id)
+        _register_active_sandbox(sbx.id)
+        sandbox_id = str(sbx.id)
+
+        wait_budget = int(_remaining_budget(deadline_mono, min(90, timeout_seconds)))
+        await sandboxes.wait_until_running(sandbox_id, timeout_seconds=wait_budget)
+
+        guest_files = {
+            "checkout_pr.sh": build_checkout_pr_script(repository, pr_number),
+            "run_targeted_tests.py": build_targeted_pytest_script(touched_tests, changed_modules, max_files=8),
+        }
+        await _upload_guest_files(sandboxes, sandbox_id, guest_files)
+
+        checkout_budget = _remaining_budget(deadline_mono, min(60, timeout_seconds))
+        code, text = await _run_detached(
+            sandboxes,
+            sandbox_id,
+            f"timeout -k 5 {int(checkout_budget)} bash /root/checkout_pr.sh",
+            "checkout_pr",
+            checkout_budget,
+            sdk=sdk,
+            poll_interval=poll_interval,
+        )
+        if code is None:
+            dur, cost = _cost()
+            return E2ETestEvidence(
+                status="timeout",
+                touched_tests=touched_tests,
+                duration_seconds=dur,
+                estimated_cost_usd=cost,
+                error="pr checkout timed out",
+            )
+        if code != 0:
+            dur, cost = _cost()
+            return E2ETestEvidence(
+                status="unavailable",
+                touched_tests=touched_tests,
+                duration_seconds=dur,
+                estimated_cost_usd=cost,
+                error=f"pr checkout failed: {sanitize_sandbox_text(text[-300:], max_len=100)}",
+            )
+
+        pytest_budget = _remaining_budget(deadline_mono, timeout_seconds)
+        pcode, ptext = await _run_detached(
+            sandboxes,
+            sandbox_id,
+            f"timeout -k 5 {int(pytest_budget)} /root/venv/bin/python /root/run_targeted_tests.py 2>&1",
+            "pytest",
+            pytest_budget,
+            sdk=sdk,
+            poll_interval=poll_interval,
+        )
+        dur, cost = _cost()
+        discovered = parse_targeted_tests_json(ptext)
+        ran_touched = discovered["touched"] or touched_tests
+        ran_module = discovered["module_matched"]
+        ran_selected = discovered["selected"] or ran_touched
+
+        if pcode is None:
+            return E2ETestEvidence(
+                status="timeout",
+                touched_tests=ran_touched,
+                module_tests=ran_module,
+                selected_tests=ran_selected,
+                duration_seconds=dur,
+                estimated_cost_usd=cost,
+                error="targeted pytest run timed out",
+            )
+        if pcode == 5 or not ran_selected:
+            return E2ETestEvidence(
+                status="skipped",
+                touched_tests=ran_touched,
+                module_tests=ran_module,
+                selected_tests=ran_selected,
+                summary="no targeted unit tests collected",
+                duration_seconds=dur,
+                estimated_cost_usd=cost,
+            )
+
+        summary, failed_ids, failed_touched, failure_excerpt = parse_pytest_failure_evidence(
+            ptext,
+            touched_tests=ran_touched,
+        )
+        if pcode == 0:
+            return E2ETestEvidence(
+                status="passed",
+                touched_tests=ran_touched,
+                module_tests=ran_module,
+                selected_tests=ran_selected,
+                summary=summary or "passed",
+                duration_seconds=dur,
+                estimated_cost_usd=cost,
+            )
+
+        # If pytest exited non-zero without a parsed FAILED line, still record touched failure if only touched tests ran.
+        if not failed_touched and ran_touched and not ran_module:
+            failed_touched = ran_touched
+        return E2ETestEvidence(
+            status="failed",
+            touched_tests=ran_touched,
+            module_tests=ran_module,
+            selected_tests=ran_selected,
+            failed_tests=failed_ids or ran_selected[:3],
+            failed_touched_tests=failed_touched,
+            summary=summary or f"pytest exited with code {pcode}",
+            failure_output=failure_excerpt,
+            duration_seconds=dur,
+            estimated_cost_usd=cost,
+        )
+    except TimeoutError:
+        dur, cost = _cost()
+        return E2ETestEvidence(
+            status="timeout",
+            touched_tests=touched_tests,
+            duration_seconds=dur,
+            estimated_cost_usd=cost,
+            error="sandbox test execution timed out",
+        )
+    except Exception as error:
+        dur, cost = _cost()
+        logging.warning("In-review targeted E2E test sandbox unavailable for #%s: %s", pr_number, sanitize_sandbox_text(error, max_len=120))
+        return E2ETestEvidence(
+            status="unavailable",
+            touched_tests=touched_tests,
+            duration_seconds=dur,
+            estimated_cost_usd=cost,
+            error=f"{type(error).__name__}: {sanitize_sandbox_text(error, max_len=100)}",
+        )
+    finally:
+        for sid in created_ids:
+            await _terminate_sandbox_safe(sandboxes, sid)
+
+
+def run_targeted_pr_tests_for_review(
+    config: object,
+    store: object | None,
+    *,
+    pr_number: int,
+    files: Sequence[object] = (),
+    timeout_seconds: int | None = None,
+    sandboxes_client=None,
+    sdk: dict | None = None,
+    poll_interval: float = 5.0,
+    limiter: SandboxConcurrencyLimiter | None = None,
+    now: datetime | None = None,
+) -> E2ETestEvidence:
+    """Run targeted unit tests (PR-touched tests + tests for changed litellm modules) for in-review evidence.
+
+    Always degrades cleanly (status ``disabled`` / ``skipped`` / ``unavailable`` / ``timeout``)
+    and never raises or blocks beyond the configured cap.
+    """
+    active, reason = check_e2e_enabled(config)
+    if not active and sandboxes_client is None:
+        return E2ETestEvidence(status="disabled", error=reason)
+
+    norm_files = normalize_file_list(files)
+    touched_tests = extract_touched_unit_tests(norm_files, limit=8)
+    changed_modules = extract_changed_litellm_modules(norm_files, limit=12)
+    repo = str(getattr(config, "github_repository", "") or "").lower()
+    if not touched_tests and not changed_modules:
+        return E2ETestEvidence(status="skipped", summary="no litellm modules or unit tests touched")
+    if "litellm" not in repo and not changed_modules and not any(p.startswith("tests/") for p in norm_files):
+        return E2ETestEvidence(status="skipped", summary="not a litellm PR")
+
+    cap = int(
+        timeout_seconds
+        if timeout_seconds is not None
+        else (getattr(config, "e2e_review_timeout_seconds", 180) or 180)
+    )
+    cap = max(15, min(600, cap))
+    max_conc = int(getattr(config, "e2e_max_concurrent", 2) or 2)
+    sem = limiter or get_concurrency_limiter(max_conc)
+    if not sem.acquire(timeout=min(10.0, cap * 0.2)):
+        return E2ETestEvidence(
+            status="unavailable",
+            touched_tests=touched_tests,
+            error=f"concurrency limit ({sem.max_concurrent} sandboxes) busy",
+        )
+
+    try:
+        coro = _run_targeted_pr_tests_async(
+            config,
+            store,
+            pr_number=pr_number,
+            touched_tests=touched_tests,
+            changed_modules=changed_modules,
+            timeout_seconds=cap,
+            sandboxes_client=sandboxes_client,
+            sdk=sdk,
+            poll_interval=poll_interval,
+            now=now,
+        )
+        evidence = run_coro_sync(coro, timeout=float(cap) + 15.0)
+        tracker = active_cost_tracker()
+        if tracker is not None and evidence.duration_seconds > 0:
+            plan = str(getattr(config, "e2e_sandbox_plan", "4c-8g") or "4c-8g")
+            tracker.record_sandbox(plan, evidence.duration_seconds, cost_usd=evidence.estimated_cost_usd)
+        return evidence
+    except TimeoutError:
+        return E2ETestEvidence(
+            status="timeout",
+            touched_tests=touched_tests,
+            error="targeted test run exceeded review time cap",
+        )
+    except Exception as error:
+        logging.warning("In-review targeted E2E tests failed for #%s: %s", pr_number, sanitize_sandbox_text(error, max_len=120))
+        return E2ETestEvidence(
+            status="unavailable",
+            touched_tests=touched_tests,
+            error=f"{type(error).__name__}: {sanitize_sandbox_text(error, max_len=100)}",
+        )
+    finally:
+        sem.release()
+
+
 __all__ = [
     "SandboxConcurrencyLimiter",
     "active_sandbox_ids",
@@ -1424,8 +1777,11 @@ __all__ = [
     "get_concurrency_limiter",
     "maybe_run_e2e_after_review",
     "parse_phases",
+    "parse_pytest_failure_evidence",
     "parse_results_json",
+    "parse_targeted_tests_json",
     "run_e2e_sandbox",
     "run_nightly_snapshot_if_due",
+    "run_targeted_pr_tests_for_review",
     "sweep_leftover_sandboxes",
 ]

@@ -80,6 +80,48 @@ class E2ERunReport:
     error: str = ""
 
 
+@dataclass(frozen=True)
+class E2ETestEvidence:
+    """Targeted unit-test sandbox results fed into PR review as concrete evidence."""
+
+    status: str  # "passed" | "failed" | "skipped" | "timeout" | "unavailable" | "disabled"
+    touched_tests: tuple[str, ...] = ()
+    module_tests: tuple[str, ...] = ()
+    selected_tests: tuple[str, ...] = ()
+    failed_tests: tuple[str, ...] = ()
+    failed_touched_tests: tuple[str, ...] = ()
+    summary: str = ""
+    failure_output: str = ""
+    duration_seconds: float = 0.0
+    estimated_cost_usd: float = 0.0
+    error: str = ""
+
+    @property
+    def has_failures(self) -> bool:
+        return self.status == "failed" and bool(self.failed_tests or self.summary or self.failure_output)
+
+    @property
+    def has_new_test_failures(self) -> bool:
+        return self.status == "failed" and bool(self.failed_touched_tests)
+
+    def to_prompt_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {
+            "status": self.status,
+            "touched_tests": list(self.touched_tests),
+            "module_tests": list(self.module_tests),
+            "selected_tests": list(self.selected_tests),
+            "summary": self.summary,
+            "duration_seconds": self.duration_seconds,
+        }
+        if self.failed_tests:
+            out["failed_tests"] = list(self.failed_tests[:10])
+        if self.failed_touched_tests:
+            out["failed_touched_tests"] = list(self.failed_touched_tests[:10])
+        if self.failure_output:
+            out["failure_output"] = self.failure_output[:1500]
+        return out
+
+
 def sanitize_sandbox_text(text: object, *, max_len: int = 100) -> str:
     """Sanitize untrusted sandbox output before placing it in Discord or logs."""
     return sanitize_one_line(text, max_len=max_len)
