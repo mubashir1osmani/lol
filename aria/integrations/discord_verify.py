@@ -864,15 +864,18 @@ def _empty_day_bucket(day_str: str) -> dict[str, Any]:
         "verify_started": 0,
         "verified": 0,
         "left_before_verifying": 0,
+        "still_unverified": 0,
         "verify_denied": 0,
         "verify_error": 0,
+        "verified_outside_cohort": 0,
     }
 
 
 def _safe_rate(numerator: int, denominator: int) -> float | None:
     if denominator <= 0:
         return None
-    return round(float(numerator) / float(denominator), 4)
+    clamped = max(0, min(numerator, denominator))
+    return round(float(clamped) / float(denominator), 4)
 
 
 def _members_intent_status(store: Store, *, default: bool) -> bool:
@@ -895,7 +898,15 @@ def build_verification_metrics_snapshot(
     now: datetime | None = None,
     default_members_intent: bool = False,
 ) -> dict[str, Any]:
-    """Compute Discord verification funnel counts, rates, median time-to-verify, and daily series."""
+    """Compute cohort-based Discord verification funnel counts, rates, median time-to-verify, and daily series.
+
+    Every tracked member who joined in the window is counted once on their UTC
+    cohort join date (``last_joined_at``) and partitioned into exactly one
+    outcome: ``verified``, ``left_before_verifying``, or ``still_unverified``.
+    Verified members who are outside the tracked join cohort (joined before
+    tracking started or before the selected window) are reported separately and
+    never mixed into cohort conversion rates.
+    """
     parsed_days = (
         None
         if days is None
@@ -910,8 +921,6 @@ def build_verification_metrics_snapshot(
     start_day: date | None = None
     sql_start: str | None = None
     sql_end: str | None = None
-    still_start: str | None = None
-    still_end: str | None = None
     by_day_map: dict[str, dict[str, Any]] = {}
 
     if parsed_days is not None:
@@ -919,12 +928,15 @@ def build_verification_metrics_snapshot(
         # Pad SQL scan by 1 day on each side so non-UTC offsets still bucket into exact UTC dates.
         sql_start = f"{(start_day - timedelta(days=1)).isoformat()}T00:00:00+00:00"
         sql_end = f"{(end_day + timedelta(days=2)).isoformat()}T00:00:00+00:00"
-        still_start = f"{start_day.isoformat()}T00:00:00+00:00"
-        still_end = f"{(end_day + timedelta(days=1)).isoformat()}T00:00:00+00:00"
         for offset in range(parsed_days):
             day_str = (start_day + timedelta(days=offset)).isoformat()
             by_day_map[day_str] = _empty_day_bucket(day_str)
 
+    cohort_rows = store.verification_join_cohort_rows(
+        guild_id=gid,
+        start_iso=sql_start,
+        end_iso=sql_end,
+    )
     events = store.verification_funnel_events_list(
         guild_id=gid,
         start_iso=sql_start,
@@ -936,11 +948,98 @@ def build_verification_metrics_snapshot(
         end_iso=sql_end,
     )
 
-    joined = 0
-    verify_started = 0
+    # 1. Build unique join cohort for the selected window (1 row per member).
+    cohort_members: dict[str, dict[str, Any]] = {}
+    for row in cohort_rows:
+        uid = str(row.get("discord_user_id") or "").strip()
+        if not uid:
+            continue
+        join_dt = _safe_parse_utc(str(row.get("last_joined_at") or ""))
+        if join_dt is None:
+            continue
+        join_day = join_dt.date()
+        if start_day is not None and (join_day < start_day or join_day > end_day):
+            continue
+
+        member_v_raw = str(row.get("member_verified_at") or "").strip()
+        state_v_raw = str(row.get("state_verified_at") or "").strip()
+        verified_raw = member_v_raw or state_v_raw
+        v_dt = _safe_parse_utc(verified_raw) if verified_raw else None
+        status = str(row.get("status") or "unverified").strip()
+        is_verified = bool(verified_raw) or status == "verified"
+
+        prev = cohort_members.get(uid)
+        if prev is not None and prev["join_dt"] >= join_dt:
+            if is_verified and not prev["is_verified"]:
+                prev["is_verified"] = True
+                prev["verified_dt"] = v_dt
+            continue
+
+        cohort_members[uid] = {
+            "join_dt": join_dt,
+            "join_day": join_day.isoformat(),
+            "first_joined_at": str(row.get("first_joined_at") or ""),
+            "last_joined_at": str(row.get("last_joined_at") or ""),
+            "is_verified": is_verified,
+            "verified_dt": v_dt,
+            "status": status,
+        }
+
+    for info in cohort_members.values():
+        day_str = info["join_day"]
+        bucket = by_day_map.setdefault(day_str, _empty_day_bucket(day_str))
+        bucket["joined"] += 1
+        if info["is_verified"]:
+            info["outcome"] = "verified"
+            bucket["verified"] += 1
+        elif info["status"] == "left_unverified":
+            info["outcome"] = "left_before_verifying"
+            bucket["left_before_verifying"] += 1
+        else:
+            info["outcome"] = "still_unverified"
+            bucket["still_unverified"] += 1
+
+    # 2. Separate verified members in window who are NOT in this tracked join cohort.
+    outside_verified_by_uid: dict[str, datetime] = {}
+    for row in verified_rows:
+        uid = str(row.get("discord_user_id") or "").strip()
+        if not uid or uid in cohort_members:
+            continue
+        v_dt = _safe_parse_utc(row.get("verified_at"))
+        if v_dt is None:
+            continue
+        v_day = v_dt.date()
+        if start_day is not None and (v_day < start_day or v_day > end_day):
+            continue
+        prev_v = outside_verified_by_uid.get(uid)
+        if prev_v is None or v_dt < prev_v:
+            outside_verified_by_uid[uid] = v_dt
+
+    tracked_outside = store.verification_tracked_user_ids(
+        list(outside_verified_by_uid.keys()),
+        guild_id=gid,
+    )
+    verified_from_earlier_cohort = sum(
+        1 for uid in outside_verified_by_uid if uid in tracked_outside
+    )
+    verified_before_tracking = len(outside_verified_by_uid) - verified_from_earlier_cohort
+    verified_outside_cohort = len(outside_verified_by_uid)
+
+    for v_dt in outside_verified_by_uid.values():
+        v_day_str = v_dt.date().isoformat()
+        bucket = by_day_map.setdefault(v_day_str, _empty_day_bucket(v_day_str))
+        bucket["verified_outside_cohort"] += 1
+
+    # 3. Classify OAuth click / decline / error events, deduplicating repeat clicks per user/session.
+    cohort_recorded_click_users: set[str] = set()
+    outside_recorded_click_users: set[str] = set()
+    seen_anon_click_sessions: set[str] = set()
+    anon_clicks_by_day: dict[str, int] = {}
+
+    seen_denied_keys: set[str] = set()
+    seen_error_keys: set[str] = set()
     verify_denied = 0
     verify_error = 0
-    left_before_verifying = 0
 
     for ev in events:
         ev_dt = _safe_parse_utc(str(ev.get("created_at") or ""))
@@ -950,53 +1049,120 @@ def build_verification_metrics_snapshot(
         if start_day is not None and (ev_day < start_day or ev_day > end_day):
             continue
         day_str = ev_day.isoformat()
-        bucket = by_day_map.setdefault(day_str, _empty_day_bucket(day_str))
         ev_type = str(ev.get("event_type") or "")
-        if ev_type == "member_joined":
-            joined += 1
-            bucket["joined"] += 1
-        elif ev_type == "verify_started":
-            verify_started += 1
-            bucket["verify_started"] += 1
+        ev_uid = str(ev.get("discord_user_id") or "").strip()
+        ev_sid = str(ev.get("session_id") or "").strip()
+
+        if ev_type == "verify_started":
+            if ev_uid:
+                if ev_uid in cohort_members:
+                    cohort_recorded_click_users.add(ev_uid)
+                else:
+                    outside_recorded_click_users.add(ev_uid)
+            else:
+                if ev_sid:
+                    if ev_sid in seen_anon_click_sessions:
+                        continue
+                    seen_anon_click_sessions.add(ev_sid)
+                anon_clicks_by_day[day_str] = anon_clicks_by_day.get(day_str, 0) + 1
         elif ev_type == "verify_denied":
+            dedupe_key = f"u:{ev_uid}" if ev_uid else (f"s:{ev_sid}" if ev_sid else "")
+            if dedupe_key:
+                if dedupe_key in seen_denied_keys:
+                    continue
+                seen_denied_keys.add(dedupe_key)
             verify_denied += 1
+            bucket = by_day_map.setdefault(day_str, _empty_day_bucket(day_str))
             bucket["verify_denied"] += 1
         elif ev_type == "verify_error":
+            dedupe_key = f"u:{ev_uid}" if ev_uid else (f"s:{ev_sid}" if ev_sid else "")
+            if dedupe_key:
+                if dedupe_key in seen_error_keys:
+                    continue
+                seen_error_keys.add(dedupe_key)
             verify_error += 1
+            bucket = by_day_map.setdefault(day_str, _empty_day_bucket(day_str))
             bucket["verify_error"] += 1
-        elif ev_type == "member_left_unverified":
-            left_before_verifying += 1
-            bucket["left_before_verifying"] += 1
 
-    verified_in_window: list[tuple[str, datetime]] = []
-    for row in verified_rows:
-        v_dt = _safe_parse_utc(row.get("verified_at"))
-        if v_dt is None:
+    # 4. Reconcile cohort clicks so verified <= verify_started <= joined on every day and overall.
+    untracked_clicks = 0
+    unlinked_verifications_by_day: dict[str, int] = {}
+
+    for uid, info in cohort_members.items():
+        bucket = by_day_map[info["join_day"]]
+        has_recorded_click = uid in cohort_recorded_click_users
+        if info["outcome"] == "verified":
+            # Verification implies a click even when click tracking missed it.
+            bucket["verify_started"] += 1
+            if not has_recorded_click:
+                untracked_clicks += 1
+                v_dt = info["verified_dt"]
+                v_day_str = v_dt.date().isoformat() if v_dt is not None else info["join_day"]
+                unlinked_verifications_by_day[v_day_str] = (
+                    unlinked_verifications_by_day.get(v_day_str, 0) + 1
+                )
+        elif has_recorded_click:
+            bucket["verify_started"] += 1
+
+    for uid, v_dt in outside_verified_by_uid.items():
+        if uid not in outside_recorded_click_users:
+            v_day_str = v_dt.date().isoformat()
+            unlinked_verifications_by_day[v_day_str] = (
+                unlinked_verifications_by_day.get(v_day_str, 0) + 1
+            )
+
+    # Attribute excess anonymous clicks (beyond unlinked verifications) into available
+    # unverified cohort capacity on the same day or most recent prior cohort day in window.
+    unattributed_clicks = 0
+    cohort_days_asc = sorted(by_day_map.keys())
+    all_click_days_asc = sorted(set(cohort_days_asc) | set(anon_clicks_by_day.keys()))
+    for click_day in all_click_days_asc:
+        anon_count = anon_clicks_by_day.get(click_day, 0)
+        unlinked_count = unlinked_verifications_by_day.get(click_day, 0)
+        excess = max(0, anon_count - unlinked_count)
+        if excess <= 0:
             continue
-        v_day = v_dt.date()
-        if start_day is not None and (v_day < start_day or v_day > end_day):
-            continue
-        day_str = v_day.isoformat()
-        bucket = by_day_map.setdefault(day_str, _empty_day_bucket(day_str))
-        bucket["verified"] += 1
-        verified_in_window.append((str(row.get("discord_user_id") or ""), v_dt))
+        eligible_days = [d for d in cohort_days_asc if d <= click_day]
+        for target_day in reversed(eligible_days):
+            if excess <= 0:
+                break
+            bucket = by_day_map[target_day]
+            capacity = max(0, bucket["joined"] - bucket["verify_started"])
+            if capacity <= 0:
+                continue
+            allocated = min(excess, capacity)
+            bucket["verify_started"] += allocated
+            excess -= allocated
+        if excess > 0:
+            unattributed_clicks += excess
 
-    verified_count = len(verified_in_window)
-    still_unverified = store.count_still_unverified_members(
-        guild_id=gid,
-        start_iso=still_start,
-        end_iso=still_end,
-    )
+    # 5. Aggregate cohort summary directly from daily cohort buckets.
+    joined = sum(b["joined"] for b in by_day_map.values())
+    verify_started = sum(b["verify_started"] for b in by_day_map.values())
+    verified_count = sum(b["verified"] for b in by_day_map.values())
+    left_before_verifying = sum(b["left_before_verifying"] for b in by_day_map.values())
+    still_unverified = sum(b["still_unverified"] for b in by_day_map.values())
 
+    # 6. Median time-to-verify over verified cohort members.
+    verified_cohort_pairs = [
+        (uid, info)
+        for uid, info in cohort_members.items()
+        if info["outcome"] == "verified" and info["verified_dt"] is not None
+    ]
     deltas: list[float] = []
-    if verified_in_window:
+    if verified_cohort_pairs:
         join_map = store.verification_join_timestamps_for_users(
-            [uid for uid, _dt in verified_in_window],
+            [uid for uid, _info in verified_cohort_pairs],
             guild_id=gid,
         )
-        for uid, v_dt in verified_in_window:
+        for uid, info in verified_cohort_pairs:
+            v_dt = info["verified_dt"]
+            raw_joins = list(join_map.get(uid, ()))
+            for fallback_ts in (info["first_joined_at"], info["last_joined_at"]):
+                if fallback_ts:
+                    raw_joins.append(fallback_ts)
             candidates: list[datetime] = []
-            for raw_j in join_map.get(uid, ()):
+            for raw_j in raw_joins:
                 j_dt = _safe_parse_utc(raw_j)
                 if j_dt is not None and j_dt <= v_dt:
                     candidates.append(j_dt)
@@ -1034,6 +1200,11 @@ def build_verification_metrics_snapshot(
             "verified": verified_count,
             "left_before_verifying": left_before_verifying,
             "still_unverified": still_unverified,
+            "verified_outside_cohort": verified_outside_cohort,
+            "verified_before_tracking": verified_before_tracking,
+            "verified_from_earlier_cohort": verified_from_earlier_cohort,
+            "untracked_clicks": untracked_clicks,
+            "unattributed_clicks": unattributed_clicks,
         },
         "derived": {
             "join_to_verify_rate": _safe_rate(verified_count, joined),

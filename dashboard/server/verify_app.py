@@ -26,16 +26,20 @@ from dashboard.server.discord_oauth import (
     STATE_COOKIE_NAME,
     STATE_COOKIE_PATH,
     STATE_TTL_SECONDS,
+    VERIFY_SESSION_COOKIE_NAME,
+    VERIFY_SESSION_TTL_SECONDS,
     DiscordOAuthClient,
     DiscordOAuthError,
     build_discord_authorize_url,
     create_oauth_state,
+    get_or_create_verify_session_id,
     is_automated_verify_request,
     is_valid_oauth_code,
     load_discord_verify_settings,
     render_verify_html_page,
     sanitize_oauth_error_code,
     validate_discord_user_for_verification,
+    validate_verify_session_id,
     verify_oauth_state,
 )
 from dashboard.server.worker_client import (
@@ -179,6 +183,8 @@ def create_verify_app(
         worker: WorkerApiClient | None,
         code: str,
         now_iso: str,
+        *,
+        session_id: str = "",
     ) -> tuple[str, dict[str, Any]]:
         """Exchange OAuth code, fetch user, persist verified member, and assign Discord role."""
         client = _get_discord_oauth_client()
@@ -193,7 +199,8 @@ def create_verify_app(
             require_verified_email=settings.require_verified_email,
         )
         if validation_err is not None or cleaned_user is None:
-            return validation_err or "invalid_user", {}
+            raw_uid = str((raw_user or {}).get("id") or "").strip()
+            return validation_err or "invalid_user", {"discord_user_id": raw_uid}
 
         record: dict[str, Any] = {
             **cleaned_user,
@@ -227,12 +234,17 @@ def create_verify_app(
                 assign_role=True,
                 role_id=settings.verified_role_id,
                 unverified_role_id=getattr(settings, "unverified_role_id", None),
+                session_id=session_id or None,
             )
             role_res = res.get("role_assignment") or {"status": "error", "http_status": 502}
             return "completed", {"member": res.get("member") or record, "role": role_res}
 
         if worker is not None:
-            worker.upsert_verified_member(record, assign_role=False)
+            worker.upsert_verified_member(
+                record,
+                assign_role=False,
+                session_id=session_id or None,
+            )
             role_res = client.assign_role(
                 settings.guild_id,
                 cleaned_user["discord_user_id"],
@@ -263,6 +275,7 @@ def create_verify_app(
             guild_id=settings.guild_id,
             verified_at=now_iso,
             updated_at=now_iso,
+            session_id=session_id or None,
         )
         role_res = client.assign_role(
             settings.guild_id,
@@ -299,6 +312,8 @@ def create_verify_app(
         *,
         detail: str = "",
         created_at: str = "",
+        session_id: str = "",
+        discord_user_id: str = "",
     ) -> None:
         try:
             if worker is not None:
@@ -307,6 +322,8 @@ def create_verify_app(
                     guild_id=guild_id,
                     detail=detail,
                     created_at=created_at,
+                    session_id=session_id,
+                    discord_user_id=discord_user_id,
                     timeout_seconds=_funnel_event_timeout_seconds,
                 )
                 return
@@ -317,6 +334,8 @@ def create_verify_app(
                     guild_id=guild_id,
                     detail=detail,
                     created_at=created_at,
+                    session_id=session_id,
+                    discord_user_id=discord_user_id,
                 )
         except Exception as err:
             log.debug(
@@ -360,6 +379,7 @@ def create_verify_app(
             ttl_seconds=STATE_TTL_SECONDS,
         )
         authorize_url = build_discord_authorize_url(settings, state)
+        session_id = get_or_create_verify_session_id(request.cookies.get(VERIFY_SESSION_COOKIE_NAME))
         if _is_human_verify_request(request):
             background_tasks.add_task(
                 _record_funnel_event_best_effort,
@@ -367,7 +387,9 @@ def create_verify_app(
                 settings.guild_id,
                 "verify_started",
                 created_at=now_iso,
+                session_id=session_id,
             )
+        is_https = _is_https_request(request)
         response = RedirectResponse(url=authorize_url, status_code=302)
         response.set_cookie(
             key=STATE_COOKIE_NAME,
@@ -375,7 +397,16 @@ def create_verify_app(
             max_age=STATE_TTL_SECONDS,
             httponly=True,
             samesite="lax",
-            secure=_is_https_request(request),
+            secure=is_https,
+            path=STATE_COOKIE_PATH,
+        )
+        response.set_cookie(
+            key=VERIFY_SESSION_COOKIE_NAME,
+            value=session_id,
+            max_age=VERIFY_SESSION_TTL_SECONDS,
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
             path=STATE_COOKIE_PATH,
         )
         return _add_security_headers(response)
@@ -403,6 +434,7 @@ def create_verify_app(
             )
 
         now_epoch, now_iso = _now_epoch_and_iso()
+        session_id = validate_verify_session_id(request.cookies.get(VERIFY_SESSION_COOKIE_NAME))
 
         if error:
             cleaned_error = error.strip().lower()
@@ -415,6 +447,7 @@ def create_verify_app(
                         "verify_denied",
                         detail="access_denied",
                         created_at=now_iso,
+                        session_id=session_id,
                     )
                 return _verify_html(
                     400,
@@ -437,6 +470,7 @@ def create_verify_app(
                     "verify_error",
                     detail=sanitize_oauth_error_code(error),
                     created_at=now_iso,
+                    session_id=session_id,
                 )
             return _verify_html(
                 400,
@@ -490,6 +524,7 @@ def create_verify_app(
                 worker,
                 code.strip(),
                 now_iso,
+                session_id=session_id,
             )
         except DiscordOAuthError:
             if _is_human_verify_request(request):
@@ -500,6 +535,7 @@ def create_verify_app(
                     "verify_error",
                     detail="oauth_exchange_failed",
                     created_at=now_iso,
+                    session_id=session_id,
                 )
             return _verify_html(
                 502,
@@ -531,6 +567,17 @@ def create_verify_app(
             )
 
         if outcome == "missing_email":
+            if _is_human_verify_request(request):
+                background_tasks.add_task(
+                    _record_funnel_event_best_effort,
+                    worker,
+                    settings.guild_id,
+                    "verify_error",
+                    detail="missing_email",
+                    created_at=now_iso,
+                    session_id=session_id,
+                    discord_user_id=str(detail.get("discord_user_id") or "").strip(),
+                )
             return _verify_html(
                 400,
                 title="Email Required",
@@ -546,6 +593,17 @@ def create_verify_app(
                 clear_state_cookie=True,
             )
         if outcome == "unverified_email":
+            if _is_human_verify_request(request):
+                background_tasks.add_task(
+                    _record_funnel_event_best_effort,
+                    worker,
+                    settings.guild_id,
+                    "verify_error",
+                    detail="unverified_email",
+                    created_at=now_iso,
+                    session_id=session_id,
+                    discord_user_id=str(detail.get("discord_user_id") or "").strip(),
+                )
             return _verify_html(
                 400,
                 title="Verify Your Email",
